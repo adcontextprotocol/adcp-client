@@ -1128,6 +1128,33 @@ function postProcessUnionStringLengthConstraints(content: string): string {
   );
 }
 
+/** TypeScript's string[] preserves the element type but loses its wire length bounds. */
+function postProcessRejectedProductSuggestions(content: string): string {
+  for (const [name, file] of [
+    ['GetProductsRejectedSchema', 'get-products-rejected.json'],
+    ['GetProductsResponseSchema', 'get-products-response.json'],
+  ]) {
+    const source = JSON.parse(readFileSync(path.join(__dirname, '../schemas/cache/latest/media-buy', file), 'utf8'));
+    const { minLength, maxLength } = source.properties.suggestions.items;
+    if (
+      !Number.isSafeInteger(minLength) ||
+      !Number.isSafeInteger(maxLength) ||
+      minLength < 0 ||
+      maxLength < minLength
+    ) {
+      throw new Error(`Expected bounded suggestion strings in ${file}`);
+    }
+    // JSON Schema counts Unicode code points. JS string.length counts UTF-16 code units.
+    const item = `z.string().regex(/^[\\s\\S]{${minLength},${maxLength}}$/u).meta({ minLength: ${minLength}, maxLength: ${maxLength} })`;
+    const field = new RegExp(
+      String.raw`(export const ${name}\b(?:(?!\n\nexport const)[\s\S])*?suggestions: (?:nonemptyArray|z\.array)\()z\.string\(\)`
+    );
+    if (!field.test(content)) throw new Error(`Missing ${name} suggestion items`);
+    content = content.replace(field, (_, prefix: string) => prefix + item);
+  }
+  return content;
+}
+
 /** Restore ForecastRange's JSON-Schema-only mid-or-low/high requirement. */
 function postProcessForecastRangeConstraint(content: string): string {
   const start = content.indexOf('export const ForecastRangeSchema = ');
@@ -6888,6 +6915,7 @@ async function generateZodSchemas() {
     zodSchemas = postProcessUnionIntersectionOperands(zodSchemas);
 
     zodSchemas = postProcessNonemptyArrays(zodSchemas);
+    zodSchemas = postProcessRejectedProductSuggestions(zodSchemas);
     zodSchemas = `import { nonemptyArray } from '../validation/nonempty-array';\n` + zodSchemas;
 
     // Post-process: Add explicit z.ZodType annotations to schemas that trip TS7056.
