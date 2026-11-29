@@ -1651,7 +1651,10 @@ test('does not claim completeness when an expected seller obligation is missing'
   const ledger = await loadReportingLedger(
     {
       async getReportingStatus() {
-        return response([]);
+        // The seller answered for July too, so the July period's absence counts.
+        const raw = response([]);
+        raw.scope.period_start = '2026-07-01T00:00:00Z';
+        return raw;
       },
       async syncReportingReceipts() {
         throw new Error('not called');

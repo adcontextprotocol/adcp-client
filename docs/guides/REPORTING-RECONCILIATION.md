@@ -124,6 +124,8 @@ an integrity-valid accepted receipt.
 
 An omitted expected-period denominator can still diagnose delivery, but can never prove completeness. Pass `[]` only when the buyer independently knows that no periods are expected in the requested scope.
 
+An expected period with no matching obligation counts as missing only when it intersects the horizon the seller echoed (`scope.period_start` to `scope.period_end`), because a seller lists every obligation whose period intersects that horizon. A period wholly outside it was never asked about, so the period is left out of `missingExpectedPeriods`, keeps the result nondefinitive, and its planned `obligation_missing` is withheld as `suppressed: 'outside_answered_scope'`.
+
 A unique official revision takes precedence over a retained snapshot even without an explicit supersession link. The logical-slice join includes owned revisions whose destination materialization is still pending. In that case the result names the official revision, remains nondefinitive with `MISSING_VERIFIED_MATERIALIZATION`, and does not inspect or receipt the older snapshot. Forks, cycles, multiple official revisions, incomplete history, and mismatched ownership still prevent definitive reconciliation; the seller's retained records are preserved.
 
 ```ts
@@ -428,8 +430,9 @@ must carry a digest the buyer recomputed from rows it actually read.
 | `local_budget_exhausted` | Your own `ledgerLimits` ran out mid-read, the revision exceeded the SDK's size ceiling, or a row was too *wide* for the SDK to walk. | Raise `maxRevisionRows`, `maxRevisionBytes`, `maxPages` or `maxLoadMs`. Never reported as a seller failure — a row nested deeper than the reader walks is `unreadable` / `reader_incompatible` instead, because no conformant tabular row has that shape. |
 | `leaf_undisclosed` | Your chain has more than one unsuperseded leaf, or the seller named a current leaf it did not return. | A seller-side defect either way; the buyer declines to guess which leaf to supersede. |
 | `chain_indeterminate` | The revision chain forked, or a head names a predecessor you never saw. | A seller-side defect. The buyer stays silent rather than blaming the seller for what it could not read. |
+| `outside_answered_scope` | No obligation matches the period, and the period lies wholly outside the horizon the seller answered for. Its absence is not yet known to be missing. | Pass a `request.period` that spans it. Without one, a seller built on this SDK answers only the 24 hours ending at `ledger_as_of`, so a period owed after a recovery window of a day or more is never inside that answer. |
 
-**Alert on any `suppressed` value other than `unchanged`.** `unchanged` is the healthy steady state — every posted period comes back `unchanged` on the next reconcile — but the other seven mean this period will never post until something changes.
+**Alert on any `suppressed` value other than `unchanged`.** `unchanged` is the healthy steady state — every posted period comes back `unchanged` on the next reconcile — but the others mean this period will never post until something changes.
 
 Two more conditions deserve an alert, because neither sets `suppressed`:
 
