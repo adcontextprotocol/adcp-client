@@ -30,7 +30,10 @@ const RECOVERY_SECONDS = 3_600;
  * real seller would run it through — which is the only way to catch a buyer
  * that posts statements a conformant seller rejects.
  */
-async function harness({ rows = [{ media_buy_id: 'fixture-media-buy', impressions: 3, spend: '1.2500' }] } = {}) {
+async function harness({
+  rows = [{ media_buy_id: 'fixture-media-buy', impressions: 3, spend: '1.2500' }],
+  recoverySeconds = RECOVERY_SECONDS,
+} = {}) {
   const store = new MemoryLedgerStore();
   const request = redactedReportingSourceRequestV1();
   let currentRows = rows;
@@ -60,7 +63,7 @@ async function harness({ rows = [{ media_buy_id: 'fixture-media-buy', impression
       anchor: request.period.start,
       periodMilliseconds: DAY,
       deliverySlaMilliseconds: SLA_SECONDS * 1_000,
-      recoveryWindowMilliseconds: RECOVERY_SECONDS * 1_000,
+      recoveryWindowMilliseconds: recoverySeconds * 1_000,
     },
     sourceSettings: request.sourceSettings,
     contract: request.contract,
@@ -2445,6 +2448,161 @@ describe('a consumer that rejects revision content (ReportingRevisionContentReje
     assert.equal(
       cjs.isReportingRevisionContentRejectedError(new esm.ReportingRevisionContentRejectedError('integrity_mismatch')),
       true
+    );
+  });
+});
+
+/**
+ * Answer the periods view the way the reference PostgreSQL store does: only
+ * obligations overlapping the horizon echoed in `scope` are listed. The
+ * in-memory store echoes the same horizon but lists every elapsed obligation,
+ * which would hide a buyer that asks the wrong question.
+ */
+function answerWithinEchoedHorizon(client) {
+  const honest = client.getReportingStatus;
+  return {
+    ...client,
+    async getReportingStatus(params, options) {
+      const page = await honest(params, options);
+      if (params.view !== 'periods' || page.status !== 'completed') return page;
+      const start = Date.parse(page.scope.period_start);
+      const end = Date.parse(page.scope.period_end);
+      const overlaps = period => Date.parse(period.end) > start && Date.parse(period.start) < end;
+      const revisions = (page.revisions ?? []).filter(item => overlaps(item.period));
+      const kept = new Set(revisions.map(item => item.reporting_revision_id));
+      return {
+        ...page,
+        periods: (page.periods ?? []).filter(item => overlaps(item.period)),
+        revisions,
+        adjustments: (page.adjustments ?? []).filter(item => kept.has(item.adjusts_reporting_revision_id)),
+        consumer_statuses: (page.consumer_statuses ?? []).filter(item => overlaps(item.period)),
+        pagination: { ...page.pagination, total_count: undefined },
+      };
+    },
+  };
+}
+
+describe('the reconciler asks the seller about the periods it judges', () => {
+  // A daily feed whose recovery window is longer than the seller's 24-hour
+  // default horizon: by the time a status is owed, the period has left it.
+  const LONG_RECOVERY_SECONDS = 25 * 3_600;
+
+  test('a daily obligation that ended over 25 hours ago is read and acknowledged received with no request.period', async () => {
+    const seller = await harness({ recoverySeconds: LONG_RECOVERY_SECONDS });
+    seller.client.getReportingStatus = answerWithinEchoedHorizon(seller.client).getReportingStatus;
+    const sent = [];
+    const honest = seller.client.getReportingStatus;
+    seller.client.getReportingStatus = params => {
+      sent.push(params);
+      return honest(params);
+    };
+    const expected = [
+      expectedPeriod(seller.request, seller.anchor, { automatedRecoveryWindowSeconds: LONG_RECOVERY_SECONDS }),
+    ];
+    await seller.producer.planObligations(new Date(seller.anchor + DAY).toISOString());
+    const committed = await seller.producer.runWorker({
+      now: () => new Date(seller.anchor + DAY + 2 * HOUR),
+      maxIterations: 2,
+    });
+    assert.equal(committed.revisionsCommitted, 1);
+    const [revision] = await seller.store.listRevisions(
+      [...seller.store.obligations.values()][0].reporting_obligation_id
+    );
+
+    // Overdue (expected_at + 25h has passed) and 30 hours after the period
+    // ended, so the seller's default horizon no longer reaches it.
+    const at = seller.anchor + 2 * DAY + 6 * HOUR;
+    seller.observeAt(at);
+    const result = await seller.reconcile(at, expected);
+
+    const periodReads = sent.filter(params => params.view === 'periods');
+    assert.ok(periodReads.length > 0);
+    for (const params of periodReads) {
+      assert.deepEqual(params.period, { start: expected[0].periodStart, end: expected[0].periodEnd });
+    }
+    assert.deepEqual(result.missingExpectedPeriods, []);
+    assert.deepEqual(result.failedConsumerStatuses, []);
+    assert.equal(result.postedConsumerStatuses.length, 1);
+    const received = result.postedConsumerStatuses[0];
+    assert.equal(received.consumerStatus, 'received');
+    assert.equal(received.reportingRevisionId, revision.reporting_revision_id);
+    assert.equal(received.observedRevisionContentSha256, revision.wireRevision.revision_content_sha256);
+    assert.deepEqual(
+      seller.store.consumerStatements.map(statement => statement.consumer_status),
+      ['received'],
+      'the seller never received an obligation_missing for a period it published'
+    );
+  });
+
+  test('an expected period outside the horizon the seller answered is not reported obligation_missing', async () => {
+    const seller = await harness({ recoverySeconds: LONG_RECOVERY_SECONDS });
+    seller.client.getReportingStatus = answerWithinEchoedHorizon(seller.client).getReportingStatus;
+    const first = expectedPeriod(seller.request, seller.anchor, {
+      automatedRecoveryWindowSeconds: LONG_RECOVERY_SECONDS,
+    });
+    const second = expectedPeriod(seller.request, seller.anchor + DAY, {
+      automatedRecoveryWindowSeconds: LONG_RECOVERY_SECONDS,
+    });
+    await seller.producer.planObligations(new Date(seller.anchor + 2 * DAY).toISOString());
+    const at = seller.anchor + 4 * DAY;
+    seller.observeAt(at);
+
+    // The caller asks about the second day only; the first lies outside it.
+    const period = { start: second.periodStart, end: second.periodEnd };
+    const sent = [];
+    const honest = seller.client.getReportingStatus;
+    seller.client.getReportingStatus = params => {
+      sent.push(params);
+      return honest(params);
+    };
+    const result = await reconcileReporting({
+      client: seller.client,
+      request: { account: seller.request.account, period },
+      expectedPeriods: [first, second],
+      now: new Date(at),
+      inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+    });
+
+    for (const params of sent.filter(item => item.view === 'periods')) {
+      assert.deepEqual(params.period, period, 'an explicit period is sent as given');
+    }
+    const [outside, inside] = result.consumerStatuses;
+    assert.equal(outside.suppressed, 'outside_answered_scope');
+    assert.match(outside.reason, /not yet known/);
+    assert.equal(inside.suppressed, undefined);
+    assert.equal(inside.consumerStatus, 'revision_missing', 'the answered period is judged exactly as before');
+    assert.deepEqual(result.missingExpectedPeriods, [], 'an unanswered period is not missing');
+    assert.equal(result.definitive, false, 'nor is it evidence of completeness');
+    assert.deepEqual(
+      result.postedConsumerStatuses.map(plan => [plan.period.start, plan.consumerStatus]),
+      [[second.periodStart, 'revision_missing']]
+    );
+    assert.ok(seller.store.consumerStatements.every(statement => statement.consumer_status !== 'obligation_missing'));
+  });
+
+  test('an absent period inside the answered horizon is still obligation_missing', async () => {
+    const seller = await harness();
+    const expected = [expectedPeriod(seller.request, seller.anchor)];
+    await seller.producer.planObligations(new Date(seller.anchor + DAY).toISOString());
+    const at = seller.anchor + DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const honest = seller.client.getReportingStatus;
+    seller.client.getReportingStatus = async params => ({ ...(await honest(params)), periods: [], revisions: [] });
+
+    const result = await reconcileReporting({
+      client: seller.client,
+      request: {
+        account: seller.request.account,
+        period: { start: expected[0].periodStart, end: expected[0].periodEnd },
+      },
+      expectedPeriods: expected,
+      now: new Date(at),
+      inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+    });
+    assert.equal(result.missingExpectedPeriods.length, 1);
+    assert.deepEqual(
+      result.postedConsumerStatuses.map(plan => plan.consumerStatus),
+      ['obligation_missing']
     );
   });
 });

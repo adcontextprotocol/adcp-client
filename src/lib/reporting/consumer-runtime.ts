@@ -17,6 +17,7 @@ import { reportingMaxPageSize } from './pagination';
 import {
   ReportingReconciliationError,
   reconcileReporting,
+  reportingRequestForExpectedPeriods,
   type ReconcileReportingOptions,
   type ReportingLedgerLimits,
   type ReportingPendingConsumerStatusStore,
@@ -373,6 +374,13 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   boundedInteger(leaseMilliseconds, 'leaseMilliseconds', 1_000, 300_000);
   boundedInteger(maxConcurrentAccounts, 'maxConcurrentAccounts', 1, 256);
 
+  // The `period` each account last reconciled under, in this process. A seller
+  // scopes a changes checkpoint to the request that minted it, and a period
+  // derived from the expected periods moves as they do; once it has moved, the
+  // stored checkpoint names another query, so the change walk is skipped for a
+  // full reconcile rather than failing against the new one.
+  const reconciledPeriods = new Map<string, string>();
+
   const accounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
   const replaceAccounts = (configured: readonly ReliableReportingConsumerAccountV1<TCredential>[]): void => {
@@ -397,6 +405,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     accountsById.clear();
     for (const [key, account] of nextAccounts) accounts.set(key, account);
     for (const [accountId, candidates] of nextById) accountsById.set(accountId, candidates);
+    for (const key of reconciledPeriods.keys()) if (!nextAccounts.has(key)) reconciledPeriods.delete(key);
   };
   replaceAccounts(options.accounts);
 
@@ -573,12 +582,29 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const previous = await options.persistence.changesCheckpointStore.get(key);
       const incremental = reason === 'reporting.delivery_ready' || reason === 'reporting.ledger_changed';
       let cursorRecovered = false;
-      if (incremental && previous) {
+      const subscriptionExpected = account.subscriptionExpectations
+        ? await subscriptionExpectedPeriods(account, runSignal)
+        : undefined;
+      const expectedPeriods = subscriptionExpected
+        ? [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected]
+        : account.reconciliation.expectedPeriods;
+      // One request for the change walk and the reconcile. Without a `period`
+      // the seller answers its default horizon, which need not reach a period
+      // that is already overdue; and the checkpoint the reconcile mints is
+      // scoped to its request, so the walk has to ask the same question.
+      const request = reportingRequestForExpectedPeriods(
+        withoutChangesAfter(account.reconciliation.request),
+        expectedPeriods
+      );
+      const runtimeKey = runtimeAccountKey(account.consumerScope, account.accountId);
+      const requestPeriod = JSON.stringify(request.period ?? null);
+      const lastPeriod = reconciledPeriods.get(runtimeKey);
+      if (incremental && previous && (lastPeriod === undefined || lastPeriod === requestPeriod)) {
         try {
           const delta = await drainReportingChanges(
             {
               client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
-              request: withoutChangesAfter(account.reconciliation.request),
+              request,
               changesAfter: previous.checkpoint,
               limits: account.reconciliation.ledgerLimits,
               expectedAccountId: account.accountId,
@@ -611,16 +637,11 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         }
       }
 
-      const subscriptionExpected = account.subscriptionExpectations
-        ? await subscriptionExpectedPeriods(account, runSignal)
-        : undefined;
       const reconciliation = await reconcileReporting({
         ...account.reconciliation,
-        ...(subscriptionExpected
-          ? { expectedPeriods: [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected] }
-          : {}),
+        ...(subscriptionExpected ? { expectedPeriods } : {}),
         client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
-        request: withoutChangesAfter(account.reconciliation.request),
+        request,
         checkpointStore: leaseGuardedCheckpointStore(options.persistence.checkpointStore, assertLeaseCurrent),
         checkpointScope: account.consumerScope,
         pendingConsumerStatusStore: leaseGuardedPendingStatusStore(
@@ -638,6 +659,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           'reporting reconciliation returned a different resolved account than the configured durable partition'
         );
       }
+      reconciledPeriods.set(runtimeKey, requestPeriod);
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
       if (checkpoint) {

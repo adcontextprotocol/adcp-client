@@ -786,6 +786,12 @@ export interface ReportingConsumerStatusPlanV1 {
    * - `chain_indeterminate` — the seller's revision chain forked, or the buyer
    *   could not walk it. That is the buyer failing to read, not the seller
    *   failing to publish, and `revision_missing` would blame the wrong party.
+   * - `outside_answered_scope` — no obligation matches the period, but the
+   *   period is not wholly inside the horizon the seller echoed in
+   *   `scope.period_start`/`period_end`. The seller was never asked about it,
+   *   so its absence is not yet known to be missing, and the planned
+   *   `obligation_missing` is withheld. The period is also left out of
+   *   `missingExpectedPeriods` and keeps the result non-definitive.
    */
   suppressed?:
     | 'unchanged'
@@ -795,7 +801,8 @@ export interface ReportingConsumerStatusPlanV1 {
     | 'deadline_unknown'
     | 'chain_indeterminate'
     | 'posting_unavailable'
-    | 'period_identity_unknown';
+    | 'period_identity_unknown'
+    | 'outside_answered_scope';
   /**
    * Set when the seller's own `expected_at` is later than the buyer's pinned
    * expectation by more than its recovery window.
@@ -843,6 +850,13 @@ export interface ReportingReconciliationResult {
   definitive: boolean;
   ledger: ReportingLedger;
   obligations: ObligationReconciliation[];
+  /**
+   * Expected periods with no matching obligation, among those wholly inside
+   * the horizon the seller answered for (`ledger.scope.period_start` to
+   * `period_end`). An absent period outside that horizon is not yet known, so
+   * it is not listed here; its consumer status carries
+   * `suppressed: 'outside_answered_scope'` and the result is not definitive.
+   */
   missingExpectedPeriods: ExpectedReportingPeriod[];
   submittedReceipts: ReportingReceipt[];
   /** Adjustment acknowledgements submitted during this run. */
@@ -885,6 +899,13 @@ export interface ReportingReconciliationResult {
 
 interface ReconcileReportingBaseOptions {
   client: ReportingReconciliationClient;
+  /**
+   * The `get_reporting_status` selectors. When `period` is omitted and
+   * `expectedPeriods` is non-empty, the reconciler asks for the span of the
+   * expected periods (earliest start to latest end) rather than the seller's
+   * default horizon, which need not reach a period that is already overdue.
+   * An explicit `period` is sent as given.
+   */
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>;
   expectedPeriods: ExpectedReportingPeriod[];
   maxSnapshotRestarts?: number;
@@ -1295,6 +1316,66 @@ function scopeMatchesRequest(
   if (request.feed_purposes && !sameStringSet(scope.feed_purposes, request.feed_purposes)) return false;
   if (request.finality && !sameStringSet(scope.finality, request.finality)) return false;
   return true;
+}
+
+/**
+ * The `get_reporting_status` request to reconcile `expectedPeriods` against.
+ *
+ * A caller that names no `period` gets the seller's operational default
+ * horizon, and nothing obliges that horizon to reach the periods being
+ * reconciled. The SDK's own ledger defaults to the 24 hours before
+ * `ledger_as_of`, while a status is owed only after `expected_at` plus the
+ * recovery window — so for a daily feed with a recovery window of a day or
+ * more, every overdue period lies outside the default answer. Asking for the
+ * span of the expected periods, earliest start to latest end, makes the answer
+ * cover every period the reconciler is about to judge.
+ *
+ * An explicit `period` is returned untouched, as is a request with nothing to
+ * derive from. A span is derived only when every expected period has readable
+ * instants; the original strings are sent, not a re-serialization, because the
+ * seller echoes them back in `scope` and that echo is compared verbatim.
+ *
+ * @internal
+ */
+export function reportingRequestForExpectedPeriods<T extends Pick<GetReportingStatusRequest, 'period'>>(
+  request: T,
+  expectedPeriods: readonly ExpectedReportingPeriod[] | undefined
+): T {
+  if (request.period !== undefined || !expectedPeriods?.length) return request;
+  let start: { value: string; at: number } | undefined;
+  let end: { value: string; at: number } | undefined;
+  for (const expected of expectedPeriods) {
+    const startAt = Date.parse(expected.periodStart);
+    const endAt = Date.parse(expected.periodEnd);
+    if (!Number.isFinite(startAt) || !Number.isFinite(endAt)) return request;
+    if (!start || startAt < start.at) start = { value: expected.periodStart, at: startAt };
+    if (!end || endAt > end.at) end = { value: expected.periodEnd, at: endAt };
+  }
+  if (!start || !end || start.at >= end.at) return request;
+  return { ...request, period: { start: start.value, end: end.value } };
+}
+
+/**
+ * Whether the seller's answer speaks for `expected` at all.
+ *
+ * `scope.period_start`/`period_end` echo the horizon the seller evaluated. An
+ * absent obligation is evidence of a missing one only for a period wholly
+ * inside that horizon; outside it the seller was never asked, so the period is
+ * not yet known rather than missing.
+ */
+function scopeAnswersExpectedPeriod(scope: ReportingLedger['scope'], expected: ExpectedReportingPeriod): boolean {
+  const scopeStart = Date.parse(scope.period_start);
+  const scopeEnd = Date.parse(scope.period_end);
+  const start = Date.parse(expected.periodStart);
+  const end = Date.parse(expected.periodEnd);
+  return (
+    Number.isFinite(scopeStart) &&
+    Number.isFinite(scopeEnd) &&
+    Number.isFinite(start) &&
+    Number.isFinite(end) &&
+    scopeStart <= start &&
+    end <= scopeEnd
+  );
 }
 
 function normalizedTotals(totals: ReportingControlTotal[]): ReportingControlTotal[] {
@@ -2193,9 +2274,11 @@ function planReportingConsumerStatuses(
   ledger: ReportingLedger,
   expectedPeriods: readonly ExpectedReportingPeriod[],
   missingExpectedPeriods: readonly ExpectedReportingPeriod[],
+  unansweredExpectedPeriods: readonly ExpectedReportingPeriod[],
   now: Date
 ): ReportingConsumerStatusPlanV1[] {
   const missing = new Set(missingExpectedPeriods);
+  const unanswered = new Set(unansweredExpectedPeriods);
   return expectedPeriods.map(expected => {
     const obligationForPeriod = ledger.obligations.find(candidate =>
       expectedPeriodMatches(expected, candidate, ledger)
@@ -2278,6 +2361,23 @@ function planReportingConsumerStatuses(
     // far-*future* `expected_at` is deliberately left alone, because that is
     // the seller declaring a long SLA, which the spec makes its prerogative.
     const establishedAt = latestInstant([expectedAt, expected.periodEnd]) ?? expected.periodEnd;
+
+    // The seller was never asked about this period, so its absence from the
+    // answer is no evidence that the obligation is missing.
+    if (unanswered.has(expected)) {
+      return finalizeConsumerStatusPlan(
+        {
+          ...base,
+          ...schedule,
+          consumerStatus: 'obligation_missing',
+          outsideAnsweredScope: { start: ledger.scope.period_start, end: ledger.scope.period_end },
+          establishedAt,
+          reason: 'no obligation in the ledger matches this expected period',
+        },
+        leaf,
+        now
+      );
+    }
 
     if (missing.has(expected) || !obligationForPeriod) {
       return finalizeConsumerStatusPlan(
@@ -2443,6 +2543,8 @@ interface ConsumerStatusDraft {
   periodIdentityUnknown?: boolean;
   /** The seller's deadline is far past the buyer's own pinned expectation. */
   deadlineBeyondPin?: { declared: string; pinned: string };
+  /** The horizon the seller answered for, which does not contain this period. */
+  outsideAnsweredScope?: { start: string; end: string };
   /** The instant this statement became true, before the monotonicity floor. */
   establishedAt: string;
   reason: string;
@@ -2467,7 +2569,14 @@ function finalizeConsumerStatusPlan(
 ): ReportingConsumerStatusPlanV1 {
   const statusAsOfFloor =
     latestInstant([draft.establishedAt, usableLeafInstant(leaf.statement, now)]) ?? draft.establishedAt;
-  const { establishedAt: _establishedAt, deadlineGap, indeterminate, periodIdentityUnknown, ...carried } = draft;
+  const {
+    establishedAt: _establishedAt,
+    deadlineGap,
+    indeterminate,
+    periodIdentityUnknown,
+    outsideAnsweredScope,
+    ...carried
+  } = draft;
   const plan: ReportingConsumerStatusPlanV1 = {
     ...carried,
     ...(leaf.statusId ? { supersedesReportingStatusId: leaf.statusId } : {}),
@@ -2476,6 +2585,15 @@ function finalizeConsumerStatusPlan(
     // a read is left open for `attestConsumerStatusPlan`.
     ...(draft.requiresConsumption ? {} : { statusAsOf: statusAsOfFloor }),
   };
+  // First: nothing else about a period matters when the buyer does not know
+  // whether the seller has an obligation for it at all.
+  if (outsideAnsweredScope) {
+    return {
+      ...plan,
+      suppressed: 'outside_answered_scope',
+      reason: `not posted: the seller answered for ${boundedDiagnostic(outsideAnsweredScope.start)} to ${boundedDiagnostic(outsideAnsweredScope.end)}, which does not contain this period, so its absence is not yet known to be missing — request a period that spans it, or omit request.period and let the reconciler derive one from the expected periods`,
+    };
+  }
   if (periodIdentityUnknown) {
     return {
       ...plan,
@@ -3456,17 +3574,31 @@ export function evaluateReportingLedger(
     });
   }
 
-  const missingExpectedPeriods = (expectedPeriods ?? []).filter(
+  const absentExpectedPeriods = (expectedPeriods ?? []).filter(
     expected => !ledger.obligations.some(obligation => expectedPeriodMatches(expected, obligation, ledger))
   );
-  const consumerStatuses = planReportingConsumerStatuses(ledger, expectedPeriods ?? [], missingExpectedPeriods, now);
+  // An absent period the seller's answer does not cover is not yet known, so it
+  // is neither reported missing nor allowed to make the result definitive.
+  const unansweredExpectedPeriods = absentExpectedPeriods.filter(
+    expected => !scopeAnswersExpectedPeriod(ledger.scope, expected)
+  );
+  const missingExpectedPeriods = absentExpectedPeriods.filter(
+    expected => !unansweredExpectedPeriods.includes(expected)
+  );
+  const consumerStatuses = planReportingConsumerStatuses(
+    ledger,
+    expectedPeriods ?? [],
+    missingExpectedPeriods,
+    unansweredExpectedPeriods,
+    now
+  );
   const escalations = collectReportingEscalations(ledger, { ...(operationsContact ? { operationsContact } : {}) });
   const scopeDefinitive = ledger.scope.scope_closed && ledger.scope.coverage_complete;
   return {
     definitive:
       expectedPeriods !== undefined &&
       scopeDefinitive &&
-      missingExpectedPeriods.length === 0 &&
+      absentExpectedPeriods.length === 0 &&
       obligationResults.every(item => item.definitive && !item.issues?.length),
     ledger,
     obligations: obligationResults,
@@ -3688,8 +3820,14 @@ function adjustmentCheckpointMatches(
 }
 
 export async function reconcileReporting<TCredential = unknown>(
-  options: ReconcileReportingOptions<TCredential>
+  input: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
+  // Every read in this run — both ledger loads and the summary read — uses the
+  // same horizon, so the answer covers each period the run is about to judge.
+  const options: ReconcileReportingOptions<TCredential> = {
+    ...input,
+    request: reportingRequestForExpectedPeriods(input.request, input.expectedPeriods),
+  };
   if (
     !options.inspect &&
     (!options.resourceReader || !options.manifestInspectorOptions?.referenceAllowedOrigins?.length)

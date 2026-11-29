@@ -350,8 +350,10 @@ async function evaluateBothWithoutEffects(raw, expected) {
       client: {
         async getReportingStatus(params, options) {
           statusReads += 1;
+          // No caller period: the reconciler asks for the expected period's span.
           assert.deepEqual(params, {
             account: { account_id: 'account-1' },
+            period: { start: expected.periodStart, end: expected.periodEnd },
             view: 'periods',
             pagination: { max_results: 100 },
           });
@@ -795,6 +797,7 @@ test('official selection drains every page and rejects looping or rewritten hist
             assert.ok(options.signal instanceof AbortSignal);
             assert.deepEqual(params, {
               account: { account_id: 'account-1' },
+              period: { start: expected.periodStart, end: expected.periodEnd },
               view: 'periods',
               pagination: { max_results: 100, ...(reads ? { cursor: 'official-page' } : {}) },
             });
@@ -857,6 +860,7 @@ test('an unreceipted official uses the exact public inspection and receipt callb
         effects.push('status');
         assert.deepEqual(params, {
           account: { account_id: 'account-1' },
+          period: { start: expected.periodStart, end: expected.periodEnd },
           view: 'periods',
           pagination: { max_results: 100 },
         });
@@ -1651,7 +1655,10 @@ test('does not claim completeness when an expected seller obligation is missing'
   const ledger = await loadReportingLedger(
     {
       async getReportingStatus() {
-        return response([]);
+        // The seller answered for July too, so the July period's absence counts.
+        const raw = response([]);
+        raw.scope.period_start = '2026-07-01T00:00:00Z';
+        return raw;
       },
       async syncReportingReceipts() {
         throw new Error('not called');
