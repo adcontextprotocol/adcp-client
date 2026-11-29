@@ -1,5 +1,28 @@
 # Changelog
 
+## 17.0.0-rc.4
+
+### Minor Changes
+
+- 0196364: Reporting consumer: never report a period the seller did not answer for as missing.
+
+  `reconcileReporting` posted `obligation_missing` for any expected period with no matching obligation, even when that period lay outside the horizon the seller answered for. A seller built on this SDK answers a request without `period` for only the 24 hours ending at `ledger_as_of`, while a status is owed only after `expected_at` plus the recovery window. For a daily feed with a recovery window of 24 hours or more, the buyer therefore accused the seller of a missing obligation for a period it had published.
+
+  An expected period with no matching obligation is now reported missing only when it intersects the horizon the seller echoed in `scope.period_start`/`period_end`, the horizon within which both SDK ledgers list every obligation. A period wholly outside it is left out of `missingExpectedPeriods`, keeps the result nondefinitive, and its planned `obligation_missing` comes back `suppressed: 'outside_answered_scope'`, a new arm of the exported `ReportingConsumerStatusPlanV1['suppressed']` union. An adopter switching exhaustively over that union needs a case for it. To have such a period judged, pass a `request.period` that spans it. Requests and seller behaviour are unchanged.
+
+- 0330ce4: Reporting consumer: read a revision when the seller lists it, not at the consumer-status deadline.
+
+  `reconcileReporting` read a revision and posted its consumer status only once the period was overdue: `expected_at` plus `automated_recovery_window_seconds`. AdCP calls that sum the consumer-status deadline, the latest time a buyer may post a current status, not the earliest time it may read. With a recovery window of a day, a daily revision published right after its period ended was read a day late.
+
+  By default a revision the seller lists is now read on the first reconcile that sees it, and the `received` or `content_mismatch` that read earns is posted then, before the deadline. A later revision for the same period is read the same way and supersedes it. Everything else keeps its timing: `revision_missing` and `obligation_missing` are posted only at the deadline, and a read that fails before the deadline is retried on every reconcile and posted as `unreadable` only once the deadline passes. Periods past their deadline are read before early ones, so early reads never spend the read budget overdue periods need.
+
+  A `received` or `content_mismatch` can therefore post while its plan's `overdue` is `false`; read `postedConsumerStatuses` for what was posted. Its `statusAsOfFloor` is now the period end rather than `expected_at`, because `expected_at` binds only the two missing statuses. A not-yet-due plan for a listed revision can now also carry `consumption_unavailable`, `posting_unavailable` or `local_budget_exhausted`, where before it sat unsuppressed until its deadline. Pass the new `revisionReadTiming: 'at_deadline'` option to keep the previous timing.
+
+### Patch Changes
+
+- 20bbf93: Send the reporting webhook operation ID alongside the callback URL so sellers can echo it in delivery reports. A caller-supplied reporting webhook operation ID is also used when resolving the callback URL.
+- f143f53: Enforce the per-suggestion string limits on rejected product responses.
+
 ## 17.0.0-rc.3
 
 ### Minor Changes
