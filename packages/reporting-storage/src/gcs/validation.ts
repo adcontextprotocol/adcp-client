@@ -15,6 +15,17 @@ export function assertExpectedBinding(input: DeliveryInput, expected: ExpectedRe
     /^[a-fA-F0-9]{64}$/.test(a) &&
     /^[a-fA-F0-9]{64}$/.test(b) &&
     a.toLowerCase() === b.toLowerCase();
+  // The fence pins an exact buy set and coverage. An all_media_buys expectation
+  // lacks buy pins, and seller-frozen package membership lacks package pins.
+  const pinnedMediaBuyIds = expected.mediaBuyIds;
+  if (
+    expected.membership?.kind === 'all_media_buys' ||
+    expected.membership?.packageCoverage === 'seller_frozen' ||
+    !pinnedMediaBuyIds ||
+    !expected.coverage
+  )
+    throw new ReportingGcsFenceError('CONTENT_CONFLICT');
+  const pinnedCoverage = expected.coverage;
   if (
     expected.verificationProfile !== binding.verification_profile ||
     expected.destinationRef !== binding.destination_ref ||
@@ -28,7 +39,7 @@ export function assertExpectedBinding(input: DeliveryInput, expected: ExpectedRe
     expected.requiredFinality !== obligation.requiredFinality ||
     expected.periodStart !== r.period.start ||
     expected.periodEnd !== r.period.end ||
-    canonicalize([...expected.mediaBuyIds].sort()) !== canonicalize([...r.media_buy_ids].sort()) ||
+    canonicalize([...pinnedMediaBuyIds].sort()) !== canonicalize([...r.media_buy_ids].sort()) ||
     expected.reportDefinitionUri !== r.report_definition_uri ||
     !shaMatches(r.report_definition_sha256, expected.reportDefinitionSha256) ||
     expected.schemaUri !== r.schema_uri ||
@@ -42,13 +53,13 @@ export function assertExpectedBinding(input: DeliveryInput, expected: ExpectedRe
         expected.officialFinality.basis !== r.finality_basis))
   )
     throw new ReportingGcsFenceError('CONTENT_CONFLICT');
-  const coverage = (value: typeof expected.coverage) =>
+  const coverage = (value: NonNullable<ExpectedReportingPeriod['coverage']>) =>
     Object.fromEntries(
       Object.entries(value)
         .filter(([key]) => !['evaluated_at', 'limitations'].includes(key))
         .map(([key, item]) => [key, Array.isArray(item) ? [...item].sort() : item])
     );
-  if (canonicalize(coverage(expected.coverage)) !== canonicalize(coverage(r.coverage)))
+  if (canonicalize(coverage(pinnedCoverage)) !== canonicalize(coverage(r.coverage)))
     throw new ReportingGcsFenceError('CONTENT_CONFLICT');
   if (expected.verificationProfile === 'canonical_digest') {
     const pin = expected.canonicalization,

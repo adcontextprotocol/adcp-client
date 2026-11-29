@@ -30,12 +30,12 @@ AdCP operations are **distributed and asynchronous by default**. An agent might:
 
 ```bash
 npm install @adcp/sdk              # 16.x, AdCP 3.2
-npm install @adcp/sdk@beta         # 17.x beta, AdCP 3.3.0-beta.5 (development/staging)
+npm install @adcp/sdk@beta         # 17.x beta, AdCP 3.3.0-rc.3 (development/staging)
 npm install @adcp/sdk@adcp-3.1     # 13.x, maintained AdCP 3.1 line
 npm install @adcp/sdk@adcp-3.0     # 7.11.x, AdCP 3.0
 ```
 
-SDK 17 beta adopts the signed AdCP `3.3.0-beta.5` bundle and includes the breaking
+SDK 17 beta adopts the signed AdCP `3.3.0-rc.3` bundle and includes the breaking
 HTML-markup `display_tag` mapping. See the [beta release notes](./docs/releases/17.0.0-beta.0.md)
 and [16 → 17 migration guide](./docs/migration-16-to-17.md). Keep production on SDK 16.
 
@@ -384,7 +384,7 @@ Activity types:
 
 - `protocol_request` - Request sent to agent
 - `protocol_response` - Response received from agent
-- `status_change` - Task status changed
+- `status_change` - Task status changed. For an aborted SDK call, `payload.error` carries the message. Use `payload.error_name` and `payload.error_code` when available to distinguish a caller cancellation, task deadline, or transport timeout. Transport codes may be strings or numbers.
 - `webhook_received` - Webhook received from agent
 
 ## Notifications (Agent-Initiated)
@@ -462,7 +462,7 @@ handlers: {
 Building a server that receives AdCP tool calls? **v6 (recommended for new agents):** declare a typed `DecisioningPlatform` per-specialism and let the framework wire idempotency, signing, capability projection, async tasks, status normalization, and lifecycle state.
 
 ```typescript
-import { serve } from '@adcp/sdk';
+import { serve } from '@adcp/sdk/server';
 import {
   createAdcpServerFromPlatform,
   createIdempotencyStore,

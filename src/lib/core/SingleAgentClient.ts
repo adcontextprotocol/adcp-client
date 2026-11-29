@@ -70,6 +70,8 @@ import {
   creativeStartPolicyOptInFields,
 } from '../media-buy/creative-start-policy';
 import {
+  advertisesExactAdcpRelease,
+  capabilityDiscoveryEnvelope,
   convertRequest,
   convertResponse,
   getVersionAdapter,
@@ -216,6 +218,7 @@ import {
   VersionUnsupportedError,
   is401Error,
 } from '../errors';
+import * as sdkErrors from '../errors';
 import { createAgentTransportFetch, isLikelyPrivateUrl } from '../net';
 import {
   discoverAuthorizationRequirements,
@@ -420,7 +423,7 @@ import {
   structuredCloneWithLegacyCreativeMetadata,
 } from '../v2/projection/legacy-metadata';
 import { isProjectionProductInput, type V1FormatId, type V1Product } from '../v2/projection/types';
-import { canonicalize as canonicalizeJson } from '../utils/jcs';
+import { canonicalize as canonicalizeJson, canonicalJsonSha256 } from '../utils/jcs';
 
 type ReadRequestOptions = Pick<TaskOptions, 'signal' | 'transport'>;
 type CapabilityProbeRequestOptions = Pick<
@@ -1137,11 +1140,56 @@ function canonicalCreativeTransportActivity(
   };
 }
 
+/**
+ * SDK error classes (`ADCPError` subclasses) keep their prototype across the
+ * canonical creative boundary, so `errorInstance instanceof IdempotencyConflictError`
+ * holds on creative-bearing tasks too. Their accessors read only own fields,
+ * which the boundary sanitizes. Any other prototype, including an adopter
+ * subclass of an SDK class, is still replaced with `Error.prototype`.
+ */
+const SDK_ERROR_PROTOTYPES: ReadonlySet<unknown> = new Set(
+  [...Object.values(sdkErrors), NeedsAuthorizationError]
+    .map(value => (typeof value === 'function' ? (value as { prototype?: unknown }).prototype : undefined))
+    .filter(prototype => prototype instanceof sdkErrors.ADCPError)
+);
+const NATIVE_ERROR_STACK_GETTER = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get;
+
+/**
+ * Formatted stack text from a data property or V8's native lazy accessor.
+ * Reading it can run an adopter `Error.prepareStackTrace` (on Node 20, reading
+ * the descriptor already does), which may throw or return a non-string; either
+ * way the stack is omitted.
+ */
+function errorStackText(error: Error): string | undefined {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(error, 'stack');
+    let stack: unknown;
+    if (descriptor && 'value' in descriptor) stack = descriptor.value;
+    else if (descriptor?.get !== undefined && descriptor.get === NATIVE_ERROR_STACK_GETTER) {
+      stack = descriptor.get.call(error);
+    }
+    return typeof stack === 'string' ? stack : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Clone a typed error without retaining legacy identity in reflective own fields. */
 function canonicalCreativeErrorInstance<T extends Error>(error: T, legacySource?: unknown): T {
   const own: Record<string, unknown> = {};
-  const descriptors = Object.getOwnPropertyDescriptors(error);
-  for (const [key, descriptor] of Object.entries(descriptors)) {
+  const descriptors: Record<string, PropertyDescriptor> = {};
+  for (const key of Object.getOwnPropertyNames(error)) {
+    if (key === 'stack') {
+      // Only formatted text crosses, sanitized like `message` and copied as data.
+      const stack = errorStackText(error);
+      if (stack === undefined) continue;
+      own.stack = stack;
+      descriptors.stack = { value: stack, writable: true, enumerable: false, configurable: true };
+      continue;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(error, key);
+    if (descriptor === undefined) continue;
+    descriptors[key] = descriptor;
     // Invoking an adopter-defined accessor while sanitizing is unsafe. Prototype
     // accessors remain available; reflective own accessors are omitted.
     if ('value' in descriptor) own[key] = descriptor.value;
@@ -1152,7 +1200,8 @@ function canonicalCreativeErrorInstance<T extends Error>(error: T, legacySource?
   };
   void _dropLegacySource;
 
-  const clone = Object.create(Object.getPrototypeOf(error)) as T;
+  const prototype = Object.getPrototypeOf(error) as object | null;
+  const clone = Object.create(prototype) as T;
   for (const [key, value] of Object.entries(safeOwn)) {
     const descriptor = descriptors[key];
     if (!descriptor || !('value' in descriptor)) continue;
@@ -1168,7 +1217,7 @@ function canonicalCreativeErrorInstance<T extends Error>(error: T, legacySource?
     };
     Object.defineProperty(clone, symbol, { ...descriptor, value: safe.value });
   }
-  return stripLegacyCreativeIdentity(clone) as T;
+  return SDK_ERROR_PROTOTYPES.has(prototype) ? clone : (stripLegacyCreativeIdentity(clone) as T);
 }
 
 export type CreativeDeliveryTaskOptions = TaskOptions & {
@@ -1190,6 +1239,83 @@ export type CanonicalReadTaskOptions = TaskOptions & {
 export type SyncCreativesTaskOptions = CreativeDeliveryTaskOptions & {
   creativeFormatProjection?: SyncCreativeFormatProjection;
 };
+
+export interface SyncAccountsDispatchIdentity {
+  readonly hash_algorithm: 'sync_accounts_arguments_jcs_sha256_v1';
+  readonly request_sha256: string;
+}
+
+export type SyncAccountsTaskOptions = TaskOptions & {
+  /**
+   * Receives the lowercase RFC 8785 SHA-256 digest of the complete prepared sync_accounts tool arguments.
+   * The arguments are frozen after version, context, and webhook fields are applied, then sent unchanged
+   * through MCP or as A2A data.input. The native A2A envelope and later input-required replies are outside
+   * this digest. An explicit public idempotency_key is required. Rejection prevents the sync_accounts
+   * mutation tool send; capability/version discovery, agent-card/tools preflight, and callback registration
+   * may already have occurred.
+   * Persist or compare the digest before resolving. Treat it as sensitive when arguments contain credentials.
+   * Webhook-generated operation IDs and URLs can change the digest across same-key retries; callers must
+   * keep the complete preparation stable or refuse the retry. Registry-owned dispatch does not support this hook.
+   */
+  beforePreparedDispatch?: (identity: SyncAccountsDispatchIdentity) => Promise<void>;
+};
+
+function freezePreparedArguments(
+  value: unknown,
+  visited = new WeakSet<object>(),
+  active = new WeakSet<object>()
+): void {
+  if (typeof value === 'string') {
+    for (let index = 0; index < value.length; index++) {
+      const code = value.charCodeAt(index);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = value.charCodeAt(++index);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new TypeError('Prepared arguments contain a lone surrogate');
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        throw new TypeError('Prepared arguments contain a lone surrogate');
+      }
+    }
+    return;
+  }
+  if (value === null || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))
+      throw new TypeError('Prepared arguments contain a number outside the I-JSON range');
+    return;
+  }
+  if (typeof value !== 'object') throw new TypeError('Prepared arguments contain a non-JSON value');
+  if (active.has(value)) throw new TypeError('Prepared arguments contain a cycle');
+  if (visited.has(value)) return;
+  if (Array.isArray(value)) {
+    const keys = Reflect.ownKeys(value);
+    if (keys.length !== value.length + 1) throw new TypeError('Prepared arguments contain a sparse or extended array');
+    active.add(value);
+    for (let index = 0; index < value.length; index++) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+      if (!descriptor || !('value' in descriptor)) throw new TypeError('Prepared arguments contain a non-JSON array');
+      freezePreparedArguments(descriptor.value, visited, active);
+    }
+    active.delete(value);
+    visited.add(value);
+    Object.freeze(value);
+    return;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null)
+    throw new TypeError('Prepared arguments contain a non-JSON object');
+  active.add(value);
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== 'string') throw new TypeError('Prepared arguments contain a symbol key');
+    freezePreparedArguments(key, visited, active);
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor?.enumerable || !('value' in descriptor))
+      throw new TypeError('Prepared arguments contain a non-JSON property');
+    freezePreparedArguments(descriptor.value, visited, active);
+  }
+  active.delete(value);
+  visited.add(value);
+  Object.freeze(value);
+}
 
 function snapshotTaskOptions<T extends TaskOptions | undefined>(options: T): T {
   if (!options) return options;
@@ -1613,7 +1739,12 @@ export interface SingleAgentClientConfig extends ConversationConfig {
   webhookSigningProfile?: 'adcp/webhook-signing/v1' | 'web-bot-auth';
   /** Default off disables provisioning gates; auto/strict use the provisioning registry. */
   accountPolicy?: AccountPolicy;
-  /** Auto selects seller IDs only with stable_account_id or an AdCP 4+ wire contract. Natural-key preserves legacy implicit references. */
+  /**
+   * Auto sends a provisioned account's seller `account_id` in place of its
+   * natural key on account-scoped tasks negotiated at AdCP 3.3 or later (or
+   * when the seller declares `stable_account_id`). Natural-key sends every
+   * reference as written.
+   */
   accountReferenceMode?: 'auto' | 'natural-key';
   accountStorage?: BuyerAccountStorage;
   /**
@@ -2020,6 +2151,30 @@ function isCapabilityEvidence(value: unknown): value is AdcpCapabilities {
   );
 }
 
+/**
+ * Whether an unpinned capabilities answer lists the exact preview `pin` in
+ * `supported_versions` while it was served at another release.
+ */
+function advertisesPreviewElsewhere(result: TaskResult<unknown>, pin: string): boolean {
+  if (!result.success || result.status !== 'completed') return false;
+  const data = result.data as { adcp_version?: unknown; adcp?: { supported_versions?: unknown } } | null | undefined;
+  const advertised = data?.adcp?.supported_versions;
+  return (
+    Array.isArray(advertised) &&
+    advertisesExactAdcpRelease(pin, advertised) &&
+    !advertisesExactAdcpRelease(pin, [data?.adcp_version])
+  );
+}
+
+/** Collapse a full-semver `adcp_version` param to its wire form: `3.3.0-rc.3` → `3.3-rc.3`. */
+function withReleasePrecisionVersion<T extends { adcp_version?: unknown }>(params: T): T {
+  const version = params?.adcp_version;
+  if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
+    return params;
+  }
+  return { ...params, adcp_version: toReleasePrecisionWire(version) };
+}
+
 function productHasPricingOptions(product: unknown): boolean {
   if (!product || typeof product !== 'object') return false;
   const options = (product as { pricing_options?: unknown }).pricing_options;
@@ -2131,6 +2286,9 @@ function propertyListResolutionErrorCode(err: unknown): string {
   if (/^list_agent_url_[a-z_]+$/.test(message)) return message;
   return 'property_list_resolution_failed';
 }
+
+/** The first AdCP release in which every seller MUST accept `{ account_id }` (adcontextprotocol/adcp#8474). */
+const ACCOUNT_ID_REFERENCE_MIN_ADCP_VERSION = '3.3.0-beta.0';
 
 export class SingleAgentClient {
   private _accounts?: BuyerAccountRegistry;
@@ -2336,7 +2494,11 @@ export class SingleAgentClient {
     };
   }
 
-  private usesStableAccountIds(capabilities: AdcpCapabilities): boolean {
+  /**
+   * Whether the seller declares stable account IDs: the `stable_account_id`
+   * flag (deprecated in AdCP 3.3), or an AdCP 4 contract on both sides.
+   */
+  private declaresStableAccountIds(capabilities: AdcpCapabilities): boolean {
     if (capabilities._synthetic) return false;
     return (
       capabilities.account?.stableAccountId === true ||
@@ -2347,21 +2509,42 @@ export class SingleAgentClient {
     );
   }
 
+  /**
+   * Whether a provisioned account is referenced as `{ account_id }` on the
+   * wire. AdCP 3.3 makes the seller's `account_id` the account's identity:
+   * every seller accepts it on every account-scoped task, and buyers MUST NOT
+   * require `stable_account_id` before sending it. Below 3.3 accepting an id
+   * was optional, so the natural key stays unless the seller declared it.
+   */
+  private referencesAccountsById(capabilities: AdcpCapabilities, options?: TaskOptions): boolean {
+    if (capabilities._synthetic) return false;
+    if (this.declaresStableAccountIds(capabilities)) return true;
+    const pinned = options?.wireAdcpVersion ?? this.config.wireAdcpVersion;
+    const negotiated = pinned === undefined ? negotiateAdcpRelease(this.resolvedAdcpVersion, capabilities) : undefined;
+    const release = pinned ?? (negotiated && !isNegotiationFailure(negotiated) ? negotiated.version : undefined);
+    return isAdcpVersionAtLeast(release, ACCOUNT_ID_REFERENCE_MIN_ADCP_VERSION);
+  }
+
   private accountWireReference(
     account: AccountReference,
     accountId: string | undefined,
-    capabilities: AdcpCapabilities
+    capabilities: AdcpCapabilities,
+    options?: TaskOptions
   ): AccountReference {
     if (
       'account_id' in account ||
       this.config.accountReferenceMode === 'natural-key' ||
-      !this.usesStableAccountIds(capabilities)
+      !this.referencesAccountsById(capabilities, options)
     )
       return account;
-    if (!accountId)
+    if (!accountId) {
+      // Every 3.x seller still accepts the natural key. Only a seller that
+      // declared stable IDs and returned none is a setup error.
+      if (!this.declaresStableAccountIds(capabilities)) return account;
       throw new AccountSetupRequiredError(
         'The seller declares stable account IDs but did not return an account_id. Reconcile with syncAccounts.'
       );
+    }
     return { account_id: accountId };
   }
 
@@ -2380,7 +2563,7 @@ export class SingleAgentClient {
       if (
         policy === 'strict' &&
         ['get_products', 'list_products'].includes(task) &&
-        this.usesStableAccountIds(await this.getCapabilities(options))
+        this.declaresStableAccountIds(await this.getCapabilities(options))
       )
         throw new AccountNotProvisionedError(undefined, task);
       return params;
@@ -2399,7 +2582,10 @@ export class SingleAgentClient {
       known &&
       !['unknown', 'provisioning', 'failed_provisioning'].includes(known.status) &&
       !('account_id' in ref) &&
-      this.config.accountReferenceMode !== 'natural-key'
+      this.config.accountReferenceMode !== 'natural-key' &&
+      // A governance authorization binds the payload as authored, account
+      // included; rewriting it would break the token's payload hash.
+      params.governance_context === undefined
     ) {
       const scope = this.accountScope();
       capabilities = await this.getCapabilities(options);
@@ -2427,8 +2613,22 @@ export class SingleAgentClient {
         );
       }
       if (capabilities) {
-        const account = this.accountWireReference(ref, known.account_id, capabilities);
-        if (account !== ref) return { ...params, account };
+        const account = this.accountWireReference(ref, known.account_id, capabilities, options);
+        if (account !== ref) {
+          // The natural key was the request's brand source (request_proposals
+          // and buy_products require one). Keep its brand at the top level
+          // where the task takes one, unless the caller named a brand, either
+          // directly or through the legacy `brand_manifest` the request
+          // normalizer derives one from.
+          const brand =
+            params.brand === undefined &&
+            params.brand_manifest === undefined &&
+            'brand' in ref &&
+            schemaAllowsTopLevelField(task, 'brand')
+              ? ref.brand
+              : undefined;
+          return { ...params, account, ...(brand !== undefined && { brand }) };
+        }
       }
       return params;
     }
@@ -5853,7 +6053,8 @@ export class SingleAgentClient {
     transformCompletedResponse?: (data: T) => T,
     legacyFormatConverter?: LegacyFormatConverter,
     canonicalRequest?: unknown,
-    projectionCatalogs?: readonly ProjectionCatalogSnapshot[]
+    projectionCatalogs?: readonly ProjectionCatalogSnapshot[],
+    beforeDispatch?: UnprojectedPreDispatchHook<T>
   ): Promise<TaskResult<T>> {
     const projectionDrifts = getCreativeDeliveryDiagnostics(params);
     const requestParamsSnapshot = structuredClone(params);
@@ -5871,7 +6072,8 @@ export class SingleAgentClient {
         legacyFormatConverter,
         canonicalRequestSnapshot,
         deferredProjectionCatalogs,
-        projectionDrifts
+        projectionDrifts,
+        beforeDispatch
       )
     );
   }
@@ -5886,7 +6088,8 @@ export class SingleAgentClient {
     legacyFormatConverter?: LegacyFormatConverter,
     canonicalRequest?: unknown,
     projectionCatalogs?: readonly ProjectionCatalogSnapshot[],
-    projectionDrifts: ReturnType<typeof getCreativeDeliveryDiagnostics> = []
+    projectionDrifts: ReturnType<typeof getCreativeDeliveryDiagnostics> = [],
+    beforeDispatch?: UnprojectedPreDispatchHook<T>
   ): Promise<TaskResult<T>> {
     throwIfAborted(options?.signal);
     const canonicalCreativeInvocation =
@@ -6088,7 +6291,7 @@ export class SingleAgentClient {
           effectiveOptions,
           serverVersion,
           capabilityDiscoveryContext.capabilities,
-          undefined,
+          beforeDispatch,
           deferredClientContext
         )
     );
@@ -8023,7 +8226,16 @@ export class SingleAgentClient {
       if (!request.buying_mode && !request.brief) {
         request = { ...request, buying_mode: 'wholesale' };
       }
-      const account = canonicalAccountRoutingSnapshot(accountReference);
+      // Format routes are keyed by the account the caller authored: that is
+      // the reference createMediaBuy and syncCreatives look them up by, while
+      // the account policy may have sent the seller's account_id instead.
+      const authoredLegacyAccountId = (params as { account_id?: unknown }).account_id;
+      const account = canonicalAccountRoutingSnapshot(
+        params.account ??
+          (typeof authoredLegacyAccountId === 'string' && authoredLegacyAccountId
+            ? { account_id: authoredLegacyAccountId }
+            : undefined)
+      );
       const cache =
         !effectiveOptions.skipRequestValidation &&
         !this.usesScopedDiscoveryTransport(effectiveOptions) &&
@@ -10057,6 +10269,25 @@ export class SingleAgentClient {
   /**
    * Get AdCP capabilities
    *
+   * A client pinned to a preview release (e.g. `adcpVersion: '3.3.0-rc.3'`)
+   * discovers unpinned first, so a seller that does not offer the preview still
+   * answers. When that answer lists the exact preview in
+   * `adcp.supported_versions`, the client asks again pinned to it and returns
+   * the pinned answer, so preview-only `experimental_features` are declared.
+   * If the pinned request fails, the unpinned answer is returned.
+   *
+   * To pin one call, pass `adcp_version` in `params` at release precision
+   * (`'3.3-rc.3'`); a full-semver value (`'3.3.0-rc.3'`) is collapsed to that
+   * form. A pinned call is not re-probed or retried: a seller without that
+   * release answers `VERSION_UNSUPPORTED`, with its releases in
+   * `adcpError.details.supported_versions`.
+   *
+   * To see which release answered, read `result.metadata.adcpVersion`: the
+   * seller's echoed release, also `data.adcp_version`. Compare it with your pin
+   * at release precision; a different release means the seller did not answer
+   * at your pin. On a re-probed answer, `result.metadata.wireAdcpVersion` also
+   * carries the client pin the re-probe was sent at.
+   *
    * @param params - Capabilities request parameters
    * @param inputHandler - Handler for clarification requests
    * @param options - Task execution options
@@ -10078,19 +10309,20 @@ export class SingleAgentClient {
   ): Promise<TaskResult<GetAdCPCapabilitiesResponse>> {
     const scopeKey = this.config._reuseConfiguredDiscovery?.() ? this.getCapabilityEvidenceScope().scopeKey : undefined;
     const agent = await this.ensureEndpointDiscovered(options);
-    this.executor.validateRequest('get_adcp_capabilities', params);
-    const result = await this.executor.executeTask<GetAdCPCapabilitiesResponse>(
+    const request = withReleasePrecisionVersion(params);
+    this.executor.validateRequest('get_adcp_capabilities', request);
+    const result = await this.executeCapabilityDiscovery<GetAdCPCapabilitiesResponse>(
       agent,
-      'get_adcp_capabilities',
-      params,
+      request,
       inputHandler,
-      options
+      options,
+      options.versionEnvelope ?? this.config.versionEnvelope
     );
     if (
       this.config._reuseConfiguredDiscovery?.() &&
       !this.usesScopedDiscoveryTransport(options) &&
       scopeKey === this.getCapabilityEvidenceScope().scopeKey &&
-      Object.keys(params).length === 0 &&
+      Object.keys(request).length === 0 &&
       this.runAgentInfo !== undefined &&
       result.success &&
       result.data &&
@@ -10102,6 +10334,72 @@ export class SingleAgentClient {
       }
     }
     return result;
+  }
+
+  /**
+   * Dispatch `get_adcp_capabilities` under the discovery version rule.
+   *
+   * A preview pin goes out unpinned (see {@link capabilityDiscoveryEnvelope}).
+   * When that unpinned answer lists the exact preview pin in
+   * `supported_versions`, discovery is re-probed once at the pin, because a
+   * seller serves a preview only to an exact pin. A pinned discovery the seller
+   * refuses with `VERSION_UNSUPPORTED` is retried once unpinned. Neither
+   * applies when the caller chose the pin, with version fields in `params` or
+   * an `explicitEnvelope`: the seller's refusal, carrying its
+   * `supported_versions` in `adcpError.details`, is the answer. A caller
+   * `operationId` also skips both, since the second dispatch would need an id
+   * of its own. Only a successful second dispatch replaces the first answer,
+   * whose diagnostics name the release actually sent.
+   */
+  private async executeCapabilityDiscovery<T>(
+    agent: AgentConfig,
+    params: object,
+    inputHandler: InputHandler | undefined,
+    options: TaskOptions,
+    explicitEnvelope: import('../protocols').VersionEnvelopeMode | undefined
+  ): Promise<TaskResult<T>> {
+    const requested = params as { adcp_version?: unknown; adcp_major_version?: unknown };
+    const callerPinned =
+      explicitEnvelope !== undefined ||
+      requested.adcp_version !== undefined ||
+      requested.adcp_major_version !== undefined;
+    const wirePin = options.wireAdcpVersion ?? this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
+    const envelope = capabilityDiscoveryEnvelope(explicitEnvelope, wirePin);
+    const result = await this.executor.executeTask<T>(
+      agent,
+      'get_adcp_capabilities',
+      params,
+      inputHandler,
+      envelope === undefined ? options : { ...options, versionEnvelope: envelope }
+    );
+    if (envelope === 'none' && !callerPinned) {
+      if (options.operationId !== undefined || !advertisesPreviewElsewhere(result, wirePin)) return result;
+      throwIfAborted(options.signal);
+      // A separate physical dispatch at the pin: its own correlation id, the
+      // same deadline. `selectedAdcpVersion` reports the pin as the release sent.
+      const pinned = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
+        ...childTaskOptions(options),
+        versionEnvelope: 'auto',
+        selectedAdcpVersion: wirePin,
+      });
+      return pinned.success && pinned.status === 'completed' ? pinned : result;
+    }
+    if (
+      callerPinned ||
+      envelope === 'none' ||
+      options.operationId !== undefined ||
+      result.success ||
+      result.adcpError?.code !== 'VERSION_UNSUPPORTED'
+    ) {
+      return result;
+    }
+    throwIfAborted(options.signal);
+    // A separate physical dispatch: its own correlation id, the same deadline.
+    const unpinned = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
+      ...childTaskOptions(options),
+      versionEnvelope: 'none',
+    });
+    return unpinned.success ? unpinned : result;
   }
 
   // ====== CREATIVE BUILD TASKS ======
@@ -10254,7 +10552,7 @@ export class SingleAgentClient {
         );
       }
       const resolved = (account: AccountReference, accountId?: string): AccountReference | ResolveAccountResult => {
-        const reference = this.accountWireReference(account, accountId, capabilities);
+        const reference = this.accountWireReference(account, accountId, capabilities, effectiveOptions);
         return hints.includeDetails
           ? {
               reference,
@@ -10368,7 +10666,9 @@ export class SingleAgentClient {
       if (!this.accountRegistryOptedIn()) {
         // SDK 14.0 behavior: sync on every call so callers observe the
         // seller's current status. The memoized registry path is opt-in.
-        const registry = this.usesStableAccountIds(capabilities) ? this.getAccountRegistry() : undefined;
+        const registry = this.referencesAccountsById(capabilities, effectiveOptions)
+          ? this.getAccountRegistry()
+          : undefined;
         const registryScope = registry ? this.accountScope() : undefined;
         const observationEpoch = registry?.captureObservation();
         const result = await this.syncAccounts(
@@ -10496,10 +10796,12 @@ export class SingleAgentClient {
   async syncAccounts(
     params: MutatingRequestInput<SyncAccountsRequest>,
     inputHandler?: InputHandler,
-    options?: TaskOptions,
+    options?: SyncAccountsTaskOptions,
     /** @internal Registry-owned final dispatch boundary. */
     dispatch?: import('./buyer-account-registry').BuyerAccountProvisioningDispatch
   ): Promise<TaskResult<SyncAccountsResponse>> {
+    if (dispatch && options?.beforePreparedDispatch)
+      throw new ConfigurationError('beforePreparedDispatch is unavailable for account registry dispatch.');
     if (dispatch)
       return this.executeTaskUnprojected<SyncAccountsResponse>(
         'sync_accounts',
@@ -10517,13 +10819,44 @@ export class SingleAgentClient {
           { terminalSettlement: 'executor' as const }
         )
       );
-    return this.executeAndHandle<SyncAccountsResponse>(
-      'sync_accounts',
-      'onSyncAccountsStatusChange',
-      params,
-      inputHandler,
-      options
-    );
+    const beforePreparedDispatch = options?.beforePreparedDispatch;
+    const originalIdempotencyKey = params?.idempotency_key;
+    if (beforePreparedDispatch && (typeof originalIdempotencyKey !== 'string' || originalIdempotencyKey.length === 0)) {
+      throw new ConfigurationError('A prepared sync_accounts digest requires an explicit idempotency_key.');
+    }
+    try {
+      return await this.executeAndHandle<SyncAccountsResponse>(
+        'sync_accounts',
+        'onSyncAccountsStatusChange',
+        params,
+        inputHandler,
+        options,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        beforePreparedDispatch
+          ? Object.assign(
+              async (args: Record<string, unknown>) => {
+                freezePreparedArguments(args);
+                if (args.idempotency_key !== originalIdempotencyKey)
+                  throw new ConfigurationError('The prepared sync_accounts idempotency_key changed before dispatch.');
+                await beforePreparedDispatch(
+                  Object.freeze({
+                    hash_algorithm: 'sync_accounts_arguments_jcs_sha256_v1',
+                    request_sha256: canonicalJsonSha256(args),
+                  })
+                );
+                return { action: 'dispatch_ready' as const };
+              },
+              { terminalSettlement: 'executor' as const }
+            )
+          : undefined
+      );
+    } catch (error) {
+      if (error instanceof BeforeProtocolDispatchHookError) throw error.original;
+      throw error;
+    }
   }
 
   /**
@@ -11686,10 +12019,13 @@ export class SingleAgentClient {
     // `transport.maxResponseBytes` extends to discovery / tools-list bodies.
     // `withResponseSizeLimit` installs the 4 MiB default when no cap is
     // configured (adcp-client#3253).
-    const { withResponseSizeLimit } = await import('../protocols/responseSizeLimit');
+    const { withPageResponseSizeLimit, withResponseSizeLimit } = await import('../protocols/responseSizeLimit');
+    const { listMcpToolCatalog } = await import('../protocols/mcp-tools-list');
     throwIfAborted(options?.signal);
     const transport = normalizeTransportOptions(options?.transport ?? this.config.transport);
     const maxResponseBytes = transport?.maxResponseBytes;
+    // Each tools/list page gets its own response-size allowance (adcp-client#3717).
+    const pageAllowance = <T>(fetch: () => Promise<T>) => withPageResponseSizeLimit(maxResponseBytes, fetch);
     const requestTimeoutMs = resolveRequestTimeoutMs(transport?.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
     const clientRequestTimeoutMs = resolveClientRequestTimeoutMs(transport?.requestTimeoutMs);
     const mcpRequestOptions = {
@@ -11716,10 +12052,14 @@ export class SingleAgentClient {
       // In-process: use the pre-connected client instead of opening a new HTTP connection
       if (this.normalizedAgent._inProcessMcpClient) {
         const mcpClient = this.normalizedAgent._inProcessMcpClient;
-        const toolsList = await withResponseSizeLimit(maxResponseBytes, () =>
-          mcpClient.listTools(mcpListParams, mcpRequestOptions)
+        // Follow every page; the size cap applies to each page (adcp-client#3717).
+        const { tools: toolsList } = await listMcpToolCatalog(
+          mcpClient,
+          mcpListParams,
+          mcpRequestOptions,
+          pageAllowance
         );
-        const tools = toolsList.tools.map(tool => ({
+        const tools = toolsList.map(tool => ({
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema as Record<string, unknown> | undefined,
@@ -11813,7 +12153,7 @@ export class SingleAgentClient {
       // session so discovery and the tool calls that follow initialize once.
       const { withScopedLegacyConnection } = await import('../protocols/mcp');
       const scopedList = await withScopedLegacyConnection(connectOptions, 'tools/list', client =>
-        withResponseSizeLimit(maxResponseBytes, () => client.listTools(mcpListParams, mcpRequestOptions))
+        listMcpToolCatalog(client, mcpListParams, mcpRequestOptions, pageAllowance)
       );
       if (scopedList) {
         return {
@@ -11832,11 +12172,14 @@ export class SingleAgentClient {
 
       const { client: mcpClient } = await connectMCP(connectOptions);
       try {
-        const toolsList = await withResponseSizeLimit(maxResponseBytes, () =>
-          mcpClient.listTools(mcpListParams, mcpRequestOptions)
+        const { tools: toolsList } = await listMcpToolCatalog(
+          mcpClient,
+          mcpListParams,
+          mcpRequestOptions,
+          pageAllowance
         );
 
-        const tools = toolsList.tools.map(tool => ({
+        const tools = toolsList.map(tool => ({
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
@@ -12174,15 +12517,12 @@ export class SingleAgentClient {
         // and callback authorization provenance. The active OpenTelemetry
         // context remains in the async chain, correlating both physical tasks.
         const callerOptions = options as CapabilityProbeRequestOptions | undefined;
-        const isPreview = !!parseAdcpRelease(this.resolvedAdcpVersion)?.prerelease;
+        const isPreview = this.discoversPreviewRelease();
         const probeOptions: CapabilityProbeRequestOptions = {
           // Discover the seller's release window before claiming a preview
           // older sellers may reject. Ordinary calls still negotiate exact
           // preview evidence or a maintained stable downgrade afterwards.
-          ...(isPreview && {
-            versionEnvelope: callerOptions?.versionEnvelope ?? this.config.versionEnvelope ?? 'none',
-            disableWebhook: true,
-          }),
+          ...(isPreview && { disableWebhook: true }),
           ...(options?.signal !== undefined && { signal: options.signal }),
           ...(options?.transport !== undefined && { transport: options.transport }),
           ...(callerOptions?.disableWebhook !== undefined &&
@@ -12193,12 +12533,12 @@ export class SingleAgentClient {
             delegatedOperatorAuthorization: { ...callerOptions.delegatedOperatorAuthorization },
           }),
         };
-        const result = await this.executor.executeTask<any>(
+        const result = await this.executeCapabilityDiscovery<any>(
           agent,
-          'get_adcp_capabilities',
           {},
           undefined,
-          probeOptions
+          probeOptions,
+          this.capabilityProbeEnvelope(options)
         );
         throwIfAborted(options?.signal);
         const requestTimeoutMs = resolveRequestTimeoutMs(
@@ -12592,16 +12932,37 @@ export class SingleAgentClient {
    * `undefined` when sharing is off or the call uses a scoped `trustedFetchFn`
    * (whose network boundary is per-call, so its evidence is never shared).
    */
+  /** Whether this client's discovery probe targets a preview release (and so goes out unpinned by default). */
+  private discoversPreviewRelease(): boolean {
+    return capabilityDiscoveryEnvelope(undefined, this.config.wireAdcpVersion ?? this.resolvedAdcpVersion) === 'none';
+  }
+
+  /**
+   * Explicit version envelope for the capability probe, if any. The operation's
+   * own envelope steers only a preview probe; a stable probe keeps the client's
+   * configured envelope.
+   */
+  private capabilityProbeEnvelope(
+    options?: ReadRequestOptions
+  ): import('../protocols').VersionEnvelopeMode | undefined {
+    const operationEnvelope = this.discoversPreviewRelease()
+      ? (options as CapabilityProbeRequestOptions | undefined)?.versionEnvelope
+      : undefined;
+    return operationEnvelope ?? this.config.versionEnvelope;
+  }
+
   private sharedDiscoveryKey(options?: ReadRequestOptions): string | undefined {
     const config = this.config.discoveryCache;
     if (!config) return undefined;
     const transport = normalizeTransportOptions(options?.transport ?? this.config.transport);
     if (transport?.trustedFetchFn !== undefined) return undefined;
+    const versionEnvelope = this.capabilityProbeEnvelope(options);
     return agentDiscoveryCacheKey({
       protocol: this.normalizedAgent.protocol,
       agentUri: this.normalizedAgent.agent_uri,
       adcpVersion: this.resolvedAdcpVersion,
       wireAdcpVersion: this.config.wireAdcpVersion,
+      ...(versionEnvelope !== undefined && { versionEnvelope }),
       authIdentity: config.authIdentity,
       connectionPartition: transport?.connectionPartition,
       credentialKind: this.discoveryCredentialKind(),

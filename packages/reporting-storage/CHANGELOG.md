@@ -1,5 +1,98 @@
 # @adcp/reporting-storage
 
+## 0.3.0-rc.11
+
+### Patch Changes
+
+- dd467fb: The GCS managed-delivery fence now refuses, with `CONTENT_CONFLICT`, an expected period whose membership is `{ kind: 'media_buy_ids', packageCoverage: 'seller_frozen' }`. The fence binds a delivery to an exact buy set and exact coverage, and a seller-frozen expectation pins only the buys, so it has no package coverage to bind. Before, such an expectation reached the coverage comparison and was refused only because its buy-only coverage happened not to match. Expectations without `packageCoverage` behave as before.
+- Updated dependencies [5a70a38]
+  - @adcp/sdk@17.0.0-rc.1
+
+## 0.3.0-rc.10
+
+### Patch Changes
+
+- 41c28e2: A `CONSUMER_STATUS_MISMATCH` now resolves when the seller's own record stops conflicting with the buyer's statement, not only when the buyer supersedes it (#3653). AdCP 3.3 allows both routes. Before, a seller restatement, or a seller marking the disputed revision unreadable, never cleared a `content_mismatch`, `revision_missing` or `unreadable` mismatch.
+
+  The spec doesn't say per status when the seller's projection "no longer conflicts". The SDK now applies the reading it shares with the Python SDK:
+
+  | Statement            | Conflicts while                                                   |
+  | -------------------- | ----------------------------------------------------------------- |
+  | `obligation_missing` | always                                                            |
+  | `revision_missing`   | the seller has a current required revision                        |
+  | `unreadable`         | no open `REVISION_UNREADABLE` marks the named revision unreadable |
+  | `content_mismatch`   | the named revision is still the current required one              |
+  | `received`           | the named revision is not the current required one                |
+  - `projectReportingConsumerStatusMismatchV1` takes the obligation's persisted issues as a new optional last argument; `get_reporting_status` passes them.
+  - An `unreadable` statement can conflict again after the seller retires its unreadable mark. That recurrence gets a new `issue_id` and `opened_at`, as the spec requires. Every other mismatch keeps its `issue_id`.
+  - Seller-health suppression is unchanged: while the seller's own projection is degraded the mismatch is not published, and it returns with the same `issue_id`.
+  - The issue observer follows the same rule. `reportingConsumerMismatchOccurrenceV1` takes optional `issues` and `at` arguments. The in-memory ledger and `@adcp/reporting-storage`'s PostgreSQL store pass them, and a `REVISION_UNREADABLE` write now settles the obligation's occurrences. Because a recurrence's identity and `opened_at` come from the seller's unreadable mark, both stores now record that mark's start and end as fixed facts. Neither the start nor the end is dated after the write. The start is fixed by the first write, and the end is never before it. The end, once set, never moves, including on a retried write. A custom store can do the same with the new experimental `normalizeReportingUnreadableMarkWriteV1`.
+
+- 4c6f99f: `createPostgresReliableReportingProductionService` accepts the core service's new `reportDefinitionVersions` and `undeclaredReportDefinitions` options and forwards `adcp33OnlyOfferings` on its platform, so a production seller's 1.2 report definitions are served to AdCP 3.3 callers only (adcp-client#3709).
+- Updated dependencies [544c155]
+- Updated dependencies [8449d2b]
+- Updated dependencies [41c28e2]
+- Updated dependencies [14a8330]
+- Updated dependencies [1c2ce71]
+- Updated dependencies [cdf4ba7]
+- Updated dependencies [b389cb5]
+- Updated dependencies [e097d81]
+- Updated dependencies [dfed8a9]
+- Updated dependencies [ea1345a]
+- Updated dependencies [e043993]
+- Updated dependencies [3b319b3]
+- Updated dependencies [039bb60]
+- Updated dependencies [4c6f99f]
+- Updated dependencies [d62de63]
+- Updated dependencies [7f67c51]
+  - @adcp/sdk@17.0.0-rc.0
+
+## 0.3.0-beta.9
+
+### Patch Changes
+
+- 5548655: Reporting notification recovery now reports an outstanding recipient as a typed, expected retry, and reports abandonment separately, so a host can stop alerting on every retry.
+  - **`ReportingNotificationUnsettledError`** replaces the plain `Error` that `recoverOnce({ onError })` received when an emission returned with a recipient still outstanding (a 5xx, a 429, a transport error, a timeout or an emitter failure). The message is unchanged ("Reporting notification delivery is not settled for N recipient(s); retrying") except on the final attempt, where it ends "attempt N of M, not retrying". The error carries `transitionId`, `unsettled`, `attempt`, `maxAttempts` and up to ten `recipients`, each with its scope, `subscriberId`, `destinationGeneration`, a `reason` (`delivery_failed`, `delivery_runtime_error` or `retryable_suppression`) and `finalStatus` when the last attempt got an HTTP response. It never carries a URL or credential. The production service's scheduler `onError` receives the error without the claim, so these fields are how a host finds the subscriber that is not accepting deliveries. A retryable suppression on the first outstanding recipient still raises `ReportingNotificationRetryableSuppressionError`.
+  - **`ReportingNotificationAbandonedError`** is reported to the same `onError` after a claim reaches `maxAttempts` and is abandoned: it left the pending set, will not be retried and was never recorded as delivered. `cause` is the final attempt's failure, which `onError` has already received. Hosts that alert on `onError` get one extra call per abandoned claim.
+
+  The retry and abandonment behaviour itself is unchanged. The canonical wiring in `docs/guides/REPORTING-LEDGER.md` now logs the expected retry at `warn`.
+
+- Updated dependencies [e23aa57]
+- Updated dependencies [ed7888c]
+- Updated dependencies [82fec70]
+  - @adcp/sdk@17.0.0-beta.40
+
+## 0.3.0-beta.8
+
+### Patch Changes
+
+- 56d566e: Reliable Reporting buyer reconciliation: expected periods can describe a configuration registered with `scope: { all_media_buys: true }`, where the seller freezes the buy set at `period.end`.
+  - `ExpectedReportingPeriod.membership` (`ExpectedReportingMembership`) is `{ kind: 'media_buy_ids' }` by default, which keeps today's exact `mediaBuyIds` and `coverage` equality, or `{ kind: 'all_media_buys', requiredMediaBuyIds? }`. An `all_media_buys` expectation omits `mediaBuyIds` and `coverage`; sending either, an unknown kind, or a `requiredMediaBuyIds` that is not an array of non-empty strings throws `ReportingReconciliationError` `INVALID_EXPECTED_MEMBERSHIP` before any seller read. Such a period matches an obligation on its identity alone, so an existing obligation is never reported missing. To be definitive, the obligation has to carry valid coverage evidence whose partition equals its own `media_buy_ids`, with `scope_resolved_at` and `coverage.evaluated_at` at the instant `period.end` (compared by value, not spelling), and meet `coverageRequirement`. A failure is a blocking reason on the matched obligation (`SCOPE_CUTOFF_MISMATCH`, `COVERAGE_SCOPE_MISMATCH`, `COVERAGE_REQUIREMENT_NOT_MET`). An empty set with full coverage is an explicitly evaluated zero-buy period.
+  - A `requiredMediaBuyIds` entry the seller omitted is a blocking per-buy issue on `ObligationReconciliation.issues` (`ReportingMembershipIssueV1`, code `REPORTING_SCOPE_MEMBER_MISSING`, `blocking: true`). The obligation still matches and is consumed for the buys it lists, but the result's `definitive` is false, and the omitted buy must never be marked reported or covered for that period.
+  - Type change: `ExpectedReportingPeriod` is now a union over membership, so reading `mediaBuyIds` or `coverage` from an un-narrowed value gives `string[] | undefined` and `ExpectedReportingCoverage | undefined`. Objects built with `mediaBuyIds` and `coverage` type-check unchanged. `SubscriptionExpectationTemplateV1` does not accept `membership`, and `toExpectedReportingPeriodsV1` strips one a template supplies at runtime, because subscription obligations always carry a buyer-computed set.
+  - `@adcp/reporting-storage`: the GCS delivery fence binds an exact buy set and coverage, so it does not support `all_media_buys`. The adapter still refuses an expectation without `mediaBuyIds` and `coverage` with `HOST_CALLBACK_FAILED`, as before. An expectation that sends `all_media_buys` together with those pins now fails the fence with `CONTENT_CONFLICT`.
+
+- Updated dependencies [275d30d]
+- Updated dependencies [56d566e]
+- Updated dependencies [07d1193]
+  - @adcp/sdk@17.0.0-beta.37
+
+## 0.3.0-beta.7
+
+### Minor Changes
+
+- 3408d45: Restore the closed-schema guarantees that AdCP 3.3.0-beta.6 removed when it opened schemas (adcontextprotocol/adcp#8866). This follows up on the 3.3.0-beta.6 adoption.
+  - **Account projections keep declared members only.** `list_accounts`/`sync_accounts` identity objects (`account`, `operator_unit`, `identity_change`, `identity_change_preview`), reporting delivery states and `notification_configs` now drop every member their schema does not declare, at any depth. Credential-shaped keys, `ctx_metadata`, `authInfo` and write-only billing members are still refused outright; on `notification_configs` that newly includes a retained `webhook_secret` or `authentication.signing_secret`. These schemas declare no extension point, so in 17.0.0-beta.24 extension members passed through and now they are dropped.
+  - **Managed reporting delivery** (`@adcp/reporting-storage`): `assertMaterializationOutcome` refuses adapter evidence whose resource, verification or nested evidence carries undeclared members, as it did while the schemas were closed, so an adapter that adds a vendor field fails the delivery with `DELIVERY_FAILED`. Its invalid-evidence message now names the Zod issue code rather than quoting the adapter's value. New `undeclaredReportingMaterializationMembers` on `@adcp/sdk/reporting/ledger` lists the offending paths.
+  - **Notifications:** the runtime validates each payload against its webhook schema and refuses one that violates a `not` exclusion at any depth, including conditional ones: `access_token` on `reporting.delivery_ready`, `setup.url` on `account.status_changed`, `staged_update` on `creative.status_changed`. Other schema errors are not enforced, so partial payloads still emit. `proposal.offered` now carries identifier fields only, like `proposal.created`.
+  - **Reporting subscriptions:** `sync_principal` refuses a subscription scope whose single member is an unknown selector. Before, such a scope passed validation and the coverage engine treated it as every authorized account. The engine now covers all accounts only for an explicit `all_authorized_accounts: true`.
+  - **Bounded walks:** credential scanning records a `<too-deep>` hit instead of overflowing the stack, and `scrubExtensions` then drops the whole `ext` or `context` it could not inspect. The account projections fail with a typed error on values deeper than 256 levels. Reporting-status ingest omits diagnostics whose payload-derived pointer contains a control character (C0 and C1 controls, including CR, LF and ESC, and U+2028/U+2029).
+
+### Patch Changes
+
+- Updated dependencies [3408d45]
+  - @adcp/sdk@17.0.0-beta.25
+
 ## 0.3.0-beta.6
 
 ### Minor Changes

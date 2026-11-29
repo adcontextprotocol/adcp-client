@@ -12,6 +12,7 @@ import type {
   RefineProposalsResponse,
 } from './types';
 import { PROPOSAL_REFINEMENT_DIMENSIONS } from './types';
+import { MAX_INSTALLMENT_CHANGES, installmentChangeKey, isInstallmentChange } from './installment-changes';
 import { assertRefineProposalsResponse, isStrictDateTime } from './verification';
 import { describeRefinementVersion, isProposalRefinementVersion } from './version';
 
@@ -49,6 +50,7 @@ export function extractProposalRefinementSupport(source: unknown): ProposalRefin
   const capabilities = Object.freeze({
     supported_dimensions: Object.freeze([...raw.supported_dimensions]),
     ...(raw.max_alternatives !== undefined && { max_alternatives: raw.max_alternatives }),
+    ...(raw.hold_extension !== undefined && { hold_extension: raw.hold_extension }),
   });
   return Object.freeze({ supported, capabilities });
 }
@@ -76,7 +78,9 @@ export class RefineProposalsTaskError extends Error {
 }
 
 export function refinementDimensions(refinement: ProposalRefinement): ProposalRefinementDimension[] {
-  if (refinement.action === 'finalize') return [];
+  // Callers also run this on unvalidated entries, so only the two term-free
+  // actions short-circuit; anything else is treated as a revision.
+  if (refinement.action === 'finalize' || refinement.action === 'extend_hold') return [];
   const dimensions: ProposalRefinementDimension[] = [];
   if (refinement.constraints) {
     if (refinement.constraints.total_budget) dimensions.push('total_budget');
@@ -85,6 +89,7 @@ export function refinementDimensions(refinement: ProposalRefinement): ProposalRe
     if (refinement.constraints.flight) dimensions.push('flight');
   }
   if (refinement.product_changes) dimensions.push('product_changes');
+  if (refinement.installment_changes) dimensions.push('installment_changes');
   if (refinement.alternatives) dimensions.push('alternatives');
   if (refinement.criteria) dimensions.push('criteria');
   return dimensions;
@@ -115,8 +120,16 @@ export function validateRefineProposalsRequest(
     fail('governance_context must be a non-empty string of at most 4096 characters', 'governance_context');
   }
   if (request.context !== undefined && !isRecord(request.context)) fail('context must be an object', 'context');
+  if (request.ext !== undefined && !isRecord(request.ext)) fail('ext must be an object', 'ext');
   if (request.push_notification_config !== undefined && !isRecord(request.push_notification_config)) {
     fail('push_notification_config must be an object', 'push_notification_config');
+  }
+  const is33 = String(request.adcp_version).startsWith('3.3');
+  if (request.include_collections !== undefined) {
+    if (!is33) fail('include_collections requires AdCP 3.3', 'include_collections');
+    if (typeof request.include_collections !== 'boolean') {
+      fail('include_collections must be a boolean', 'include_collections');
+    }
   }
   if (!isValidIdempotencyKey(request.idempotency_key)) {
     throw new ProposalRefinementValidationError(
@@ -136,6 +149,7 @@ export function validateRefineProposalsRequest(
 
   const ids = new Set<string>();
   const hasFinalize = request.refinements.some(entry => isRecord(entry) && entry.action === 'finalize');
+  const hasExtendHold = request.refinements.some(entry => isRecord(entry) && entry.action === 'extend_hold');
   for (const [index, refinement] of request.refinements.entries()) {
     const base = `refinements[${index}]`;
     if (!isRecord(refinement)) fail('refinement must be an object', base);
@@ -147,19 +161,36 @@ export function validateRefineProposalsRequest(
     }
     ids.add(refinement.proposal_id);
 
-    if (refinement.action !== 'revise' && refinement.action !== 'finalize') {
-      fail('action must be revise or finalize', `${base}.action`);
+    if (refinement.action !== 'revise' && refinement.action !== 'finalize' && refinement.action !== 'extend_hold') {
+      fail('action must be revise, finalize, or extend_hold', `${base}.action`);
+    }
+    if (refinement.action === 'extend_hold' && !is33) {
+      fail('extend_hold requires AdCP 3.3', `${base}.action`);
     }
     if (refinement.action === 'finalize') {
       assertAllowedKeys(refinement, FINALIZE_KEYS, base);
+    } else if (refinement.action === 'extend_hold') {
+      assertAllowedKeys(refinement, EXTEND_HOLD_KEYS, base);
     } else {
       assertAllowedKeys(refinement, REVISE_KEYS, base);
     }
+    if (refinement.ext !== undefined && !isRecord(refinement.ext)) fail('ext must be an object', `${base}.ext`);
     if (hasFinalize && refinement.action !== 'finalize') {
       throw new ProposalRefinementValidationError(
         'a batch containing finalize may contain only finalize entries',
         `${base}.action`
       );
+    }
+    if (hasExtendHold && refinement.action !== 'extend_hold') {
+      throw new ProposalRefinementValidationError(
+        'a batch containing extend_hold may contain only extend_hold entries',
+        `${base}.action`
+      );
+    }
+    // The capability is the agent-level gate for the action. A seller that
+    // does not declare it fails the action with VALIDATION_ERROR.
+    if (refinement.action === 'extend_hold' && capabilities !== undefined && capabilities.hold_extension !== true) {
+      fail('seller does not declare proposal_refinement.hold_extension', `${base}.action`);
     }
     if (refinement.action === 'revise') {
       if (
@@ -189,17 +220,24 @@ export function validateRefineProposalsRequest(
         refinement.change_kind === 'cancellation' ||
         refinement.constraints != null ||
         refinement.product_changes != null ||
+        refinement.installment_changes != null ||
         refinement.alternatives != null ||
         refinement.ask != null ||
         refinement.criteria != null ||
         refinement.remove_media_buy_frequency_cap === true;
       if (!hasRevision) {
         throw new ProposalRefinementValidationError(
-          'revise requires a constraint, product change, alternative request, ask, criteria, frequency-cap removal, or cancellation',
+          'revise requires a constraint, product change, installment change, alternative request, ask, criteria, frequency-cap removal, or cancellation',
           base
         );
       }
       validateConstraints(refinement as Extract<ProposalRefinement, { action: 'revise' }>, base);
+      if (refinement.installment_changes !== undefined) {
+        if (!is33) {
+          fail('installment_changes requires AdCP 3.3', `${base}.installment_changes`);
+        }
+        validateInstallmentChanges(refinement.installment_changes, `${base}.installment_changes`);
+      }
       const count = refinement.alternatives?.count;
       if (count !== undefined) {
         if (!Number.isInteger(count) || count < 2 || count > MAX_PROPOSAL_ALTERNATIVES) {
@@ -417,7 +455,19 @@ export function buildRefineProposalsRequest(
   return deepFreeze(request);
 }
 
-const REQUEST_KEYS = new Set([
+/**
+ * The request envelope and each refinement entry are open objects in the
+ * refine_proposals schemas (`additionalProperties: true`), so the strict key
+ * checks below must still admit AdCP's vendor extension point. `context` is the
+ * request-level echo object and is listed explicitly; closed sub-objects
+ * (constraints and their bounds, alternatives) stay closed and never accept
+ * `ext`. Criteria declares `ext` itself in CRITERIA_KEYS.
+ */
+function withExtensionPoint(keys: readonly string[]): ReadonlySet<string> {
+  return new Set([...keys, 'ext']);
+}
+
+const REQUEST_KEYS = withExtensionPoint([
   'adcp_version',
   'adcp_major_version',
   'context_id',
@@ -426,19 +476,25 @@ const REQUEST_KEYS = new Set([
   'push_notification_config',
   'idempotency_key',
   'refinements',
+  // Experimental, AdCP 3.3 only; the validator refuses it on 3.2.
+  'include_collections',
 ]);
-const FINALIZE_KEYS = new Set(['proposal_id', 'action']);
-const REVISE_KEYS = new Set([
+const FINALIZE_KEYS = withExtensionPoint(['proposal_id', 'action']);
+// Experimental, AdCP 3.3 only. Like finalize, extend_hold changes no terms.
+const EXTEND_HOLD_KEYS = withExtensionPoint(['proposal_id', 'action']);
+const REVISE_KEYS = withExtensionPoint([
   'proposal_id',
   'action',
   'change_kind',
   'constraints',
   'product_changes',
+  'installment_changes',
   'alternatives',
   'ask',
   'criteria',
   'remove_media_buy_frequency_cap',
 ]);
+const INSTALLMENT_CHANGE_KEYS = new Set(['product_id', 'installment_ref', 'action']);
 const CONSTRAINT_KEYS = new Set(['total_budget', 'cpm', 'impressions', 'flight']);
 const BUDGET_KEYS = new Set(['min', 'max', 'currency']);
 const CPM_KEYS = new Set(['max', 'currency']);
@@ -498,6 +554,9 @@ function validateCapabilities(capabilities: ProposalRefinementCapabilities | und
   if (capabilities.max_alternatives !== undefined && !dimensions.includes('alternatives')) {
     fail('max_alternatives requires alternatives in supported_dimensions', 'capabilities.max_alternatives');
   }
+  if (capabilities.hold_extension !== undefined && typeof capabilities.hold_extension !== 'boolean') {
+    fail('hold_extension must be a boolean', 'capabilities.hold_extension');
+  }
 }
 
 function unwrapCapabilityPayload(source: unknown): unknown {
@@ -507,6 +566,27 @@ function unwrapCapabilityPayload(source: unknown): unknown {
   if (source.structuredContent !== undefined) return source.structuredContent;
   if (source.data !== undefined && (source.success === true || source.status !== undefined)) return source.data;
   return source;
+}
+
+function validateInstallmentChanges(value: unknown, path: string): void {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_INSTALLMENT_CHANGES) {
+    fail(`installment_changes must contain 1-${MAX_INSTALLMENT_CHANGES} entries`, path);
+  }
+  const seen = new Set<string>();
+  for (const [index, change] of value.entries()) {
+    const entryPath = `${path}[${index}]`;
+    if (!isRecord(change)) fail('installment change must be an object', entryPath);
+    assertAllowedKeys(change, INSTALLMENT_CHANGE_KEYS, entryPath);
+    if (!isInstallmentChange(change)) {
+      fail(
+        'installment change requires a non-empty product_id, a canonical installment_ref, and an include or omit action',
+        entryPath
+      );
+    }
+    const key = installmentChangeKey(change as { product_id: string; installment_ref: unknown });
+    if (seen.has(key)) fail('installment_changes must be unique by product_id and installment_ref', entryPath);
+    seen.add(key);
+  }
 }
 
 function validateNonemptyUniqueStrings(value: unknown, path: string): void {

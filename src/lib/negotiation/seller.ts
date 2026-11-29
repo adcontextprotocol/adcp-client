@@ -10,6 +10,7 @@ import type {
   ProposalRefinementCapabilities,
   ProposalRefinementReason,
   ProposalRefinementResult,
+  ProposalUnsatisfiedInstallmentChange,
   RefineProposalsCompletedResponse,
   RefineProposalsRequest,
 } from './types';
@@ -17,6 +18,8 @@ import type {
 export interface ProposalFailureClassification {
   unsatisfied_constraints?: readonly string[];
   unsatisfied_product_changes?: Readonly<Record<string, 'include' | 'omit'>>;
+  /** Experimental, AdCP 3.3 (`media_buy.installment_refinement`). */
+  unsatisfied_installment_changes?: readonly ProposalUnsatisfiedInstallmentChange[];
   batch_aborted?: boolean;
   hold_unavailable?: boolean;
   source_unavailable?: boolean;
@@ -29,7 +32,8 @@ export interface ProposalFailureClassification {
 export function classifyProposalRefinementFailure(failure: ProposalFailureClassification): ProposalRefinementReason {
   if (
     (failure.unsatisfied_constraints?.length ?? 0) > 0 ||
-    Object.keys(failure.unsatisfied_product_changes ?? {}).length > 0
+    Object.keys(failure.unsatisfied_product_changes ?? {}).length > 0 ||
+    (failure.unsatisfied_installment_changes?.length ?? 0) > 0
   ) {
     return 'constraint_unsatisfiable';
   }
@@ -59,6 +63,9 @@ export function defineProposalRefinementCapabilities(
   }
   if (capabilities.max_alternatives !== undefined && !dimensions?.includes('alternatives')) {
     throw new TypeError('proposal_refinement.max_alternatives requires alternatives in supported_dimensions');
+  }
+  if (capabilities.hold_extension !== undefined && typeof capabilities.hold_extension !== 'boolean') {
+    throw new TypeError('proposal_refinement.hold_extension must be a boolean');
   }
   return Object.freeze({
     ...capabilities,
@@ -173,6 +180,12 @@ export type ProposalRefinementHandler<TProduct = Record<string, unknown>, TConte
  * Build a seller handler that preflights the entire batch, evaluates without
  * writes, verifies the complete response, and only then stages one atomic
  * transaction. A preflight/evaluation/verification failure performs no write.
+ *
+ * The engine does not implement the experimental AdCP 3.3 `extend_hold`
+ * action yet (adcontextprotocol/adcp-client#3600): it refuses
+ * `hold_extension: true`, so an `extend_hold` request fails with
+ * VALIDATION_ERROR as the spec requires of a seller that does not declare it.
+ * Serve hold extension from a custom `refine_proposals` handler.
  */
 export function createProposalRefinementHandler<
   TProposal extends CanonicalProposal = CanonicalProposal,
@@ -180,6 +193,11 @@ export function createProposalRefinementHandler<
   TContext = unknown,
 >(options: ProposalRefinementHandlerOptions<TProposal, TProduct, TContext>) {
   const capabilities = defineProposalRefinementCapabilities(options.capabilities);
+  if (capabilities.hold_extension === true) {
+    throw new TypeError(
+      'createProposalRefinementHandler does not support extend_hold yet; serve proposal_refinement.hold_extension from a custom refine_proposals handler'
+    );
+  }
   return async (
     request: RefineProposalsRequest,
     context: TContext

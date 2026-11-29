@@ -421,11 +421,80 @@ export interface AuthChallengeInfo {
   error_description?: string;
 }
 
+/**
+ * Allowlisted parameters of the outbound `Signature-Input` the SDK sent.
+ * Never carries the `Signature` bytes, the nonce value, or request-body data.
+ */
+export interface RequestSignatureDiagnostics {
+  /** Signature label, e.g. `sig1`. */
+  label: string;
+  keyid?: string;
+  alg?: string;
+  /** `created` parameter, in Unix seconds. */
+  created?: number;
+  /** `expires` parameter, in Unix seconds. */
+  expires?: number;
+  /** Whether a `nonce` parameter was sent. The nonce itself is never exposed. */
+  noncePresent: boolean;
+  /** `tag` parameter, e.g. `adcp/request-signing/v1`. */
+  tag?: string;
+  /** Covered component identifiers in signed order, e.g. `@method`, `@target-uri`, `content-digest`. */
+  components: string[];
+}
+
+/** Normalized `WWW-Authenticate` challenge. The raw header is never exposed. */
+export interface WwwAuthenticateDiagnostics {
+  /**
+   * Lowercased auth scheme, e.g. `signature` or `bearer`. A scheme outside
+   * the IANA registry is kept only when it is at most 32 characters and
+   * overlaps no credential-bearing request header value; otherwise `other`.
+   */
+  scheme: string;
+  /**
+   * Challenge `error` code, present only when it is a recognized AdCP
+   * request-signing code or an RFC 6750 Bearer code. Other values are omitted.
+   */
+  error?: string;
+  /**
+   * Challenge `realm`, present only when it is a token of at most 128
+   * characters (letters, digits, `.`, `_`, `:`, `/`, `@`, `-`) that does not
+   * overlap any credential-bearing request header value. On
+   * {@link AuthenticationRequiredError} it is non-enumerable, like
+   * `responseBody`: read it directly; spread and JSON serialization omit it.
+   */
+  realm?: string;
+}
+
+/**
+ * Structured diagnostics for an HTTP 401 or 403 response, built from an
+ * allowlist so every field is safe to log. It carries no `Signature` bytes,
+ * nonce value, webhook secrets, or request-body data. Every emitted value is
+ * screened against credential-named header values at any length, and other
+ * custom header values when equal or 8+ characters.
+ */
+export interface AuthFailureDiagnostics {
+  /** HTTP status, `401` or `403`. */
+  status: number;
+  /** Parsed outbound `Signature-Input`, present only when the request carried a `Signature`. */
+  requestSignature?: RequestSignatureDiagnostics;
+  /** Outbound `Content-Digest` header value (a body hash), present only when the signature covered it. */
+  contentDigest?: string;
+  /** Normalized response challenge, when the response carried `WWW-Authenticate`. */
+  wwwAuthenticate?: WwwAuthenticateDiagnostics;
+  /**
+   * AdCP version the SDK pinned for this call. It selects the wire envelope
+   * and the request-signing profile.
+   */
+  adcpVersion?: string;
+}
+
 /** Diagnostics from the original HTTP response to an SDK-signed request. */
 export interface SignedRequestRejectionInfo {
   status: number;
   /** Untrusted seller text, already bounded and redacted by the transport. */
   responseBody?: string;
+  /** Allowlisted request-signing and challenge diagnostics. */
+  authDiagnostics?: AuthFailureDiagnostics;
 }
 
 /**
@@ -477,16 +546,37 @@ export class AuthenticationRequiredError extends ADCPError {
    * Read it directly as `error.responseBody`; spread and JSON serialization omit it.
    */
   declare readonly responseBody?: string;
+  /**
+   * Allowlisted diagnostics for a rejected SDK-signed request: the outbound
+   * `Signature-Input` parameters, `Content-Digest`, the normalized challenge,
+   * and the AdCP version pin. Safe to log; see {@link AuthFailureDiagnostics}.
+   * The seller-controlled challenge `realm` is non-enumerable.
+   */
+  declare readonly authDiagnostics?: AuthFailureDiagnostics;
+  /** The agent URL without userinfo, query or fragment, which can carry credentials. */
+  readonly agentUrl: string;
+  /** Seller-supplied OAuth metadata, limited to the {@link OAuthMetadataInfo} fields. Untrusted. */
+  readonly oauthMetadata?: OAuthMetadataInfo;
+  /** Seller-supplied `WWW-Authenticate` challenge, limited to the {@link AuthChallengeInfo} fields. Untrusted. */
+  readonly challenge?: AuthChallengeInfo;
 
   constructor(
-    public readonly agentUrl: string,
-    public readonly oauthMetadata?: OAuthMetadataInfo,
+    agentUrl: string,
+    oauthMetadata?: OAuthMetadataInfo,
     message?: string,
-    public readonly challenge?: AuthChallengeInfo,
+    challenge?: AuthChallengeInfo,
     signedRejection?: SignedRequestRejectionInfo
   ) {
+    // Anything beyond the declared fields of a seller's metadata document or
+    // challenge would otherwise reach thrown errors and serialized results.
+    agentUrl = sanitizeAgentUrlForError(agentUrl);
+    oauthMetadata = declaredFields(oauthMetadata, OAUTH_METADATA_FIELDS);
+    challenge = challenge && { scheme: challenge.scheme, ...declaredFields(challenge, AUTH_CHALLENGE_FIELDS) };
     const defaultMessage = buildAuthRequiredMessage(agentUrl, oauthMetadata, challenge, !!signedRejection);
     super(message || defaultMessage);
+    this.agentUrl = agentUrl;
+    this.oauthMetadata = oauthMetadata;
+    this.challenge = challenge;
     // `details` is serialized through error envelopes; surfacing the challenge
     // here lets non-CLI consumers (LLM agents, dashboards, programmatic
     // callers) branch on the scheme without instanceof-checking.
@@ -498,6 +588,7 @@ export class AuthenticationRequiredError extends ADCPError {
       if (signatureCode) this.signatureErrorCode = signatureCode;
       // Seller-controlled prose must not flow into serialized error reports.
       Object.defineProperty(this, 'responseBody', { value: signedRejection.responseBody, enumerable: false });
+      if (signedRejection.authDiagnostics) this.authDiagnostics = hideChallengeRealm(signedRejection.authDiagnostics);
       this.details = { agentUrl, challenge, requestSigned: true, status: this.status };
     }
   }
@@ -552,9 +643,40 @@ export class AuthenticationCredentialsRejectedError extends AuthenticationRequir
   }
 }
 
-function sanitizeAgentUrlForError(value: string): string {
+const OAUTH_METADATA_FIELDS = ['authorization_endpoint', 'token_endpoint', 'registration_endpoint', 'issuer'] as const;
+const AUTH_CHALLENGE_FIELDS = ['realm', 'scope', 'error', 'error_description'] as const;
+
+/** Copy only the named string fields, dropping undeclared seller data. */
+function declaredFields<T extends object>(source: T | undefined, keys: readonly (keyof T & string)[]): T | undefined {
+  if (source === undefined || source === null) return undefined;
+  const declared: Partial<T> = {};
+  for (const key of keys) {
+    const value: unknown = source[key];
+    if (typeof value === 'string') declared[key] = value as T[typeof key];
+  }
+  return declared as T;
+}
+
+/**
+ * The realm is seller-controlled text. Like `responseBody`, it stays readable
+ * on the error but out of spread and JSON serialization.
+ */
+function hideChallengeRealm(diagnostics: AuthFailureDiagnostics): AuthFailureDiagnostics {
+  const realm = diagnostics.wwwAuthenticate?.realm;
+  if (realm === undefined) return diagnostics;
+  const { realm: _realm, ...challenge } = diagnostics.wwwAuthenticate!;
+  Object.defineProperty(challenge, 'realm', { value: realm, enumerable: false });
+  return { ...diagnostics, wwwAuthenticate: challenge };
+}
+
+/**
+ * Strip userinfo, query and fragment. A URL with none of them is returned as given.
+ * @internal
+ */
+export function sanitizeAgentUrlForError(value: string): string {
   try {
     const url = new URL(value);
+    if (!url.username && !url.password && !url.search && !url.hash) return value;
     url.username = '';
     url.password = '';
     url.search = '';
@@ -1132,6 +1254,18 @@ export function is401Error(error: unknown, got401Flag = false): boolean {
     (errorObj as { code?: unknown })?.code;
   if (status === 401) {
     return true;
+  }
+
+  // An error carrying the seller's structured AdCP error body is an
+  // application error with its own code. Words in its message are not an
+  // HTTP 401, and treating them as one would drop that body (adcp-client#3689).
+  const data = (errorObj as { data?: unknown }).data;
+  if (
+    data !== null &&
+    typeof data === 'object' &&
+    ('adcp_error' in data || Array.isArray((data as { errors?: unknown }).errors))
+  ) {
+    return false;
   }
 
   // Fall back to string matching in error message. Use word boundaries so

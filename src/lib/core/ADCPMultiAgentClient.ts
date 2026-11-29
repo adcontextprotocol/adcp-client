@@ -1,6 +1,11 @@
 // Multi-agent orchestrator providing simple, intuitive API
 
 import type { AgentConfig } from '../types';
+import { ADCPError } from '../errors';
+import {
+  NeedsAuthorizationError,
+  hasValidatedMcpAuthorizationRequirements,
+} from '../auth/oauth/authorization-required';
 import {
   AgentClient,
   type CanonicalGetProductsResponse,
@@ -20,6 +25,7 @@ import type {
 } from './SingleAgentClient';
 import { ADCP_VERSION, type AdcpVersion } from '../version';
 import { resolveAdcpVersion } from '../utils/adcp-version-config';
+import { extractAdcpErrorInfo } from '../utils/error-extraction';
 import { ConfigurationManager } from './ConfigurationManager';
 import { CreativeAgentClient, STANDARD_CREATIVE_AGENTS } from './CreativeAgentClient';
 import type { LegacyCreativeFormat } from './CreativeAgentClient';
@@ -118,10 +124,25 @@ export class AgentCollection {
         return result.value;
       }
       const client = clients[index]!;
+      const reason: unknown = result.reason;
+      // The error a single-agent call would have thrown, so callers can branch
+      // with `instanceof`. As on task results, a NeedsAuthorizationError counts
+      // only when its MCP requirements are validated.
+      const surfaced =
+        reason instanceof ADCPError &&
+        (!(reason instanceof NeedsAuthorizationError) ||
+          hasValidatedMcpAuthorizationRequirements(reason.requirements, client.getAgent().agent_uri));
+      // A thrown transport error may carry the seller's structured error body,
+      // including `mutation_outcome` (adcp-client#3689).
+      const thrown = reason as { data?: unknown; response?: { data?: unknown } } | null | undefined;
+      const sellerData = thrown?.data ?? thrown?.response?.data;
+      const adcpError = extractAdcpErrorInfo(sellerData);
       return {
         success: false as const,
         status: 'failed' as const,
-        error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+        ...(adcpError && { data: sellerData as T, adcpError }),
+        error: reason instanceof Error ? reason.message : String(reason),
+        ...(surfaced && { errorInstance: reason }),
         metadata: {
           taskId: '',
           taskName: '',

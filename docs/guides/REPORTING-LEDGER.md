@@ -128,6 +128,66 @@ returned `sourceScope`, then applies the source contract and existing ledger
 immutability checks. Return the resulting secret-free configuration state from
 your `sync_accounts` implementation.
 
+### Report definition versions and callers pinned below AdCP 3.3
+
+AdCP 3.3 adds report-definition `contract_version` 1.2, and callers pinned
+below 3.3 accept only 1.0 and 1.1. A seller must serve them only offerings
+whose definition is 1.0 or 1.1; a 1.2 offering serves 3.3 callers only
+(`core/reporting-report-definition.json` `x-adcp-validation.package_dimension`).
+An offering pins its definition by URI and SHA-256 only, so declare each
+definition's version, keyed by `report_definition_sha256`:
+
+```ts
+const reporting = createReliableReportingService({
+  // ...
+  reportDefinitionVersions: {
+    [mediaBuyOffering.report_definition_sha256]: '1.2',
+    [accountSummaryOffering.report_definition_sha256]: '1.1',
+  },
+  // undeclaredReportDefinitions: 'withhold_from_pre_3_3',
+});
+```
+
+`createAdcpServerFromPlatform` then:
+
+- drops the 1.2 offerings from `get_adcp_capabilities` for callers pinned below
+  3.3, and drops `media_buy.reporting_delivery` when none is left;
+- fails a `sync_accounts` request from those callers whose
+  `reporting_delivery_configs` name a 1.2 offering, as a whole and before
+  `accounts.upsert` runs, with `UNSUPPORTED_FEATURE`
+  (`field: "reporting_delivery_configs"`, `recovery: "correctable"`, `details`
+  carrying only the first offending config's `offering_id`, the seller's own
+  id; no request text is echoed). No entry is applied, so a `delete_missing` roster is
+  never shortened;
+- refuses to start a server pinned below 3.3 that has a 1.2 offering, which it
+  could serve to no one.
+
+The comparison is by `MAJOR.MINOR`, so every 3.3 prerelease is a 3.3 caller; a
+request with no served release is the SDK's pinned release, and one the SDK
+cannot parse is treated as older. Keys match case-insensitively. An offering
+the map does not declare is served to everyone as a 1.0 or 1.1 definition (the
+default `undeclaredReportDefinitions: 'assume_pre_1_2'`, which warns once at
+construction with the entry to add), or to 3.3 callers only under
+`'withhold_from_pre_3_3'`, whose refusal says the definition's
+`contract_version` is undeclared. The 3.3-only offerings are published as
+`platform.reporting.adcp33OnlyOfferings`. `get_reporting_status` is bound to the server's own
+pin, so callers pinned below 3.3 never read it on a 3.3 server, and account
+readback keeps a buyer's own configurations visible.
+
+If your `sync_accounts` handler calls `installConfiguration` outside
+`accounts.upsert`, pass the served release so the same refusal applies:
+
+```ts
+await reporting.installConfiguration(declaration, {
+  account: ctx.account,
+  servedAdcpVersion: ctx.servedAdcpVersion,
+});
+```
+
+Products are your own catalog: filter 1.2 offering ids out of
+`reporting_capabilities.reporting_delivery_offering_ids` in products you serve
+to callers pinned below 3.3.
+
 ### Reporting history before installation
 
 Trusted host code can grant an account reporting history independently of when
@@ -1757,6 +1817,7 @@ only for health changes:
 import { createPostgresPersistentNotificationRuntime } from '@adcp/sdk/server';
 import { PostgresReportingLedgerStore } from '@adcp/reporting-storage';
 import {
+  ReportingNotificationUnsettledError,
   createPostgresReportingNotificationActivityRuntime,
   createPostgresReportingNotificationAttemptCheckpoint,
 } from '@adcp/reporting-storage/notifications';
@@ -1818,7 +1879,12 @@ await notifications.probe();
 // Run both bounded calls repeatedly from the deployment's durable scheduler.
 await reportingActivity.recoverOnce({
   ownerToken: process.env.INSTANCE_ID!,
-  onError: (error, claim) => operationalLogger.error({ error, claim }),
+  // A subscriber not accepting deliveries is an expected retry; abandonment and
+  // storage failures are not.
+  onError: (error, claim) =>
+    error instanceof ReportingNotificationUnsettledError
+      ? operationalLogger.warn({ error, claim })
+      : operationalLogger.error({ error, claim }),
 });
 await notifications.recoverOnce({ ownerToken: process.env.INSTANCE_ID! });
 ```
@@ -1970,7 +2036,8 @@ Abandoned activity is retained on the same schedule, measured from
 policy, schedule bounded `pruneProjected()` calls — which reclaims projected and
 abandoned rows alike — and retain pending rows until they are settled. The
 reporting worker retries a failed projection up to `maxAttempts` (default 100)
-and then abandons the claim; once the notification runtime has durably accepted
+and then abandons the claim, reporting `ReportingNotificationAbandonedError` to
+`onError`; once the notification runtime has durably accepted
 every matched subscriber, its own webhook outbox owns delivery retry and
 retention. Supply `recoverOnce({ onError })` to report a
 failed projection attempt without changing lease or retry semantics.
@@ -2143,9 +2210,19 @@ disposition: delivered, or deliberately not delivered. An outcome that never
 reached a subscriber — a retryable suppression, a transport error, an exhausted
 but retryable HTTP result — leaves the claim unsettled and the activity is not
 recorded as delivered. The bundled runtime raises
-`ReportingNotificationRetryableSuppressionError` for a retryable suppression.
-Custom notification runtimes must implement the same barriers and the same
-classification.
+`ReportingNotificationRetryableSuppressionError` for a retryable suppression and
+`ReportingNotificationUnsettledError` for any other outstanding recipient. The
+latter carries `transitionId`, `unsettled`, `attempt`, `maxAttempts` and up to
+ten `recipients` — scope, `subscriberId`, `destinationGeneration`, a `reason`
+(`delivery_failed`, `delivery_runtime_error` or `retryable_suppression`) and the
+final HTTP status when one was received; never the URL or a credential. It is
+an expected retry, so log it below error level: a subscriber that keeps failing
+raises it on every attempt until `maxAttempts`. When the claim is then
+abandoned the runtime reports a separate `ReportingNotificationAbandonedError`
+(`cause` is the final attempt's failure), which is the outcome an operator has
+to act on. The production service's scheduler `onError` receives the error
+alone, so these fields are the way to find the subscriber. Custom notification
+runtimes must implement the same barriers and the same classification.
 
 Intent is stored relationally, one row per recipient, keyed by a bounded 64-hex
 fingerprint; only that fingerprint is indexed, so an individual recipient
@@ -2592,11 +2669,6 @@ own schedule.
 
 **Known gaps against the Python SDK.**
 - `acknowledged` and `waived` are never emitted (no operator issue-state API).
-- A seller-side change never clears a TypeScript mismatch: the read projection only stops conflicting
-  when the buyer supersedes its statement, while Python's `consumer_statement_conflicts` also clears
-  `content_mismatch`, `revision_missing` and `unreadable` on the seller's own record change
-  ([#3653](https://github.com/adcontextprotocol/adcp-client/issues/3653)). `commitRevision` already
-  records `resolved` when the projection stops conflicting, so events follow once that is fixed.
 - The issue id is per causing statement, not per chain occurrence, so a TypeScript and a Python seller
   publish different `issueId`s (and therefore `eventId`s) for the same disagreement, and the TypeScript
   `eventId` also hashes the consumer. Observers should not compare ids across SDKs.
