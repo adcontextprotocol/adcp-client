@@ -388,6 +388,8 @@ export function normalizeTransportOptions(transport?: TransportOptions): Transpo
  * parameters and are sent verbatim to the agent.
  */
 export interface CallToolOptions {
+  /** @internal Read fresh discovery metadata for this dispatch's identity and endpoint. */
+  readMcpToolCatalog?: () => Promise<import('./mcp-tools-list').McpListedTool[] | undefined>;
   /** Debug log array. Mutated in place by the protocol layer. */
   debugLogs?: DebugLogEntry[];
   /** URL for async task status notifications. */
@@ -654,6 +656,7 @@ export class ProtocolClient {
               // URL validation, OAuth refresh, and signing — none apply in-process.
               if (agent.protocol === 'mcp' && agent._inProcessMcpClient) {
                 return callMCPToolWithClient(agent._inProcessMcpClient, toolName, preparedCall.args, debugLogs, {
+                  readMcpToolCatalog: options.readMcpToolCatalog,
                   ...(signal && { signal }),
                   ...(transport?.requestTimeoutMs !== undefined && { requestTimeoutMs: transport.requestTimeoutMs }),
                 });
@@ -772,6 +775,7 @@ export class ProtocolClient {
                     debugLogs,
                     agent.headers,
                     {
+                      readMcpToolCatalog: options.readMcpToolCatalog,
                       ...(signingContext && { signingContext }),
                       ...(signal && { signal }),
                       ...(transport?.requestTimeoutMs !== undefined && {

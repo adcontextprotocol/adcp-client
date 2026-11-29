@@ -18,6 +18,7 @@ import { buildRequestValidationError } from '../validation/schema-errors';
 // Implements PR #78 async patterns: working/submitted/input-required/completed
 
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
+import type { McpListedTool } from '../protocols/mcp-tools-list';
 import type { AgentConfig } from '../types';
 import {
   ProtocolClient,
@@ -1116,6 +1117,11 @@ export class TaskExecutor {
        * dispatches. Per-call options can override individual fields.
        */
       transport?: import('../protocols').TransportOptions;
+      /** Read complete MCP metadata in the current caller's discovery scope. */
+      readMcpToolCatalog?: (
+        agent: AgentConfig,
+        options: Pick<TaskOptions, 'signal' | 'transport' | 'versionEnvelope' | 'wireAdcpVersion'>
+      ) => Promise<McpListedTool[] | undefined>;
       /** Resolve the advertised AdCP work-status tool using the client's scoped discovery evidence. */
       resolveTaskStatusTool?: (
         agent: AgentConfig,
@@ -1875,6 +1881,13 @@ export class TaskExecutor {
       // taskId for resuming a non-terminal server-side task). The adapter
       // drops these on the wire for MCP (no session concept there).
       const callOptions = {
+        ...this.mcpCatalogOptions(agent, {
+          transport: options.transport,
+          signal: postDispatchOptions.signal,
+          versionEnvelope,
+          // Automatic negotiation used this discovery evidence. An independent wire pin can select another catalog.
+          wireAdcpVersion: options.negotiatedAdcpVersion === wireAdcpVersion ? undefined : wireAdcpVersion,
+        }),
         debugLogs,
         webhookUrl,
         webhookSecret: this.config.signedIdentity33Webhooks?.() ? undefined : this.config.webhookSecret,
@@ -3800,6 +3813,14 @@ export class TaskExecutor {
     });
   }
 
+  private mcpCatalogOptions(
+    agent: AgentConfig,
+    options: Pick<TaskOptions, 'signal' | 'transport' | 'versionEnvelope' | 'wireAdcpVersion'>
+  ) {
+    const read = this.config.readMcpToolCatalog;
+    return read && agent.protocol === 'mcp' ? { readMcpToolCatalog: () => read(agent, options) } : {};
+  }
+
   private async resolveTaskStatusTool(
     agent: AgentConfig,
     transport?: import('../protocols').TransportOptions,
@@ -3852,6 +3873,7 @@ export class TaskExecutor {
       toolName,
       { task_id: taskId, include_result: true },
       {
+        ...this.mcpCatalogOptions(agent, { transport, signal, wireAdcpVersion, versionEnvelope }),
         serverVersion: serverVersion ?? this.lastKnownServerVersion,
         adcpVersion: this.config.adcpVersion,
         ...((wireAdcpVersion ?? this.config.wireAdcpVersion) !== undefined && {
