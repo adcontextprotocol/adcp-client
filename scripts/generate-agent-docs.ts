@@ -590,6 +590,7 @@ function generateLlmsTxt(
   const installVersion = version.includes('-')
     ? version.split('-')[1].split('.')[0]
     : version.split('.').slice(0, 2).join('.');
+  const previewTag = version.includes('-') ? installVersion : 'beta';
   const now = new Date().toISOString().split('T')[0];
 
   const lines: string[] = [];
@@ -621,7 +622,7 @@ function generateLlmsTxt(
   ln(`## Start here: AdCP ${protocolVersion}`);
   ln();
   ln(
-    `The SDK requires Node.js \`^20.19.0 || >=22.12.0\`. Install this reference's release train with \`npm install @adcp/sdk@${installVersion}\`; use the documentation from the exact published SDK version you install. For reproducible CLI runs, pin that exact SDK version. After installation, \`node -p "require('@adcp/sdk').ADCP_VERSION"\` reports its protocol pin; \`ls node_modules/@adcp/sdk/compliance/cache\` lists its packaged compliance versions. The \`adcp-3.2\` npm tag selects the maintained SDK 16 line. SDK 17 previews use \`beta\` and are intended for development and staging.`
+    `The SDK requires Node.js \`^20.19.0 || >=22.12.0\`. Install this reference's release train with \`npm install @adcp/sdk@${installVersion}\`; use the documentation from the exact published SDK version you install. For reproducible CLI runs, pin that exact SDK version. After installation, \`node -p "require('@adcp/sdk').ADCP_VERSION"\` reports its protocol pin; \`ls node_modules/@adcp/sdk/compliance/cache\` lists its packaged compliance versions. The \`adcp-3.2\` npm tag selects the maintained SDK 16 line. SDK 17 previews use \`${previewTag}\` and are intended for development and staging.`
   );
   ln();
   ln(
@@ -651,7 +652,7 @@ function generateLlmsTxt(
   ln(`## Server framework reference`);
   ln();
   ln('```typescript');
-  ln(`import { serve } from '@adcp/sdk';`);
+  ln(`import { serve } from '@adcp/sdk/server';`);
   ln(`import {`);
   ln(`  createAdcpServerFromPlatform,`);
   ln(`  createIdempotencyStore,`);
@@ -1511,6 +1512,9 @@ function generateTypeSummary(index: SchemaIndex, tools: ToolInfo[]): string {
   ln(`  streaming?: boolean; // Uncaptured body: terminal observation follows consumption or abort`);
   ln(`  outcome?: TransportResponseOutcome; // response_completed only`);
   ln(`  bytes?: number; // Bytes forwarded before the terminal outcome; no stream payload retained`);
+  ln(
+    `  authDiagnostics?: AuthFailureDiagnostics; // 401/403 only: Signature-Input params, Content-Digest, challenge code; no secrets`
+  );
   ln(`}`);
   ln();
   ln(`// Share discovery across request-local clients using an application-owned authorization identity.`);
@@ -2231,9 +2235,9 @@ function generateTypeSummary(index: SchemaIndex, tools: ToolInfo[]): string {
   ln(`  version: '1.0';`);
   ln(`  cells: readonly InlineReportingMetricEvidenceV1[];`);
   ln(`}`);
-  ln(
-    `// Inline callback requests include constituents: { constituent_id, media_buy_id }[]; evidence-bearing responses add availability_evidence.`
-  );
+  ln(`// Inline callback constituents carry { constituent_id, media_buy_id } for media buys or`);
+  ln(`// { constituent_id, media_buy_id, package_id } for package items. Trusted resolveCoverage also supplies`);
+  ln(`// packageBindings: { constituentId, mediaBuyId }[] for package items.`);
   ln(`// validateReportingSourceExecutionV1({ level, capabilities, request, result, objectReader })`);
   ln(`// runReportingSourceReplayConformanceV1({ level, executor, request, objectReader })`);
   ln(`// validateReportingRevisionSequenceV1(manifests, { crossFinalityBridge })`);
@@ -2360,7 +2364,9 @@ function generateTypeSummary(index: SchemaIndex, tools: ToolInfo[]): string {
   ln(`  statusRetentionDays, // enforce this commitment in the ledger database`);
   ln(`  resolveSource: account => ({ adapterId, sourceScope, sourceTimezone }),`);
   ln(`  resolveCurrency: account => currency,`);
-  ln(`  resolveCoverage: account => ({ constituents }), // authorized media-buy/package denominator`);
+  ln(
+    `  resolveCoverage: account => ({ constituents, packageBindings }), // authorized denominator and package-to-buy bindings`
+  );
   ln(`  resolveConsumerId, // optional; controls consumer-status handler/capability`);
   ln(
     `  maintenance: reportingLedgerMaintenance({ retention: { enabled: true } }), // optional factory from @adcp/reporting-storage`

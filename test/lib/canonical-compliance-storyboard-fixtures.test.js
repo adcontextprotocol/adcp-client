@@ -69,9 +69,9 @@ function assertCanonicalPackagedFixture({
     ADCP_VERSION,
     'canonical fixture provenance must select the primary compliance cache shipped with this SDK'
   );
-  assert.equal(fixtureSetProvenance.protocol_version, '3.3.0-beta.5');
-  assert.equal(fixtureSetProvenance.source_commit, 'e096e60c14572b9fee0ba95201642721b06fd8de');
-  assert.equal(fixtureSetProvenance.bundle_sha256, '6c716e67b127cde3c85421e0fe798259187937677ea078ce2b27613d929957e2');
+  assert.equal(fixtureSetProvenance.protocol_version, '3.3.0-rc.3');
+  assert.equal(fixtureSetProvenance.source_commit, 'c5f39849d5be6d8521d089ba35fe7faaa1b68380');
+  assert.equal(fixtureSetProvenance.bundle_sha256, '9c0f4b2b61bee902931b68b581c979dab1620d718f5ca16fa0c30dc066520dd7');
 }
 
 test('packaged consumers receive the exact canonical universal/principal storyboard', () => {

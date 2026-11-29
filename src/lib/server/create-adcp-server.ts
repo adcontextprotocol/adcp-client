@@ -1,4 +1,5 @@
 import { isPre31AdcpVersion } from '../utils/adcp-version-config';
+import { parseAdcpRelease as parseFullAdcpRelease } from '../adapters/version/negotiate';
 import { assertWebBotAuthSigningKey, getWebBotAuthLegacyOriginGate } from '../signing/web-bot-auth';
 import {
   downgradeResponse,
@@ -16,6 +17,8 @@ import {
   projectCapabilitiesForRelease,
   projectExperimentalFeaturesForRelease,
 } from './capabilities-release-projection';
+import { projectErrorsForRelease } from './error-release-projection';
+import { convertErrorToRelease } from '../adapters/version/translate';
 import { validateAgentOnboarding } from '../identity-3.3/lifecycle';
 import { isIdentity33UnboundContext } from '../identity-3.3/server';
 import {
@@ -86,6 +89,7 @@ import { IdentityAuthorizationError, TrustRecordUnavailableError } from '../iden
 
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import {
   COMPATIBLE_ADCP_VERSIONS,
   parseAdcpMajorVersion,
@@ -105,7 +109,7 @@ import {
 } from '../media-buy/creative-start-policy';
 import { ConfigurationError } from '../errors';
 import {
-  getValidator,
+  definesToolRequest,
   getToolSchemaDocument,
   hasSchemaBundle,
   resolveBundleKey,
@@ -114,7 +118,7 @@ import {
 import { TOOL_INPUT_SHAPES } from '../schemas';
 import { TaskTypeValues } from '../types/enums.generated';
 import { bundleSupportsAdcpVersionField } from '../protocols';
-import { getToolsWithErrorArm, type ErrorArmDescriptor } from './error-arm-tools';
+import { getErrorArmDescriptor, type ErrorArmDescriptor } from './error-arm-tools';
 import type { BaseToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ZodRawShapeCompat, AnySchema } from '@modelcontextprotocol/sdk/server/zod-compat.js';
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js';
@@ -156,6 +160,7 @@ import {
   parseDeclaredToolInput,
   validateToolInputAtAdcpLayer,
   type DeclaredInputRejection,
+  type DeclaredToolReleaseServer,
 } from './declared-input-schema';
 import { ADCP_TASK_MESSAGE_QUEUE, createTaskCapableServer, InMemoryTaskStore } from './tasks';
 import type { TaskStore, TaskMessageQueue } from './tasks';
@@ -254,6 +259,7 @@ import { isAccountProvisioningTask } from './account-provisioning';
 import { warnAccountReferenceDeprecation } from './account-reference-warnings';
 import { isMutatingTask, requestUsesIdempotency, IDEMPOTENCY_KEY_PATTERN, MUTATING_TASKS } from '../utils/idempotency';
 import { omitsEnvelopeStatusForRelease } from '../utils/envelope-status-compat';
+import { findPlatformIdMismatch, projectPlatformIdsForRelease, toolHasPlatformIdRows } from '../utils/platform-id';
 import { validateRequest, validateResponse, formatIssues, type ValidationIssue } from '../validation/schema-validator';
 import { validateSyncReportingStatusEnvelope } from '../validation/sync-reporting-status-envelope';
 import { buildAdcpValidationErrorPayload } from '../validation/schema-errors';
@@ -1337,9 +1343,9 @@ export interface SponsoredIntelligenceHandlers<TAccount = unknown> {
  * models it as an HTTP webhook (the buyer POSTs to the `approval_webhook`
  * URL returned from `acquire_rights`), not as an MCP/A2A tool. Adopters
  * wire the receiver to `BrandRightsPlatform.reviewCreativeApproval` and
- * use `creativeApproved` / `creativeApprovalRejected` /
- * `creativeApprovalPendingReview` / `creativeApprovalError` from
- * `@adcp/sdk/server` to build the webhook response.
+ * use `legacyCreativeApprovalApproved` / `legacyCreativeApprovalRejected` /
+ * `legacyCreativeApprovalPendingReview` / `legacyCreativeApprovalError`
+ * from `@adcp/sdk/server` to build the webhook response.
  */
 export interface BrandRightsHandlers<TAccount = unknown> {
   getBrandIdentity?: DomainHandler<'get_brand_identity', TAccount>;
@@ -1443,6 +1449,14 @@ export interface AdcpCapabilitiesConfig {
    * `experimental_features`. Requires `accounts.requestAccount`.
    */
   accountRequests?: AccountRequestsCapabilityOptions;
+  /**
+   * `media_buy.reporting_delivery.offerings` ids served to AdCP 3.3 callers only, because their
+   * report definition is at `contract_version` 1.2 (`core/reporting-report-definition.json`
+   * `x-adcp-validation.package_dimension`). They are dropped from `get_adcp_capabilities` for
+   * callers pinned below 3.3, and `reporting_delivery` goes too when none is left.
+   * `createAdcpServerFromPlatform` fills this from the installed reporting service.
+   */
+  reportingAdcp33OnlyOfferingIds?: readonly string[];
 }
 
 /**
@@ -1991,6 +2005,17 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * Pins without a bundled schema release throw `ConfigurationError` at
    * construction. Per-request schema and wire selection never exceeds this
    * value.
+   *
+   * Handlers run in this release for every caller: requests are converted up
+   * to it, and handler responses are read in its shape and converted down to
+   * the served release (`ctx.servedAdcpVersion`). Raising the ceiling, for
+   * example to enable a prerelease preview, therefore changes the shape every
+   * handler returns for older pins too, stable pins included. Negotiation is
+   * unaffected: a release pin never selects a prerelease, a prerelease pin
+   * matches only an advertised prerelease exactly, and when this value is a
+   * prerelease and `capabilities.supported_versions` is unset, the derived
+   * window holds the stable releases plus this preview, never another preview
+   * the SDK packages.
    *
    * Typed as `AdcpVersion | (string & {})` so editors autocomplete
    * canonical values from {@link COMPATIBLE_ADCP_VERSIONS} while still
@@ -2836,13 +2861,27 @@ function hasUncacheableSyncAccountRejection(response: McpToolResponse): boolean 
   });
 }
 
-function shouldCacheIdempotencyResponse(response: McpToolResponse): boolean {
+/** An `adcp_error` envelope, without reading `status`. */
+function isErrorEnvelope(response: McpToolResponse): boolean {
+  if (response.isError === true) return true;
+  const sc = response.structuredContent;
+  return sc !== null && typeof sc === 'object' && 'adcp_error' in sc;
+}
+
+/**
+ * `failed` is the handler outcome classified before the response was
+ * converted to an older release, where a decision can occupy `status`.
+ * The finished response is still checked for an error envelope: `finalize`
+ * adds `adcp_error` to a payload-only `errors[]` arm, and a response enhancer
+ * can mark an error.
+ */
+function shouldCacheIdempotencyResponse(response: McpToolResponse, failed = isErrorResponse(response)): boolean {
   // COMMITTED_RESOURCE_PURGED is an error envelope but also a durable
   // committed-outcome tombstone. Releasing its claim would let an exact retry
   // execute a financial mutation that already committed.
   return (
     isAdcpErrorCode(response, 'COMMITTED_RESOURCE_PURGED') ||
-    (!isErrorResponse(response) && !hasUncacheableSyncAccountRejection(response))
+    (!failed && !isErrorEnvelope(response) && !hasUncacheableSyncAccountRejection(response))
   );
 }
 
@@ -3337,6 +3376,9 @@ const REFINE_PROPOSALS_INPUT_SHAPE = {
   push_notification_config: SHALLOW_HINT_FIELD_SCHEMA,
   adcp_version: SHALLOW_HINT_FIELD_SCHEMA,
   adcp_major_version: SHALLOW_HINT_FIELD_SCHEMA,
+  // Experimental, AdCP 3.3 only; the request validator refuses it on 3.2.
+  include_collections: SHALLOW_HINT_FIELD_SCHEMA,
+  ext: SHALLOW_HINT_FIELD_SCHEMA,
 } as unknown as ZodRawShapeCompat;
 function getToolInputShapes(): ToolInputShapeMap {
   cachedToolInputShapes ??= TOOL_INPUT_SHAPES as unknown as ToolInputShapeMap;
@@ -4188,7 +4230,7 @@ function sanitizePayloadError(value: unknown): unknown {
     message: typeof safe.message === 'string' ? safe.message : 'operation failed',
     recovery: STANDARD_ERROR_CODES[code].recovery,
   };
-  for (const key of ['field', 'suggestion', 'retry_after', 'issues', 'buyer_reason']) {
+  for (const key of ['field', 'suggestion', 'retry_after', 'issues', 'buyer_reason', 'mutation_outcome']) {
     if (safe[key] !== undefined) projected[key] = safe[key];
   }
   if (safe.details !== undefined) {
@@ -4306,6 +4348,7 @@ const PAYLOAD_ERROR_FIELDS: ReadonlySet<string> = new Set([
   'issues',
   'details',
   'buyer_reason',
+  'mutation_outcome',
 ]);
 
 function projectEnvelopeToPayloadError(envelope: Record<string, unknown>): Record<string, unknown> {
@@ -4343,20 +4386,16 @@ function projectPayloadErrorToEnvelope(payloadError: Record<string, unknown>): R
  * adopter used. Idempotent on already-two-layer payloads (presence of
  * both `adcp_error` and `errors[]` is a no-op).
  *
- * Gated on `toolsWithErrorArm` derived from the bundled schema cache:
- * tools whose schema doesn't define `errors[]` (`get_adcp_capabilities`,
- * `tasks/get`, `get_products`, etc.) are left unchanged.
+ * Gated on the tool's Error-arm descriptor, read from its response schema
+ * in the active schema root: tools whose schema doesn't define `errors[]`
+ * (`get_adcp_capabilities`, `tasks/get`, `get_products`, etc.) are left
+ * unchanged.
  *
  * Scope is the failure path only — early returns when neither layer is
- * present. Success-arm responses pass through untouched.
+ * present, before the descriptor is looked up, so a success response
+ * reads no schema.
  */
-function enrichErrorTwoLayer(
-  response: McpToolResponse,
-  toolName: string,
-  toolsWithErrorArm: ReadonlyMap<string, ErrorArmDescriptor>
-): void {
-  const descriptor = toolsWithErrorArm.get(toolName);
-  if (!descriptor) return;
+function enrichErrorTwoLayer(response: McpToolResponse, toolName: string, version: string): void {
   const sc = response.structuredContent as Record<string, unknown> | undefined;
   if (!sc || typeof sc !== 'object') return;
 
@@ -4364,6 +4403,9 @@ function enrichErrorTwoLayer(
   const envValid = env != null && typeof env === 'object' && typeof env.code === 'string';
   const payloadList = sc.errors;
   const payloadValid = Array.isArray(payloadList) && payloadList.length > 0;
+  if (!envValid && !payloadValid) return;
+  const descriptor = getErrorArmDescriptor(toolName, version);
+  if (!descriptor) return;
   const mirrorsBeforePayloadSanitization = contentTextMirrorsStructuredContent(response, sc);
   if (payloadValid && sanitizePayloadErrors(sc)) {
     syncContentJsonText(response, sc, mirrorsBeforePayloadSanitization);
@@ -4560,8 +4602,10 @@ function injectEnvelopeStatusIntoResponse(response: McpToolResponse, toolName: s
   // `decline_proposals` have no `status` (closed arms), so a seller serving
   // 3.2 or earlier omits it; from 3.3 the envelope is composed, `status` is
   // required and is preserved or stamped like every other task response.
+  // A submitted task keeps its `status`: 3.2 `decline_proposals` answers an
+  // async decline with `compact-task-submitted`, which requires it.
   if (omitsEnvelopeStatusForRelease(toolName, servedVersion)) {
-    if ('status' in sc) {
+    if ('status' in sc && sc.status !== 'submitted') {
       const mirrorsStructuredContent = contentTextMirrorsStructuredContent(response, sc);
       delete sc.status;
       syncContentJsonText(response, sc, mirrorsStructuredContent);
@@ -4580,6 +4624,17 @@ function injectEnvelopeStatusIntoResponse(response: McpToolResponse, toolName: s
   const mirrorsStructuredContent = contentTextMirrorsStructuredContent(response, sc);
   sc.status = status;
   syncContentJsonText(response, sc, mirrorsStructuredContent);
+}
+
+/**
+ * Apply the served release's envelope `status` rules: split a media-buy
+ * lifecycle out of `status`, then stamp or remove the task status. Idempotent,
+ * so the success path can run it before response validation and `finalize`
+ * can run it again.
+ */
+function applyServedEnvelopeStatus(response: McpToolResponse, toolName: string, servedVersion: string): void {
+  normalizeMediaBuyStatusCollision(response, toolName, servedVersion);
+  injectEnvelopeStatusIntoResponse(response, toolName, servedVersion);
 }
 
 const MEDIA_BUY_RESPONSE_TOOLS_REQUIRING_STATUS_SPLIT = new Set([
@@ -5290,6 +5345,10 @@ function bundledReleasesForMajors(majors: readonly number[], configured: ParsedA
   });
   for (const parsed of bundledCompatibleReleases) {
     if (!acceptedMajors.has(parsed.major) || compareAdcpRelease(parsed, configured) > 0) continue;
+    // A preview ceiling is an explicit opt-in to that one preview. The SDK's
+    // own packaged prerelease is not one the seller chose, so leave it out;
+    // the configured preview is added below.
+    if (parsed.prerelease !== undefined && configured.prerelease !== undefined) continue;
     const key = `${parsed.major}.${parsed.minor}${parsed.prerelease ? `-${parsed.prerelease}` : ''}`;
     const existing = releases.get(key);
     if (!existing || parsed.value.startsWith('v')) releases.set(key, parsed);
@@ -5375,7 +5434,16 @@ function selectServedAdcpRelease(
       });
     }
     selected = supported
-      .filter(candidate => candidate.major === requested.major && compareAdcpRelease(candidate, requested) <= 0)
+      .filter(candidate =>
+        requested.prerelease !== undefined
+          ? candidate.major === requested.major &&
+            candidate.minor === requested.minor &&
+            parseFullAdcpRelease(candidate.exactValue)?.patch === parseFullAdcpRelease(requested.exactValue)?.patch &&
+            candidate.prerelease === requested.prerelease
+          : candidate.major === requested.major &&
+            candidate.prerelease === undefined &&
+            compareAdcpRelease(candidate, requested) <= 0
+      )
       .sort((left, right) => compareAdcpRelease(right, left))[0];
   } else if (requestedMajor !== undefined && Number.isFinite(requestedMajor)) {
     // A major-only request may be a 3.0 buyer that cannot send
@@ -5790,7 +5858,6 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   if (config.webhooks?.webBotAuth && !config.identity33)
     throw new Error('Web Bot Auth webhook signing requires the identity33 experiment');
   if (config.webhooks?.webBotAuth?.key) assertWebBotAuthSigningKey(config.webhooks.webBotAuth.key);
-  const toolsWithErrorArm = getToolsWithErrorArm(adcpVersion);
 
   // Defaults gated on `process.env.NODE_ENV`:
   //   - Production → both sides `'off'` (zero AJV overhead; trust the
@@ -6177,9 +6244,65 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       const selected = selectServedAdcpRelease(releaseArgs, capConfig, adcpVersion, defaultAdcpVersion);
       served = isMcpToolResponse(selected) ? defaultErrorRelease : selected;
     }
+    response = downgradeResponseErrors(response, toolName, served.validationVersion);
     injectEnvelopeStatusIntoResponse(response, toolName, served.validationVersion);
     injectContextIntoResponse(response, rejection.context);
     injectVersionIntoResponse(response, served.wireVersion);
+    return response;
+  };
+  // The comply_test_controller helpers register after this returns, outside
+  // the spec-tool dispatcher. Serve them at the caller's release all the same:
+  // refuse a pin this server cannot serve before the controller runs, convert
+  // its response down to the served release, and echo that release (DR-0024,
+  // adcp-client#3769).
+  const serveAtSelectedRelease: DeclaredToolReleaseServer = async (toolName, call, run) => {
+    const releaseArgs = isPlainObject(call.releaseArgs) ? call.releaseArgs : {};
+    const selected = selectServedAdcpRelease(releaseArgs, capConfig, adcpVersion, defaultAdcpVersion);
+    if (isMcpToolResponse(selected)) return finishFrameworkRejection(toolName, selected, call, defaultErrorRelease);
+    const produced = await run();
+    const structured = produced.structuredContent;
+    // A framework rejection was already finished at this release.
+    if (!isPlainObject(structured) || 'adcp_error' in structured) return produced;
+    // Copy before stamping per-call fields: a store may return a cached body.
+    const response = cloneFormattedResponse(produced);
+    if (translationSteps(adcpVersion, selected.validationVersion).length > 0) {
+      const downgraded = downgradeResponse(toolName, structured, {
+        fromVersion: adcpVersion,
+        toVersion: selected.validationVersion,
+      });
+      if (downgraded.data !== structured) {
+        const mirrors = contentTextMirrorsStructuredContent(response, structured);
+        response.structuredContent = downgraded.data;
+        syncContentJsonText(response, downgraded.data, mirrors);
+      }
+      if (downgraded.drifts.length > 0) {
+        reportVersionTranslation({
+          tool: toolName,
+          direction: 'response',
+          fromVersion: adcpVersion,
+          toVersion: selected.validationVersion,
+          drifts: downgraded.drifts,
+        });
+      }
+      // A value the served release cannot express (a 3.3-only enum value such
+      // as `forced.arm: 'unable'`) is dropped, which leaves a body that release
+      // rejects. Refuse rather than answer with a malformed success.
+      if (
+        validateResponse(toolName, structured, adcpVersion).valid &&
+        !validateResponse(toolName, response.structuredContent, selected.validationVersion).valid
+      ) {
+        return finishFrameworkRejection(
+          toolName,
+          adcpError('VERSION_UNSUPPORTED', {
+            message: `The ${toolName} result cannot be expressed in AdCP ${selected.validationVersion}; call it at a release that defines it.`,
+            details: { supported_versions: buildSupportedVersionsList(capConfig, adcpVersion) },
+          }),
+          call,
+          selected
+        );
+      }
+    }
+    injectVersionIntoResponse(response, selected.wireVersion);
     return response;
   };
   // Tools that declare a zod input schema (customTools, tasks_get, and the
@@ -6188,6 +6311,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   configureDeclaredInputErrors(server, {
     exposeSchemaPath: exposeErrorDetails,
     finalize: (toolName, response, rejection) => finishFrameworkRejection(toolName, response, rejection),
+    serveAtRelease: serveAtSelectedRelease,
   });
 
   // The v1 SDK server remains the canonical legacy path. The modern adapter
@@ -6257,34 +6381,48 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
 
   /**
    * A task's stored result is in the server's release. Convert it down by its
-   * task type for a buyer polling `get_task_status` on an older release.
+   * task type for a buyer polling `get_task_status` (or `tasks_get`) on an
+   * older release. A failed or rejected task's result is converted too: its
+   * `errors[]` go through `core/error.json`, which covers a task type whose
+   * schema has no Error arm, as does the failed task's `error` summary.
    */
   const downgradeTaskStatusResult = (
-    toolName: 'get_task_status' | 'list_tasks',
+    toolName: string,
     response: McpToolResponse,
     servedVersion: string
   ): McpToolResponse => {
-    if (toolName !== 'get_task_status') return response;
+    if (toolName !== 'get_task_status' && toolName !== 'tasks_get') return response;
+    if (response.isError === true) return response;
     if (translationSteps(adcpVersion, servedVersion).length === 0) return response;
     const body = response.structuredContent as Record<string, unknown> | undefined;
-    if (!body || typeof body.task_type !== 'string' || !body.result || typeof body.result !== 'object') return response;
-    const downgraded = downgradeResponse(body.task_type, body.result, {
-      fromVersion: adcpVersion,
-      toVersion: servedVersion,
-    });
-    if (downgraded.drifts.length > 0) {
+    if (!body || typeof body.task_type !== 'string') return response;
+    const range = { fromVersion: adcpVersion, toVersion: servedVersion };
+    const drifts: VersionDrift[] = [];
+    const changes: Record<string, unknown> = {};
+    if (body.result && typeof body.result === 'object') {
+      const converted = downgradeResponse(body.task_type, body.result, range);
+      const errors = projectErrorsForRelease(converted.data, { toolName: body.task_type, ...range });
+      drifts.push(...converted.drifts, ...errors.drifts);
+      if (errors.data !== body.result) changes.result = errors.data;
+    }
+    if (isPlainObject(body.error)) {
+      const converted = convertErrorToRelease(body.task_type, body.error, range);
+      drifts.push(...converted.drifts);
+      if (converted.data !== body.error) changes.error = converted.data;
+    }
+    if (drifts.length > 0) {
       reportVersionTranslation({
         tool: body.task_type,
         direction: 'response',
         fromVersion: adcpVersion,
         toVersion: servedVersion,
-        drifts: downgraded.drifts,
+        drifts,
       });
     }
-    if (downgraded.data === body.result) return response;
+    if (Object.keys(changes).length === 0) return response;
     const mirrors = contentTextMirrorsStructuredContent(response, body);
     const next = cloneFormattedResponse(response);
-    const nextBody = { ...(next.structuredContent as Record<string, unknown>), result: downgraded.data };
+    const nextBody = { ...(next.structuredContent as Record<string, unknown>), ...changes };
     next.structuredContent = nextBody;
     syncContentJsonText(next, nextBody, mirrors);
     return next;
@@ -6302,10 +6440,45 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     }
   };
 
+  /**
+   * Convert a response's errors (`adcp_error` and `errors[]`) from the server's
+   * release down to the served release. Every finishing seam runs this, so a
+   * framework-built error (validation, version, idempotency, account) and a
+   * handler's error reach an older buyer in that buyer's error shape. A
+   * changed response is a copy: a handler may return a cached error object.
+   */
+  const downgradeResponseErrors = (
+    response: McpToolResponse,
+    toolName: string,
+    servedVersion: string
+  ): McpToolResponse => {
+    const body = response.structuredContent as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object') return response;
+    if (translationSteps(adcpVersion, servedVersion).length === 0) return response;
+    const projected = projectErrorsForRelease(body, { toolName, fromVersion: adcpVersion, toVersion: servedVersion });
+    if (projected.drifts.length > 0) {
+      reportVersionTranslation({
+        tool: toolName,
+        direction: 'response',
+        fromVersion: adcpVersion,
+        toVersion: servedVersion,
+        drifts: projected.drifts,
+      });
+    }
+    if (projected.data === body) return response;
+    const mirrors = contentTextMirrorsStructuredContent(response, body);
+    const next = cloneFormattedResponse(response);
+    next.structuredContent = projected.data;
+    syncContentJsonText(next, projected.data, mirrors);
+    return next;
+  };
+
+  // A release defines a tool when its request schema for the tool compiles.
+  // A release whose schema data cannot be resolved defines no tool.
   const releaseDefinesTool = (toolName: string, release: ServedAdcpRelease): boolean => {
     if (toolName === 'refine_proposals') return true;
     try {
-      return getValidator(toolName, 'request', release.validationVersion) !== undefined;
+      return definesToolRequest(toolName, release.validationVersion);
     } catch {
       return false;
     }
@@ -6322,9 +6495,12 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       ...(servedAdcpVersion !== undefined && { wireVersion: servedAdcpVersion }),
     };
     sanitizeAdcpErrorEnvelope(response);
-    enrichErrorTwoLayer(response, toolName, getToolsWithErrorArm(release.validationVersion));
+    response = downgradeResponseErrors(response, toolName, release.validationVersion);
+    enrichErrorTwoLayer(response, toolName, release.validationVersion);
+    // A failed or rejected task's poll is error-classified by its status, and
+    // its result still needs the served release's shape.
+    response = downgradeTaskStatusResult(toolName, response, release.validationVersion);
     if (!isErrorResponse(response)) {
-      response = downgradeTaskStatusResult(toolName, response, release.validationVersion);
       normalizeMediaBuyStatusCollision(response, toolName, release.validationVersion);
       injectEnvelopeStatusIntoResponse(response, toolName, release.validationVersion);
       const validationError = protocolTaskResponseValidationError(toolName, response, params);
@@ -6765,7 +6941,6 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
         } else {
           requestRelease = releaseSelection;
         }
-        const requestErrorArms = getToolsWithErrorArm(requestRelease.validationVersion);
         // A buyer on an older release than the server's: handlers see requests
         // and return responses in the server's release, and the framework
         // converts between it and the served release. Capabilities keep their
@@ -6815,15 +6990,17 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
         // { adcp_error: ... } }` would otherwise ship unfiltered.
         const finalizeProtocolEnvelope = (response: McpToolResponse): McpToolResponse => {
           sanitizeAdcpErrorEnvelope(response);
+          // Errors reach an older buyer in that release's error shape (DR-0024),
+          // before the two-layer mirror copies one layer into the other.
+          response = downgradeResponseErrors(response, toolName, requestRelease.validationVersion);
           // Two-layer error emission: when the tool's response schema
           // declares an Error arm (`errors: [...]` required), mirror
           // `adcp_error` ↔ `errors[]` so both spec-mandated layers are
           // present on the wire. Order: AFTER sanitize so we project
           // the allowlist-filtered envelope; BEFORE context/version
           // injection so those run on the final two-layer payload.
-          enrichErrorTwoLayer(response, toolName, requestErrorArms);
-          normalizeMediaBuyStatusCollision(response, toolName, requestRelease.validationVersion);
-          injectEnvelopeStatusIntoResponse(response, toolName, requestRelease.validationVersion);
+          enrichErrorTwoLayer(response, toolName, requestRelease.validationVersion);
+          applyServedEnvelopeStatus(response, toolName, requestRelease.validationVersion);
           injectContextIntoResponse(response, params.context);
           injectVersionIntoResponse(response, requestRelease.wireVersion);
           return response;
@@ -7932,11 +8109,34 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
               // read, but belt-and-suspenders: handler-returned objects
               // can alias pieces of the formatted envelope.
               const cachedFormatted = cloneFormattedResponse(checkResult.response as McpToolResponse);
+              // A response cached before AdCP 3.3 platform identifier dual
+              // emission carries one name; give it the names the request's
+              // release defines, as a fresh response would.
+              if (
+                toolHasPlatformIdRows(toolName) &&
+                !isErrorEnvelope(cachedFormatted) &&
+                cachedFormatted.structuredContent
+              ) {
+                const projected = projectPlatformIdsForRelease(
+                  cachedFormatted.structuredContent,
+                  requestRelease.validationVersion
+                );
+                if (projected !== cachedFormatted.structuredContent) {
+                  const mirrors = contentTextMirrorsStructuredContent(
+                    cachedFormatted,
+                    cachedFormatted.structuredContent
+                  );
+                  cachedFormatted.structuredContent = projected;
+                  syncContentJsonText(cachedFormatted, projected, mirrors);
+                }
+              }
               // Only stamp `replayed: true` on success envelopes — the
               // field is defined for successful replays, and transient
               // error cache entries (VALIDATION_ERROR from strict-mode
-              // drift) are retry-storm guards, not spec replays.
-              if (!isErrorResponse(cachedFormatted) || isAdcpErrorCode(cachedFormatted, 'COMMITTED_RESOURCE_PURGED')) {
+              // drift) are retry-storm guards, not spec replays. Those are
+              // error envelopes; a cached `status` can be a 3.0 decision
+              // such as a rejected `acquire_rights`, which is a success.
+              if (!isErrorEnvelope(cachedFormatted) || isAdcpErrorCode(cachedFormatted, 'COMMITTED_RESOURCE_PURGED')) {
                 stampReplayed(cachedFormatted);
               }
               // The cached envelope has already passed through the adopter's
@@ -8784,9 +8984,108 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
             }
           }
 
+          // Classify the handler's outcome in the server's release, where a
+          // task's own decision is not its status. AdCP 3.0 carries some
+          // decisions in `status` (a rejected `acquire_rights` or media buy),
+          // and that business outcome is still validated and cached for
+          // replay like any other completed task (adcp-client#3743).
+          const handlerFailed = isErrorResponse(formatted);
+
+          // Reject a handler's response the framework cannot send. A mutating
+          // handler has already returned, so its side effect may be committed
+          // even though the representation is rejected. Fence that ambiguity
+          // for the full replay window: a short-lived retry-storm entry could
+          // disappear and permit the same mutation to execute again. Read-only
+          // keyed operations retain the short transient-error behavior.
+          const rejectHandlerResponse = async (errEnvelope: McpToolResponse): Promise<McpToolResponse> => {
+            if (idempotencyCheck && idempotency) {
+              try {
+                if (toolIsMutating || requestIsStateChanging) {
+                  // The handler may already have committed; the rejected
+                  // response leaves its outcome ambiguous. Keep the owner
+                  // claim unresolved instead of publishing an expiring
+                  // error record that could later permit re-execution.
+                  await idempotency.renew({
+                    principal: idempotencyCheck.principal,
+                    key: idempotencyCheck.key,
+                    claimToken: idempotencyCheck.claimToken,
+                    extraScope: idempotencyCheck.extraScope,
+                  });
+                } else if (idempotency.saveTransientError) {
+                  await idempotency.saveTransientError({
+                    principal: idempotencyCheck.principal,
+                    key: idempotencyCheck.key,
+                    payloadHash: idempotencyCheck.payloadHash,
+                    claimToken: idempotencyCheck.claimToken,
+                    response: errEnvelope,
+                    extraScope: idempotencyCheck.extraScope,
+                  });
+                } else {
+                  await idempotency.release({
+                    principal: idempotencyCheck.principal,
+                    key: idempotencyCheck.key,
+                    claimToken: idempotencyCheck.claimToken,
+                    extraScope: idempotencyCheck.extraScope,
+                  });
+                }
+              } catch (err) {
+                const reason = err instanceof Error ? err.message : String(err);
+                logger.warn('Idempotency validation-error publication failed', {
+                  tool: toolName,
+                  error: reason,
+                });
+                return finalize(
+                  adcpError('SERVICE_UNAVAILABLE', {
+                    message:
+                      err instanceof IdempotencyClaimOwnershipError
+                        ? 'The request lost its idempotency claim before its response could be published. Retry safely.'
+                        : 'The response could not be published to the idempotency store. Reconcile by natural key before retrying.',
+                  })
+                );
+              }
+            }
+            return errEnvelope;
+          };
+
+          // AdCP 3.3 renamed the platform identifier on sync_event_sources and
+          // sync_audiences rows to platform_id and kept seller_id as an alias.
+          // Whichever name the handler returned, send both at 3.3 and later and
+          // seller_id alone below 3.3. Two different values are a response the
+          // framework cannot repair.
+          if (!handlerFailed && toolHasPlatformIdRows(toolName) && formatted.structuredContent) {
+            const mismatch = findPlatformIdMismatch(formatted.structuredContent);
+            if (mismatch) {
+              logger.error(`${toolName} handler returned different platform_id and seller_id`, {
+                tool: toolName,
+                pointer: mismatch.pointer,
+              });
+              return rejectHandlerResponse(
+                finalize(
+                  adcpError('INTERNAL_ERROR', {
+                    message: `${toolName} returned a row whose platform_id and seller_id differ (${mismatch.pointer}). The seller must report one platform identifier.`,
+                    recovery: 'terminal',
+                  })
+                )
+              );
+            }
+            const projected = projectPlatformIdsForRelease(
+              formatted.structuredContent,
+              requestRelease.validationVersion
+            );
+            if (projected !== formatted.structuredContent) {
+              const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
+              formatted = cloneFormattedResponse(formatted);
+              formatted.structuredContent = projected;
+              syncContentJsonText(formatted, projected, mirrors);
+            }
+          }
+
           // Convert the handler's response down to the served release before
           // validating it against that release. Every removed field is logged.
-          if (translatesRelease && !isErrorResponse(formatted) && formatted.structuredContent) {
+          // Error-classified bodies (an `errors[]` arm, a failed, rejected or
+          // canceled status) are converted too; the envelope `adcp_error` is
+          // left to `finalize`, which converts every error the same way.
+          if (translatesRelease && formatted.structuredContent) {
             const downgraded = downgradeResponse(toolName, formatted.structuredContent, {
               fromVersion: adcpVersion,
               toVersion: requestRelease.validationVersion,
@@ -8811,12 +9110,19 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
               });
             }
           }
+          // The status above was stamped at the server's release. Restamp it at
+          // the served release before validating, as `finalize` will, so the
+          // payload validated is the one sent: 3.2 `decline_proposals` has no
+          // completed `status` (adcp-client#3754).
+          if (!isErrorResponse(formatted)) {
+            applyServedEnvelopeStatus(formatted, toolName, requestRelease.validationVersion);
+          }
 
           // --- Response schema validation (opt-in) ---
           // Runs on the structured payload the handler produced. Errors
           // have their own envelope (`adcp_error`) and are skipped here —
           // their shape is enforced by the adcpError() builder.
-          if (responseValidationMode !== 'off' && !isErrorResponse(formatted)) {
+          if (responseValidationMode !== 'off' && !handlerFailed) {
             const payload = formatted.structuredContent;
             const outcome = validateFrameworkPayload(
               toolName,
@@ -8840,61 +9146,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
                   exposeSchemaPath: exposeErrorDetails,
                   rootSchemaId: outcome.schemaId,
                 });
-                const errEnvelope = finalize(adcpError('VALIDATION_ERROR', errPayload));
-                if (idempotencyCheck && idempotency) {
-                  // A mutating handler has already returned, so its side
-                  // effect may be committed even though strict response
-                  // validation rejected the representation. Fence that
-                  // ambiguity for the full replay window: a short-lived
-                  // retry-storm entry could disappear and permit the same
-                  // mutation to execute again. Read-only keyed operations
-                  // retain the short transient-error behavior.
-                  try {
-                    if (toolIsMutating || requestIsStateChanging) {
-                      // The handler may already have committed; response
-                      // drift leaves its outcome ambiguous. Keep the owner
-                      // claim unresolved instead of publishing an expiring
-                      // error record that could later permit re-execution.
-                      await idempotency.renew({
-                        principal: idempotencyCheck.principal,
-                        key: idempotencyCheck.key,
-                        claimToken: idempotencyCheck.claimToken,
-                        extraScope: idempotencyCheck.extraScope,
-                      });
-                    } else if (idempotency.saveTransientError) {
-                      await idempotency.saveTransientError({
-                        principal: idempotencyCheck.principal,
-                        key: idempotencyCheck.key,
-                        payloadHash: idempotencyCheck.payloadHash,
-                        claimToken: idempotencyCheck.claimToken,
-                        response: errEnvelope,
-                        extraScope: idempotencyCheck.extraScope,
-                      });
-                    } else {
-                      await idempotency.release({
-                        principal: idempotencyCheck.principal,
-                        key: idempotencyCheck.key,
-                        claimToken: idempotencyCheck.claimToken,
-                        extraScope: idempotencyCheck.extraScope,
-                      });
-                    }
-                  } catch (err) {
-                    const reason = err instanceof Error ? err.message : String(err);
-                    logger.warn('Idempotency validation-error publication failed', {
-                      tool: toolName,
-                      error: reason,
-                    });
-                    return finalize(
-                      adcpError('SERVICE_UNAVAILABLE', {
-                        message:
-                          err instanceof IdempotencyClaimOwnershipError
-                            ? 'The request lost its idempotency claim before its response could be published. Retry safely.'
-                            : 'The response could not be published to the idempotency store. Reconcile by natural key before retrying.',
-                      })
-                    );
-                  }
-                }
-                return errEnvelope;
+                return rejectHandlerResponse(finalize(adcpError('VALIDATION_ERROR', errPayload)));
               }
             }
           }
@@ -8921,7 +9173,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // replay" contract. Caching the formatted envelope pins those
           // fields to their first-execution values.
           if (idempotencyCheck && idempotency) {
-            if (shouldCacheIdempotencyResponse(formatted)) {
+            if (shouldCacheIdempotencyResponse(formatted, handlerFailed)) {
               try {
                 // Strip `context` before caching — it's a per-request echo
                 // field (buyer's correlation_id), not part of the cached
@@ -9321,12 +9573,18 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           (response.status === 'completed' || response.status === 'failed' || response.status === 'rejected') &&
           task.result !== undefined
         ) {
-          const result = _sanitizeStoredTaskResultForWire(task.result, {
+          const sanitized = _sanitizeStoredTaskResultForWire(task.result, {
             taskId: task.taskId,
             accountId,
             ownerScope,
             ...(taskRegistry.registryId !== undefined && { registryId: taskRegistry.registryId }),
           });
+          // Stored rows carry whichever platform identifier name the seller
+          // wrote. Give them the names the server's release defines; an older
+          // reader's projection below converts them again (AdCP 3.3).
+          const result = toolHasPlatformIdRows(task.tool)
+            ? projectPlatformIdsForRelease(sanitized, adcpVersion)
+            : sanitized;
           if (result !== undefined) response.result = result as GetTaskStatusResponse['result'];
           else logger.warn('Omitting unsafe stored task result during get_task_status poll');
         }
@@ -9488,6 +9746,12 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       const rawHandler = handler as (...args: unknown[]) => Promise<McpToolResponse> | McpToolResponse;
       const finalizeCustomResponse = (response: McpToolResponse, taskRelease?: ServedAdcpRelease): McpToolResponse => {
         if (customName === 'tasks_get') {
+          // The framework's own polling tool: its stored result and errors
+          // are in the server's release, like `get_task_status`'s.
+          if (taskRelease !== undefined) {
+            response = downgradeResponseErrors(response, customName, taskRelease.validationVersion);
+            response = downgradeTaskStatusResult(customName, response, taskRelease.validationVersion);
+          }
           injectVersionIntoResponse(response, taskRelease?.wireVersion ?? servedAdcpVersion);
         }
         return applyResponseEnhancer(
@@ -9738,6 +10002,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       has_creative_library: capConfig.creative.hasCreativeLibrary ?? false,
       supports_generation: capConfig.creative.supportsGeneration ?? false,
       supports_transformation: capConfig.creative.supportsTransformation ?? false,
+      ...(capConfig.creative.assignmentOperations !== undefined && {
+        assignment_operations: [...capConfig.creative.assignmentOperations],
+      }),
     };
   }
 
@@ -9855,6 +10122,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       ...proposalRefinementCapabilities,
       supported_dimensions: [...proposalRefinementCapabilities.supported_dimensions],
     };
+    // The 3.3 capabilities schema requires the feature id alongside the
+    // declaration. Release projection drops both for older callers.
+    if (proposalRefinementCapabilities.hold_extension === true) {
+      const features = new Set<string>(capabilitiesData.experimental_features ?? []);
+      features.add('media_buy.hold_extension');
+      capabilitiesData.experimental_features = [...features] as typeof capabilitiesData.experimental_features;
+    }
   }
 
   const compactLifecycleTools = COMPACT_MEDIA_BUY_LIFECYCLE_TOOLS.filter(tool => registeredToolNames.has(tool));
@@ -10079,13 +10353,21 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
         // AdCP 3.3 reporting registration fields. A seller listing only sync_principal
         // serves reporting registration to 3.3 callers only.
         const reporting = data.media_buy?.reporting_delivery as
-          | (Record<string, unknown> & { configuration_task?: string })
+          | (Record<string, unknown> & { configuration_task?: string; offerings?: Array<{ offering_id?: unknown }> })
           | undefined;
         const features = data.experimental_features as string[] | undefined;
         if (reporting) {
           delete reporting.configuration_tasks;
           delete reporting.subscriptions;
-          if (reporting.configuration_task === undefined) {
+          // A 1.2 report definition serves 3.3 callers only (core/reporting-report-definition.json
+          // package_dimension); with no offering left there is nothing to advertise.
+          const adcp33Only = new Set(capConfig?.reportingAdcp33OnlyOfferingIds ?? []);
+          if (adcp33Only.size > 0 && Array.isArray(reporting.offerings)) {
+            reporting.offerings = reporting.offerings.filter(
+              offering => typeof offering.offering_id !== 'string' || !adcp33Only.has(offering.offering_id)
+            );
+          }
+          if (reporting.configuration_task === undefined || reporting.offerings?.length === 0) {
             delete (data.media_buy as { reporting_delivery?: unknown }).reporting_delivery;
             if (features) {
               data.experimental_features = features.filter(
@@ -10248,6 +10530,18 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       ? 'media-buy'
       : 'all';
   const mediaBuyProfileTools = new Set<string>(MEDIA_BUY_MCP_TOOL_PROFILE);
+  const discoveryFallback = (requestedVersion: unknown): ServedAdcpRelease | undefined => {
+    if (!parseAdcpRelease(requestedVersion)?.prerelease) return undefined;
+    if (!parseAdcpRelease(selectedDefault.validationVersion)?.prerelease) return selectedDefault;
+    const ceiling = parseAdcpRelease(adcpVersion)!;
+    const stable = selectServedAdcpRelease(
+      { adcp_version: `${ceiling.major}.${ceiling.minor}` },
+      capConfig,
+      adcpVersion,
+      defaultAdcpVersion
+    );
+    return isMcpToolResponse(stable) ? undefined : stable;
+  };
   const wrappedToolsList = wrapSdkRequestHandler(server, 'tools/list', async (original, request, extra) => {
     const response = await original(request, extra);
     if (response == null || typeof response !== 'object') return response;
@@ -10270,9 +10564,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       adcpVersion,
       defaultAdcpVersion
     );
-    const listRelease: ServedAdcpRelease = isMcpToolResponse(selectedListRelease)
-      ? { validationVersion: selectedDefault.validationVersion }
+    const listRelease = isMcpToolResponse(selectedListRelease)
+      ? discoveryFallback(requestedListRelease)
       : selectedListRelease;
+    if (!listRelease) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        'VERSION_UNSUPPORTED',
+        (selectedListRelease as McpToolResponse).structuredContent
+      );
+    }
     const parsedListRelease = parseAdcpRelease(listRelease.validationVersion);
     const listServes32OrNewer =
       parsedListRelease !== undefined &&
@@ -10292,11 +10593,22 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       return listMcpToolProfile === 'all' || mediaBuyProfileTools.has(toolName);
     });
     const projectedTools = visibleTools.map(tool => {
-      if (listMcpToolProfile !== 'media-buy') return tool;
       const toolName = (tool as { name?: unknown } | null)?.name;
       if (typeof toolName !== 'string') return tool;
-      const inputSchema = getMcpProfileInputSchema(toolName, 'media-buy', listRelease.validationVersion);
-      return inputSchema ? { ...(tool as Record<string, unknown>), inputSchema } : tool;
+      const toolRecord = tool as Record<string, unknown>;
+      const meta = isPlainObject(toolRecord._meta) ? toolRecord._meta : undefined;
+      const frameworkAdcpTool = meta?.adcp_version === adcpVersion;
+      const inputSchema =
+        listMcpToolProfile === 'media-buy'
+          ? getMcpProfileInputSchema(toolName, 'media-buy', listRelease.validationVersion)
+          : undefined;
+      return {
+        ...toolRecord,
+        ...(frameworkAdcpTool && {
+          _meta: { ...meta, adcp_version: listRelease.advertisedVersion ?? listRelease.validationVersion },
+        }),
+        ...(inputSchema && { inputSchema }),
+      };
     });
 
     return {
@@ -10427,9 +10739,12 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       adcpVersion,
       defaultAdcpVersion
     );
-    return isMcpToolResponse(selected)
-      ? defaultAdcpVersion
-      : (selected.advertisedVersion ?? selected.validationVersion);
+    if (isMcpToolResponse(selected)) {
+      const fallback = discoveryFallback(requestedVersion);
+      if (fallback) return fallback.advertisedVersion ?? fallback.validationVersion;
+      throw new McpError(ErrorCode.InvalidParams, 'VERSION_UNSUPPORTED', selected.structuredContent);
+    }
+    return selected.advertisedVersion ?? selected.validationVersion;
   });
   setMcpToolProfile(wrapped, activeMcpToolProfile);
   setMcpAppResources(wrapped, mcpAppResources);

@@ -75,6 +75,8 @@ export type {
   StoryboardStepHintBase,
   StoryboardPhaseResult,
   StoryboardResult,
+  StoryboardVerdictReason,
+  StoryboardVerdictContributor,
   AssertionResult,
   StrictValidationSummary,
   StrictValidationVerdict,
@@ -131,9 +133,15 @@ export {
   listStrictOnlyFailures,
   resolveCapabilityPath,
   evaluateCapabilityPredicate,
+  evaluateCapabilityPredicateAgainstCapabilities,
+  isAnyOfCapabilityPredicate,
+  capabilityPathPredicates,
   describeStoryboardCapabilityGates,
   buildDiscoveryFailedResult,
+  attachStoryboardVerdictExplanation,
 } from './runner';
+export { explainStoryboardVerdict, applyStoryboardVerdictExplanation } from './verdict-explanation';
+export type { StoryboardVerdictExplanation, ExplainStoryboardVerdictOptions } from './verdict-explanation';
 
 // Parser (single-file load for spec evolution / targeted testing)
 export { parseStoryboard, loadStoryboardFile, normalizeValidationOnlyTasks, VALIDATION_ONLY_TASK } from './loader';
@@ -318,7 +326,7 @@ export {
 // re-export here only if/when we promote it to a public API surface.
 
 // Test-kit schema validation
-export { validateTestKit, TestKitValidationError, PROBE_TASK_ALLOWLIST } from './test-kit';
+export { validateTestKit, validateTestKitAuthOverlay, TestKitValidationError, PROBE_TASK_ALLOWLIST } from './test-kit';
 
 // Sandbox entities
 export type { SandboxBrand, SandboxAgent, SandboxEntities, BrandJson } from './sandbox-entities';

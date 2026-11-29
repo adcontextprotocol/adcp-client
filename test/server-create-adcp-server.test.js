@@ -1,12 +1,18 @@
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../dist/lib/version.js');
-const { responseSchemaComposesEnvelope } = require('../dist/lib/validation/schema-loader.js');
+const { ADCP_VERSION, COMPATIBLE_ADCP_VERSIONS, toReleasePrecisionVersion } = require('../dist/lib/version.js');
+const {
+  responseSchemaComposesEnvelope,
+  registerExternalSchemaRoot,
+  unregisterExternalSchemaRoot,
+} = require('../dist/lib/validation/schema-loader.js');
 const { describe, it, mock } = require('node:test');
 const assert = require('node:assert');
 const {
   createAdcpServer: _createAdcpServer,
   MEDIA_BUY_MCP_TOOL_PROFILE,
 } = require('../dist/lib/server/create-adcp-server');
-const { readFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { getSdkServer } = require('../dist/lib/server/adcp-server');
 const { InMemoryStateStore } = require('../dist/lib/server/state-store');
 const { InMemoryTaskStore } = require('../dist/lib/server/tasks');
@@ -208,6 +214,137 @@ describe('createAdcpServer', () => {
     assert.ok(enhancedContexts.some(context => context.toolName === 'version_probe'));
     assert.ok(enhancedContexts.some(context => context.toolName === 'get_adcp_capabilities'));
     assert.ok(enhancedContexts.every(Object.isFrozen));
+  });
+
+  it('selects only exact prereleases and never downshifts a stable pin to a preview', async () => {
+    const preview = ADCP_VERSION;
+    const previewWire = toReleasePrecisionVersion(preview);
+    const otherPreview = preview.replace(/(\d+)$/, (_, n) => String(Number(n) + 1));
+    const otherPatch = preview.replace(/\.0-/, '.1-');
+    const seen = [];
+    const server = createAdcpServer({
+      name: 'Preview seller',
+      version: '1.0.0',
+      adcpVersion: preview,
+      defaultAdcpVersion: '3.2.1',
+      capabilities: { supported_versions: ['3.1.18', '3.2.1', preview] },
+      mediaBuy: {
+        getProducts: async (_params, ctx) => {
+          seen.push(ctx.servedAdcpVersion);
+          return { products: [], cache_scope: 'public' };
+        },
+      },
+    });
+    for (const [pin, expected] of [
+      [preview, previewWire],
+      ['3.3', '3.2'],
+      ['3.4', '3.2'],
+      [undefined, '3.2'],
+    ]) {
+      const args = pin ? { adcp_version: pin } : {};
+      for (const result of [
+        await callToolRaw(server, 'get_products', args),
+        await server.invoke({ toolName: 'get_products', args }),
+      ]) {
+        assert.notEqual(result.isError, true, JSON.stringify(result));
+        assert.equal(result.structuredContent.adcp_version, expected);
+        assert.deepEqual(result.structuredContent.products, []);
+      }
+      for (const params of [{ adcp_version: pin }, { _meta: { adcp_version: pin } }]) {
+        const listed = await server.dispatchTestRequest({ method: 'tools/list', params });
+        const advertised = expected === '3.2' ? '3.2.1' : preview;
+        assert.equal(listed._meta.adcp_version, advertised);
+        assert.equal(listed.tools.find(tool => tool.name === 'get_products')._meta.adcp_version, advertised);
+      }
+    }
+    assert.deepEqual(seen, [previewWire, previewWire, '3.2', '3.2', '3.2', '3.2', '3.2', '3.2']);
+    for (const pin of [otherPreview, otherPatch]) {
+      const result = await callToolRaw(server, 'get_products', { adcp_version: pin });
+      assert.equal(result.structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
+      const listed = await server.dispatchTestRequest({
+        method: 'tools/list',
+        params: { _meta: { adcp_version: pin } },
+      });
+      assert.equal(listed._meta.adcp_version, '3.2.1');
+    }
+    const previewOnly = createAdcpServer({
+      name: 'Preview only',
+      version: '1.0.0',
+      adcpVersion: preview,
+      capabilities: { supported_versions: [preview] },
+      mediaBuy: { getProducts: async () => ({ products: [] }) },
+    });
+    const unavailable = await callToolRaw(previewOnly, 'get_products', { adcp_version: '3.4' });
+    assert.equal(unavailable.structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
+    await assert.rejects(
+      previewOnly.dispatchTestRequest({ method: 'tools/list', params: { _meta: { adcp_version: '3.4' } } }),
+      /VERSION_UNSUPPORTED/
+    );
+  });
+
+  it('derives supported releases without a bundled preview the seller did not configure (#3597)', async () => {
+    // A seller can enable a preview that the SDK does not bundle by
+    // registering its schema root. Without `supported_versions`, the derived
+    // window must hold that preview and the stable releases, never a
+    // different preview the SDK happens to package.
+    const preview = '3.99.0-beta.0';
+    const previewWire = toReleasePrecisionVersion(preview);
+    const sdkPreviews = COMPATIBLE_ADCP_VERSIONS.filter(version => /^\d+\.\d+(\.\d+)?-/.test(version));
+    const root = mkdtempSync(path.join(os.tmpdir(), 'adcp-external-preview-'));
+    const domain = path.join(root, 'bundled', 'media-buy');
+    mkdirSync(domain, { recursive: true });
+    writeFileSync(path.join(root, 'index.json'), JSON.stringify({ adcp_version: preview }));
+    writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ tools: { get_products: {} } }));
+    for (const kind of ['request', 'response']) {
+      writeFileSync(
+        path.join(domain, `get-products-${kind}.json`),
+        JSON.stringify({
+          $id: `https://adcontextprotocol.org/schemas/${preview}/media-buy/get-products-${kind}.json`,
+          type: 'object',
+        })
+      );
+    }
+    registerExternalSchemaRoot(preview, root);
+    try {
+      for (const capabilities of [undefined, { major_versions: [3] }, { supported_versions: ['3', previewWire] }]) {
+        const server = createAdcpServer({
+          name: 'External preview seller',
+          version: '1.0.0',
+          adcpVersion: preview,
+          ...(capabilities && { capabilities }),
+          mediaBuy: { getProducts: async () => ({ products: [] }) },
+        });
+        const label = JSON.stringify(capabilities ?? null);
+        const caps = await callTool(server, 'get_adcp_capabilities', { adcp_version: '3.2' });
+        if (capabilities?.supported_versions === undefined) {
+          assert.deepEqual(
+            caps.adcp.supported_versions.filter(version => version.includes('-')),
+            [previewWire],
+            `${label}: advertised ${JSON.stringify(caps.adcp.supported_versions)}`
+          );
+        }
+        for (const pin of sdkPreviews) {
+          const result = await callTool(server, 'get_products', { adcp_version: toReleasePrecisionVersion(pin) });
+          assert.equal(
+            result.adcp_error?.code,
+            'VERSION_UNSUPPORTED',
+            `${label}: ${pin} served ${result.adcp_version}`
+          );
+        }
+        for (const [pin, expected] of [
+          ['3.2', '3.2'],
+          [previewWire, previewWire],
+        ]) {
+          const result = await callTool(server, 'get_products', { adcp_version: pin });
+          assert.equal(result.adcp_version, expected, `${label}: ${pin}`);
+        }
+        const stable = await callTool(server, 'get_products', { adcp_version: '3.99' });
+        assert.match(stable.adcp_version, /^3\.\d+$/, `${label}: 3.99 served ${stable.adcp_version}`);
+      }
+    } finally {
+      unregisterExternalSchemaRoot(preview);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('rejects an unadvertised or newer defaultAdcpVersion at construction', () => {
@@ -824,7 +961,7 @@ describe('createAdcpServer', () => {
       assert.equal(calls, 1);
     });
 
-    it('keeps the reporting status envelope closed when general request validation is off', async () => {
+    it('keeps the reporting status envelope strict when general request validation is off', async () => {
       let calls = 0;
       const server = createAdcpServer({
         name: 'Test',
@@ -844,17 +981,13 @@ describe('createAdcpServer', () => {
         idempotency_key: 'reporting-status-closed-envelope-0001',
         statuses: [{ reporting_status_id: 'reporting-status-valid-0001' }],
       };
+      // AdCP 3.3.0-beta.6 opened the envelope (adcp#8866), so undeclared members
+      // are valid; type, length and required-member violations still refuse.
       const invalidEnvelopes = [
-        { ...base, unexpected: true },
         { ...base, context: 42 },
         { ...base, ext: 42 },
-        {
-          ...base,
-          account: {
-            brand: { domain: 'buyer.example', brand_kit_override: { colors: { accent: '#123456' } } },
-            operator: 'operator.example',
-          },
-        },
+        { ...base, idempotency_key: 'short' },
+        { ...base, account: { brand: { domain: 'buyer.example' } } },
       ];
       for (const request of invalidEnvelopes) {
         const response = await callToolRaw(server, 'sync_reporting_status', request);

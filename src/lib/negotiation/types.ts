@@ -2,11 +2,13 @@
 
 import type {
   AcceptanceContext,
+  CanonicalInstallmentReference,
   CanonicalProposal as GeneratedCanonicalProposal,
   MediaBuyFrequencyCap,
   OutcomeTarget,
   ProductMediaBuySupportRequirements,
   ProductPurchase as GeneratedProductPurchase,
+  ResponseCollection,
 } from '../types/core.generated';
 
 export type {
@@ -24,6 +26,7 @@ export const PROPOSAL_REFINEMENT_DIMENSIONS = [
   'impressions',
   'flight',
   'product_changes',
+  'installment_changes',
   'alternatives',
   'criteria',
 ] as const;
@@ -33,6 +36,13 @@ export type ProposalRefinementDimension = (typeof PROPOSAL_REFINEMENT_DIMENSIONS
 export interface ProposalRefinementCapabilities {
   supported_dimensions: readonly ProposalRefinementDimension[];
   max_alternatives?: number;
+  /**
+   * Experimental, AdCP 3.3 only (`media_buy.hold_extension`). Whether the
+   * seller accepts `action: "extend_hold"`. Buyers must not send it unless this
+   * is `true`. A seller that sets it must also list `media_buy.hold_extension`
+   * in `experimental_features`. It is not projected to AdCP 3.2 callers.
+   */
+  hold_extension?: boolean;
 }
 
 /** Typed view of the seller's compact proposal-lifecycle discovery fields. */
@@ -72,6 +82,22 @@ export interface ProposalConstraints {
 
 export type ProposalProductChange = 'include' | 'omit';
 export type ProposalProductChanges = Record<string, ProposalProductChange>;
+
+/**
+ * Experimental AdCP 3.3 installment-level refinement entry
+ * (`media_buy.installment_refinement`). Entries are unique by
+ * `(product_id, installment_ref)`.
+ */
+export interface ProposalInstallmentChange {
+  product_id: string;
+  installment_ref: CanonicalInstallmentReference;
+  action: ProposalProductChange;
+}
+
+/** A requested installment change the seller did not satisfy, with its reason. */
+export interface ProposalUnsatisfiedInstallmentChange extends ProposalInstallmentChange {
+  reason: string;
+}
 
 /**
  * AdCP 3.2 structured discovery criteria. Referenced offer/overlay objects
@@ -123,18 +149,39 @@ export interface ReviseProposalRefinement {
   change_kind?: 'amendment' | 'cancellation';
   constraints?: ProposalConstraints;
   product_changes?: ProposalProductChanges;
+  /** Experimental, AdCP 3.3 only (`media_buy.installment_refinement`). */
+  installment_changes?: ProposalInstallmentChange[];
   alternatives?: { count: number };
   ask?: string;
   criteria?: ProposalDiscoveryCriteria;
   remove_media_buy_frequency_cap?: true;
+  /** Vendor extension point; opaque to the protocol. */
+  ext?: Record<string, unknown>;
 }
 
 export interface FinalizeProposalRefinement {
   proposal_id: string;
   action: 'finalize';
+  /** Vendor extension point; opaque to the protocol. */
+  ext?: Record<string, unknown>;
 }
 
-export type ProposalRefinement = ReviseProposalRefinement | FinalizeProposalRefinement;
+/**
+ * Experimental, AdCP 3.3 only (`media_buy.hold_extension`). Extends the hold
+ * on a committed, unexpired proposal. A successful extension returns
+ * `outcome: "finalized"` with a new committed successor that keeps the
+ * source's `commercial_terms`, `terms_digest`, `hold_policy` and
+ * `hold_placed_at`, and carries a later `expires_at`. Like finalize, it changes
+ * no terms, and a batch containing it contains only `extend_hold` entries.
+ */
+export interface ExtendHoldProposalRefinement {
+  proposal_id: string;
+  action: 'extend_hold';
+  /** Vendor extension point; opaque to the protocol. */
+  ext?: Record<string, unknown>;
+}
+
+export type ProposalRefinement = ReviseProposalRefinement | FinalizeProposalRefinement | ExtendHoldProposalRefinement;
 
 export type Adcp32Version = '3.2' | `3.2-${string}`;
 
@@ -148,6 +195,14 @@ export interface RefineProposalsRequest {
   context?: Record<string, unknown>;
   governance_context?: string;
   push_notification_config?: Record<string, unknown>;
+  /**
+   * Experimental, AdCP 3.3 only (`media_buy.collection_cards`). Asks the seller
+   * to return the response-level `collections` array. Send it only to a seller
+   * that lists `media_buy.collection_cards` in `experimental_features`.
+   */
+  include_collections?: boolean;
+  /** Vendor extension point; opaque to the protocol. */
+  ext?: Record<string, unknown>;
   adcp_version: ProposalRefinementVersion;
   adcp_major_version: 3;
 }
@@ -226,6 +281,7 @@ export interface RefinedProposalResult<TProposal extends CanonicalProposal = Can
   source_proposal_id: string;
   outcome: 'revised';
   proposals: TProposal[];
+  ext?: Record<string, unknown>;
 }
 
 export interface PartialProposalResult<TProposal extends CanonicalProposal = CanonicalProposal> {
@@ -236,8 +292,10 @@ export interface PartialProposalResult<TProposal extends CanonicalProposal = Can
   reason: string;
   unsatisfied_constraints?: string[];
   unsatisfied_product_changes?: ProposalProductChanges;
+  unsatisfied_installment_changes?: ProposalUnsatisfiedInstallmentChange[];
   suggestions?: string[];
   targeting_resolution?: Record<string, unknown>;
+  ext?: Record<string, unknown>;
 }
 
 export interface UnableProposalResult {
@@ -247,13 +305,16 @@ export interface UnableProposalResult {
   reason: string;
   unsatisfied_constraints?: string[];
   unsatisfied_product_changes?: ProposalProductChanges;
+  unsatisfied_installment_changes?: ProposalUnsatisfiedInstallmentChange[];
   suggestions?: string[];
+  ext?: Record<string, unknown>;
 }
 
 export interface FinalizedProposalResult<TProposal extends CanonicalProposal = CanonicalProposal> {
   source_proposal_id: string;
   outcome: 'finalized';
   proposal: TProposal;
+  ext?: Record<string, unknown>;
 }
 
 export type ProposalRefinementResult<TProposal extends CanonicalProposal = CanonicalProposal> =
@@ -283,6 +344,13 @@ export interface RefineProposalsCompletedResponse<
   status?: 'completed';
   results: ProposalRefinementResult<TProposal>[];
   products: TProduct[];
+  /**
+   * Experimental, AdCP 3.3 only (`media_buy.collection_cards`). Full collection
+   * objects for collections the returned products reference. Present only when
+   * the request set `include_collections: true`. Convenience copies, never
+   * authorization evidence.
+   */
+  collections?: ResponseCollection[];
   message?: string;
 }
 
@@ -290,6 +358,12 @@ export interface RefineProposalsCompletedResponse<
 export interface RefineProposalsSubmittedResponse extends RefineProposalsResponseEnvelope {
   status: 'submitted';
   task_id: string;
+  /**
+   * AdCP 3.3 only. Seller's estimate of when a finalize-only or
+   * extend_hold-only request resolves. An estimate, not an expiry: schedule a
+   * status check for it and do not treat a passed timestamp as failure.
+   */
+  expected_confirmation_at?: string;
   message?: string;
 }
 
@@ -314,6 +388,7 @@ export interface ProposalVerificationIssue {
     | 'proposal_identity'
     | 'proposal_status'
     | 'hold_expired'
+    | 'hold_extension'
     | 'alternative_count'
     | 'duplicate_terms'
     | 'duplicate_digest'

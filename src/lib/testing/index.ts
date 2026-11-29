@@ -93,6 +93,7 @@ export {
   // Types
   type TestScenario,
   type TestOptions,
+  type TestKitAuth,
   type OrchestratorOptions,
   type TestResult,
   type SuiteResult,
@@ -265,6 +266,8 @@ export {
   // Runner
   runStoryboard,
   runStoryboardStep,
+  attachStoryboardVerdictExplanation,
+  explainStoryboardVerdict,
   applyAdcpVersionRunOptions,
   applyStoryboardVersionOptions,
   getFirstStepPreview,
@@ -381,6 +384,9 @@ export {
   type ContextProvenanceEntry,
   type StoryboardPhaseResult,
   type StoryboardResult,
+  type StoryboardVerdictReason,
+  type StoryboardVerdictContributor,
+  type StoryboardVerdictExplanation,
   type RunnerNotice,
   type NoticeCode,
   type NoticeSeverity,

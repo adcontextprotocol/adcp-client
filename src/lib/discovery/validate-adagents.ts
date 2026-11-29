@@ -33,7 +33,12 @@ import { validateUserAgent } from '../utils/validate-user-agent';
 import { ssrfSafeFetch, SsrfRefusedError, decodeBodyAsJsonOrText } from '../net/ssrf-fetch';
 import { isInternalProbesAllowed } from '../utils/probe-policy';
 import type { AdAgentsJson } from './types';
-import { AdAgentsRedirectRefusedError, ssrfSafeFetchAdAgents, type AdAgentsRedirectPolicy } from './adagents-redirects';
+import {
+  AdAgentsRedirectRefusedError,
+  isAdAgentsUrlReference,
+  ssrfSafeFetchAdAgents,
+  type AdAgentsRedirectPolicy,
+} from './adagents-redirects';
 
 /** How the validator located the authoritative `adagents.json` for a publisher. */
 export type DiscoveryMethod = 'direct' | 'authoritative_location' | 'ads_txt_managerdomain';
@@ -122,6 +127,13 @@ const FETCH_HEADERS = {
 /**
  * Validate `adagents.json` for a publisher domain. Implements the
  * ads.txt `MANAGERDOMAIN` one-hop fallback specified in adcp#4175.
+ *
+ * This locates and loads the file; it does not decide whether a given agent
+ * is authorized. Check an agent against `result.adagents` with
+ * `resolveAgentProperties` or `agentUrlMatchesAuthorizedEntry`, passing the
+ * negotiated or targeted `adcpVersion`: at AdCP 3.3 or later an origin-only
+ * `authorized_agents[].url` authorizes the agent at any path on that origin
+ * (adcp#8862).
  */
 export async function validateAdAgents(
   publisherDomain: string,
@@ -167,15 +179,15 @@ export async function validateAdAgents(
       };
     }
 
-    // Handle `authoritative_location` indirection: a pointer file with no
-    // inline `authorized_agents` should be followed exactly once.
-    if (data.authoritative_location && !data.authorized_agents) {
-      const target = data.authoritative_location;
-      // Production: HTTPS-only. Loopback test runs (gated by
-      // ADCP_ALLOW_INTERNAL_PROBES=1) may use `http://` against a
-      // 127.0.0.1 server — the same opt-in that lets `ssrfSafeFetch`
-      // touch loopback in the first place.
-      const allowHttp = isInternalProbesAllowed();
+    // Handle `authoritative_location` indirection: a URL reference is followed
+    // exactly once, even when it also carries inline `authorized_agents`.
+    // Production: HTTPS-only. Loopback test runs (gated by
+    // ADCP_ALLOW_INTERNAL_PROBES=1) may use `http://` against a
+    // 127.0.0.1 server — the same opt-in that lets `ssrfSafeFetch`
+    // touch loopback in the first place.
+    const allowHttp = isInternalProbesAllowed();
+    if (isAdAgentsUrlReference(data, { allowHttp })) {
+      const target = data.authoritative_location!;
       if (!target.startsWith('https://') && !(allowHttp && target.startsWith('http://'))) {
         return {
           valid: false,

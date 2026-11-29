@@ -7,6 +7,7 @@ import { ConfigurationError } from '../errors';
 import { compareProposalRefinementVersions, describeRefinementVersion, isProposalRefinementVersion } from './version';
 import { commercialTermsSchemaSupportError } from './commercial-terms-schema';
 import { COMMERCIAL_TERMS_KEYWORDS } from './commercial-terms-keywords';
+import { MAX_INSTALLMENT_CHANGES, installmentChangeIdentity, isInstallmentChange } from './installment-changes';
 export type {
   CanonicalProposal,
   ProposalCommercialTermsMismatch,
@@ -362,8 +363,12 @@ export function isStrictDateTime(value: unknown): value is string {
   );
 }
 
+/** The request fields response verification reads. */
+export type RefineProposalsVerificationRequest = Pick<RefineProposalsRequest, 'refinements'> &
+  Partial<Pick<RefineProposalsRequest, 'adcp_version' | 'include_collections'>>;
+
 export function verifyRefineProposalsResponse(
-  request: Pick<RefineProposalsRequest, 'refinements'> & Partial<Pick<RefineProposalsRequest, 'adcp_version'>>,
+  request: RefineProposalsVerificationRequest,
   response: unknown,
   options: { now?: Date; adcpVersion?: string; servedAdcpVersion?: string } = {}
 ): ProposalVerificationResult {
@@ -384,6 +389,9 @@ export function verifyRefineProposalsResponse(
   if (results.length !== request.refinements.length) {
     push(issues, 'result_count', 'results', 'response must contain exactly one result per refinement');
   }
+  if (response.collections !== undefined && request.include_collections !== true) {
+    push(issues, 'shape', 'collections', 'collections may be returned only when the request sets include_collections');
+  }
 
   const sourceIds = new Set(request.refinements.map(refinement => refinement.proposal_id));
   const successorIds = new Set<string>();
@@ -395,8 +403,14 @@ export function verifyRefineProposalsResponse(
     if (result.source_proposal_id !== refinement.proposal_id) {
       push(issues, 'result_order', `${base}.source_proposal_id`, 'results must preserve source request order');
     }
-    if (refinement.action === 'finalize' && result.outcome !== 'finalized' && result.outcome !== 'unable') {
-      push(issues, 'outcome', `${base}.outcome`, 'finalize may return only finalized or unable');
+    // A successful extend_hold is reported as finalized: a new committed
+    // successor whose parent is the extended source.
+    if (
+      (refinement.action === 'finalize' || refinement.action === 'extend_hold') &&
+      result.outcome !== 'finalized' &&
+      result.outcome !== 'unable'
+    ) {
+      push(issues, 'outcome', `${base}.outcome`, `${refinement.action} may return only finalized or unable`);
     }
     if (refinement.action === 'revise' && result.outcome === 'finalized') {
       push(issues, 'outcome', `${base}.outcome`, 'revise must not return finalized');
@@ -410,18 +424,75 @@ export function verifyRefineProposalsResponse(
 
   const outcomes = new Set(results.map(result => result.outcome));
   if (outcomes.has('finalized') && outcomes.size !== 1) {
-    push(issues, 'outcome', 'results', 'a successful finalize batch must finalize every entry atomically');
+    push(
+      issues,
+      'outcome',
+      'results',
+      'a successful finalize or extend_hold batch must succeed for every entry atomically'
+    );
   }
   return { ok: issues.length === 0, issues };
 }
 
 export function assertRefineProposalsResponse(
-  request: Pick<RefineProposalsRequest, 'refinements'> & Partial<Pick<RefineProposalsRequest, 'adcp_version'>>,
+  request: RefineProposalsVerificationRequest,
   response: unknown,
   options: { now?: Date; adcpVersion?: string; servedAdcpVersion?: string } = {}
 ): asserts response is RefineProposalsCompletedResponse {
   const result = verifyRefineProposalsResponse(request, response, options);
   if (!result.ok) throw new ProposalResponseVerificationError(result.issues);
+}
+
+/**
+ * Check an `extend_hold` successor against the committed source it extends
+ * (experimental, AdCP 3.3 `media_buy.hold_extension`). Response verification
+ * sees only the source's ID, so a caller holding the source proposal runs this
+ * afterwards. The successor must be committed, name the source as its parent,
+ * keep its `terms_digest`, `hold_policy` and `hold_placed_at`, and carry a
+ * later `expires_at`. Bounds against `hold_policy.max_total_duration` are
+ * duration arithmetic and are not checked here.
+ */
+export function verifyHoldExtension(
+  source: CanonicalProposal,
+  successor: CanonicalProposal
+): ProposalVerificationResult {
+  const issues: ProposalVerificationIssue[] = [];
+  if (source.proposal_status !== 'committed') {
+    push(issues, 'proposal_status', 'source.proposal_status', 'extend_hold must target a committed proposal');
+  }
+  if (successor.proposal_status !== 'committed') {
+    push(issues, 'proposal_status', 'proposal.proposal_status', 'an extended hold must be a committed proposal');
+  }
+  if (successor.proposal_id === source.proposal_id) {
+    push(issues, 'proposal_identity', 'proposal.proposal_id', 'an extended hold must be a new proposal');
+  }
+  if (successor.parent_proposal_id !== source.proposal_id) {
+    push(issues, 'lineage', 'proposal.parent_proposal_id', 'parent_proposal_id must equal the extended source');
+  }
+  if (successor.terms_digest !== source.terms_digest) {
+    push(issues, 'terms_digest', 'proposal.terms_digest', 'extend_hold must keep the source terms_digest');
+  }
+  if (successor.hold_placed_at !== source.hold_placed_at) {
+    push(issues, 'hold_extension', 'proposal.hold_placed_at', 'extend_hold must carry hold_placed_at forward');
+  }
+  if (!sameJson(successor.hold_policy, source.hold_policy)) {
+    push(issues, 'hold_extension', 'proposal.hold_policy', 'extend_hold must carry hold_policy forward');
+  }
+  const sourceExpiry = isStrictDateTime(source.expires_at) ? Date.parse(source.expires_at) : Number.NaN;
+  const successorExpiry = isStrictDateTime(successor.expires_at) ? Date.parse(successor.expires_at) : Number.NaN;
+  if (!Number.isFinite(successorExpiry) || (Number.isFinite(sourceExpiry) && successorExpiry <= sourceExpiry)) {
+    push(issues, 'hold_extension', 'proposal.expires_at', 'extend_hold must return a later expires_at');
+  }
+  return { ok: issues.length === 0, issues };
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  try {
+    return canonicalize(left) === canonicalize(right);
+  } catch {
+    return false;
+  }
 }
 
 /** Validate a completed or compact-submitted wire shape using the selected bundle.
@@ -530,7 +601,10 @@ function validateResponseShape(
     push(issues, 'shape', 'response', 'response must be an object');
     return false;
   }
-  let valid = allowedKeys(value, RESPONSE_KEYS, 'response', issues);
+  // The 3.3 response adds collections and expected_confirmation_at. A 3.2
+  // contract keeps rejecting them like any other undeclared key.
+  const selectedIs33 = toReleasePrecisionVersion(adcpVersion).startsWith('3.3');
+  let valid = allowedKeys(value, selectedIs33 ? RESPONSE_KEYS_33 : RESPONSE_KEYS, 'response', issues);
   if (value.adcp_version !== undefined && !isProposalRefinementVersion(value.adcp_version)) {
     valid = shape(
       issues,
@@ -595,10 +669,13 @@ function validateResponseShape(
 
   if (value.status === 'submitted') {
     if (!nonempty(value.task_id)) valid = shape(issues, 'task_id', 'submitted response requires a non-empty task_id');
-    for (const key of ['results', 'products'] as const) {
+    for (const key of ['results', 'products', 'collections'] as const) {
       if (Object.hasOwn(value, key)) {
         valid = shape(issues, key, `${key} is forbidden on a compact submitted response`);
       }
+    }
+    if (value.expected_confirmation_at !== undefined && !isStrictDateTime(value.expected_confirmation_at)) {
+      valid = shape(issues, 'expected_confirmation_at', 'expected_confirmation_at must be an RFC 3339 date-time');
     }
     return valid;
   }
@@ -606,8 +683,17 @@ function validateResponseShape(
   if (value.status !== undefined && value.status !== 'completed') {
     valid = shape(issues, 'status', 'response status must be completed or submitted');
   }
-  if (Object.hasOwn(value, 'task_id')) {
-    valid = shape(issues, 'task_id', 'task_id is forbidden on a completed response');
+  for (const key of ['task_id', 'expected_confirmation_at'] as const) {
+    if (Object.hasOwn(value, key)) {
+      valid = shape(issues, key, `${key} is forbidden on a completed response`);
+    }
+  }
+  if (
+    selectedIs33 &&
+    Object.hasOwn(value, 'collections') &&
+    !validateCollections(value.collections, issues, adcpVersion)
+  ) {
+    valid = false;
   }
   if (!Array.isArray(value.results) || value.results.length === 0) {
     valid = shape(issues, 'results', 'results must be a non-empty array');
@@ -642,6 +728,32 @@ function validateAdvisoryErrors(value: unknown, issues: ProposalVerificationIssu
   return valid;
 }
 
+/**
+ * Experimental AdCP 3.3 `collections` (`media_buy.collection_cards`). Each
+ * entry must satisfy `core/response-collection.json`. A duplicate key or an
+ * entry no returned product references is not a failure: the spec tells
+ * buyers to fall back to adagents.json or ignore it.
+ */
+function validateCollections(value: unknown, issues: ProposalVerificationIssue[], adcpVersion: string): boolean {
+  if (!Array.isArray(value) || value.length === 0) {
+    return shape(issues, 'collections', 'collections must be a non-empty array');
+  }
+  const { validator, error } = getRefinementSchemaValidator('core/response-collection.json', adcpVersion);
+  if (!validator) return shape(issues, 'collections', error!);
+  let valid = true;
+  value.forEach((collection, index) => {
+    if (validator(collection)) return;
+    const first = validator.errors?.[0];
+    const path = `collections[${index}]${first?.instancePath ? first.instancePath.replaceAll('/', '.') : ''}`;
+    valid = shape(
+      issues,
+      path,
+      `collection must satisfy the selected AdCP ${adcpVersion} schema${first?.message ? `: ${first.message}` : ''}`
+    );
+  });
+  return valid;
+}
+
 function validateResultShape(
   value: unknown,
   path: string,
@@ -650,6 +762,7 @@ function validateResultShape(
 ): boolean {
   if (!isRecord(value)) return shape(issues, path, 'result must be an object');
   let valid = allowedKeys(value, RESULT_KEYS, path, issues);
+  if (value.ext !== undefined && !isRecord(value.ext)) valid = shape(issues, `${path}.ext`, 'ext must be an object');
   if (!nonempty(value.source_proposal_id))
     valid = shape(issues, `${path}.source_proposal_id`, 'source_proposal_id is required');
   if (!OUTCOMES.has(value.outcome as string)) {
@@ -664,14 +777,28 @@ function validateResultShape(
     }
   };
   if (outcome === 'revised') {
-    forbidden(['proposal', 'reason_code', 'reason', 'unsatisfied_constraints', 'unsatisfied_product_changes']);
+    forbidden([
+      'proposal',
+      'reason_code',
+      'reason',
+      'unsatisfied_constraints',
+      'unsatisfied_product_changes',
+      'unsatisfied_installment_changes',
+    ]);
     if (!validateProposalArray(value.proposals, `${path}.proposals`, issues, adcpVersion)) valid = false;
   } else if (outcome === 'partial') {
     forbidden(['proposal']);
     if (!validateProposalArray(value.proposals, `${path}.proposals`, issues, adcpVersion)) valid = false;
     if (!validateReason(value, path, issues)) valid = false;
   } else if (outcome === 'finalized') {
-    forbidden(['proposals', 'reason_code', 'reason', 'unsatisfied_constraints', 'unsatisfied_product_changes']);
+    forbidden([
+      'proposals',
+      'reason_code',
+      'reason',
+      'unsatisfied_constraints',
+      'unsatisfied_product_changes',
+      'unsatisfied_installment_changes',
+    ]);
     if (!validateCanonicalProposalShape(value.proposal, `${path}.proposal`, issues, adcpVersion)) valid = false;
   } else {
     forbidden(['proposal', 'proposals']);
@@ -699,6 +826,27 @@ function validateResultShape(
         issues,
         `${path}.unsatisfied_product_changes`,
         'unsatisfied_product_changes must be a non-empty include/omit map'
+      );
+    }
+  }
+  if (value.unsatisfied_installment_changes !== undefined) {
+    const changes = value.unsatisfied_installment_changes;
+    if (
+      !Array.isArray(changes) ||
+      changes.length === 0 ||
+      changes.length > MAX_INSTALLMENT_CHANGES ||
+      changes.some(
+        change =>
+          !isInstallmentChange(change) ||
+          typeof change.reason !== 'string' ||
+          change.reason.length === 0 ||
+          change.reason.length > 1024
+      )
+    ) {
+      valid = shape(
+        issues,
+        `${path}.unsatisfied_installment_changes`,
+        `unsatisfied_installment_changes must contain 1-${MAX_INSTALLMENT_CHANGES} installment changes, each with a reason`
       );
     }
   }
@@ -1252,8 +1400,24 @@ function verifyUnsatisfiedSubsets(
         'change was not requested'
       );
   }
+  const requestedInstallments = new Set(
+    (refinement.action === 'revise' ? (refinement.installment_changes ?? []) : []).map(installmentChangeIdentity)
+  );
+  for (const [index, change] of (result.unsatisfied_installment_changes ?? []).entries()) {
+    if (!requestedInstallments.has(installmentChangeIdentity(change)))
+      push(
+        issues,
+        'unsatisfied_subset',
+        `${base}.unsatisfied_installment_changes[${index}]`,
+        'installment change was not requested'
+      );
+  }
+  const hasTypedFailure =
+    !!result.unsatisfied_constraints?.length ||
+    Object.keys(result.unsatisfied_product_changes ?? {}).length > 0 ||
+    !!result.unsatisfied_installment_changes?.length;
   if (result.reason_code === 'constraint_unsatisfiable') {
-    if (!result.unsatisfied_constraints?.length && !Object.keys(result.unsatisfied_product_changes ?? {}).length) {
+    if (!hasTypedFailure) {
       push(
         issues,
         'unsatisfied_subset',
@@ -1261,7 +1425,7 @@ function verifyUnsatisfiedSubsets(
         'constraint_unsatisfiable requires a machine-readable unsatisfied subset'
       );
     }
-  } else if (result.unsatisfied_constraints?.length || Object.keys(result.unsatisfied_product_changes ?? {}).length) {
+  } else if (hasTypedFailure) {
     push(issues, 'unsatisfied_subset', `${base}.reason_code`, 'typed failures must use constraint_unsatisfiable');
   }
 
@@ -1375,6 +1539,9 @@ const RESPONSE_KEYS = new Set([
   'ext',
   'replayed',
 ]);
+// AdCP 3.3 additions: experimental collections (media_buy.collection_cards)
+// on a completed response, expected_confirmation_at on a submitted one.
+const RESPONSE_KEYS_33 = new Set([...RESPONSE_KEYS, 'collections', 'expected_confirmation_at']);
 const RESULT_KEYS = new Set([
   'source_proposal_id',
   'outcome',
@@ -1384,8 +1551,11 @@ const RESULT_KEYS = new Set([
   'reason',
   'unsatisfied_constraints',
   'unsatisfied_product_changes',
+  'unsatisfied_installment_changes',
   'suggestions',
   'targeting_resolution',
+  // Result items are open in the schema; accept the vendor extension point.
+  'ext',
 ]);
 const PRICING_KEYS = new Set([
   'pricing_option_id',

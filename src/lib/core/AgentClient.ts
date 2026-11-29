@@ -33,6 +33,7 @@ import {
   type CreativeDeliveryTaskOptions,
   type SingleAgentClientConfig,
   type SyncCreativesTaskOptions,
+  type SyncAccountsTaskOptions,
   type VerifyAndParseWebhookOptions,
   type WebhookHandlerAdapter,
   type WebhookParseResult,
@@ -1229,7 +1230,8 @@ export class AgentClient {
   }
 
   /**
-   * Revise or atomically finalize compact AdCP proposals.
+   * Revise, atomically finalize, or (AdCP 3.3, experimental) extend the hold on
+   * compact AdCP proposals.
    *
    * The SDK validates batch/cardinality rules and any explicit seller
    * capability declaration before transport, and auto-generates the
@@ -1831,7 +1833,7 @@ export class AgentClient {
   async syncAccounts(
     params: MutatingRequestInput<SyncAccountsRequest>,
     inputHandler?: InputHandler,
-    options?: TaskOptions
+    options?: SyncAccountsTaskOptions
   ): Promise<TaskResult<SyncAccountsResponse>> {
     const result = await this.client.syncAccounts(params, inputHandler, {
       ...this.withSession('sync_accounts', options),

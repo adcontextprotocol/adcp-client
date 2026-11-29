@@ -1,5 +1,478 @@
 # Changelog
 
+## 17.0.0-rc.3
+
+### Minor Changes
+
+- c1eaa38: Reliable Reporting: a configuration can request a metric the source offering declares `partial`, and a day where that metric does not apply to some media buys or packages still commits with full coverage.
+
+  Until now the producer, the service and source conformance only accepted metrics declared `exact`. A source that measured clicks, completed views or viewability for only part of its inventory had to declare them `exact`, and then one unmeasurable cell held back the whole day, including impressions and spend. This matches the Python SDK.
+  - A metric declared `support: 'partial'` with a `reason` is requestable alongside `exact` metrics in `installConfiguration`, the reliable reporting service and `validateReportingSourceRequestAgainstCapabilitiesV1`. A `partial` declaration without a reason, an `unavailable` metric and any non-`exact` dimension are still refused.
+  - In `availability_evidence`, an `unsupported` cell of such a metric is inapplicable rather than missing. Beside available cells its constituent stays `present`, takes its watermark from its measured cells, and the slice can satisfy full coverage and an authoritative close. The cell keeps its own status and reason in the manifest's metric availability.
+  - `delayed`, `missing` and `stale` cells still demote their constituent, so a full-coverage request still returns `PARTIAL_RESULT` while a measurement is pending. An `exact` metric's `unsupported` cell also behaves as before.
+  - Consumers see an inapplicable cell as absent, not zero. The constituent's rows omit the metric, a row value for an `unsupported` cell is still `INTEGRITY_FAILED`, and the revision publishes no control total for a metric that some row lacks.
+  - Manifest validation now allows `unsupported` cells under a `present` constituent, and refuses a constituent that has no applicable cell unless its status is `unsupported`. Source conformance refuses an `unsupported` cell of a non-`partial` metric under a `present` constituent with `MANIFEST_MISMATCH`.
+
+  Default subscription configurations still request only `exact` metrics. Request a `partial` metric through `subscriptions.configure`.
+
+## 17.0.0-rc.2
+
+### Minor Changes
+
+- e661722: Expose `syncAccounts`'s `beforePreparedDispatch` callback so buyers can durably bind the complete prepared tool arguments to their original idempotency key before the account write is sent. Webhook-generated arguments must remain stable for same-key retries to match the digest.
+- be4dc4a: Buyers can now tell a seller that a reporting revision's content was rejected, instead of reporting a transport failure.
+
+  `reconcileReporting` posts any error thrown by `client.getMediaBuyDelivery` as `unreadable` / `transport_failed`. A consumer that validates the rows before accepting them, for example refusing rows outside the revision's coverage, therefore told the seller the transport failed. Throw the new `ReportingRevisionContentRejectedError` from the read instead, with `integrity_mismatch` (the revision contradicts what the seller declared for it) or `reader_incompatible` (your reader cannot accept it), and the SDK posts `unreadable` with that `failure_code`.
+
+  Only the code goes on the wire. The error's optional `reason` stays in the local `plan.reason`, bounded and stripped of control characters, and its `message` and `cause` are never read. `isReportingRevisionContentRejectedError` recognizes the error across the CommonJS and ESM builds. Every other thrown error, including one that only looks like this class, is still `transport_failed`, so existing consumers see no change.
+
+### Patch Changes
+
+- 0f1e67c: Include the error name and code on aborted task activities so observers can distinguish caller cancellation and timeouts.
+- ebf05d5: Check native main images and icons against the dimensions, pixel densities and image formats declared by their package.
+
+## 17.0.0-rc.1
+
+### Minor Changes
+
+- 5a70a38: Allow buyers to reconcile package-level reporting for a fixed media-buy scope when the seller determines the package roster at the period boundary.
+
+## 17.0.0-rc.0
+
+### Minor Changes
+
+- 1c2ce71: Deprecate the server and testing names that the package root (`@adcp/sdk`) and `@adcp/sdk/client` re-export (#3664). Each of the 275 names re-exported from `./server` and `./testing` (for example `serve`, `createTaskCapableServer`, `adcpError`, the `legacy*Response` builders, the idempotency and state stores, `ServeContext`, `mediaBuyActionResolver`, `testAgent` and `createTestAgent`) now carries `@deprecated` pointing at `@adcp/sdk/server` or `@adcp/sdk/testing`. Runtime behavior is unchanged in 17.x. SDK 18.0 removes these re-exports so that `.` and `./client` stop loading the server and testing modules. The root aliases `StateListOptions` and `StateListResult` map to `ListOptions` and `ListResult` on `@adcp/sdk/server`. Repo docs, skills and examples now import these names from the subpaths. See "Server and testing names on the root entry are deprecated" in `docs/migration-16-to-17.md`.
+- cdf4ba7: Remove the AdCP 3.1.0-beta.3 `capability_ids` helpers from `@adcp/sdk/v2/projection` before 17.0 freezes them (#1899): `packageRefsForCapabilities`, `legacyFormatIdsForCapability`, `CapabilityIdsLookupError`, `CapabilityIdsLookupErrorCode` and `PackageCapabilityRefs`. They have been deprecated since SDK 8.1 and emit a `capability_ids` package field that beta.5 and later sellers reject. Use `packageRefsForFormatOptions` and `legacyFormatIdsForFormatOption`, which select by `format_option_id`. The migration guide maps each removed name.
+- 3b319b3: Emit AdCP 3.3 platform identifiers under both names on `sync_event_sources` and `sync_audiences` rows. AdCP 3.3 renames the row's `seller_id` to `platform_id` and keeps `seller_id` as a deprecated alias; a 3.3 response that reports the identifier MUST carry both with identical values.
+  - **Seller:** whichever name a handler returns, the server sends both to callers served 3.3 or later and `seller_id` alone below 3.3, for `createAdcpServer` and `createAdcpServerFromPlatform`, including idempotent replays of responses cached before this change. Task results are stored as the seller wrote them, and every reader gets the names its release defines: `get_task_status`, `tasks_get`, completion webhooks and push settlement (bound or application-managed). That covers results an adopter completes directly through `TaskRegistry.complete()` and rows stored before this change. A new 3.3→3.2 response adapter carries `platform_id` as `seller_id`. Two different values are refused: the sync response is `INTERNAL_ERROR`, a handed-off task fails with `INTERNAL_ERROR`, `TaskRegistry.complete()` throws without storing, and push settlement rejects the result. Settlement intent fingerprints and other task types are unchanged.
+  - **Buyer:** new `platformIdOf(row)` (from `@adcp/sdk` and `@adcp/sdk/utils`) returns `platform_id`, else `seller_id`, so it also reads 3.2 sellers' rows.
+
+### Patch Changes
+
+- 544c155: At AdCP 3.3 and later, the buyer client now references a provisioned account by the seller's `account_id` without first requiring `account.stable_account_id`.
+
+  AdCP 3.3 (adcontextprotocol/adcp#8474) makes the seller's `account_id` the account's identity. Every seller MUST return it from `sync_accounts`, accept it on every account-scoped task, and never change it. Buyers MUST NOT require the flag before sending it, and the flag is deprecated. `accountReferenceMode: 'auto'` swapped a provisioned natural key for `{ account_id }` only when the seller declared `stable_account_id: true` or both sides were on AdCP 4. The Python SDK already follows the 3.3 rule.
+
+  `auto` now sends `{ account_id }` on account-scoped tasks whose negotiated (or pinned) release is 3.3 or later. This covers `get_products`, `sync_creatives`, `create_media_buy` and the rest, and `resolveAccount()` returns the ID reference at those releases. These keep their natural key:
+  - `sync_accounts` entries and `list_accounts` filters;
+  - sellers negotiated below 3.3, unless they declare the flag;
+  - a 3.3 account the seller returned no ID for;
+  - `accountReferenceMode: 'natural-key'`.
+
+  When the natural key is replaced, its brand moves to the top-level `brand` on tasks that take one, unless the caller set a `brand` or a `brand_manifest`. `request_proposals` and `buy_products` need a brand source. A request carrying a `governance_context` keeps its authored account, because the authorization's payload hash covers it. Format routes learned by `getProducts` stay keyed by the caller's authored account, so `createMediaBuy` and `syncCreatives` still find them. Strict account policy's `get_products` gate is unchanged and still keys off the seller's declaration.
+
+- 8449d2b: `comply_test_controller` now answers at the caller's served AdCP release, as spec tools do (DR-0024, #3769). It's registered after `createAdcpServer` returns, through `registerTestController`, `createComplyController().register` or `createAdcpServerFromPlatform`, so it never selected a release and always answered in the server's own. For example, a 3.2-pinned storyboard runner calling a 3.3 seller received 3.3-only fields such as `forced.proposal_id`.
+
+  On an `AdcpServer`, the controller now:
+  - selects the served release from the request's `adcp_version` / `adcp_major_version`, as the dispatcher does;
+  - refuses a pin the server can't serve with `VERSION_UNSUPPORTED`, before the controller runs;
+  - converts its response down to the served release, and refuses with `VERSION_UNSUPPORTED` when the result holds a value that release can't express, such as a 3.3-only `forced.arm`;
+  - echoes `adcp_version`.
+
+  `TOOL_INPUT_SHAPE` gains optional `adcp_version` and `adcp_major_version`, the request's version envelope, so they survive input parsing. On a platform server, the release is selected only after the visibility gate, so a principal that can't see the controller still gets `MethodNotFound`. A controller on a raw SDK `McpServer` behaves as before.
+
+- 41c28e2: A `CONSUMER_STATUS_MISMATCH` now resolves when the seller's own record stops conflicting with the buyer's statement, not only when the buyer supersedes it (#3653). AdCP 3.3 allows both routes. Before, a seller restatement, or a seller marking the disputed revision unreadable, never cleared a `content_mismatch`, `revision_missing` or `unreadable` mismatch.
+
+  The spec doesn't say per status when the seller's projection "no longer conflicts". The SDK now applies the reading it shares with the Python SDK:
+
+  | Statement            | Conflicts while                                                   |
+  | -------------------- | ----------------------------------------------------------------- |
+  | `obligation_missing` | always                                                            |
+  | `revision_missing`   | the seller has a current required revision                        |
+  | `unreadable`         | no open `REVISION_UNREADABLE` marks the named revision unreadable |
+  | `content_mismatch`   | the named revision is still the current required one              |
+  | `received`           | the named revision is not the current required one                |
+  - `projectReportingConsumerStatusMismatchV1` takes the obligation's persisted issues as a new optional last argument; `get_reporting_status` passes them.
+  - An `unreadable` statement can conflict again after the seller retires its unreadable mark. That recurrence gets a new `issue_id` and `opened_at`, as the spec requires. Every other mismatch keeps its `issue_id`.
+  - Seller-health suppression is unchanged: while the seller's own projection is degraded the mismatch is not published, and it returns with the same `issue_id`.
+  - The issue observer follows the same rule. `reportingConsumerMismatchOccurrenceV1` takes optional `issues` and `at` arguments. The in-memory ledger and `@adcp/reporting-storage`'s PostgreSQL store pass them, and a `REVISION_UNREADABLE` write now settles the obligation's occurrences. Because a recurrence's identity and `opened_at` come from the seller's unreadable mark, both stores now record that mark's start and end as fixed facts. Neither the start nor the end is dated after the write. The start is fixed by the first write, and the end is never before it. The end, once set, never moves, including on a retried write. A custom store can do the same with the new experimental `normalizeReportingUnreadableMarkWriteV1`.
+
+- 14a8330: `creative_approval` webhook responses no longer put an AdCP 3.0 decision in `status` (#3777).
+  - `legacyCreativeApprovalApproved` / `legacyCreativeApprovalRejected` / `legacyCreativeApprovalPendingReview` (and the same builders in `@adcp/sdk/server/legacy/v5`) added `status: 'approved' | 'rejected' | 'pending_review'` on top of `approval_status`. That payload is invalid on AdCP 3.1 and later, and a `rejected` creative read as a rejected task. They now emit `approval_status` and `status: 'completed'`. `approval_status` is now optional in their input, since each builder sets it.
+  - `projectResponseForRelease('creative_approval', body, release)` from `@adcp/sdk/adapters/version` now gives an AdCP 3.0 buyer the decision in `status`. Before, it returned the task status `completed` and dropped the decision. A body without a decision, such as the error arm, loses `status` at 3.0, where that arm forbids it. Take `release` from the request's `adcp_version`. A 3.0 buyer sends none, so fall back to `ctx.servedAdcpVersion` recorded with the rights grant at `acquire_rights`.
+  - The brand-rights docs now name the exported builders.
+
+- b389cb5: A failed task now tells the buyer whether the seller applied the failed mutation (#3689). Without that, a buyer must treat every failure as unknown, or risk double-booking after a retry and reporting a refusal for an order that is actually live.
+  - `result.adcpError.mutation_outcome` carries AdCP 3.3 `error.mutation_outcome` (`applied`, `not_applied` or `unknown`). It is read from `adcp_error` and falls back to the first `errors[]` entry. Before, the projection dropped it, although the raw body kept it.
+  - A thrown transport error that carries the seller's structured error body (`error.data` or `error.response.data` with `adcp_error` or `errors[]`) now returns that body as `result.data`, as a returned failure does. Before, both the body and the outcome were lost. This also applies to the per-agent failures of the multi-agent client's parallel operations.
+  - An A2A JSON-RPC error now keeps its structured `data` on the thrown error, instead of being replaced with a plain message.
+  - `is401Error` no longer classifies an error as HTTP 401 from its message text, such as "Unauthorized upstream", when the error carries a structured AdCP error body. Such an error is the seller's application error with its own code. Treating it as an auth failure replaced it with `AuthenticationRequiredError` and lost the body. Real 401 status codes are unchanged.
+  - The exported `extractAdcpErrorFromMcp` and `extractAdcpErrorFromTransport` read the same `errors[]` fallback for `mutation_outcome`, and a malformed `errors[]` entry no longer throws during extraction.
+
+- e097d81: **`AuthenticationRequiredError` keeps only its declared, sanitized fields.** This applies to every subclass, whether the error is thrown or carried on `result.errorInstance`. Seller-supplied text outside the declared interfaces no longer reaches thrown errors, `details`, or serialized results.
+  - **`agentUrl`.** Userinfo, query and fragment are stripped from `agentUrl`, `details.agentUrl` and the default message. On `NeedsAuthorizationError` they are also stripped from its message, `requirements.agentUrl` and `details.requirements.agentUrl`. A URL with none of them is unchanged.
+  - **`challenge` and `details.challenge`.** Only the `AuthChallengeInfo` fields remain: `scheme`, plus `realm`, `scope`, `error` and `error_description` when they are strings. This drops:
+    - `params`, the map of every auth-param, including unrecognized ones;
+    - `resource_metadata`;
+    - any other undeclared field.
+  - **`oauthMetadata` and `details.oauthMetadata`.** Only the `OAuthMetadataInfo` string fields remain: `authorization_endpoint`, `token_endpoint`, `registration_endpoint` and `issuer`. This drops the rest of the seller's RFC 8414 document, including `code_challenge_methods_supported`, `response_types_supported`, `grant_types_supported`, `token_endpoint_auth_methods_supported` and `scopes_supported`.
+
+  The declared TypeScript types are unchanged, so access to declared fields still type-checks. `challenge`, `oauthMetadata` and `NeedsAuthorizationError.requirements` are now copies of the objects passed in, not the same objects. Changing a passed object afterwards no longer changes the error. `requirements` keeps every other field, including its bounded `challenge`. Code that read the dropped fields can get the full parsed values from `probeAuthChallenge()`, `discoverOAuthMetadata()` or `discoverAuthorizationRequirements()`. This is a field allowlist, not a content scrub: the declared strings, such as `realm`, `error_description` and the OAuth endpoints, are still seller-supplied and untrusted.
+
+  **Durable deferred-settlement checkpoints no longer store `errorInstance`.** It used to be persisted as a plain-object copy, so a replayed result carried a value that was not an `Error`, with no `message` or `idempotencyKey`. Replay now rebuilds the typed error from the stored `adcpError` and the request's idempotency key. For example, `IDEMPOTENCY_CONFLICT` replays as an `IdempotencyConflictError`. A copy stored by an older checkpoint is dropped on replay. Errors without a seller error code, such as authentication errors, are not restored on replay.
+
+- dfed8a9: `getAgentInfo()` and capability discovery now read every page of an MCP agent's `tools/list`. AdCP asks sellers to paginate the tool catalog, and clients that need all of it must follow `nextCursor`. The legacy MCP client paths read only the first page: in-process, the shared scoped session, and the one-shot connection. So a seller with `get_adcp_capabilities` on a later page was treated as not supporting AdCP 3, and tools on later pages were missing from `getAgentInfo().tools` and from request validation.
+  - Reads stop at a repeated cursor and fail after 64 pages.
+  - `transport.maxResponseBytes` applies to each page, and each page has its own streamed-response allowance.
+  - After a multi-page read, the legacy MCP client's cached tool metadata covers the whole catalog, as it does for a single-page server. That metadata is the output-schema validators and MCP Tasks support. The MCP Tasks path reads the whole catalog the same way.
+
+- ea1345a: Keep the typed authentication error on `result.errorInstance` in two places that dropped it.
+  - **Failed task results.** A failed task now carries `AuthenticationCredentialsRejectedError` when the agent rejects a configured static credential. It also carries the `AuthenticationRequiredError` an unsigned A2A call raises on HTTP 401. Before, the executor kept only signed-request rejections and validated `NeedsAuthorizationError`, and `errorInstance` was left undefined.
+  - **Multi-agent collections.** Results from `ADCPMultiAgentClient` collections (`client.allAgents()`/`client.agents([...])`) now carry the `ADCPError` an agent's call threw as `errorInstance`, instead of a message-only failure.
+
+  In both places a `NeedsAuthorizationError` is kept only when its MCP OAuth requirements are validated. Seller-supplied fields on these errors, such as `challenge` and `oauthMetadata`, are untrusted.
+
+- e043993: Keep `z.infer` of the exported Zod schemas within TypeScript's instantiation depth (#3472). Slicing, mapping or spreading arrays of `z.infer<typeof GetMediaBuyDeliveryResponseSchema>`, and inferring `InstallmentDeliveryMetricsSchema`, failed with TS2589 since 17.0.0-beta.2.
+  - `NonemptyArraySchema<T>` is now a `z.ZodArray<T>` whose internals carry the `[T, ...T[]]` input and output, instead of a `z.ZodType` of the tuple that instantiated every ZodType member with the full element type. `z.infer` and `z.input` results are unchanged, the schema still assigns to `z.ZodType<[T, ...T[]]>`, and it is now also assignable wherever a `z.ZodArray<T>` is expected. Its internals type, `NonemptyArrayInternals<T>`, is exported next to it.
+  - `PublishedPostAssetSchema` carried nine identical copies of its object and union operands, which pushed `z.infer` of `CollectionSchema`, `CollectionPayloadSchema`, `ListCollectionsResponseSchema`, `ListProductsResponseSchema`, `RegistryFeedResponseSchema` and `ResponseCollectionSchema` past the depth limit. The generator now collapses them; validation is unchanged.
+
+  Exporting `.meta()` or `.describe()` of the largest schemas without a type annotation can still hit TS7056 in declaration emit; annotate it as `typeof TheSchema` (see `docs/ZOD-SCHEMAS.md`).
+
+- 039bb60: `createAdcpServerFromPlatform` now throws a `PlatformConfigError` when its options carry `capabilities`. The options type already omits `capabilities`, but JavaScript callers and casts could pass it, and the server silently ignored it, advertising the platform's own capabilities instead: `opts.capabilities.supported_versions` and `opts.capabilities.overrides` (for example `request_signing`) never reached `get_adcp_capabilities`. **JS callers that pass `capabilities` in the options must move it to the platform declaration** (`platform.capabilities.supported_versions`, `platform.capabilities.overrides`, …). The build-an-agent, signing and media-buy 3.2 compatibility guides showed the options form and now declare it on the platform. `createAdcpServer` still accepts `capabilities` in its config.
+- 4c6f99f: Reliable Reporting serves 1.2 report definitions to AdCP 3.3 callers only (adcp-client#3709, adcontextprotocol/adcp#8983).
+
+  AdCP 3.3 adds report-definition `contract_version` 1.2, and callers pinned below 3.3 accept only 1.0 and 1.1 (`core/reporting-report-definition.json` `x-adcp-validation.package_dimension`). An offering pins its definition by URI and SHA-256 only, so `createReliableReportingService` takes a new option, `reportDefinitionVersions`, mapping each hex `report_definition_sha256` (matched case-insensitively) to `'1.0'`, `'1.1'` or `'1.2'`. The 3.3-only offerings are published as `platform.reporting.adcp33OnlyOfferings` (offering id to `'1.2'` or `'undeclared'`), and `createAdcpServerFromPlatform` then:
+  - drops them from `get_adcp_capabilities` for callers pinned below 3.3, and drops `media_buy.reporting_delivery` and its experimental feature id when no offering is left;
+  - fails a `sync_accounts` request from those callers whose `reporting_delivery_configs` name one, as a whole and before `accounts.upsert` runs, with `UNSUPPORTED_FEATURE` (`field: "reporting_delivery_configs"`, `recovery: "correctable"`, `details: { offering_id }` for the first offending config, the seller's own id and no request text). No entry is applied, so a `delete_missing` roster is never shortened;
+  - refuses to start a server pinned below 3.3 that has one.
+
+  "Pinned below 3.3" compares `MAJOR.MINOR`, so every 3.3 prerelease counts as 3.3. A request with no served release is the SDK's pinned release, and an unparseable one is treated as older.
+
+  An offering the map does not declare keeps today's behavior: it is served to every caller as a 1.0 or 1.1 definition, and the service warns once at construction with the entry to add. Set `undeclaredReportDefinitions: 'withhold_from_pre_3_3'` to serve undeclared offerings to 3.3 callers only; their refusal says the definition's `contract_version` is undeclared. `installConfiguration` accepts an optional `servedAdcpVersion` (pass `ctx.servedAdcpVersion`) so a `sync_accounts` handler supplied outside `accounts.upsert` gets the same refusal. `createAdcpServer` takes the matching `capabilities.reportingAdcp33OnlyOfferingIds`. `get_reporting_status` and the account readback are unchanged. Products are the seller's own catalog: filter 1.2 offering ids out of `reporting_delivery_offering_ids` in products served to pre-3.3 callers. The Python SDK applies the same rule (adcp-client-python#1959).
+
+- d62de63: A retry under the same `idempotency_key` now sends the same `push_notification_config`, so an AdCP 3.1+ seller replays the first response instead of answering `IDEMPOTENCY_CONFLICT` (#3693).
+
+  Sellers hash the whole request under its idempotency key, webhook registration included. The SDK minted a random operation id per call, and that id fills both `push_notification_config.operation_id` and the `{operation_id}` macro of the webhook URL, so every retry changed the hashed payload. This happened only when a webhook URL template applied to the call.
+
+  **Visible changes**
+  - **Deterministic operation ids for mutating calls.** When you don't pass `operationId` and the request carries an idempotency key (every mutating request; the SDK generates one when you don't), the default operation id is now `idem-` followed by 40 hex characters derived from the agent id, the task name and the key. The key itself never appears in the id or in a URL. Requests without a key keep a random UUID.
+  - **Deterministic webhook URLs and registrations.** The `{operation_id}` webhook URL macro, `push_notification_config.operation_id`, `onWebhookRegistration`'s `operationId`, `TaskTimeoutError.taskId` and the `operation_id` on results and `onActivity` events all carry that id. A retry under the same key reproduces them.
+  - **An operation id can be reused once its dispatch has finished.** Before, reusing an `operationId` within 30 seconds of the earlier task ending threw `ConfigurationError`, even for the documented retry. A same-key call while the first one is still in flight or awaiting completion on the same client still throws `ConfigurationError`; track the existing task instead. Operations held by durable settlement are still refused.
+  - **The `TaskOptions.operationId` docs are reversed.** They said retries should use a new id and the same `idempotency_key`. On AdCP 3.1+ that produced the conflict above. Retry with the same key, and, if you pass `operationId`, pass the same one.
+
+  `skipIdempotencyAutoInject` and `preserveGovernedPayload` calls keep a random default id.
+
+- 7f67c51: Document the 17.x policy for exported Zod schemas of objects that AdCP 3.3 keeps closed (#3679). Most of them are `.passthrough()` in 17.0, so they accept unknown keys that the published schema rejects; the SDK's JSON Schema validation already rejects those keys. A 17.x minor may make these schemas `.strict()` wherever AdCP 3.3 keeps the object closed, which also removes the `[k: string]: unknown` index signature from their `z.infer`/`z.input` types, while objects AdCP leaves open stay `.passthrough()`. Don't rely on Zod accepting a vendor key in a closed object such as `commercial_terms` or a metric `qualifier`: put extensions in `ext`. See "Unknown keys and closed objects" in `docs/ZOD-SCHEMAS.md`. No code changes.
+
+## 17.0.0-rc
+
+Switches the SDK 17 prerelease line from `beta` to `rc`. No package is published at this version; the first release candidate is `17.0.0-rc.0`.
+
+## 17.0.0-beta.40
+
+### Minor Changes
+
+- 82fec70: Testing: add `test_kit_auth`, a credential laid over each storyboard's declared test kit (adcontextprotocol/adcp#8929).
+
+  A grader that presents its own credential through a run-level `test_kit` replaces every storyboard's declared kit (`prerequisites.test_kit`), so no storyboard gets its own fixtures: asset files for `$build_assets_from_format`, `commercial_relationship` for phase gates, creative build recipes, and so on. `test_kit_auth` keeps each declared kit and changes only its credential.
+  - `comply()`, `runStoryboard()`, `runStoryboardStep()` and `prepareStoryboardFixtures()` accept `test_kit_auth`, with the same shape as `test_kit.auth`. Each storyboard loads its declared kit. A kit that declares `sandbox: true`, or carries no credential of its own (runner-contract kits), gets `test_kit_auth` as its whole `auth` block, so none of the kit's own `api_key`, `basic` or `probe_task` sits next to your credential. The kit is validated after the overlay.
+  - A kit that declares `sandbox: false`, or carries a credential without declaring `sandbox: true`, keeps its own `auth`: it may be the live-mode principal the storyboard tests (adcontextprotocol/adcp#6735). An absent `sandbox` is never read as sandbox, as in `getSandboxEntities()`.
+  - A storyboard that declares no kit gets `{ auth: test_kit_auth }`, as it would from a run-level kit. A declared kit that cannot be loaded (no compliance root, or no such file) gets no overlay, so its `from_test_kit` steps fail as a configuration error, as they would without `test_kit_auth`.
+  - Without run-level `auth`, `comply()`'s own discovery authenticates with `test_kit_auth`, as it does with `test_kit.auth`.
+  - `probe_task` is required and must be allowlisted. `test_kit` and `test_kit_auth` together throw `TestKitValidationError` before the agent is contacted. `@adcp/sdk/testing` exports the `TestKitAuth` type, the shape of both `test_kit.auth` and `test_kit_auth`.
+
+### Patch Changes
+
+- e23aa57: Keep the SDK error class on `result.errorInstance` for creative-bearing tasks (`create_media_buy`, `update_media_buy`, `sync_creatives`, `get_products`, `list_creatives`, `get_media_buys`, `get_media_buy_delivery`, `get_creative_delivery`). The canonical creative boundary rebuilt every typed error on `Error.prototype`, so a signed `create_media_buy` refused with HTTP 401 returned a plain `Error` that failed `instanceof AuthenticationRequiredError`, and `IdempotencyConflictError`, `IdempotencyExpiredError`, the `Account*Error` classes, `ActionNotAllowedError` and `NeedsAuthorizationError` lost their class the same way. SDK error classes now keep their prototype, with their sanitized own data fields (non-enumerable ones stay non-enumerable) and, when the stack formats to a string, a stack sanitized like `message`. Errors whose class is not an SDK class, including adopter subclasses of SDK classes, are still rebuilt on `Error.prototype`.
+- ed7888c: Fix the request-signing capability cache missing on every call for a client that sends per-call correlation headers. `capabilityPrincipalScope` hashed every agent header into the cache key, so a fresh `traceparent`, `x-request-id` or `x-<vendor>-debug-id` on each call gave each call its own key and re-read `get_adcp_capabilities` before every signed request, while the shared discovery cache, which already leaves those headers out, hit. The signing scope now leaves out the headers `isCorrelationHeader` matches, the same rule the discovery cache uses. Credential and tenant/routing headers still split the key, so one principal never reuses another's signing policy. Refs #3718.
+
+## 17.0.0-beta.39
+
+### Patch Changes
+
+- b9a1efd: Add structured, allowlisted diagnostics for HTTP 401 and 403 responses. `AuthenticationRequiredError.authDiagnostics` (on rejected SDK-signed requests) and `TransportActivity.authDiagnostics` (on `onTransportActivity` `response_received` events with status 401 or 403) carry the parsed outbound `Signature-Input` parameters (`label`, `keyid`, `alg`, `created`, `expires`, `tag`, covered components, and whether a nonce was sent), the outbound `Content-Digest`, the normalized `WWW-Authenticate` scheme with a recognized `error` code and a token-only `realm`, and the AdCP version pin. They never include `Signature` bytes, the nonce value, or request-body data. Every value is screened against request credentials; see the signing guide for the exact rule. Existing fields, messages, and `responseBody` behavior are unchanged. New public types: `AuthFailureDiagnostics`, `RequestSignatureDiagnostics`, `WwwAuthenticateDiagnostics`.
+
+  Also redact echoed request signatures. When a seller echoes the `Signature` the SDK sent, the signed-rejection `responseBody` excerpt, its raw-capture headers, and `onTransportActivity` response bodies now mask it. This covers both the `sig1=:…:` header value and bare signature bytes in either Base64 alphabet. Previously only echoed bearer tokens and custom credentials were masked in the rejection excerpt. `Signature-Input` parameters stay visible.
+
+## 17.0.0-beta.38
+
+### Patch Changes
+
+- 8e32d00: A buyer no longer signs a request just because it carries webhook credentials when the seller's fetched capabilities advertise no request signing. Such a request includes `push_notification_config.authentication`, a reporting or artifact webhook's `authentication`, or `accounts[].notification_configs[].authentication`.
+
+  The AdCP 3.x rule that elevates these requests to a signature applies only to sellers that support request signing (security.mdx, webhook callbacks, condition (b), deprecated in 3.x and removed in 4.0). A seller that advertises no `request_signing` cannot verify the signature, so it buys nothing. Some of those sellers rejected the signed request outright with `request_signature_required` (adcontextprotocol/adcp#9204).
+
+  Behavior is otherwise unchanged:
+  - A seller that advertises `request_signing.supported: true` still gets these requests signed, whether or not the operation is in `required_for`.
+  - A cold or expired capability cache, or one whose discovery failed, still signs, because the seller's advertisement is unknown. Failed discovery now includes an MCP tool error from `get_adcp_capabilities` and any payload without the required `adcp` object; those entries carry `discoveryFailed: true`, and an MCP tool error is cached for the 60-second negative window instead of the full TTL.
+  - `buildAgentSigningFetch` accepts an optional `isCapabilityStale`; `createAgentSignedFetch` passes its cache's check.
+  - `always_sign`, `required_for`, `warn_for` and `sign_supported` decide signing exactly as before.
+
+## 17.0.0-beta.37
+
+### Minor Changes
+
+- 56d566e: Reliable Reporting buyer reconciliation: expected periods can describe a configuration registered with `scope: { all_media_buys: true }`, where the seller freezes the buy set at `period.end`.
+  - `ExpectedReportingPeriod.membership` (`ExpectedReportingMembership`) is `{ kind: 'media_buy_ids' }` by default, which keeps today's exact `mediaBuyIds` and `coverage` equality, or `{ kind: 'all_media_buys', requiredMediaBuyIds? }`. An `all_media_buys` expectation omits `mediaBuyIds` and `coverage`; sending either, an unknown kind, or a `requiredMediaBuyIds` that is not an array of non-empty strings throws `ReportingReconciliationError` `INVALID_EXPECTED_MEMBERSHIP` before any seller read. Such a period matches an obligation on its identity alone, so an existing obligation is never reported missing. To be definitive, the obligation has to carry valid coverage evidence whose partition equals its own `media_buy_ids`, with `scope_resolved_at` and `coverage.evaluated_at` at the instant `period.end` (compared by value, not spelling), and meet `coverageRequirement`. A failure is a blocking reason on the matched obligation (`SCOPE_CUTOFF_MISMATCH`, `COVERAGE_SCOPE_MISMATCH`, `COVERAGE_REQUIREMENT_NOT_MET`). An empty set with full coverage is an explicitly evaluated zero-buy period.
+  - A `requiredMediaBuyIds` entry the seller omitted is a blocking per-buy issue on `ObligationReconciliation.issues` (`ReportingMembershipIssueV1`, code `REPORTING_SCOPE_MEMBER_MISSING`, `blocking: true`). The obligation still matches and is consumed for the buys it lists, but the result's `definitive` is false, and the omitted buy must never be marked reported or covered for that period.
+  - Type change: `ExpectedReportingPeriod` is now a union over membership, so reading `mediaBuyIds` or `coverage` from an un-narrowed value gives `string[] | undefined` and `ExpectedReportingCoverage | undefined`. Objects built with `mediaBuyIds` and `coverage` type-check unchanged. `SubscriptionExpectationTemplateV1` does not accept `membership`, and `toExpectedReportingPeriodsV1` strips one a template supplies at runtime, because subscription obligations always carry a buyer-computed set.
+  - `@adcp/reporting-storage`: the GCS delivery fence binds an exact buy set and coverage, so it does not support `all_media_buys`. The adapter still refuses an expectation without `mediaBuyIds` and `coverage` with `HOST_CALLBACK_FAILED`, as before. An expectation that sends `all_media_buys` together with those pins now fails the fence with `CONTENT_CONFLICT`.
+
+### Patch Changes
+
+- 275d30d: A caller pinned to AdCP 3.0 now receives each task's decision in the 3.0 `status` field. AdCP 3.1 renamed these fields off `status` without changing their values. Converting a response down to 3.0 dropped the 3.1 field and left the task status `completed` in its place. The affected fields are `check_governance` `verdict`, `report_plan_outcome` `outcome_state`, `acquire_rights` `rights_status`, and each `get_plan_audit_logs` check entry's `verdict`. A 3.0 caller could not tell `approved` from `denied`, and strict response validation rejected the response.
+
+  The 3.0 conversion now moves the decision into `status` and reports a `pre31_decision_status_moved` drift. A response that carries only the task status `completed` and no decision has that status removed, so it is never read as a decision. The conversion applies to tool responses, task polls and task webhooks.
+
+  The dispatcher now classifies a handler's outcome before the response is converted, at the server's release, where a decision is not the task status. At 3.0, a business outcome in `status` (a rejected `acquire_rights`, or a media buy whose `media_buy_status` is `rejected` or `canceled`) used to read as a failed task. Strict response validation skipped it, and its idempotency claim was released, so a retry with the same key ran the handler again. Such a response is now validated, cached and replayed with `replayed: true`, as it already was at 3.1 and later.
+
+  Fixes #3743.
+
+- 07d1193: `createAdcpServer` now validates a response with the envelope `status` of the release it serves, not the server's own release. The status was stamped at the server's release before the response was converted down, and the served release's rules applied only after validation. So a 3.2 `decline_proposals` answer carried `status: "completed"`, which the 3.2 schema forbids, and failed response validation with `VALIDATION_ERROR`. The status is now set at the served release before validation, the same way `finalize` sets it.
+
+  A submitted task also keeps `status: "submitted"` at 3.2. The 3.2 `decline_proposals` async arm (`compact-task-submitted`) requires it, but the 3.2 status removal deleted it.
+
+  Fixes #3754.
+
+## 17.0.0-beta.36
+
+### Minor Changes
+
+- b497b8e: Externally settled task handoffs accept `push_notification_config` (#3761). Pass `taskSettlementCoordinator: createPostgresTaskSettlementCoordinator({ registry, publisherScope, authenticationAdapter })` to `createAdcpServerFromPlatform`, on the same `createPostgresTaskRegistry` (with `storageId`) you pass as `taskRegistry`, and add the registry table's new `push_binding` column (new tables from `getDecisioningTaskRegistryBootstrap()` have it; upgrade an existing table with the new `getTaskPushBindingMigration({ tableName })`). A request with `push_notification_config` may then return `ctx.handoffToTask(fn, { settlement: 'external' })`. Before the producer runs and before the buyer gets `submitted`, the SDK stores the buyer's validated route on the task row, under its row lock: the URL, `operation_id`, signing profile, and the token, protected by the adapter. The task reports `has_webhook: true`. Run a webhook recovery worker for `coordinator.recovery`. The binding's location follows the registry identity in the task ref, so no coordinator setting (such as `publisherScope`) can make a worker miss it, and a bound task never falls back to a caller-supplied route. If the column is missing, the handoff fails with a migration message before any task is created.
+
+  A worker settles with the new `completeBoundPushTask(coordinator, taskRef, result)` / `failBoundPushTask` / `rejectBoundPushTask`, or with `applyTaskSettlementIntent(intent, { coordinator })` without `push`. These read the stored route, so the worker never supplies or changes the destination or token. Delivery uses the coordinator's existing outbox transaction and webhook recovery worker, with the same signing, retry and idempotency as the other push helpers. The binding also records the server's release and the served release, so the webhook result and its `errors[]` are projected onto the buyer's served release with the same conversion as a framework-settled task's webhook (DR-0024). A worker on a later SDK that no longer packages the preview recorded at handoff refuses (`TaskPushSettlementConfigurationError`, nothing written) to checkpoint a webhook it cannot convert; an exact retry of an already checkpointed settlement still returns `already_terminal`.
+
+  `completeScopedPushTask` / `failScopedPushTask` / `rejectScopedPushTask` keep working for application-managed push tasks. On a bound task they throw the new `TaskPushBindingMismatchError` for any different URL, token, `operation_id`, signing profile or added transport authentication.
+
+  Without a coordinator (for example an in-memory registry), or with a token and no `authenticationAdapter`, the handoff is still refused at `ctx.handoffToTask(...)`, with a message that names the missing piece.
+
+  `TaskPushSettlementConfig` gains an optional `signingProfile`. A registry table without the `push_binding` column keeps working for application-managed push tasks. `WebhookAuthenticationContext.purpose` gains `'task_push_binding'` for bound tokens.
+
+### Patch Changes
+
+- 965dd6b: Capability discovery on a client pinned to a preview release (for example `adcpVersion: '3.3.0-rc.3'`) now returns the seller's answer at that release when the seller advertises it, so preview-only features are no longer read as undeclared (adcp-client#3765, #3715).
+  - **Re-probe at the pin.** Discovery for a preview pin still goes out unpinned first. When that answer lists the exact pin in `adcp.supported_versions` but was served at another release, the client asks once more, pinned to it, and uses the pinned answer. It applies to `getAdcpCapabilities()`, to the internal capability probe behind `getCapabilities()` and feature checks such as `supports('experimental:media_buy.collection_catalog')`, and to storyboard and `comply()` profiling. The pinned answer is what gets cached, including in a shared `discoveryCache`. A seller that does not list the exact pin is not re-probed and keeps its unpinned answer. `comply()`'s `major-only` fallback for older sellers is unchanged.
+  - **When the re-probe is skipped or falls back.** If the pinned request fails, the unpinned answer is returned, as with the existing stable-pin retry. An abort or timeout still propagates. A call with its own `operationId` is not re-probed, so the returned task keeps that id. A pin you choose yourself (`adcp_version` or `adcp_major_version` in params, or an explicit `versionEnvelope`) is sent as-is, with no re-probe or retry.
+  - **Seeing which release answered.** Read `result.metadata.adcpVersion` (the seller's echoed release, also `data.adcp_version`) and compare it with your pin at release precision. A different release means the seller did not answer at your pin. `getCapabilities()` reports the same release as `servedVersion`. On a re-probed answer, `result.metadata.wireAdcpVersion` also carries the client pin the re-probe was sent at.
+  - **Shared `discoveryCache` keys.** A client with an explicit `versionEnvelope` now has its own shared-cache key. Its discovery reaches a different release than the default policy's, so the two no longer serve each other's capabilities. Keys for clients without an explicit envelope are unchanged. A client with one starts from a cold cache once.
+  - **Per-call pin.** `getAdcpCapabilities({ adcp_version })` now accepts a full-semver value: `'3.3.0-rc.3'` is collapsed to the wire form `'3.3-rc.3'` before request validation, which used to reject it. Other values are passed to validation unchanged.
+
+  Storyboard runs pinned to a prerelease now build the agent profile from the pinned answer when the agent advertises the exact pin. Capability-gated prerelease storyboards then run against those agents instead of grading as `capability_unsupported`.
+
+## 17.0.0-beta.35
+
+### Patch Changes
+
+- 97129aa: **Beta-channel break for rc.0 pins:** this SDK advertises and negotiates only the AdCP `3.3-rc.3` preview and no longer packages or advertises `3.3-rc.0`. A buyer or seller still on rc.0 will not select the 3.3 preview with this release; the pair negotiates a shared stable release (3.2.8, 3.1.31 or 3.0.25) instead. Upgrade both sides together to keep exercising 3.3 preview features. An explicit `adcpVersion: '3.3.0-rc.0'` (or `'3.3-rc.0'`) pin now fails with a configuration error.
+
+  Adopt the signed AdCP 3.3.0-rc.3 bundle (tag commit c5f39849d5be, sha256 9c0f4b2b61be..., cosign-verified), replacing 3.3.0-rc.0. The SDK never packaged rc.1 (withdrawn before publication) or rc.2. Public types, Zod schemas, tool metadata and the packaged compliance corpus are regenerated from the rc.3 release.
+  - **`metric_id` withdrawn from performance standards (adcontextprotocol/adcp#8501):** `PerformanceStandard`, `CanonicalPerformanceStandard` and `required_performance_standards` entries no longer declare it; it is planned for 4.0. Code that set it on rc.0 no longer type-checks. The `evaluator` `x-entity` value returns as deprecated.
+  - **`PROPOSAL_TERMS_CHANGED` (adcp#9168):** the new standard error code for an `accept_proposal` whose `proposal_terms_digest` does not match the committed proposal's current `terms_digest`. It is in `STANDARD_ERROR_CODES` (`recovery: 'correctable'`), and the buyer retry policy treats it as a re-quote. The `compact_product_lifecycle` storyboard now attempts acceptance with a mismatched digest first; any refusal passes.
+  - **Additions:** the `postal_area` reporting dimension and `dimension_systems` on reporting offerings, selectors and report definitions (adcp#9049; selector matching shipped in 17.0.0-beta.33); the experimental DOOH impression basis (`impression_basis`, `audience_multiplier`, `impression_basis_breakdown`, new `ImpressionEstimationBasis`).
+  - **Clarifications:** the single-value form of 17 scalar-or-list unions is deprecated (adcp#8477); payloads that two `oneOf` branches both matched now validate (adcp#9051), among them property IDs in property feature results. Campaign-governance rule changes change no wire field.
+  - **`adagents.json` with both shapes is the URL reference (adcp#9051):** `validateAdAgents`, the property crawler and `NetworkConsistencyChecker` now follow a valid HTTPS `authoritative_location` even when the file also carries inline `authorized_agents`, and ignore the inline entries. Before, they used the inline entries and never fetched the authoritative file. A file whose `authoritative_location` is not a valid HTTPS URL keeps its inline authorization, as before.
+  - **Content-standards successes with advisory `errors[]` (adcp#9051):** a `get_content_standards` response carrying `standards_id` is now classified as a success even when it lists `errors`. Before, the client reported it as a failed operation.
+  - The proposal-terms review table, canonical storyboard fixtures and reporting-subscription vectors are unchanged from rc.0 and are re-pinned to v3.3.0-rc.3.
+
+## 17.0.0-beta.34
+
+### Patch Changes
+
+- f4cd027: `ctx.handoffToTask(...)` now refuses a handoff the framework cannot dispatch when it is called, not after the handler returns (#3761). For a request that carries `push_notification_config`, an external handoff (`{ settlement: 'external' }`), or a framework handoff on a server without task webhooks, throws the same structured `AdcpError` (`UNSUPPORTED_FEATURE`, `recovery: 'correctable'`, `field: 'push_notification_config'`, `details: { feature: 'task_webhook_delivery' }`) from the `handoffToTask` call, so handler code after it, such as a call to a remote agent, does not run. The tool's other request-determined handoff refusals move to the call too, checked first in dispatch order: a wholesale `get_products` / `get_signals` request, an external handoff on a proposal-backed `create_media_buy`, and a request with no resolved account. External settlement on a process-local registry also fails at the call. Because the check runs at the call, a handler that builds a marker eagerly and then answers synchronously (`const h = ctx.handoffToTask(fn); if (fast) return sync; return h;`) now fails with `UNSUPPORTED_FEATURE` when the request carries `push_notification_config` and the server has no task webhooks. Call `handoffToTask` only on the path that returns it. New `ctx.canHandoffToTask(options)` returns `{ ok: true }` or `{ ok: false, error }` with that error, so a proxying handler can check before it starts remote work. On a tool that does not accept a handoff, it returns `ok: false`. Dispatch still runs the same check as a backstop. `RequestContext` gains the required `canHandoffToTask` member, so a hand-built `RequestContext` test double needs it too.
+- 07262da: `createAdcpServer` and `createAdcpServerFromPlatform` now convert errors and task results that the framework builds itself to the release a caller is served, as DR-0024 requires. Before, a caller pinned below the server's release could receive fields its release does not define. Examples are AdCP 3.3's `error.mutation_outcome` on a 3.2 caller, and 3.2's `error.buyer_reason` on a 3.1 caller.
+  - **Errors.** Every error is converted against `core/error.json`, one release step at a time, with the same schema diff that task responses get. That covers the envelope `adcp_error` and each `errors[]` item, whether the framework built it (validation, version, idempotency, account and refusal errors) or a handler returned or threw it. The conversion runs before the two-layer mirror, so both layers agree. Declared-input rejections and the `tasks_get` polling tool get it too.
+  - **Error-classified responses.** A handler's `errors[]` arm, and any response whose `status` is `failed`, `rejected` or `canceled`, now go through the same response conversion as successful responses. Before, they skipped it.
+  - **Task polls.** `get_task_status` and `tasks_get` now convert the stored `result` of failed and rejected tasks, not only completed ones. They also convert a failed task's `error` summary.
+  - **Task webhooks.** The terminal task webhook's `result` is converted from the server's release to the release the originating request was served. That covers completed and rejected results, and the `errors[]` of a failed task.
+  - **`mutation_outcome` on `errors[]`.** At the server's release, a handler's standard-code `errors[]` item and the `errors[]` the framework mirrors from `adcp_error` now keep `mutation_outcome`. Before, both dropped it, so the two error layers disagreed.
+  - **Reporting.** Every removal is reported to `onVersionTranslation`, and in task webhooks to the logger, as `version_downgrade_fields_dropped` drift.
+
+  Responses to callers at the server's release are unchanged.
+
+## 17.0.0-beta.33
+
+### Minor Changes
+
+- 4bce3fc: Support the AdCP 3.3 `refine_proposals` additions: the experimental `extend_hold` action (`media_buy.hold_extension`), `include_collections` / `collections` (`media_buy.collection_cards`), and `expected_confirmation_at`.
+  - **Requests.** `validateRefineProposalsRequest` and `buildRefineProposalsRequest` accept `action: "extend_hold"` on AdCP 3.3. An entry carries only `proposal_id`, `action` and `ext`, and a batch with `extend_hold` contains only `extend_hold` entries. When the seller's capabilities are known, `media_buy.proposal_refinement.hold_extension` must be `true`; otherwise the action fails with `VALIDATION_ERROR`, as the spec requires of a seller that does not declare it. `include_collections` is accepted as a boolean on 3.3. On AdCP 3.2 both are refused, and unknown keys are still rejected. `createAdcpServer` runs the same validator, so a hand-written `refine_proposals` handler now receives these requests.
+  - **Responses.** A successful extension verifies like a finalize: one committed successor whose parent is the source, with a future `expires_at`, all-or-none across the batch. Under a 3.3 contract, `collections` is accepted on a completed response when the request set `include_collections` (each entry is checked against `core/response-collection.json`), and `expected_confirmation_at` on a submitted response. A 3.2 contract still rejects both.
+  - **Source checks.** `verifyHoldExtension(source, successor)` checks the successor against the committed source: same `terms_digest`, `hold_policy` and `hold_placed_at`, and a later `expires_at`. `ProposalNegotiator.extendHold(proposal)` sends the action and runs those checks.
+  - **Capabilities.** `ProposalRefinementCapabilities.hold_extension` is projected to AdCP 3.3 callers only, and `createAdcpServer` adds `media_buy.hold_extension` to `experimental_features` when it is declared, as the 3.3 schema requires.
+  - **Types.** `ExtendHoldProposalRefinement` joins the `ProposalRefinement` union. `RefineProposalsRequest.include_collections`, `RefineProposalsCompletedResponse.collections` and `RefineProposalsSubmittedResponse.expected_confirmation_at` are added.
+
+  `createProposalRefinementHandler` does not implement hold extension yet (#3600). It refuses `hold_extension: true` at construction and answers `extend_hold` with `VALIDATION_ERROR`; serve the action from a custom handler.
+
+### Patch Changes
+
+- ec52e97: `createAdcpServer` with a prerelease `adcpVersion` and no `capabilities.supported_versions` no longer advertises or negotiates a different prerelease that the SDK packages. The derived window is the stable releases plus the configured preview, so a seller that registers its own preview bundle does not also serve the SDK's. The `adcpVersion` docs now state that handlers run in the ceiling release for every caller, so raising the ceiling to a preview changes the shape handlers return for older pins.
+- b22493e: Reporting subscriptions: offering selection honours `selector.dimension_systems` (adcontextprotocol/adcp#9049). An offering matches only when its `dimension_systems.metro` equals the selector's and its `dimension_systems.postal_area` includes every selector entry. A key the selector omits accepts any system. The canonical vectors are synced to the #9049 merge, adding `match-metro-system-named`, `match-metro-system-omitted` and `match-postal-systems-subset`.
+- e48377b: Storyboard strict response check: validate the seller's payload as sent against the served release's schema (adcp-client#3751). The check prepared the payload for the SDK pin's generated Zod schemas, so for a seller serving AdCP 3.2.x it added `status: "completed"` to a synchronous `decline_proposals` answer and then validated that against the 3.2.x JSON Schema, which forbids `status` on that arm. Every conforming 3.2.x `decline_proposals` answer failed, and storyboards `media_buy_seller/declined_proposal_execution` and `declined_proposal_refinement` could not pass for a 3.2.x seller under a 17.x runner. `prepareResponseForSchemaValidation` now takes the version whose schema judges the payload (defaulting to the SDK pin, so the Zod call sites are unchanged), and the strict check passes the served release.
+
+## 17.0.0-beta.32
+
+### Patch Changes
+
+- c9e8f17: Keep compiled validators and parsed inputs across schema-root re-entries and, opt-in, across processes. With `ADCP_VALIDATOR_CACHE_DIR` unset, empty or relative, only the in-process re-entry change applies and no cache code loads. Validation results, diagnostics, tool lists and loader epochs are the same with the cache off, cold and warm.
+  - Re-entering an unchanged schema root (`withExternalSchemaRoot`, `registerExternalSchemaRoot`) keeps the loader states and generation when every document has the same path, inode, size, mtime and ctime, all older than 3 s. A rewritten, freshly written or other root, or an unregister, starts a fresh epoch as before.
+  - With `ADCP_VALIDATOR_CACHE_DIR` set to an absolute directory, the first process stores each compiled bundled validator as Ajv standalone code, keyed by a digest of the prepared schema, the loader code, the Ajv and ajv-formats versions and the Ajv options; later processes load it instead of compiling. `ADCP_VALIDATOR_CACHE_MAX_MB` caps the directory (default 512). The directory and entries must belong to the current user with no group or other access; entries are written atomically, checked against the SHA-256 in their header, and any doubt falls back to the live compile.
+  - The same directory holds schema-root document identities (a record is used only while the document's stat key is unchanged), parsed storyboard YAML (keyed by the document text, the parser module's code, the `yaml` version and the SDK version; a document with YAML errors or warnings is never stored), and recorded tools/list compiles of modular request schemas (keyed by the root's content, the loader code, the Ajv and engine versions, the bundle key and the tool; only successful compiles are recorded).
+
+- c9e8f17: Do schema and compliance work once, or only when it is needed. Results, thrown errors and their messages are unchanged.
+  - External schema-root checks (`registerExternalSchemaRoot`, `withExternalSchemaRoot`, `withServedReleaseSchemaRoots`) read each document once per call, and reuse what they read from an unchanged on-disk document (same inode, size, mtime and ctime, last changed more than 3 s ago) across calls and across the ESM and CommonJS builds.
+  - The diagnostic hook that runs on every validator function Ajv generates compares character codes instead of matching regular expressions over the source; it takes about a quarter of the time.
+  - The AdCP 3.3 draft identity schemas are registered on the first identity validation instead of at import, so importing `@adcp/sdk`, `@adcp/sdk/server` or `@adcp/sdk/testing` no longer builds an Ajv instance for them.
+  - `createAdcpServer` reads no schema document: it no longer computes an Error-arm inventory it never used. `getErrorArmDescriptor(tool, version)` reads one tool's response schema, once per bundle key, root and generation, and two-layer error emission calls it only when a response carries an error. `getToolsWithErrorArm` stays.
+  - The storyboard index, capability resolution, `resolveBundleOrStoryboard` and `loadSpecialismDetail` share one parse per compliance bundle and one classification per universal file per compliance scope, and return detached copies. Resolution and the single-bundle paths now report the resolved compliance directory for a relative root, as the index already did.
+
+## 17.0.0-beta.31
+
+### Patch Changes
+
+- e2b1233: Internal dependency security updates; no API or behavior change. The lockfile moves `hono` 4.13.13 to 4.13.19, `@hono/node-server` 1.19.17 to 1.19.19 and `fast-xml-parser` 5.11.2 to 5.12.1 for newly published advisories. The CI security audit now runs `scripts/security-audit.mjs`, which still fails on every high or critical advisory except GHSA-fc5q-39xc-vjpf (picomatch ReDoS), which has no patched release and is reached only through build, lint and release tooling.
+- 2995c6e: The storyboard runner no longer records `context.media_buy_id` or `context.media_buy_status` from an interim `create_media_buy` or `update_media_buy` task envelope (`submitted`, `working` or `input-required`). Before, a `working` envelope that carried a `media_buy_id` populated the context as if the buy had completed synchronously (or the update had applied), so storyboards that gate on `context.media_buy_id` (such as `webhook_emission`'s synchronous-completion check) misclassified an asynchronous seller. Any other response extracts as before. A storyboard that needs the identifier from an asynchronous create can capture it with a `task_completion.media_buy_id` context output (adcp-client#3682).
+
+## 17.0.0-beta.30
+
+### Minor Changes
+
+- afb7415: Publish trusted package-item coverage in Core reporting revisions and status. Freeze each package item's media-buy binding in the reporting configuration and obligation, include that buy ID in inline callback constituents, and reject package rows outside the frozen covered pairs before publication. A new package requires a new configuration generation. Leave new control-total units unstated until they can be verified against the pinned report definition; correction deltas retain units from an existing official revision.
+
+## 17.0.0-beta.29
+
+### Minor Changes
+
+- 4393a0e: **Beta-channel break for beta.6 pins:** this SDK advertises and negotiates only the AdCP `3.3-rc.0` preview, the first 3.3 release candidate, and no longer packages or advertises `3.3-beta.6`. A buyer or seller still on beta.6 will not select the 3.3 preview with this release; the pair negotiates a shared stable release (3.2.8, 3.1.31 or 3.0.25) instead. Upgrade both sides together to keep exercising 3.3 preview features. An explicit `adcpVersion: '3.3.0-beta.6'` (or `'3.3-beta.6'`) pin now fails with a configuration error.
+
+  Adopt the signed AdCP 3.3.0-rc.0 bundle (tag commit b5ac0e1bf733, sha256 bdcacb0bb548..., cosign-verified), replacing 3.3.0-beta.6. Public types, Zod schemas, tool metadata and the packaged compliance corpus are regenerated from the rc.0 release.
+  - **Renamed experimental values, no alias (adcontextprotocol/adcp#8989):** execution readiness `input_required` is now `input-required`, creative change kind `click_through` is now `clickthrough`, and delivery projection end state `underdelivery` is now `under_delivery`. The generated types follow.
+  - **Reserved-word-safe replacements (adcp#8915):** `passed` replaces `pass` (content-standards verdicts, `get_media_buy_artifacts` `local_verdict`, registry feed compliance tracks), `all` replaces `global` (`RATE_LIMITED` scope), and `full_name` replaces `name` (signal onboarder `match_keys`). The originals stay valid and deprecated through 3.x. Version projection to a pre-3.3 seller or caller now maps a replacement back to the value it supersedes (`passed` to `pass`) instead of dropping it.
+  - **Additions:** Instagram, Facebook, Snapchat and X distribution identifier types (adcp#8995); `creative.assignment_operations` (adcp#8997), which sellers declare through the new `creative.assignmentOperations` capability option and buyers read from `CreativeCapabilities.assignmentOperations` (newly exported with `CreativeAssignmentOperation`; a compact seller with a creative library must list `assign`); audience targeting without inline member push (adcp#8996); `image_carousel` `cta_values` (adcp#9001). `by_package` should carry a row (adcp#8970), inline `submitted` branches are aligned (adcp#8934), and `sync_plans` accepts an omitted `human_review_required` (adcp#9007).
+  - The proposal-terms review table, canonical storyboard fixtures and reporting-subscription vectors are unchanged from beta.6 and are re-pinned to v3.3.0-rc.0.
+
+### Patch Changes
+
+- 5f61fde: Keep stable AdCP pins on stable releases and require exact prerelease pins in server negotiation. Report the selected release in MCP tool discovery metadata.
+- acab9ec: Accept the `ext` vendor extension point on `refine_proposals`. `validateRefineProposalsRequest`, which `createAdcpServer` runs before every handler, rejected `ext` on the request and on finalize and revise refinements with `VALIDATION_ERROR`, though the schemas allow it. `ext` is now accepted there when it is an object, and every other unknown key is still rejected. Response verification also accepts `ext` on result items. The request, refinement and result types carry an optional `ext`.
+- 6c74752: Refresh the registry OpenAPI snapshot and generated types for the published storyboard verdict explanation (adcontextprotocol/adcp#8576): `verdict_explanation` on storyboard results, with the new `StoryboardVerdictExplanation` and `StoryboardVerdictContributor` schemas. It explains why a storyboard failed when no counted step did, and is populated only for owners and operators. The field is nullable and the change is additive.
+
+## 17.0.0-beta.28
+
+### Minor Changes
+
+- e71e710: A failing storyboard now says why it failed, even when no step did (adcontextprotocol/adcp#8576). Before, a storyboard whose verdict failed without a counted failed step surfaced only as a synthetic `<storyboard_id>/storyboard` scenario reading "storyboard-level verdict failed".
+
+  `runStoryboard()` sets three fields on every failing `StoryboardResult`:
+  - `verdict_reason`: the primary cause. One of `step_failed`, `assertion_failed`, `controller_prerequisite_unmet`, `required_phase_not_executed`, `no_executed_steps`, `fixture_error`, `coverage_unverified`, `runner_error`, `unexplained`. `runner_error` separates a runner or host refusal from an agent failure.
+  - `verdict_detail`: one line of runner-authored text.
+  - `verdict_contributing[]`: the steps, assertions, phases and requirements behind the verdict, with skip reasons, unmet requirements and pass indexes.
+
+  These fields also reach:
+  - comply()'s synthetic `<storyboard_id>/storyboard` scenario. It carries the same fields, and its `summary` appends the detail after "storyboard-level verdict failed".
+  - `ComplianceResult.verdict_explanations[]`: one entry per failing storyboard, with a `fix_command`. `storyboard_level: true` marks the ones no `failures[]` row explains.
+  - The compliance summary's `incomplete_storyboards[].verdict_reason`.
+  - The human output of `adcp storyboard run` and comply, which print the reason, and the `--summary-file` Markdown.
+
+  Use `explainStoryboardVerdict(result)` to explain a result from an older runner. Use `attachStoryboardVerdictExplanation(result, storyboard)` after regrading one.
+
+  The fields only explain the verdict. `overall_passed`, the step counts, `failures[]`, and every track and bundle grade are unchanged.
+
+## 17.0.0-beta.27
+
+### Minor Changes
+
+- eb59540: New `resolvePublisherSigningKeyPin(adAgents, agentUrl, { adcpVersion, at, country, propertyIds })` computes a publisher's `signing_keys` pin for one signed message. This is the SDK side of adcontextprotocol/adcp#9016.
+
+  Under AdCP 3.3 more than one `authorized_agents[]` entry can match one agent, for example an origin-only entry next to the agent's full URL. Only entries that match the agent and authorize the message's scope count. Such an entry:
+  - resolves to something, so an unresolvable or signals-only entry does not count;
+  - is inside its `effective_from` / `effective_until` window;
+  - covers the country and each requested property.
+
+  An entry that authorizes nothing for the message never pins or unpins it.
+
+  Among the entries that count:
+  - The publisher pins the agent only if every one carries `signing_keys`; one with none (absent or empty) means no pin.
+  - Otherwise the result is the union of their keys. A key repeated identically appears once, and copies that differ in `revoked_at` are all kept, so the earliest revocation applies whatever the entry order.
+  - With `propertyIds`, each property gets its own pin and the result keeps only the keys every pinned property allows.
+
+  What it returns:
+  - `undefined` when the publisher does not pin the agent for the message.
+  - `[]`, which `PublisherSigningKeyPin` reads as "accept no key", when the agent is not authorized for the message: not listed, ambiguous below 3.3, no entry covering the scope, or a property no entry covers. So it drops into `PublisherSigningKeyPin.signingKeys`, and `?? null` gives a `refresh` result.
+  - The publisher's own pin when one exact entry matches, as below 3.3.
+
+  It is exported from `@adcp/sdk` and `@adcp/sdk/discovery`, with the `PublisherSigningKeyPinOptions` type.
+
+  The SDK makes no pin decision from `adagents.json` itself: webhook `publisherPins` are supplied by the caller, and supply-path verification only lists `signing_keys` as an understood field. So no existing behaviour changes.
+
+  Other changes:
+  - `AuthorizedAgent` gains optional `signing_keys`, `countries`, `effective_from` and `effective_until`.
+  - The `matched_entries` and `AgentDirectoryPublisher.signing_keys_pinned` docs now state the rule. The directory flag is a scope-agnostic summary.
+  - This supersedes the 17.0.0-beta note that the AAO registry reports keys as pinned when any matching entry pins one.
+
+### Patch Changes
+
+- 786cfb2: `buildComplianceBundleResults` now grades a declined root capability gate as `not_applicable` on AdCP 3.1.24 and later 3.1 bundles, as it already did from 3.2. adcontextprotocol/adcp#7625 (adcp#7584) backported the "Applicability order" rule to the 3.1 line in 3.1.24 (and gated the governance scenarios on `media_buy.governance_aware`), so an optional scenario an agent never claimed no longer keeps its bundle `partial` there. For a 3.1 media-buy seller this clears the declined, non-`compliance_testing` scenarios in the `media-buy` protocol bundle and the `wholesale_feed_*` universal bundles (adcontextprotocol/adcp#8534).
+
+  Every other condition is unchanged: `compliance_testing.*` gates, unmet requirements and any execution evidence still cap the bundle. Bundles 3.1.0 to 3.1.23 and every 3.0 bundle lack the rule and keep capping.
+
+## 17.0.0-beta.26
+
+### Minor Changes
+
+- 2849dd6: Origin-only `authorized_agents[].url` entries authorize the agent at that origin under AdCP 3.3 (adcp-client#3695, the SDK side of adcontextprotocol/adcp#8943). adcontextprotocol/adcp#8939 documents the rule under DR-0023: an entry whose canonical form has the root path and no query, such as `https://agent.example.com`, matches any agent URL with the same canonical origin, including `https://agent.example.com/mcp`. An entry with a path still matches only that canonical URL, so a trailing slash, path case and the query stay significant for it. At 3.3 both sides also drop one trailing root-label dot from a DNS host (URL canonicalization step 2), so `https://agent.example.` matches `https://agent.example/mcp`, and a host ending in more than one dot matches nothing. A URL with userinfo still matches nothing. `canonicalizeAgentUrl` itself is unchanged.
+  - **`resolveAgentProperties(adAgents, agentUrl, { adcpVersion })`** applies the rule when `adcpVersion` is 3.3 or later (any 3.3 prerelease included). It defaults to the SDK's pinned `ADCP_VERSION`, which targets 3.3. Pass the negotiated release, for example `'3.2'`, to keep exact canonical-URL matching. An unparseable version also keeps exact matching. At 3.3 every matching entry authorizes the agent and the scope is the union of theirs (adcontextprotocol/adcp#9011): an exact entry and an origin-only entry, or two origin-only spellings of one origin, combine their `properties`, `cross_publisher` and `cross_publisher_expanded`, so a narrower entry never removes scope another matching entry grants. `unresolvable` is set only when the union is empty. The new `matched_entries` lists every matching entry; `matched_entry` stays the first. Below 3.3 nothing changes: more than one exact match still fails closed as `ambiguous_agent_url`.
+  - **New `agentUrlMatchesAuthorizedEntry(entryUrl, agentUrl, { adcpVersion })`** answers whether one entry matches an agent, with the same rule. **New `usesOriginOnlyAgentMatching(adcpVersion?)`** reports whether a release applies it. Both are exported from `@adcp/sdk` and `@adcp/sdk/discovery`.
+  - **`signing_keys`** are not read by the resolver. Read them from `matched_entries`; the AAO registry reports an agent's keys as pinned when any matching entry pins one.
+  - **`PropertyCrawler`** matches each agent under the release the agent served for `get_adcp_capabilities`, falling back to the new `adcpVersion` crawler option (default the SDK pin). The option is also passed to each agent's client.
+  - **Supply-path verification is unchanged.** Semantics version 1 keeps exact canonical-URL matching, origin-only entries included, until a new semantics version adopts the rule.
+  - `validateAdAgents` only locates and loads the file, so it has no matching to change. Its docs now point at `resolveAgentProperties` for the authorization check.
+
+- a824655: Storyboard capability gates accept `any_of`, and `contains` matches an object by a subset of its keys (adcontextprotocol/adcp#8998).
+  - `requires_capability`, `phases[].requires_capability` and each `requires_all_capabilities` entry may be an `any_of` group of two or more predicates, which passes when one of them passes. Groups nest, and each entry keeps its own schema-default and no-raw-capabilities rules. The loader validates every `any_of` group.
+  - `contains` and `not_contains` with an object value now match an array entry that carries every key of the value with an equal value; the entry may carry other keys. Scalars and arrays still match by structural equality, and governance task-mode matching is unchanged.
+  - New exports: `evaluateCapabilityPredicateAgainstCapabilities`, `isAnyOfCapabilityPredicate` and `capabilityPathPredicates`. `evaluateCapabilityPredicate` throws a `TypeError` for an `any_of` predicate.
+
+  An older runner reading an `any_of` gate throws while resolving its missing `path` when raw capabilities are available, and treats the gate as satisfied when they are not. Bundles that use either form need this release or later. See `docs/guides/STORYBOARD-CAPABILITY-GATES.md`.
+
+## 17.0.0-beta.25
+
+### Minor Changes
+
+- 3408d45: Restore the closed-schema guarantees that AdCP 3.3.0-beta.6 removed when it opened schemas (adcontextprotocol/adcp#8866). This follows up on the 3.3.0-beta.6 adoption.
+  - **Account projections keep declared members only.** `list_accounts`/`sync_accounts` identity objects (`account`, `operator_unit`, `identity_change`, `identity_change_preview`), reporting delivery states and `notification_configs` now drop every member their schema does not declare, at any depth. Credential-shaped keys, `ctx_metadata`, `authInfo` and write-only billing members are still refused outright; on `notification_configs` that newly includes a retained `webhook_secret` or `authentication.signing_secret`. These schemas declare no extension point, so in 17.0.0-beta.24 extension members passed through and now they are dropped.
+  - **Managed reporting delivery** (`@adcp/reporting-storage`): `assertMaterializationOutcome` refuses adapter evidence whose resource, verification or nested evidence carries undeclared members, as it did while the schemas were closed, so an adapter that adds a vendor field fails the delivery with `DELIVERY_FAILED`. Its invalid-evidence message now names the Zod issue code rather than quoting the adapter's value. New `undeclaredReportingMaterializationMembers` on `@adcp/sdk/reporting/ledger` lists the offending paths.
+  - **Notifications:** the runtime validates each payload against its webhook schema and refuses one that violates a `not` exclusion at any depth, including conditional ones: `access_token` on `reporting.delivery_ready`, `setup.url` on `account.status_changed`, `staged_update` on `creative.status_changed`. Other schema errors are not enforced, so partial payloads still emit. `proposal.offered` now carries identifier fields only, like `proposal.created`.
+  - **Reporting subscriptions:** `sync_principal` refuses a subscription scope whose single member is an unknown selector. Before, such a scope passed validation and the coverage engine treated it as every authorized account. The engine now covers all accounts only for an explicit `all_authorized_accounts: true`.
+  - **Bounded walks:** credential scanning records a `<too-deep>` hit instead of overflowing the stack, and `scrubExtensions` then drops the whole `ext` or `context` it could not inspect. The account projections fail with a typed error on values deeper than 256 levels. Reporting-status ingest omits diagnostics whose payload-derived pointer contains a control character (C0 and C1 controls, including CR, LF and ESC, and U+2028/U+2029).
+
+## 17.0.0-beta.24
+
+### Minor Changes
+
+- 0d8379a: **Beta-channel break for beta.5 pins:** this SDK advertises and negotiates only the AdCP `3.3-beta.6` preview and no longer packages or advertises `3.3-beta.5`. A buyer or seller still on beta.5 will not select the 3.3 preview with this release; the pair negotiates a shared stable release (3.2.8, 3.1.31 or 3.0.25) instead. Upgrade both sides together to keep exercising 3.3 preview features. An explicit `adcpVersion: '3.3.0-beta.5'` (or `'3.3-beta.5'`) pin now fails with a configuration error.
+
+  Adopt the signed AdCP 3.3.0-beta.6 bundle (tag commit bf4aa6dbb3b1, sha256 99c0ba47f42c..., cosign-verified), replacing 3.3.0-beta.5. Public types, Zod schemas, tool metadata and the packaged compliance corpus are regenerated from the beta.6 release.
+  - **Withdrawn 3.3 fields (adcp#8501):** beta.6 removes 3.3 additions from the deprecated tasks and withdraws others until 4.0. `get_products` loses `include_collections`/`collections` and `include_execution_readiness`/`execution_readiness` (now on `list_products`), the `target_audiences` filter, the `refine` package action and `refinement_applied` resolved times. `sync_creatives` assignments lose `landing_page_url` and `trackers`. `create_media_buy`/`update_media_buy` lose lineage (now on `buy_products`/`accept_proposal`), package `start_requires_all_creatives_approved` (set it through `control_media_buy`), package `target_audiences` and `artifact_webhook.signing_profile`. `price_adjustments` leaves every pricing option. `core/sla-window.json` returns to its 3.2 shape; business-time SLAs move to `core/creative-review-sla.json`. `available_installment_statuses` moves to the canonical reporting capabilities, and `billing_measurement.counting_mechanisms` is withdrawn. The generated types follow the schemas.
+  - **Signed terms bind every member (adcp#8884):** new error code `UNRECOGNIZED_TERMS` and `decline_proposals` reason `unrecognized_terms`. The buyer retry policy treats `UNRECOGNIZED_TERMS` like `UNSUPPORTED_FEATURE`; sellers must refuse members they do not interpret themselves.
+  - **Additions:** `media_buy.supported_delivery_types` in `get_adcp_capabilities` (adcp#8458); the experimental `https_put` reporting transport (adcp#8793); `installment_refs` on creative assignments (experimental `media_buy.installment_creative_assignment`, adcp#8972); geo display labels `geo_value_labels` and metro `value_labels` (adcp#8966; non-authoritative, now in `TargetingOverlayKeys`); video containers `3gp`, `m4v`, `mpeg`; `image_carousel` `card_image_sizes`; `supports_registry_policy_enforcement`. Schemas closed by accident in 3.3 accept additional properties again (adcp#8866).
+  - **Installment refinement (adcp#8974, experimental `media_buy.installment_refinement`):** the refinement helpers accept the `installment_changes` dimension in capability discovery, `validateRefineProposalsRequest` accepts `installment_changes` on 3.3 requests (closed `installment_ref`, 1-500 entries unique by product and installment) and refuses it on 3.2, `classifyProposalRefinementFailure` counts `unsatisfied_installment_changes`, and the response verifier requires each unsatisfied entry to repeat a requested one. New types `ProposalInstallmentChange` and `ProposalUnsatisfiedInstallmentChange`.
+  - **Report definitions (adcp#8983, experimental Reliable Reporting):** the reporting manifest inspector accepts report definitions at `contract_version` 1.0, 1.1 and 1.2. Before this release it accepted only 1.0. It requires `official_correction_mode: 'adjustments_only'` on 1.1 and 1.2 and, at 1.2, `package_id` alongside `media_buy_id`. Sellers must serve callers pinned below 3.3 only 1.0 or 1.1 definitions.
+  - **Opened schemas (adcp#8866):** where the SDK relied on a closed schema, it now refuses the known cases by name. Account projections refuse credential-shaped keys (including cloud-storage and client-secret names), `ctx_metadata`, `authInfo` and write-only billing members (`destination_billing_entity`, `billing_entity`, `bank`, `invoice_recipient`) in identity objects and reporting delivery states; other extension members pass, as the opened schemas allow. Reporting-status ingest still refuses undeclared status members. `proposal.created` notifications carry identifier fields only. `parseAccountChangeNotification` drops undeclared members. Reporting-subscription scope membership selects nothing for an unknown selector or a multi-key scope.
+  - **Proposal-terms verification:** the beta.6 review table drops the withdrawn `price_adjustments_resolution` and `sla-window` business-calendar contracts and reviews the geo display-label key-membership annotations.
+  - The vendored 3.3 ↔ 3.2 version-translation vectors drop the `get_products` and `create_media_buy` cases that no longer have a 3.3 surface. The canonical storyboard fixtures and reporting-subscription vectors are pinned to v3.3.0-beta.6; both are byte-identical to beta.5.
+
+### Patch Changes
+
+- 0d8379a: Refresh the registry OpenAPI snapshot and generated types: compliance results gain `incomplete_bundle_ids`, the relevant bundles (as `kind:id`) that keep Strict Spec partial because their evidence is incomplete, and the not-offered bundle description now covers agents that do not advertise request signing for `signed_requests`. The change is additive.
+
+## 17.0.0-beta.23
+
+### Patch Changes
+
+- 992716d: Capability discovery reaches sellers that do not advertise the client's preview release, or that gate the MCP `server/discover` probe.
+  - `getAdcpCapabilities()` no longer sends a preview pin such as `3.3-beta.5`. A preview pin is sent only to a seller that advertises that exact release, so preview discovery goes out unpinned, as the internal capability probe already did. A stable pin the seller refuses with `VERSION_UNSUPPORTED` is retried once unpinned. That covers a stable `wireAdcpVersion` on a preview client too. A pin you choose yourself is sent as-is: `adcp_version` or `adcp_major_version` in params, or an explicit `versionEnvelope`. The seller's refusal then comes back with its `supported_versions` in `adcpError.details`. A call with its own `operationId` is not retried either.
+  - Testing and storyboard profile discovery follow the same rule. A 3.0-only seller tested on a preview pin is now profiled. `comply()` then fails with `CapabilityResolutionError` (`code: 'unsupported_adcp_version'`) naming the seller's `supported_versions`, instead of reporting "Agent unreachable — VERSION_UNSUPPORTED".
+  - `applyAdcpVersionRunOptions()` and `applyStoryboardVersionOptions()` now leave `versionEnvelope` unset for AdCP 3 runs, which is the SDK default. Ordinary calls still send the full envelope, and authored `get_adcp_capabilities` storyboard steps still send the configured pin. Tests that set `versionEnvelope` keep their pinned discovery probe.
+  - A client with no credential now falls back to legacy MCP `initialize` when a seller answers `401`/`403` on `server/discover` alone, as a client with a static credential already did. AdCP capability discovery is anonymous, so the seller is discovered. If `initialize` is refused too, or fails for an unrelated reason, the seller's `401` and `WWW-Authenticate` challenge reach the caller as before. OAuth-provider clients are unchanged.
+
+- 992716d: Refresh the registry OpenAPI snapshot and generated types for the published brand logo endpoints:
+  - `GET /assets/brands/{domain}/{logoId}.{ext}` (`getBrandLogoAsset`) downloads an AgenticAdvertising.org-hosted brand logo, with optional `format=png` and `w` rendition parameters.
+  - `GET /logos/brands/{domain}/{logoId}` (`getBrandLogoLegacy`) is the legacy extension-less form.
+  - Brand manifest and brand entry logos document their `background` field.
+
+  All changes are additive.
+
+- ccfc06c: Translate requests and responses for older served releases when identity33 is enabled, including stored task results.
+
 ## 17.0.0-beta.22
 
 ### Minor Changes
