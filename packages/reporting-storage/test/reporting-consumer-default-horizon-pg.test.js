@@ -1,5 +1,6 @@
 /**
- * A buyer that names no `period` must still read an overdue daily period from the PostgreSQL store.
+ * A status read that names no `period` answers the seller's status retention, so a buyer that
+ * names none still reads an overdue daily period from the PostgreSQL store.
  *
  * REPORTING_LEDGER_PG_URL=postgres://localhost/test npm test --workspace=@adcp/reporting-storage -- test/reporting-consumer-default-horizon-pg.test.js
  */
@@ -14,7 +15,7 @@ const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 const SLA_SECONDS = 3_600;
-// Longer than the store's 24-hour default horizon, so an overdue period is always outside it.
+// Longer than a day, so a period is owed only once it ended more than 24 hours ago.
 const RECOVERY_SECONDS = 25 * 3_600;
 
 describe(
@@ -98,7 +99,10 @@ describe(
 
       const context = { account: { account_id: request.account.account_id }, sessionKey: 'default-horizon-buyer' };
       const resolveConsumerId = ctx => `session:${ctx.sessionKey}`;
-      const getReportingStatus = ledger.createReportingStatusHandler(store, { resolveConsumerId });
+      const getReportingStatus = ledger.createReportingStatusHandler(store, {
+        resolveConsumerId,
+        statusRetentionDays: 30,
+      });
       const getMediaBuyDelivery = ledger.createReportingDeliveryHandler(store);
       const syncReportingStatus = ledger.createSyncReportingStatusHandler(store, { resolveConsumerId });
       const sent = [];
@@ -159,20 +163,14 @@ describe(
           inspect: async () => ({ rowCount: 0, controlTotals: [] }),
         });
 
-      // The store's own default horizon: the 24 hours before now. The period is outside it, so the
-      // buyer has no answer for it and must not call it missing.
-      const lastDay = { start: new Date(now.getTime() - DAY).toISOString(), end: now.toISOString() };
-      const unanswered = await reconcile({ period: lastDay });
-      assert.equal(unanswered.consumerStatuses[0].suppressed, 'outside_answered_scope');
-      assert.deepEqual(unanswered.missingExpectedPeriods, []);
-      assert.deepEqual(unanswered.postedConsumerStatuses, []);
-
-      // No period: the reconciler asks for the expected period, reads the revision, and posts received.
-      sent.length = 0;
+      // No period: the buyer sends what it always sent, and the seller answers its status
+      // retention, from the generation's activation to ledger_as_of, so the overdue period is in it.
       const result = await reconcile({});
-      for (const params of sent.filter(item => item.view === 'periods')) {
-        assert.deepEqual(params.period, { start: expected.periodStart, end: expected.periodEnd });
-      }
+      const periodReads = sent.filter(item => item.view === 'periods');
+      assert.ok(periodReads.length > 0);
+      assert.ok(periodReads.every(item => item.period === undefined));
+      assert.equal(result.ledger.scope.period_start, new Date(anchor).toISOString());
+      assert.equal(result.ledger.scope.period_end, result.ledger.ledgerAsOf);
       assert.deepEqual(result.missingExpectedPeriods, []);
       assert.deepEqual(result.failedConsumerStatuses, []);
       assert.equal(result.postedConsumerStatuses.length, 1);
@@ -185,6 +183,13 @@ describe(
       const again = await reconcile({});
       assert.deepEqual(again.postedConsumerStatuses, []);
       assert.equal(again.consumerStatuses[0].suppressed, 'unchanged');
+
+      // A named period that does not contain the expected one is no evidence it is missing.
+      const lastDay = { start: new Date(now.getTime() - DAY).toISOString(), end: now.toISOString() };
+      const unanswered = await reconcile({ period: lastDay });
+      assert.equal(unanswered.consumerStatuses[0].suppressed, 'outside_answered_scope');
+      assert.deepEqual(unanswered.missingExpectedPeriods, []);
+      assert.deepEqual(unanswered.postedConsumerStatuses, []);
     });
   }
 );

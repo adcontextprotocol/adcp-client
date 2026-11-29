@@ -16,6 +16,7 @@ import {
   reportingLedgerConfigurationMediaBuyIdsV1,
   reportingLedgerCoverageClosedV1,
   reportingLedgerEffectivePeriod,
+  reportingLedgerStatusRetainedFromV1,
   reportingLedgerScopeClosed,
   reportingLedgerSubscriptionVisibleV1,
   reportingLedgerSuccessor,
@@ -69,6 +70,12 @@ export interface ReportingStatusConsumerScopeOptionsV1<TContext = unknown> {
    * Derive it from authenticated transport only, as the principal runtime does.
    */
   resolveSubscriptionPrincipal?: ReportingSubscriptionPrincipalResolverV1<TContext>;
+  /**
+   * The `status_retention_days` this seller advertises. A read that names no `period` evaluates
+   * the retention horizon, from `ledger_as_of` minus this many days (or a selected generation's
+   * activation, when later) to `ledger_as_of`. Defaults to `DEFAULT_REPORTING_STATUS_RETENTION_DAYS`.
+   */
+  statusRetentionDays?: number;
 }
 
 /**
@@ -79,6 +86,25 @@ export interface ReportingStatusSubscriptionScopeOptionsV1<TContext = unknown> {
   resolveConsumerId?: undefined;
   consumerMismatchEscalation?: undefined;
   resolveSubscriptionPrincipal: ReportingSubscriptionPrincipalResolverV1<TContext>;
+  /**
+   * The `status_retention_days` this seller advertises. A read that names no `period` evaluates
+   * the retention horizon, from `ledger_as_of` minus this many days (or a selected generation's
+   * activation, when later) to `ledger_as_of`. Defaults to `DEFAULT_REPORTING_STATUS_RETENTION_DAYS`.
+   */
+  statusRetentionDays?: number;
+}
+
+/** Status reader without consumer-attributed readback or subscription scoping. */
+export interface ReportingStatusReadOptionsV1 {
+  resolveConsumerId?: undefined;
+  consumerMismatchEscalation?: undefined;
+  resolveSubscriptionPrincipal?: undefined;
+  /**
+   * The `status_retention_days` this seller advertises. A read that names no `period` evaluates
+   * the retention horizon, from `ledger_as_of` minus this many days (or a selected generation's
+   * activation, when later) to `ledger_as_of`. Defaults to `DEFAULT_REPORTING_STATUS_RETENTION_DAYS`.
+   */
+  statusRetentionDays?: number;
 }
 
 /**
@@ -111,19 +137,33 @@ export async function resolveReportingSubscriptionPrincipalV1<TContext>(
 
 // The no-consumer-scope reader needs only a resolved account; transport state is unused.
 export function createReportingStatusHandler(
-  store: ReportingLedgerStore
+  store: ReportingLedgerStore,
+  options?: ReportingStatusReadOptionsV1
 ): (
   request: Parameters<ReportingStatusHandlerV1>[0],
   context: Pick<Parameters<ReportingStatusHandlerV1>[1], 'account' | 'signal'>
 ) => ReturnType<ReportingStatusHandlerV1>;
 export function createReportingStatusHandler<TContext = unknown>(
   store: ReportingLedgerStore,
-  options?: ReportingStatusConsumerScopeOptionsV1<TContext> | ReportingStatusSubscriptionScopeOptionsV1<TContext>
+  options?:
+    | ReportingStatusConsumerScopeOptionsV1<TContext>
+    | ReportingStatusSubscriptionScopeOptionsV1<TContext>
+    | ReportingStatusReadOptionsV1
 ): ReportingStatusHandlerV1;
 export function createReportingStatusHandler<TContext = unknown>(
   store: ReportingLedgerStore,
-  options?: ReportingStatusConsumerScopeOptionsV1<TContext> | ReportingStatusSubscriptionScopeOptionsV1<TContext>
+  options?:
+    | ReportingStatusConsumerScopeOptionsV1<TContext>
+    | ReportingStatusSubscriptionScopeOptionsV1<TContext>
+    | ReportingStatusReadOptionsV1
 ): ReportingStatusHandlerV1 {
+  const statusRetentionDays = options?.statusRetentionDays;
+  if (
+    statusRetentionDays !== undefined &&
+    (!Number.isSafeInteger(statusRetentionDays) || statusRetentionDays < 1 || statusRetentionDays > 36_500)
+  ) {
+    throw new RangeError('statusRetentionDays must be an integer from 1 through 36500');
+  }
   // Fail at wiring time, not on the first escalated read. Inherit the store's
   // setting when the handler was not given one, and refuse a disagreement
   // outright: the store applies the `health` filter while building the
@@ -190,6 +230,7 @@ export function createReportingStatusHandler<TContext = unknown>(
         ...(typeof raw.reporting_revision_id === 'string' ? { reporting_revision_id: raw.reporting_revision_id } : {}),
         ...(typeof raw.changes_after === 'string' ? { changes_after: raw.changes_after } : {}),
         ...(isRecord(raw.period) ? { period: raw.period as { start?: string; end?: string } } : {}),
+        ...(statusRetentionDays !== undefined ? { status_retention_days: statusRetentionDays } : {}),
       } as ReportingLedgerSnapshotQueryV1;
       const { pageSize: limit, pagination } = reportingPagination(raw.pagination);
       const cursor = typeof pagination.cursor === 'string' ? pagination.cursor : undefined;
@@ -545,7 +586,9 @@ export function createReportingStatusHandler<TContext = unknown>(
           changes_checkpoint: page.snapshot.changesCheckpoint,
           scope: publicScope(query, page.snapshot.configurations, page.snapshot.ledgerAsOf, ledgerCoverage),
           ...(!ledgerCoverage.complete
-            ? { issues: [wireIssue(historyUnavailableIssue(query, page.snapshot.ledgerAsOf))] }
+            ? {
+                issues: [wireIssue(historyUnavailableIssue(query, page.snapshot.ledgerAsOf))],
+              }
             : {}),
           periods: pageProjected.map(value =>
             wireObligation(
@@ -594,7 +637,9 @@ export function createReportingStatusHandler<TContext = unknown>(
 
       const healthValues = selected.map(value => value.projection.health);
       const issues = selected.flatMap(value => value.projection.issues);
-      if (!ledgerCoverage.complete) issues.push(historyUnavailableIssue(query, page.snapshot.ledgerAsOf));
+      if (!ledgerCoverage.complete) {
+        issues.push(historyUnavailableIssue(query, page.snapshot.ledgerAsOf));
+      }
       const summaryHealth = aggregateReportingHealthV1(healthValues, {
         closed: reportingLedgerScopeClosed(
           query,
@@ -1520,7 +1565,10 @@ function publicScope(
   ledgerAsOf: string,
   coverage: { complete: boolean; retainedFrom: string; owedSetOpen?: true }
 ) {
-  const { start: periodStart, end: periodEnd } = reportingLedgerEffectivePeriod(query, ledgerAsOf);
+  const periodEnd = reportingLedgerEffectivePeriod(query, ledgerAsOf).end;
+  // An unbounded read is evaluated over the whole status retention, but echoes the horizon every
+  // selected generation provably retains, as the Python SDK does.
+  const periodStart = query.period?.start ?? reportingLedgerStatusRetainedFromV1(query, ledgerAsOf, configurations);
   configurations = scopedConfigurations(query, configurations, ledgerAsOf);
   const generations = [
     ...new Map(

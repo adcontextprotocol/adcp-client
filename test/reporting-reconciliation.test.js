@@ -350,10 +350,8 @@ async function evaluateBothWithoutEffects(raw, expected) {
       client: {
         async getReportingStatus(params, options) {
           statusReads += 1;
-          // No caller period: the reconciler asks for the expected period's span.
           assert.deepEqual(params, {
             account: { account_id: 'account-1' },
-            period: { start: expected.periodStart, end: expected.periodEnd },
             view: 'periods',
             pagination: { max_results: 100 },
           });
@@ -797,7 +795,6 @@ test('official selection drains every page and rejects looping or rewritten hist
             assert.ok(options.signal instanceof AbortSignal);
             assert.deepEqual(params, {
               account: { account_id: 'account-1' },
-              period: { start: expected.periodStart, end: expected.periodEnd },
               view: 'periods',
               pagination: { max_results: 100, ...(reads ? { cursor: 'official-page' } : {}) },
             });
@@ -860,7 +857,6 @@ test('an unreceipted official uses the exact public inspection and receipt callb
         effects.push('status');
         assert.deepEqual(params, {
           account: { account_id: 'account-1' },
-          period: { start: expected.periodStart, end: expected.periodEnd },
           view: 'periods',
           pagination: { max_results: 100 },
         });

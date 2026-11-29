@@ -536,13 +536,9 @@ describe('consumer runtime with subscription expectations', () => {
     const client = {
       async getReportingStatus(params) {
         calls.push(params.view);
-        if (params.view === 'summary') return { ...emptyPeriodsPage('summary'), subscription_coverage: coverage };
-        // A conformant seller echoes the horizon it was asked for.
-        const page = emptyPeriodsPage();
-        if (params.period) {
-          page.scope = { ...page.scope, period_start: params.period.start, period_end: params.period.end };
-        }
-        return page;
+        return params.view === 'summary'
+          ? { ...emptyPeriodsPage('summary'), subscription_coverage: coverage }
+          : emptyPeriodsPage();
       },
       async syncReportingReceipts() {
         return { status: 'completed', results: [] };

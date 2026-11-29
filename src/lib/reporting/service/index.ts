@@ -982,6 +982,8 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
         },
       }
     : undefined;
+  // A read that names no period answers the retention this service advertises.
+  const statusRetention = { statusRetentionDays: retentionDays };
   const getReportingStatus = options.resolveConsumerId
     ? createReportingStatusHandler(options.store, {
         resolveConsumerId: options.resolveConsumerId,
@@ -989,10 +991,11 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
           ? { consumerMismatchEscalation: effectiveConsumerMismatchEscalation }
           : {}),
         ...(subscriptionScope ?? {}),
+        ...statusRetention,
       })
     : subscriptionScope
-      ? createReportingStatusHandler(options.store, subscriptionScope)
-      : createReportingStatusHandler(options.store);
+      ? createReportingStatusHandler(options.store, { ...subscriptionScope, ...statusRetention })
+      : createReportingStatusHandler(options.store, statusRetention);
   const getMediaBuyDelivery = createReportingDeliveryHandler(options.store, {
     ...(options.legacyRevisionReader ? { legacyRevisionReader: options.legacyRevisionReader } : {}),
     ...(subscriptionScope ?? {}),

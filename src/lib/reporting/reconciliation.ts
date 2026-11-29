@@ -899,13 +899,6 @@ export interface ReportingReconciliationResult {
 
 interface ReconcileReportingBaseOptions {
   client: ReportingReconciliationClient;
-  /**
-   * The `get_reporting_status` selectors. When `period` is omitted and
-   * `expectedPeriods` is non-empty, the reconciler asks for the span of the
-   * expected periods (earliest start to latest end) rather than the seller's
-   * default horizon, which need not reach a period that is already overdue.
-   * An explicit `period` is sent as given.
-   */
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>;
   expectedPeriods: ExpectedReportingPeriod[];
   maxSnapshotRestarts?: number;
@@ -1316,43 +1309,6 @@ function scopeMatchesRequest(
   if (request.feed_purposes && !sameStringSet(scope.feed_purposes, request.feed_purposes)) return false;
   if (request.finality && !sameStringSet(scope.finality, request.finality)) return false;
   return true;
-}
-
-/**
- * The `get_reporting_status` request to reconcile `expectedPeriods` against.
- *
- * A caller that names no `period` gets the seller's operational default
- * horizon, and nothing obliges that horizon to reach the periods being
- * reconciled. The SDK's own ledger defaults to the 24 hours before
- * `ledger_as_of`, while a status is owed only after `expected_at` plus the
- * recovery window — so for a daily feed with a recovery window of a day or
- * more, every overdue period lies outside the default answer. Asking for the
- * span of the expected periods, earliest start to latest end, makes the answer
- * cover every period the reconciler is about to judge.
- *
- * An explicit `period` is returned untouched, as is a request with nothing to
- * derive from. A span is derived only when every expected period has readable
- * instants; the original strings are sent, not a re-serialization, because the
- * seller echoes them back in `scope` and that echo is compared verbatim.
- *
- * @internal
- */
-export function reportingRequestForExpectedPeriods<T extends Pick<GetReportingStatusRequest, 'period'>>(
-  request: T,
-  expectedPeriods: readonly ExpectedReportingPeriod[] | undefined
-): T {
-  if (request.period !== undefined || !expectedPeriods?.length) return request;
-  let start: { value: string; at: number } | undefined;
-  let end: { value: string; at: number } | undefined;
-  for (const expected of expectedPeriods) {
-    const startAt = Date.parse(expected.periodStart);
-    const endAt = Date.parse(expected.periodEnd);
-    if (!Number.isFinite(startAt) || !Number.isFinite(endAt)) return request;
-    if (!start || startAt < start.at) start = { value: expected.periodStart, at: startAt };
-    if (!end || endAt > end.at) end = { value: expected.periodEnd, at: endAt };
-  }
-  if (!start || !end || start.at >= end.at) return request;
-  return { ...request, period: { start: start.value, end: end.value } };
 }
 
 /**
@@ -2591,7 +2547,7 @@ function finalizeConsumerStatusPlan(
     return {
       ...plan,
       suppressed: 'outside_answered_scope',
-      reason: `not posted: the seller answered for ${boundedDiagnostic(outsideAnsweredScope.start)} to ${boundedDiagnostic(outsideAnsweredScope.end)}, which does not contain this period, so its absence is not yet known to be missing — request a period that spans it, or omit request.period and let the reconciler derive one from the expected periods`,
+      reason: `not posted: the seller answered for ${boundedDiagnostic(outsideAnsweredScope.start)} to ${boundedDiagnostic(outsideAnsweredScope.end)}, which does not contain this period, so its absence is not yet known to be missing — request a period that spans it`,
     };
   }
   if (periodIdentityUnknown) {
@@ -3820,14 +3776,8 @@ function adjustmentCheckpointMatches(
 }
 
 export async function reconcileReporting<TCredential = unknown>(
-  input: ReconcileReportingOptions<TCredential>
+  options: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
-  // Every read in this run — both ledger loads and the summary read — uses the
-  // same horizon, so the answer covers each period the run is about to judge.
-  const options: ReconcileReportingOptions<TCredential> = {
-    ...input,
-    request: reportingRequestForExpectedPeriods(input.request, input.expectedPeriods),
-  };
   if (
     !options.inspect &&
     (!options.resourceReader || !options.manifestInspectorOptions?.referenceAllowedOrigins?.length)

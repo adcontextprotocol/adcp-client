@@ -772,7 +772,14 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
       };
     };
 
-    const result = await seller.reconcile(at, expected);
+    // Asked about explicitly: they precede the generation, so the seller's
+    // unbounded answer does not cover them.
+    const result = await seller.reconcile(at, expected, {
+      request: {
+        account: seller.request.account,
+        period: { start: expected.at(-1).periodStart, end: expected[0].periodEnd },
+      },
+    });
 
     assert.equal(batches.length, 2, 'the schema caps a batch at 100 statuses');
     assert.equal(batches[0].statuses.length, 100);
@@ -2453,10 +2460,10 @@ describe('a consumer that rejects revision content (ReportingRevisionContentReje
 });
 
 /**
- * Answer the periods view the way the reference PostgreSQL store does: only
- * obligations overlapping the horizon echoed in `scope` are listed. The
- * in-memory store echoes the same horizon but lists every elapsed obligation,
- * which would hide a buyer that asks the wrong question.
+ * Answer the periods view as a seller that lists only obligations overlapping
+ * the horizon it echoes in `scope`. The in-memory store lists every elapsed
+ * obligation whatever horizon it echoes, which would hide a seller whose
+ * echoed horizon does not reach a period the buyer is owed.
  */
 function answerWithinEchoedHorizon(client) {
   const honest = client.getReportingStatus;
@@ -2482,9 +2489,9 @@ function answerWithinEchoedHorizon(client) {
   };
 }
 
-describe('the reconciler asks the seller about the periods it judges', () => {
-  // A daily feed whose recovery window is longer than the seller's 24-hour
-  // default horizon: by the time a status is owed, the period has left it.
+describe('an unbounded status read covers the periods a buyer is owed', () => {
+  // A daily feed whose recovery window is longer than a day: by the time a
+  // status is owed, the period ended more than 24 hours ago.
   const LONG_RECOVERY_SECONDS = 25 * 3_600;
 
   test('a daily obligation that ended over 25 hours ago is read and acknowledged received with no request.period', async () => {
@@ -2510,16 +2517,22 @@ describe('the reconciler asks the seller about the periods it judges', () => {
     );
 
     // Overdue (expected_at + 25h has passed) and 30 hours after the period
-    // ended, so the seller's default horizon no longer reaches it.
+    // ended. The seller plans every elapsed period; only the first is published.
     const at = seller.anchor + 2 * DAY + 6 * HOUR;
+    await seller.producer.planObligations(new Date(at).toISOString());
     seller.observeAt(at);
     const result = await seller.reconcile(at, expected);
 
     const periodReads = sent.filter(params => params.view === 'periods');
     assert.ok(periodReads.length > 0);
-    for (const params of periodReads) {
-      assert.deepEqual(params.period, { start: expected[0].periodStart, end: expected[0].periodEnd });
-    }
+    assert.ok(
+      periodReads.every(params => params.period === undefined),
+      'the buyer sends what it always sent'
+    );
+    // The seller answers its status retention: from the generation's
+    // activation (later than ledger_as_of minus 400 days) to ledger_as_of.
+    assert.equal(result.ledger.scope.period_start, new Date(seller.anchor).toISOString());
+    assert.equal(result.ledger.scope.period_end, new Date(at).toISOString());
     assert.deepEqual(result.missingExpectedPeriods, []);
     assert.deepEqual(result.failedConsumerStatuses, []);
     assert.equal(result.postedConsumerStatuses.length, 1);
