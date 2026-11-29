@@ -709,6 +709,11 @@ export interface ObligationReconciliation {
  * posts `revision_missing` or `unreadable` and supersedes it later rather than
  * staying silent, because silence is what the seller counts in
  * `obligation_counts.consumer_status_pending`.
+ *
+ * That instant is the latest a status may be posted, not the earliest: by
+ * default a revision the seller lists is read at once, and the `received` or
+ * `content_mismatch` it earns is posted before the deadline
+ * (`revisionReadTiming`).
  */
 export interface ReportingConsumerStatusPlanV1 {
   deliveryConfigId: string;
@@ -734,7 +739,12 @@ export interface ReportingConsumerStatusPlanV1 {
     | 'transport_failed';
   /** `expected_at` + `automated_recovery_window_seconds`, when both are known. */
   deadline?: string;
-  /** True once the deadline has passed — the status is owed now, not at scope close. */
+  /**
+   * True once the deadline has passed — the status is owed now, not at scope
+   * close. Under the default `revisionReadTiming` a `received` or
+   * `content_mismatch` is posted while this is still false, so read
+   * `postedConsumerStatuses`, not this flag, for what was posted.
+   */
   overdue: boolean;
   /**
    * When the consumer established this status.
@@ -924,7 +934,28 @@ interface ReconcileReportingBaseOptions {
   }) => 'accept' | 'reject' | 'defer' | Promise<'accept' | 'reject' | 'defer'>;
   /** Deadline for one policy decision. Defaults to 5 seconds. */
   adjustmentPolicyTimeoutMs?: number;
+  /**
+   * When the buyer reads a revision the seller lists for an expected period.
+   *
+   * - `'when_advertised'` (default): read it on the first reconcile whose
+   *   ledger lists it, and post `received` or `content_mismatch` as soon as the
+   *   read succeeds, even before the period's consumer-status deadline. A later
+   *   revision for the same period is read the same way. A read that fails
+   *   before the deadline posts nothing: it is retried on every reconcile, and
+   *   `unreadable` is posted only once the deadline passes.
+   * - `'at_deadline'`: read and post nothing for a period until its deadline
+   *   passes, the behaviour before this option existed.
+   *
+   * The deadline is `expected_at` plus `automated_recovery_window_seconds`, the
+   * time by which AdCP requires a current status — not the earliest time the
+   * buyer may read. `obligation_missing` and `revision_missing` are posted only
+   * at that deadline under either value.
+   */
+  revisionReadTiming?: ReportingRevisionReadTiming;
 }
+
+/** When `reconcileReporting` reads an advertised revision. See `revisionReadTiming`. */
+export type ReportingRevisionReadTiming = 'when_advertised' | 'at_deadline';
 
 type ReportingCheckpointOptions =
   | { checkpointStore?: never; checkpointScope?: never }
@@ -2432,7 +2463,12 @@ function planReportingConsumerStatuses(
         // revision became consumable *to this consumer*, and the spec is
         // explicit that sellers must not silently substitute publication time.
         // The floor stands in until the buyer has actually read it.
-        establishedAt,
+        //
+        // Floored at the period end, not at `expected_at`: `expected_period`
+        // ties only `obligation_missing` and `revision_missing` to
+        // `expected_at`, and a revision read before `expected_at` dated at it
+        // would be a future instant the seller refuses.
+        establishedAt: latestInstant([expected.periodEnd]) ?? expected.periodEnd,
         requiresConsumption: true,
         reason: mismatch?.detail ?? 'the named revision is ready to consume and honors every frozen contract fact',
       },
@@ -3807,6 +3843,14 @@ export async function reconcileReporting<TCredential = unknown>(
     );
   }
   const pendingConsumerStatusScope = options.pendingConsumerStatusScope ?? 'unscoped';
+  const revisionReadTiming = options.revisionReadTiming ?? 'when_advertised';
+  if (revisionReadTiming !== 'when_advertised' && revisionReadTiming !== 'at_deadline') {
+    throw new ReportingReconciliationError(
+      'INVALID_REVISION_READ_TIMING',
+      "revisionReadTiming must be 'when_advertised' or 'at_deadline'"
+    );
+  }
+  const readEarly = revisionReadTiming === 'when_advertised';
   const maxInspectionAttempts = options.maxInspectionAttempts ?? 3;
   const inspectionRetryBaseDelayMs = options.inspectionRetryBaseDelayMs ?? 100;
   const adjustmentPolicyTimeoutMs = options.adjustmentPolicyTimeoutMs ?? 5_000;
@@ -4075,39 +4119,42 @@ export async function reconcileReporting<TCredential = unknown>(
 
   // rc.3 buyer duty: a current status is owed by `expected_at` plus the
   // seller's advertised recovery window — not merely before the scope closes.
-  // Only overdue statuses are posted; posting early would churn the chain for
-  // periods the buyer may still resolve on its own.
+  // That instant is a deadline, not a start time. A revision the seller lists
+  // is read as soon as it is listed (`revisionReadTiming`), and what the read
+  // established — `received` or `content_mismatch` — is posted then. A status
+  // that asserts an absence, or a failed read, waits for the deadline: before
+  // it the seller may still publish, and the buyer is still inside the
+  // recovery window AdCP gives it to retry.
   // One budget across every revision this run. When it runs out the remaining
   // revisions are left unread rather than accused: `unreadable` says the seller
   // advertised bytes the buyer could not consume, and a buyer that stopped
   // reading to stay inside its own limit has not established that.
   const readDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
-  const attested: ReportingConsumerStatusPlanV1[] = [];
+  const plans = evaluated.consumerStatuses;
+  const attested: ReportingConsumerStatusPlanV1[] = [...plans];
+  // Overdue periods read first. They carry the duty, so a budget spent on
+  // early reads must never starve them; results keep the planned order.
+  const readOrder = [...plans.keys()].sort(
+    (left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue)
+  );
   let budgetExhausted = false;
-  for (const plan of evaluated.consumerStatuses) {
-    if (!plan.overdue) {
-      attested.push(plan);
-      continue;
-    }
+  for (const index of readOrder) {
+    const plan = plans[index]!;
+    if (!plan.overdue && !(readEarly && plan.requiresConsumption)) continue;
     // A plan suppressed before attestation is not going to be posted whatever
     // the read says, so reading would only spend the shared budget that later
     // revisions need. `unchanged` is deliberately *not* decided before
     // attestation — that comparison includes the recomputed digest, which is
     // how a revision rewritten under a stable id gets caught.
-    if (plan.suppressed !== undefined) {
-      attested.push(plan);
-      continue;
-    }
+    if (plan.suppressed !== undefined) continue;
     if (budgetExhausted || (plan.requiresConsumption && Date.now() >= readDeadline)) {
-      attested.push(
-        plan.requiresConsumption
-          ? {
-              ...plan,
-              suppressed: 'local_budget_exhausted' as const,
-              reason: suppressionReason('local_budget_exhausted', plan.reason),
-            }
-          : plan
-      );
+      attested[index] = plan.requiresConsumption
+        ? {
+            ...plan,
+            suppressed: 'local_budget_exhausted' as const,
+            reason: suppressionReason('local_budget_exhausted', plan.reason),
+          }
+        : plan;
       continue;
     }
     const next = await attestConsumerStatusPlan(plan, ledger, options, readDeadline, now);
@@ -4115,9 +4162,13 @@ export async function reconcileReporting<TCredential = unknown>(
     // record limit is that revision's problem alone.
     if (next.suppressed === 'local_budget_exhausted' && next.budgetScope === 'run') budgetExhausted = true;
     const { budgetScope: _scope, ...carried } = next;
-    attested.push(carried);
+    attested[index] = carried.overdue || carried.suppressed !== undefined ? carried : withheldUntilDeadline(carried);
   }
   const consumerStatuses = attested;
+  // Whether a plan is posted this run: every overdue plan, and before the
+  // deadline only a completed read of a revision the seller listed.
+  const postsNow = (plan: ReportingConsumerStatusPlanV1): boolean =>
+    plan.overdue || (readEarly && isConsumedRevisionStatement(plan));
   const postedConsumerStatuses: ReportingConsumerStatusPlanV1[] = [];
   const failedConsumerStatuses: ReportingReconciliationResult['failedConsumerStatuses'] = [];
   const confirmed: Array<{
@@ -4135,7 +4186,7 @@ export async function reconcileReporting<TCredential = unknown>(
   // nowhere — the one no-op an adopter has no way to see.
   if (!options.client.syncReportingStatus) {
     for (const [index, plan] of consumerStatuses.entries()) {
-      if (!plan.overdue || plan.suppressed !== undefined) continue;
+      if (!postsNow(plan) || plan.suppressed !== undefined) continue;
       consumerStatuses[index] = {
         ...plan,
         suppressed: 'posting_unavailable',
@@ -4146,7 +4197,7 @@ export async function reconcileReporting<TCredential = unknown>(
   const owed: ReportingConsumerStatusPlanV1[] = [];
   const claimedChains = new Set<string>();
   for (const plan of consumerStatuses) {
-    if (!plan.overdue || plan.suppressed !== undefined) continue;
+    if (!postsNow(plan) || plan.suppressed !== undefined) continue;
     const chain = canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan));
     if (claimedChains.has(chain)) {
       failedConsumerStatuses.push({
@@ -4457,6 +4508,39 @@ function withSuppression(plan: ReportingConsumerStatusPlanV1, leaf: ConsumerStat
   if (suppressed) return { ...plan, suppressed, reason: suppressionReason(suppressed, plan.reason) };
   const { suppressed: _cleared, ...unsuppressed } = plan;
   return unsuppressed;
+}
+
+/**
+ * Whether a plan records a completed read of a listed revision: `received` or
+ * `content_mismatch`, with the digest the buyer recomputed from the rows.
+ */
+function isConsumedRevisionStatement(plan: ReportingConsumerStatusPlanV1): boolean {
+  return (
+    (plan.consumerStatus === 'received' || plan.consumerStatus === 'content_mismatch') &&
+    !plan.requiresConsumption &&
+    typeof plan.observedRevisionContentSha256 === 'string'
+  );
+}
+
+/**
+ * Carry, without posting, a read made before the period's deadline that did
+ * not complete.
+ *
+ * `buyer_duty` asks for a failed consumption to be reported "promptly after its
+ * bounded retry/give-up window expires", and has a still-retrying buyer post
+ * `unreadable` "by the deadline". The window AdCP gives the buyer to recover is
+ * `automated_recovery_window_seconds`, so before the deadline the failure stays
+ * on the plan: the next reconcile reads again, and `unreadable` is posted only
+ * once the deadline has passed. A revision read right after it was listed is
+ * the read most likely to fail transiently, and posting that failure would
+ * accuse the seller of a fault the buyer's own retry is about to clear.
+ */
+function withheldUntilDeadline(plan: ReportingConsumerStatusPlanV1): ReportingConsumerStatusPlanV1 {
+  if (isConsumedRevisionStatement(plan)) return plan;
+  return {
+    ...plan,
+    reason: `not posted before the consumer-status deadline${plan.deadline ? ` ${plan.deadline}` : ''}: ${plan.reason}; the read is retried on every reconcile, and unreadable is posted once the deadline passes`,
+  };
 }
 
 /**
