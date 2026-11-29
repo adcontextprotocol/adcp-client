@@ -177,6 +177,25 @@ export function convertRequestToRelease<T>(
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
     const projected = projectToolPayload(toolName, 'request', current, step.upper, step.lower);
+    // Reporting webhook schemas on 3.1 and 3.2 explicitly permit extensions.
+    // Preserve the 3.3 operation ID there: sellers need it to echo the ID in
+    // delivery envelopes even though the older schema did not name it.
+    if (
+      (toolName === 'create_media_buy' || toolName === 'update_media_buy') &&
+      (step.key === '3.1' || step.key === '3.2') &&
+      projected.dropped.some(drop => drop.kind === 'field' && drop.path === 'reporting_webhook.operation_id') &&
+      current &&
+      typeof current === 'object' &&
+      projected.value &&
+      typeof projected.value === 'object'
+    ) {
+      const source = (current as Record<string, unknown>).reporting_webhook;
+      const target = (projected.value as Record<string, unknown>).reporting_webhook;
+      if (source && typeof source === 'object' && target && typeof target === 'object') {
+        (target as Record<string, unknown>).operation_id = (source as Record<string, unknown>).operation_id;
+        projected.dropped = projected.dropped.filter(drop => drop.path !== 'reporting_webhook.operation_id');
+      }
+    }
     if (projected.dropped.length === 0) continue;
     const identity = projected.dropped.filter(isIdentityDrop);
     const other = projected.dropped.filter(drop => !isIdentityDrop(drop));

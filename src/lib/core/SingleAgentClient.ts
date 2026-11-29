@@ -8520,7 +8520,13 @@ export class SingleAgentClient {
       const now = new Date();
       const year = now.getUTCFullYear();
       const month = String(now.getUTCMonth() + 1).padStart(2, '0');
-      const operationId = `delivery_report_${this.agent.id}_${year}-${month}`;
+      const requestedOperationId = isPlainRecord(params.reporting_webhook)
+        ? params.reporting_webhook.operation_id
+        : undefined;
+      const operationId =
+        typeof requestedOperationId === 'string'
+          ? requestedOperationId
+          : `delivery_report_${this.agent.id}_${year}-${month}`;
       const deliveryWebhookUrl = resolveWebhookUrl(
         this.config.webhookUrlTemplate,
         this.agent.id,
@@ -8603,6 +8609,7 @@ export class SingleAgentClient {
               reporting_webhook: {
                 ...libraryDefaults,
                 ...consumerReportingWebhook,
+                operation_id: requestedOperationId === undefined ? operationId : requestedOperationId,
                 url: consumerUrl !== undefined ? consumerUrl : deliveryWebhookUrl,
                 reporting_frequency:
                   consumerFrequency !== undefined ? consumerFrequency : libraryDefaults.reporting_frequency,
