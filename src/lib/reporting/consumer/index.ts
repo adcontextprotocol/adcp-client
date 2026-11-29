@@ -94,6 +94,7 @@ export type {
   ReportingReconciliationClient,
   ReportingReconciliationResult,
   ReportingRevisionContentRejectionCodeV1,
+  ReportingRevisionReadTiming,
 } from '../reconciliation';
 export type {
   HttpsReportingResourceReaderOptions,

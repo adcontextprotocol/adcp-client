@@ -33,6 +33,7 @@ const RECOVERY_SECONDS = 3_600;
 async function harness({
   rows = [{ media_buy_id: 'fixture-media-buy', impressions: 3, spend: '1.2500' }],
   recoverySeconds = RECOVERY_SECONDS,
+  restatementMilliseconds,
 } = {}) {
   const store = new MemoryLedgerStore();
   const request = redactedReportingSourceRequestV1();
@@ -64,6 +65,7 @@ async function harness({
       periodMilliseconds: DAY,
       deliverySlaMilliseconds: SLA_SECONDS * 1_000,
       recoveryWindowMilliseconds: recoverySeconds * 1_000,
+      ...(restatementMilliseconds ? { restatementMilliseconds } : {}),
     },
     sourceSettings: request.sourceSettings,
     contract: request.contract,
@@ -2616,5 +2618,301 @@ describe('the buyer never calls a period the seller did not answer for missing',
       result.postedConsumerStatuses.map(plan => plan.consumerStatus),
       ['obligation_missing']
     );
+  });
+});
+
+/**
+ * `expected_at` plus `automated_recovery_window_seconds` is the consumer-status
+ * deadline: the latest a current status may be posted, not the earliest a
+ * listed revision may be read. These run against the SDK seller, so a status
+ * posted before the deadline has to survive the seller's own `validateStatus`.
+ */
+describe('the buyer reads a revision when the seller lists it, not at the consumer-status deadline', () => {
+  // Longer than a day, as a daily feed with a day-long recovery window has:
+  // reading at the deadline would read each day's revision a day late.
+  const LONG_RECOVERY_SECONDS = 25 * 3_600;
+
+  async function daily(options = {}) {
+    const seller = await harness({ recoverySeconds: LONG_RECOVERY_SECONDS, ...options });
+    const expected = [
+      expectedPeriod(seller.request, seller.anchor, { automatedRecoveryWindowSeconds: LONG_RECOVERY_SECONDS }),
+    ];
+    await seller.producer.planObligations(new Date(seller.anchor + DAY).toISOString());
+    const end = seller.anchor + DAY;
+    const reads = [];
+    const read = seller.client.getMediaBuyDelivery;
+    seller.client.getMediaBuyDelivery = params => {
+      reads.push(params.reporting_revision_id);
+      return read(params);
+    };
+    return {
+      seller,
+      expected,
+      end,
+      reads,
+      deadline: end + (SLA_SECONDS + LONG_RECOVERY_SECONDS) * 1_000,
+      // After the deadline the period lies outside the 24 hours the SDK seller
+      // answers by default, so the buyer names it.
+      named: {
+        request: {
+          account: seller.request.account,
+          period: { start: expected[0].periodStart, end: expected[0].periodEnd },
+        },
+      },
+    };
+  }
+
+  async function publish(seller, at) {
+    const committed = await seller.producer.runWorker({ now: () => new Date(at), maxIterations: 2 });
+    assert.equal(committed.revisionsCommitted, 1);
+    const revisions = await seller.store.listRevisions(
+      [...seller.store.obligations.values()][0].reporting_obligation_id
+    );
+    return revisions.at(-1);
+  }
+
+  test('a revision published before its deadline is read and acknowledged on the next reconcile', async () => {
+    const { seller, expected, end, deadline, named, reads } = await daily();
+    const revision = await publish(seller, end + HOUR);
+
+    const at = end + 3 * HOUR;
+    seller.observeAt(at);
+    const result = await seller.reconcile(at, expected);
+    const plan = result.consumerStatuses[0];
+    assert.equal(plan.overdue, false, 'the deadline is still 23 hours away');
+    assert.equal(plan.deadline, new Date(deadline).toISOString());
+    assert.deepEqual(result.failedConsumerStatuses, []);
+    assert.equal(result.postedConsumerStatuses.length, 1);
+    const received = result.postedConsumerStatuses[0];
+    assert.equal(received.consumerStatus, 'received');
+    assert.equal(received.reportingRevisionId, revision.reporting_revision_id);
+    assert.equal(received.observedRevisionContentSha256, revision.wireRevision.revision_content_sha256);
+    // When the revision became consumable to this consumer, which is now, not
+    // the deadline and not `expected_at`.
+    assert.equal(received.statusAsOf, new Date(at).toISOString());
+    assert.deepEqual(reads, [revision.reporting_revision_id]);
+    assert.deepEqual(
+      seller.store.consumerStatements.map(statement => statement.consumer_status),
+      ['received'],
+      'the seller recorded a received posted before the deadline'
+    );
+
+    // Said once, it stays said: neither the next reconcile nor the deadline
+    // posts it again.
+    seller.observeAt(at + HOUR);
+    const again = await seller.reconcile(at + HOUR, expected);
+    assert.deepEqual(again.postedConsumerStatuses, []);
+    assert.equal(again.consumerStatuses[0].suppressed, 'unchanged');
+
+    const afterDeadline = deadline + HOUR;
+    seller.observeAt(afterDeadline);
+    const late = await seller.reconcile(afterDeadline, expected, named);
+    assert.equal(late.consumerStatuses[0].overdue, true);
+    assert.deepEqual(late.postedConsumerStatuses, []);
+    assert.equal(late.consumerStatuses[0].suppressed, 'unchanged');
+    assert.equal(seller.store.consumerStatements.length, 1, 'acknowledged exactly once');
+  });
+
+  test("revisionReadTiming 'at_deadline' reads nothing before the deadline", async () => {
+    const { seller, expected, end, deadline, named, reads } = await daily();
+    const revision = await publish(seller, end + HOUR);
+
+    const at = end + 3 * HOUR;
+    seller.observeAt(at);
+    const early = await seller.reconcile(at, expected, { revisionReadTiming: 'at_deadline' });
+    assert.equal(early.consumerStatuses[0].consumerStatus, 'received');
+    assert.equal(early.consumerStatuses[0].requiresConsumption, true, 'planned, not read');
+    assert.deepEqual(early.postedConsumerStatuses, []);
+    assert.deepEqual(reads, []);
+
+    seller.observeAt(deadline);
+    const due = await seller.reconcile(deadline, expected, { ...named, revisionReadTiming: 'at_deadline' });
+    assert.equal(due.postedConsumerStatuses.length, 1);
+    assert.equal(due.postedConsumerStatuses[0].consumerStatus, 'received');
+    assert.equal(due.postedConsumerStatuses[0].reportingRevisionId, revision.reporting_revision_id);
+  });
+
+  test('a period with no revision is not reported missing before its deadline, and is at it', async () => {
+    const { seller, expected, end, deadline, named, reads } = await daily();
+
+    const at = end + 3 * HOUR;
+    seller.observeAt(at);
+    const early = await seller.reconcile(at, expected);
+    assert.equal(early.consumerStatuses[0].consumerStatus, 'revision_missing');
+    assert.equal(early.consumerStatuses[0].overdue, false);
+    assert.deepEqual(early.postedConsumerStatuses, []);
+    assert.deepEqual(seller.store.consumerStatements, [], 'the seller may still publish');
+    assert.deepEqual(reads, []);
+
+    // Exactly at the deadline the status is owed.
+    seller.observeAt(deadline);
+    const due = await seller.reconcile(deadline, expected, named);
+    assert.equal(due.consumerStatuses[0].overdue, true);
+    assert.deepEqual(due.failedConsumerStatuses, []);
+    assert.equal(due.postedConsumerStatuses.length, 1);
+    assert.equal(due.postedConsumerStatuses[0].consumerStatus, 'revision_missing');
+    assert.ok(Date.parse(due.postedConsumerStatuses[0].statusAsOf) >= end + SLA_SECONDS * 1_000);
+  });
+
+  test('a restated revision is read when the seller lists it, superseding the earlier received', async () => {
+    const { seller, expected, end } = await daily({ restatementMilliseconds: [6 * HOUR] });
+    const first = await publish(seller, end + HOUR);
+    seller.observeAt(end + 2 * HOUR);
+    const initial = await seller.reconcile(end + 2 * HOUR, expected);
+    assert.equal(initial.postedConsumerStatuses[0].reportingRevisionId, first.reporting_revision_id);
+    const [leaf] = seller.store.consumerStatements;
+
+    seller.setRows([{ media_buy_id: 'fixture-media-buy', impressions: 5, spend: '2.0000' }]);
+    const restated = await publish(seller, end + 6 * HOUR);
+    assert.notEqual(restated.reporting_revision_id, first.reporting_revision_id);
+
+    const at = end + 7 * HOUR;
+    seller.observeAt(at);
+    const result = await seller.reconcile(at, expected);
+    assert.equal(result.consumerStatuses[0].overdue, false);
+    assert.deepEqual(result.failedConsumerStatuses, []);
+    assert.equal(result.postedConsumerStatuses.length, 1);
+    const received = result.postedConsumerStatuses[0];
+    assert.equal(received.consumerStatus, 'received');
+    assert.equal(received.reportingRevisionId, restated.reporting_revision_id);
+    assert.equal(received.observedRevisionContentSha256, restated.wireRevision.revision_content_sha256);
+    assert.equal(received.supersedesReportingStatusId, leaf.reporting_status_id);
+    assert.deepEqual(
+      seller.store.consumerStatements.map(statement => statement.reporting_revision_id),
+      [first.reporting_revision_id, restated.reporting_revision_id]
+    );
+  });
+
+  test('a content_mismatch found on an early read is posted when found', async () => {
+    const { seller, end } = await daily();
+    const revision = await publish(seller, end + HOUR);
+    const expected = [
+      expectedPeriod(seller.request, seller.anchor, {
+        automatedRecoveryWindowSeconds: LONG_RECOVERY_SECONDS,
+        committedMetrics: ['impressions', 'spend', 'viewable_impressions'],
+      }),
+    ];
+
+    const at = end + 3 * HOUR;
+    seller.observeAt(at);
+    const result = await seller.reconcile(at, expected);
+    assert.equal(result.consumerStatuses[0].overdue, false);
+    assert.deepEqual(result.failedConsumerStatuses, []);
+    assert.equal(result.postedConsumerStatuses.length, 1);
+    const posted = result.postedConsumerStatuses[0];
+    assert.equal(posted.consumerStatus, 'content_mismatch');
+    assert.equal(posted.mismatchCode, 'metric_missing');
+    assert.equal(posted.observedRevisionContentSha256, revision.wireRevision.revision_content_sha256);
+  });
+
+  test('a read that fails before the deadline is retried, not posted as unreadable', async () => {
+    const { seller, expected, end } = await daily();
+    const revision = await publish(seller, end + HOUR);
+    const read = seller.client.getMediaBuyDelivery;
+    let failing = true;
+    seller.client.getMediaBuyDelivery = params => {
+      if (failing) throw new Error('socket hang up');
+      return read(params);
+    };
+
+    const at = end + 3 * HOUR;
+    seller.observeAt(at);
+    const early = await seller.reconcile(at, expected);
+    const plan = early.consumerStatuses[0];
+    assert.equal(plan.consumerStatus, 'unreadable');
+    assert.equal(plan.failureCode, 'transport_failed');
+    assert.equal(plan.overdue, false);
+    assert.equal(plan.suppressed, undefined);
+    assert.match(plan.reason, /^not posted before the consumer-status deadline/);
+    assert.deepEqual(early.postedConsumerStatuses, []);
+    assert.deepEqual(seller.store.consumerStatements, []);
+
+    // The next reconcile reads again and succeeds: the seller only ever sees
+    // the received.
+    failing = false;
+    seller.observeAt(at + HOUR);
+    const recovered = await seller.reconcile(at + HOUR, expected);
+    assert.equal(recovered.postedConsumerStatuses.length, 1);
+    assert.equal(recovered.postedConsumerStatuses[0].consumerStatus, 'received');
+    assert.equal(recovered.postedConsumerStatuses[0].reportingRevisionId, revision.reporting_revision_id);
+    assert.deepEqual(
+      seller.store.consumerStatements.map(statement => statement.consumer_status),
+      ['received']
+    );
+  });
+
+  test('a read still failing at the deadline is posted as unreadable', async () => {
+    const { seller, expected, end, deadline, named } = await daily();
+    const revision = await publish(seller, end + HOUR);
+    seller.client.getMediaBuyDelivery = () => {
+      throw new Error('socket hang up');
+    };
+
+    seller.observeAt(end + 3 * HOUR);
+    const early = await seller.reconcile(end + 3 * HOUR, expected);
+    assert.deepEqual(early.postedConsumerStatuses, []);
+
+    seller.observeAt(deadline);
+    const due = await seller.reconcile(deadline, expected, named);
+    assert.deepEqual(due.failedConsumerStatuses, []);
+    assert.equal(due.postedConsumerStatuses.length, 1);
+    const posted = due.postedConsumerStatuses[0];
+    assert.equal(posted.consumerStatus, 'unreadable');
+    assert.equal(posted.failureCode, 'transport_failed');
+    assert.equal(posted.reportingRevisionId, revision.reporting_revision_id);
+  });
+
+  test('overdue periods are read before early ones, and results keep the planned order', async () => {
+    const seller = await harness();
+    const day1 = expectedPeriod(seller.request, seller.anchor);
+    const day2 = expectedPeriod(seller.request, seller.anchor + DAY);
+    await seller.producer.planObligations(new Date(seller.anchor + 2 * DAY).toISOString());
+    const committed = await seller.producer.runWorker({
+      now: () => new Date(seller.anchor + 2 * DAY + HOUR),
+      maxIterations: 4,
+    });
+    assert.equal(committed.revisionsCommitted, 2);
+    const revisionFor = async start => {
+      const obligation = [...seller.store.obligations.values()].find(
+        candidate => Date.parse(candidate.period.start) === start
+      );
+      const [revision] = await seller.store.listRevisions(obligation.reporting_obligation_id);
+      return revision.reporting_revision_id;
+    };
+    const reads = [];
+    const read = seller.client.getMediaBuyDelivery;
+    seller.client.getMediaBuyDelivery = params => {
+      reads.push(params.reporting_revision_id);
+      return read(params);
+    };
+
+    // Day 1's deadline passed an hour and a half ago; day 2's is half an hour off.
+    const at = seller.anchor + 2 * DAY + 90 * 60_000;
+    seller.observeAt(at);
+    const result = await seller.reconcile(at, [day2, day1], {
+      request: {
+        account: seller.request.account,
+        period: { start: day1.periodStart, end: day2.periodEnd },
+      },
+    });
+    assert.deepEqual(reads, [await revisionFor(seller.anchor), await revisionFor(seller.anchor + DAY)]);
+    assert.deepEqual(
+      result.consumerStatuses.map(plan => [plan.period.start, plan.overdue]),
+      [
+        [day2.periodStart, false],
+        [day1.periodStart, true],
+      ]
+    );
+    assert.deepEqual(
+      result.postedConsumerStatuses.map(plan => plan.consumerStatus),
+      ['received', 'received']
+    );
+  });
+
+  test('an unknown revisionReadTiming is refused', async () => {
+    const { seller, expected, end } = await daily();
+    await assert.rejects(seller.reconcile(end + 3 * HOUR, expected, { revisionReadTiming: 'eventually' }), {
+      code: 'INVALID_REVISION_READ_TIMING',
+    });
   });
 });

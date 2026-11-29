@@ -397,9 +397,21 @@ seller about what it did and did not receive. Every plan lands on
 `ReportingReconciliationResult.consumerStatuses`; the subset actually written appears on
 `postedConsumerStatuses`, item-local rejections on `failedConsumerStatuses`.
 
-Nothing is posted until a plan is `overdue`, and `overdue` needs a deadline. **If no deadline can be
-derived the SDK posts nothing — by design.** That is the single most common surprise here, so the
-resolution order is worth knowing:
+The deadline — `expected_at` plus the seller's `automated_recovery_window_seconds` — is the latest a
+current status may be posted, not the earliest a revision may be read. When posts happen:
+
+| Status | Posted |
+|---|---|
+| `received`, `content_mismatch` | As soon as the read succeeds. A revision the seller lists is read on the first reconcile that sees it, before the deadline, and so is each later revision for the period. |
+| `unreadable` | At the deadline. A read that fails earlier is retried on every reconcile; the plan carries the failure with `overdue: false`. |
+| `revision_missing`, `obligation_missing` | At the deadline. Before it the seller may still publish. |
+
+Pass `revisionReadTiming: 'at_deadline'` to read and post nothing for a period until its deadline,
+as before. Because a status can now post while `overdue` is `false`, read `postedConsumerStatuses`
+for what went out.
+
+Every status needs a deadline. **If no deadline can be derived the SDK posts nothing — by design.**
+That is the single most common surprise here, so the resolution order is worth knowing:
 
 | # | Source | Notes |
 |---|---|---|
