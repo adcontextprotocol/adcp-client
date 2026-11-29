@@ -786,8 +786,8 @@ export interface ReportingConsumerStatusPlanV1 {
    * - `chain_indeterminate` — the seller's revision chain forked, or the buyer
    *   could not walk it. That is the buyer failing to read, not the seller
    *   failing to publish, and `revision_missing` would blame the wrong party.
-   * - `outside_answered_scope` — no obligation matches the period, but the
-   *   period is not wholly inside the horizon the seller echoed in
+   * - `outside_answered_scope` — no obligation matches the period, and the
+   *   period lies wholly outside the horizon the seller echoed in
    *   `scope.period_start`/`period_end`. The seller was never asked about it,
    *   so its absence is not yet known to be missing, and the planned
    *   `obligation_missing` is withheld. The period is also left out of
@@ -851,9 +851,9 @@ export interface ReportingReconciliationResult {
   ledger: ReportingLedger;
   obligations: ObligationReconciliation[];
   /**
-   * Expected periods with no matching obligation, among those wholly inside
+   * Expected periods with no matching obligation, among those that intersect
    * the horizon the seller answered for (`ledger.scope.period_start` to
-   * `period_end`). An absent period outside that horizon is not yet known, so
+   * `period_end`). An absent period wholly outside that horizon is not yet known, so
    * it is not listed here; its consumer status carries
    * `suppressed: 'outside_answered_scope'` and the result is not definitive.
    */
@@ -1314,10 +1314,12 @@ function scopeMatchesRequest(
 /**
  * Whether the seller's answer speaks for `expected` at all.
  *
- * `scope.period_start`/`period_end` echo the horizon the seller evaluated. An
- * absent obligation is evidence of a missing one only for a period wholly
- * inside that horizon; outside it the seller was never asked, so the period is
- * not yet known rather than missing.
+ * `scope.period_start`/`period_end` echo the half-open horizon the seller
+ * evaluated, and a seller lists every obligation whose period intersects it
+ * (the selection rule of both SDK ledgers). An absent obligation is therefore
+ * evidence of a missing one only for a period that intersects the horizon; a
+ * period wholly outside it was never asked about, so it is not yet known
+ * rather than missing.
  */
 function scopeAnswersExpectedPeriod(scope: ReportingLedger['scope'], expected: ExpectedReportingPeriod): boolean {
   const scopeStart = Date.parse(scope.period_start);
@@ -1329,8 +1331,8 @@ function scopeAnswersExpectedPeriod(scope: ReportingLedger['scope'], expected: E
     Number.isFinite(scopeEnd) &&
     Number.isFinite(start) &&
     Number.isFinite(end) &&
-    scopeStart <= start &&
-    end <= scopeEnd
+    end > scopeStart &&
+    start < scopeEnd
   );
 }
 
@@ -2547,7 +2549,7 @@ function finalizeConsumerStatusPlan(
     return {
       ...plan,
       suppressed: 'outside_answered_scope',
-      reason: `not posted: the seller answered for ${boundedDiagnostic(outsideAnsweredScope.start)} to ${boundedDiagnostic(outsideAnsweredScope.end)}, which does not contain this period, so its absence is not yet known to be missing — request a period that spans it`,
+      reason: `not posted: the seller answered for ${boundedDiagnostic(outsideAnsweredScope.start)} to ${boundedDiagnostic(outsideAnsweredScope.end)}, which does not reach this period, so its absence is not yet known to be missing — request a period that spans it`,
     };
   }
   if (periodIdentityUnknown) {

@@ -623,11 +623,8 @@ export async function createReportingManagedDeliveryRuntime<
           ? { consumerMismatchEscalation: options.consumerMismatchEscalation }
           : {}),
         ...(subscriptionScope ?? {}),
-        statusRetentionDays: options.statusRetentionDays,
       }
-    : subscriptionScope
-      ? { ...subscriptionScope, statusRetentionDays: options.statusRetentionDays }
-      : { statusRetentionDays: options.statusRetentionDays };
+    : subscriptionScope;
   const getReportingStatus = createReportingStatusHandler(options.coreStore, statusOptions);
   const getMediaBuyDelivery = createReportingDeliveryHandler(options.coreStore, {
     ...(options.legacyRevisionReader ? { legacyRevisionReader: options.legacyRevisionReader } : {}),

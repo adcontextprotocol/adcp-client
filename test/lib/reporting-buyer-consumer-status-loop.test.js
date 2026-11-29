@@ -772,8 +772,8 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
       };
     };
 
-    // Asked about explicitly: they precede the generation, so the seller's
-    // unbounded answer does not cover them.
+    // Asked about explicitly: they precede the generation and lie outside the
+    // seller's default answer, which the buyer never treats as evidence.
     const result = await seller.reconcile(at, expected, {
       request: {
         account: seller.request.account,
@@ -2489,20 +2489,15 @@ function answerWithinEchoedHorizon(client) {
   };
 }
 
-describe('an unbounded status read covers the periods a buyer is owed', () => {
+describe('the buyer never calls a period the seller did not answer for missing', () => {
   // A daily feed whose recovery window is longer than a day: by the time a
-  // status is owed, the period ended more than 24 hours ago.
+  // status is owed, the period ended more than 24 hours ago, outside the
+  // 24-hour horizon the SDK ledger answers when no period is named.
   const LONG_RECOVERY_SECONDS = 25 * 3_600;
 
-  test('a daily obligation that ended over 25 hours ago is read and acknowledged received with no request.period', async () => {
+  test('an overdue daily period outside the default answer is withheld, and received once a period names it', async () => {
     const seller = await harness({ recoverySeconds: LONG_RECOVERY_SECONDS });
     seller.client.getReportingStatus = answerWithinEchoedHorizon(seller.client).getReportingStatus;
-    const sent = [];
-    const honest = seller.client.getReportingStatus;
-    seller.client.getReportingStatus = params => {
-      sent.push(params);
-      return honest(params);
-    };
     const expected = [
       expectedPeriod(seller.request, seller.anchor, { automatedRecoveryWindowSeconds: LONG_RECOVERY_SECONDS }),
     ];
@@ -2517,26 +2512,30 @@ describe('an unbounded status read covers the periods a buyer is owed', () => {
     );
 
     // Overdue (expected_at + 25h has passed) and 30 hours after the period
-    // ended. The seller plans every elapsed period; only the first is published.
+    // ended, so the seller's 24-hour default answer does not contain it.
     const at = seller.anchor + 2 * DAY + 6 * HOUR;
     await seller.producer.planObligations(new Date(at).toISOString());
     seller.observeAt(at);
-    const result = await seller.reconcile(at, expected);
+    const unbounded = await seller.reconcile(at, expected);
+    assert.equal(unbounded.ledger.scope.period_start, new Date(at - DAY).toISOString());
+    assert.equal(unbounded.consumerStatuses[0].consumerStatus, 'obligation_missing');
+    assert.equal(unbounded.consumerStatuses[0].suppressed, 'outside_answered_scope');
+    assert.deepEqual(unbounded.missingExpectedPeriods, []);
+    assert.equal(unbounded.definitive, false);
+    assert.deepEqual(unbounded.postedConsumerStatuses, []);
+    assert.deepEqual(seller.store.consumerStatements, [], 'nothing is posted against a published period');
 
-    const periodReads = sent.filter(params => params.view === 'periods');
-    assert.ok(periodReads.length > 0);
-    assert.ok(
-      periodReads.every(params => params.period === undefined),
-      'the buyer sends what it always sent'
-    );
-    // The seller answers its status retention: from the generation's
-    // activation (later than ledger_as_of minus 400 days) to ledger_as_of.
-    assert.equal(result.ledger.scope.period_start, new Date(seller.anchor).toISOString());
-    assert.equal(result.ledger.scope.period_end, new Date(at).toISOString());
-    assert.deepEqual(result.missingExpectedPeriods, []);
-    assert.deepEqual(result.failedConsumerStatuses, []);
-    assert.equal(result.postedConsumerStatuses.length, 1);
-    const received = result.postedConsumerStatuses[0];
+    // Named, the period is answered: the buyer reads the revision and posts received.
+    const named = await seller.reconcile(at, expected, {
+      request: {
+        account: seller.request.account,
+        period: { start: expected[0].periodStart, end: expected[0].periodEnd },
+      },
+    });
+    assert.deepEqual(named.missingExpectedPeriods, []);
+    assert.deepEqual(named.failedConsumerStatuses, []);
+    assert.equal(named.postedConsumerStatuses.length, 1);
+    const received = named.postedConsumerStatuses[0];
     assert.equal(received.consumerStatus, 'received');
     assert.equal(received.reportingRevisionId, revision.reporting_revision_id);
     assert.equal(received.observedRevisionContentSha256, revision.wireRevision.revision_content_sha256);

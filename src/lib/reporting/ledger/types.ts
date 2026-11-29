@@ -714,12 +714,6 @@ export interface ReportingLedgerSnapshotQueryV1 {
   reporting_status_id?: string;
   period?: { start?: string; end?: string };
   changes_after?: string;
-  /**
-   * The seller's advertised `status_retention_days`. It bounds the horizon an unbounded read
-   * (no `period`) evaluates; see `reportingLedgerStatusRetainedFromV1`. Absent means
-   * `DEFAULT_REPORTING_STATUS_RETENTION_DAYS`.
-   */
-  status_retention_days?: number;
 }
 
 export interface ReportingLedgerSnapshotV1 {

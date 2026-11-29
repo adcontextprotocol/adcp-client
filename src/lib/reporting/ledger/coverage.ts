@@ -16,56 +16,11 @@ import {
   reportingPeriodSchedule,
 } from './schedule';
 
-/**
- * `status_retention_days` a status read assumes when the handler was given none: the default a
- * reporting configuration carries in the Python SDK, so both SDKs answer an unbounded read alike.
- */
-export const DEFAULT_REPORTING_STATUS_RETENTION_DAYS = 400;
-
-const DAY_MILLISECONDS = 24 * 60 * 60 * 1_000;
-
-/**
- * The horizon a status read evaluates. A read that names no `period` evaluates the ledger's
- * status retention, `ledger_as_of` minus `status_retention_days` through `ledger_as_of`, so every
- * generation with retained history is in scope. It selects records without a period filter.
- */
 export function reportingLedgerEffectivePeriod(query: ReportingLedgerSnapshotQueryV1, ledgerAsOf: string) {
   return {
-    start:
-      query.period?.start ??
-      new Date(
-        Date.parse(ledgerAsOf) -
-          (query.status_retention_days ?? DEFAULT_REPORTING_STATUS_RETENTION_DAYS) * DAY_MILLISECONDS
-      ).toISOString(),
+    start: query.period?.start ?? new Date(Date.parse(ledgerAsOf) - 24 * 60 * 60 * 1_000).toISOString(),
     end: query.period?.end ?? ledgerAsOf,
   };
-}
-
-/**
- * The `scope.period_start` an unbounded read echoes: the latest per-generation retention
- * boundary among the generations the read selects. Each contributes `ledger_as_of -
- * status_retention_days`, or its activation (`historyStart`, else `installedAt`) when later; with
- * none selected it is `ledger_as_of`. This is the Python SDK's `status_retained_from`, the
- * horizon over which every selected generation's history is provably retained.
- * @experimental Storage-facing building block; see docs/guides/REPORTING-STABILITY.md.
- */
-export function reportingLedgerStatusRetainedFromV1(
-  query: ReportingLedgerSnapshotQueryV1,
-  ledgerAsOf: string,
-  configurations: readonly ReportingLedgerConfigurationV1[]
-): string {
-  const asOf = Date.parse(ledgerAsOf);
-  const retentionBoundary =
-    asOf - (query.status_retention_days ?? DEFAULT_REPORTING_STATUS_RETENTION_DAYS) * DAY_MILLISECONDS;
-  let retainedFrom: number | undefined;
-  for (const configuration of configurations) {
-    if (query.delivery_config_ids && !query.delivery_config_ids.includes(configuration.delivery_config_id)) continue;
-    if (!reportingLedgerConfigurationMatchesScope(query, configuration)) continue;
-    const activated = Math.min(Date.parse(configuration.historyStart ?? configuration.installedAt), asOf);
-    const boundary = Math.max(retentionBoundary, activated);
-    if (retainedFrom === undefined || boundary > retainedFrom) retainedFrom = boundary;
-  }
-  return retainedFrom === undefined ? ledgerAsOf : new Date(retainedFrom).toISOString();
 }
 
 export function reportingLedgerScopeClosed(

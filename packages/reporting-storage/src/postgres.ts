@@ -5024,10 +5024,7 @@ ${managedDueArm}       )
     limit: number,
     currentOnly = false
   ): Promise<ReportingLedgerConsumerStatementV1[]> {
-    // An unbounded read selects every retained statement, as it selects every retained obligation.
-    const period = query.period
-      ? reportingLedgerEffectivePeriod(query, ledgerAsOf)
-      : { start: null as string | null, end: null as string | null };
+    const period = reportingLedgerEffectivePeriod(query, ledgerAsOf);
     const result = await client.query<JsonRow<ReportingLedgerConsumerStatementV1>>(
       // EXISTS rather than a join: one subscription version owns one generation per resolved
       // offering, so several visible generations can share a status's (id, version).
@@ -5036,8 +5033,8 @@ ${managedDueArm}       )
          AND status.recorded_at <= $3
          AND ($4::timestamptz IS NULL OR status.recorded_at > $4)
          AND ($5::text[] IS NULL OR status.data->>'delivery_config_id' = ANY($5))
-         AND ($10::text IS NOT NULL OR $6::timestamptz IS NULL OR (status.data->'period'->>'end')::timestamptz > $6)
-         AND ($10::text IS NOT NULL OR $7::timestamptz IS NULL OR (status.data->'period'->>'start')::timestamptz < $7)
+         AND ($10::text IS NOT NULL OR (status.data->'period'->>'end')::timestamptz > $6)
+         AND ($10::text IS NOT NULL OR (status.data->'period'->>'start')::timestamptz < $7)
          AND EXISTS (
            SELECT 1 FROM adcp_reporting_configurations configuration
             WHERE configuration.account_id = status.account_id
@@ -5081,9 +5078,13 @@ ${managedDueArm}       )
     ledgerAsOf: string,
     changesAfter?: string
   ): Promise<ReportingLedgerObligationV1[]> {
-    // A read that names no period selects every retained obligation that has closed, like the
-    // Python SDK's ledger; its scope still echoes the retention horizon it evaluates.
-    const defaultPeriod = { start: null, end: null };
+    const defaultPeriod =
+      query.view === 'revision'
+        ? { start: null, end: null }
+        : {
+            start: new Date(Date.parse(ledgerAsOf) - 24 * 60 * 60 * 1_000).toISOString(),
+            end: ledgerAsOf,
+          };
     const result = await client.query<JsonRow<ReportingLedgerObligationV1>>(
       `SELECT data FROM adcp_reporting_obligations
         WHERE account_id = $1 AND created_at <= $2

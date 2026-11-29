@@ -1,6 +1,7 @@
 /**
- * A status read that names no `period` answers the seller's status retention, so a buyer that
- * names none still reads an overdue daily period from the PostgreSQL store.
+ * The PostgreSQL store answers a status read that names no `period` for the 24 hours ending at
+ * `ledger_as_of`. An overdue daily period lies outside that answer, so the buyer withholds
+ * `obligation_missing` rather than accusing a seller that published; naming the period reads it.
  *
  * REPORTING_LEDGER_PG_URL=postgres://localhost/test npm test --workspace=@adcp/reporting-storage -- test/reporting-consumer-default-horizon-pg.test.js
  */
@@ -43,7 +44,7 @@ describe(
       }
     });
 
-    test('a daily obligation that ended over 25 hours ago is read and acknowledged received with no request.period', async () => {
+    test('an overdue daily period outside the default answer is withheld, and received once a period names it', async () => {
       const ledger = require('./helpers/ledger.js');
       const sourceApi = require('@adcp/sdk/reporting/source');
       const { reconcileReporting } = require('@adcp/sdk/reporting/consumer');
@@ -99,10 +100,7 @@ describe(
 
       const context = { account: { account_id: request.account.account_id }, sessionKey: 'default-horizon-buyer' };
       const resolveConsumerId = ctx => `session:${ctx.sessionKey}`;
-      const getReportingStatus = ledger.createReportingStatusHandler(store, {
-        resolveConsumerId,
-        statusRetentionDays: 30,
-      });
+      const getReportingStatus = ledger.createReportingStatusHandler(store, { resolveConsumerId });
       const getMediaBuyDelivery = ledger.createReportingDeliveryHandler(store);
       const syncReportingStatus = ledger.createSyncReportingStatusHandler(store, { resolveConsumerId });
       const sent = [];
@@ -163,14 +161,19 @@ describe(
           inspect: async () => ({ rowCount: 0, controlTotals: [] }),
         });
 
-      // No period: the buyer sends what it always sent, and the seller answers its status
-      // retention, from the generation's activation to ledger_as_of, so the overdue period is in it.
-      const result = await reconcile({});
-      const periodReads = sent.filter(item => item.view === 'periods');
-      assert.ok(periodReads.length > 0);
-      assert.ok(periodReads.every(item => item.period === undefined));
-      assert.equal(result.ledger.scope.period_start, new Date(anchor).toISOString());
-      assert.equal(result.ledger.scope.period_end, result.ledger.ledgerAsOf);
+      // No period: the store answers the last 24 hours, which does not contain the overdue period.
+      // The buyer has no answer for it, so it is withheld rather than posted as obligation_missing.
+      const unbounded = await reconcile({});
+      assert.ok(sent.filter(item => item.view === 'periods').every(item => item.period === undefined));
+      assert.ok(Date.parse(unbounded.ledger.scope.period_start) > Date.parse(expected.periodEnd));
+      assert.equal(unbounded.consumerStatuses[0].consumerStatus, 'obligation_missing');
+      assert.equal(unbounded.consumerStatuses[0].suppressed, 'outside_answered_scope');
+      assert.deepEqual(unbounded.missingExpectedPeriods, []);
+      assert.deepEqual(unbounded.postedConsumerStatuses, []);
+
+      // Named, the period is answered: the buyer reads the revision and posts received.
+      const named = { period: { start: expected.periodStart, end: expected.periodEnd } };
+      const result = await reconcile(named);
       assert.deepEqual(result.missingExpectedPeriods, []);
       assert.deepEqual(result.failedConsumerStatuses, []);
       assert.equal(result.postedConsumerStatuses.length, 1);
@@ -180,16 +183,9 @@ describe(
       assert.equal(received.observedRevisionContentSha256, revision.wireRevision.revision_content_sha256);
 
       // The seller recorded it: the next run has nothing new to say.
-      const again = await reconcile({});
+      const again = await reconcile(named);
       assert.deepEqual(again.postedConsumerStatuses, []);
       assert.equal(again.consumerStatuses[0].suppressed, 'unchanged');
-
-      // A named period that does not contain the expected one is no evidence it is missing.
-      const lastDay = { start: new Date(now.getTime() - DAY).toISOString(), end: now.toISOString() };
-      const unanswered = await reconcile({ period: lastDay });
-      assert.equal(unanswered.consumerStatuses[0].suppressed, 'outside_answered_scope');
-      assert.deepEqual(unanswered.missingExpectedPeriods, []);
-      assert.deepEqual(unanswered.postedConsumerStatuses, []);
     });
   }
 );
