@@ -12,6 +12,24 @@ describe('Zod Schema Validation', () => {
     assert.ok(schemas, 'Schemas should be importable');
   });
 
+  test('rejected product suggestions enforce their wire string bounds', () => {
+    for (const schema of [schemas.GetProductsRejectedSchema, schemas.GetProductsResponseSchema]) {
+      const response = { status: 'rejected', reason: 'No matching products' };
+      const accepts = suggestions => schema.safeParse({ ...response, suggestions }).success;
+      assert.ok(schema.safeParse(response).success);
+      for (const valid of ['x', 'x'.repeat(1000), '𠀀'.repeat(1000), '\n']) assert.ok(accepts([valid]));
+      for (const invalid of ['', 'x'.repeat(1001), '𠀀'.repeat(1001)]) assert.ok(!accepts([invalid]));
+      assert.ok(accepts(Array(20).fill('a')));
+      assert.ok(!accepts(Array(21).fill('a')));
+      const items = z.toJSONSchema(schema).properties.suggestions.items;
+      assert.equal(items.minLength, 1);
+      assert.equal(items.maxLength, 1000);
+    }
+    assert.ok(
+      !schemas.GetProductsRejectedSchema.safeParse({ status: 'rejected', reason: 'none', suggestions: [] }).success
+    );
+  });
+
   test('media buy response date-times accept RFC 3339 offsets and preserve their values', async () => {
     const { GetMediaBuysResponseMediaBuySchema } = await import('../../dist/lib/schemas/index.js');
 

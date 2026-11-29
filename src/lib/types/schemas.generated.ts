@@ -1,5 +1,5 @@
 // Generated Zod v4 schemas from TypeScript types
-// Generated at: 2026-11-22T21:03:01.826Z
+// Generated at: 2026-11-29T04:15:53.060Z
 // Sources:
 //   - core.generated.ts (core types)
 //   - tools.generated.ts (tool types)
@@ -14704,7 +14704,7 @@ export const ProductDOOHPlacementAttributesSchema = /* @__PURE__ */ (() => (z.ob
 export const GetProductsRejectedSchema = /* @__PURE__ */ (() => (ProtocolEnvelopeSchema.merge(z.object({
     status: z.literal("rejected"),
     reason: z.string().min(1).max(2000),
-    suggestions: nonemptyArray(z.string()).max(20).optional(),
+    suggestions: nonemptyArray(z.string().regex(/^[\s\S]{1,1000}$/u).meta({ minLength: 1, maxLength: 1000 })).max(20).optional(),
     context: ContextObjectSchema.optional(),
     ext: ExtensionObjectSchema.optional()
 }).passthrough())))();
@@ -21736,7 +21736,7 @@ export const GetProductsResponseSchema: z.ZodObject<{ [K in keyof GetProductsRes
     proposals: z.array(ProposalSchema).optional(),
     errors: z.array(ErrorSchema).optional(),
     reason: z.string().min(1).max(2000).optional(),
-    suggestions: z.array(z.string()).max(20).optional(),
+    suggestions: z.array(z.string().regex(/^[\s\S]{1,1000}$/u).meta({ minLength: 1, maxLength: 1000 })).max(20).optional(),
     property_list_applied: z.boolean().optional(),
     catalog_applied: z.boolean().optional(),
     refinement_applied: z.array(z.union([z.object({
