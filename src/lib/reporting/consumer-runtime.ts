@@ -1059,7 +1059,7 @@ function abortableClient(
       ? {
           getMediaBuyDelivery: (
             params: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[0],
-            options?: { signal?: AbortSignal }
+            options?: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[1]
           ) => client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) }),
         }
       : {}),

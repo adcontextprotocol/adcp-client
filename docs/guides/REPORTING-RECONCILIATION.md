@@ -428,6 +428,41 @@ accept the configuration generation.
 `received` and `content_mismatch` additionally require `client.getMediaBuyDelivery`, because both
 must carry a digest the buyer recomputed from rows it actually read.
 
+Each read also receives `options.reportingObligation` — `{ reportingObligationId, deliveryConfigId,
+deliveryConfigVersion }` — naming the obligation whose current revision is being read. A revision does
+not name its obligation, so a client that serves several obligations uses it to route or log the read.
+It is local context: never put it on the wire, where `reporting_revision_id` is the whole selector.
+
+```ts
+const client = {
+  // ...
+  getMediaBuyDelivery: (params, options) => {
+    log.info('reading revision', params.reporting_revision_id, 'for', options?.reportingObligation);
+    return readExactRevision(params, options?.signal); // your get_media_buy_delivery call
+  },
+};
+```
+
+### Snapshot and official obligations for one period
+
+A seller can owe two obligations for the same account, report, media buys and period that differ only in
+`required_finality` — a provisional pacing feed beside an official billing feed. Both obligations
+share one logical slice, and AdCP revisions are joined to obligations by that slice
+(`core/reporting-revision.json`: one canonical revision may fan out to many obligations).
+
+When that happens, each obligation's current revision is chosen only among revisions at its own
+`required_finality` (`core/reporting-obligation.json`: `complete` requires "a published revision at
+required_finality"; a snapshot-required obligation "may therefore become complete from a snapshot
+revision"). The snapshot obligation keeps reading and acknowledging its snapshot after the official
+close publishes, and the official obligation reads the official revision. An official obligation
+with no official revision yet is `revision_missing` — the sibling's snapshot is not its required
+revision (`core/reporting-consumer-status.json`). A revision the seller materialized for an obligation
+stays that obligation's candidate whatever its finality, and `revision_count` is accepted whether the
+seller counts each obligation's own revisions or the whole slice.
+
+A slice with only one obligation, or whose obligations all require the same finality, is unchanged:
+every revision in the slice is a candidate, and a unique official revision still takes precedence.
+
 ### Why a plan was not posted
 
 `plan.suppressed` says which, and `plan.reason` says what to do about it.

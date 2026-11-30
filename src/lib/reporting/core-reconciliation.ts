@@ -116,10 +116,31 @@ export function reconcileReportingCoreV1(input: ReconcileReportingCoreInputV1): 
     else revisionsByScope.set(key, [revision]);
   }
 
+  const finalitiesByScope = new Map<string, Set<CoreReportingObligationV1['required_finality']>>();
+  for (const obligation of input.obligations) {
+    const key = reportingSliceKey(obligation);
+    const finalities = finalitiesByScope.get(key);
+    if (finalities) finalities.add(obligation.required_finality);
+    else finalitiesByScope.set(key, new Set([obligation.required_finality]));
+  }
+
   let associatedRecordCount = 0;
   const obligationScopes = input.obligations.map(obligation => {
-    const revisions = revisionsByScope.get(reportingSliceKey(obligation)) ?? [];
-    if (revisions.length !== obligation.revision_count) {
+    const key = reportingSliceKey(obligation);
+    const slice = revisionsByScope.get(key) ?? [];
+    // When obligations at different required finality share one slice, each
+    // joins the revisions at its own finality: `complete` requires "a
+    // published revision at required_finality" (core/reporting-obligation.json),
+    // so the other finality's revision is the sibling's. A slice whose
+    // obligations all require one finality shares every revision, as before.
+    const revisions =
+      (finalitiesByScope.get(key)?.size ?? 0) > 1
+        ? slice.filter(revision => revision.finality === obligation.required_finality)
+        : slice;
+    // `revision_count` counts this obligation's revisions: the attributed
+    // ones for a seller with one chain per obligation, the whole slice for a
+    // seller that fans one chain out to every obligation of it.
+    if (revisions.length !== obligation.revision_count && slice.length !== obligation.revision_count) {
       throw new TypeError('Core reporting revision history is incomplete or ambiguous');
     }
     associatedRecordCount += revisions.length;

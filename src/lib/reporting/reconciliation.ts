@@ -175,6 +175,13 @@ export interface ReportingReconciliationClient {
    * A thrown error is posted as `unreadable` / `transport_failed`. To report
    * that you read the content and rejected it, throw
    * {@link ReportingRevisionContentRejectedError} instead.
+   *
+   * `options.reportingObligation` names the obligation the read is for. A
+   * revision does not name its obligation, and a seller may list one slice
+   * under several obligations — a provisional feed beside an official one —
+   * so a client serving several needs it to route or log the read. It is
+   * local context only: never send it on the wire, where `reporting_revision_id`
+   * is the whole selector.
    */
   getMediaBuyDelivery?(
     params: {
@@ -182,7 +189,7 @@ export interface ReportingReconciliationClient {
       reporting_revision_id: string;
       pagination?: { max_results?: number; cursor?: string };
     },
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; reportingObligation?: ReportingRevisionReadObligation }
   ): Promise<{
     status?: string;
     reporting_revision_binding?: {
@@ -194,6 +201,19 @@ export interface ReportingReconciliationClient {
     reporting_rows?: unknown[];
     pagination?: { has_more?: boolean; cursor?: string; total_count?: number };
   }>;
+}
+
+/**
+ * The obligation an exact-revision read is for, passed to
+ * `ReportingReconciliationClient.getMediaBuyDelivery` as
+ * `options.reportingObligation`.
+ */
+export interface ReportingRevisionReadObligation {
+  /** Seller-issued `reporting_obligation_id` whose current revision is being read. */
+  reportingObligationId: string;
+  /** The obligation's configuration generation. */
+  deliveryConfigId: string;
+  deliveryConfigVersion: number;
 }
 
 export interface ReportingLedger {
@@ -1885,18 +1905,35 @@ function currentAdjustmentReceipt(
   return history.find(receipt => !superseded.has(receipt.reporting_receipt_id));
 }
 
-function revisionMatchesObligationScope(
-  revision: ManagedReportingRevision,
-  obligation: ManagedReportingObligation
-): boolean {
+/** The logical-slice identity shared by revisions and obligations. */
+type ReportingSliceFields = Pick<
+  ManagedReportingRevision & ManagedReportingObligation,
+  'account_id' | 'report_definition_id' | 'reporting_profile'
+> & { media_buy_ids: unknown; period: unknown };
+
+function sameReportingSlice(left: ReportingSliceFields, right: ReportingSliceFields): boolean {
   return (
-    revision.account_id === obligation.account_id &&
-    revision.report_definition_id === obligation.report_definition_id &&
-    revision.reporting_profile === obligation.reporting_profile &&
-    Array.isArray(revision.media_buy_ids) &&
-    Array.isArray(obligation.media_buy_ids) &&
-    sameStringSet(revision.media_buy_ids, obligation.media_buy_ids) &&
-    same(revision.period, obligation.period)
+    left.account_id === right.account_id &&
+    left.report_definition_id === right.report_definition_id &&
+    left.reporting_profile === right.reporting_profile &&
+    Array.isArray(left.media_buy_ids) &&
+    Array.isArray(right.media_buy_ids) &&
+    sameStringSet(left.media_buy_ids, right.media_buy_ids) &&
+    same(left.period, right.period)
+  );
+}
+
+/**
+ * Whether another obligation in the ledger covers this obligation's logical
+ * slice at a different required finality, so revisions in the slice have to
+ * be attributed by finality rather than shared.
+ */
+function sharesSliceWithOtherFinality(obligation: ManagedReportingObligation, ledger: ReportingLedger): boolean {
+  return ledger.obligations.some(
+    other =>
+      other.reporting_obligation_id !== obligation.reporting_obligation_id &&
+      other.required_finality !== obligation.required_finality &&
+      sameReportingSlice(other, obligation)
   );
 }
 
@@ -1956,9 +1993,26 @@ function selectCurrent(
   // Include owned revisions even before this destination has an artifact.
   // Keep explicit artifact joins too, so an off-scope reference is diagnosed
   // below instead of being hidden by the logical-slice join.
-  const candidates = ledger.revisions.filter(
-    item => revisionIds.has(item.reporting_revision_id) || revisionMatchesObligationScope(item, obligation)
+  const slice = ledger.revisions.filter(
+    item => revisionIds.has(item.reporting_revision_id) || sameReportingSlice(item, obligation)
   );
+  // A revision does not name its obligation (`core/reporting-revision.json`:
+  // one canonical revision may fan out to many obligations), so it is joined
+  // by logical slice. When the only obligation for a slice is this one, every
+  // revision in the slice is a candidate, exactly as before. When another
+  // obligation for the same slice requires a different finality — a
+  // provisional feed beside an official one — a revision at that other
+  // finality is the one the sibling requires, not this obligation's
+  // (`core/reporting-obligation.json`: `complete` requires "a published
+  // revision at required_finality"; a snapshot-required obligation "may
+  // therefore become complete from a snapshot revision"). An explicit
+  // materialization join is the seller attributing the revision to this
+  // obligation, so it stays a candidate whatever its finality.
+  const candidates = sharesSliceWithOtherFinality(obligation, ledger)
+    ? slice.filter(
+        item => revisionIds.has(item.reporting_revision_id) || item.finality === obligation.required_finality
+      )
+    : slice;
   const receipts = ledger.receipts.filter(item => item.reporting_obligation_id === obligation.reporting_obligation_id);
   const successfulAttempts = attempts.filter(item => item.status === 'available' || item.status === 'delivered');
   const acceptedReceipts = receipts.filter(item => item.status === 'accepted');
@@ -1966,8 +2020,13 @@ function selectCurrent(
   const materializationCountsRequired = closedHealthy && obligation.destination_ref !== undefined;
   const receiptCountsRequired = closedHealthy && obligation.reconciliation_mode === 'consumer_receipt';
   if (obligation.account_id !== ledger.accountId) reasons.push('OBLIGATION_ACCOUNT_MISMATCH');
+  // `revision_count` is "revision records for this obligation". A seller that
+  // keeps one chain per obligation counts the candidates; one that fans a
+  // single chain out to every obligation of the slice counts the slice.
+  // Either is complete history. They differ only when a sibling obligation
+  // requires another finality, so a single-obligation slice is unchanged.
   if (
-    candidates.length !== obligation.revision_count ||
+    (candidates.length !== obligation.revision_count && slice.length !== obligation.revision_count) ||
     countMismatch(obligation.materialization_count, attempts.length, materializationCountsRequired) ||
     countMismatch(
       obligation.successful_materialization_count,
@@ -2008,9 +2067,14 @@ function selectCurrent(
     }
     for (const id of path) checked.add(id);
   }
+  // A predecessor at the sibling's finality — an official close that names
+  // the snapshot it replaces, in a seller that fans one chain out to both
+  // obligations — is in the ledger, so it is not missing. With no sibling the
+  // slice is the candidate set.
+  const sliceIds = candidates === slice ? candidateById : new Set(slice.map(item => item.reporting_revision_id));
   if (
     candidates.some(
-      item => item.supersedes_reporting_revision_id && !candidateById.has(item.supersedes_reporting_revision_id)
+      item => item.supersedes_reporting_revision_id && !sliceIds.has(item.supersedes_reporting_revision_id)
     )
   ) {
     reasons.push('REVISION_PREDECESSOR_MISSING');
@@ -4403,7 +4467,19 @@ async function attestConsumerStatusPlan(
     };
   }
 
-  const outcome = await consumeReportingRevision(options, plan.reportingRevisionId, deadline, now);
+  const outcome = await consumeReportingRevision(
+    options,
+    plan.reportingRevisionId,
+    plan.reportingObligationId
+      ? {
+          reportingObligationId: plan.reportingObligationId,
+          deliveryConfigId: plan.deliveryConfigId,
+          deliveryConfigVersion: plan.deliveryConfigVersion,
+        }
+      : undefined,
+    deadline,
+    now
+  );
   const leaf = currentConsumerLeaf(ledger, plan, plan.supersedesReportingStatusId);
 
   if ('budgetExhausted' in outcome) {
@@ -4553,6 +4629,7 @@ function withheldUntilDeadline(plan: ReportingConsumerStatusPlanV1): ReportingCo
 async function consumeReportingRevision(
   options: ReconcileReportingOptions,
   reportingRevisionId: string,
+  reportingObligation: ReportingRevisionReadObligation | undefined,
   deadline: number,
   now: Date
 ): Promise<ConsumedReportingRevisionV1 | UnconsumableReportingRevisionV1 | ExhaustedReportingReadBudgetV1> {
@@ -4590,7 +4667,7 @@ async function consumeReportingRevision(
               reporting_revision_id: reportingRevisionId,
               pagination: { max_results: reportingMaxPageSize(), ...(cursor ? { cursor } : {}) },
             },
-            { signal }
+            { signal, ...(reportingObligation ? { reportingObligation: { ...reportingObligation } } : {}) }
           ),
         deadline,
         'CONSUMER_STATUS_READ_FAILED',
