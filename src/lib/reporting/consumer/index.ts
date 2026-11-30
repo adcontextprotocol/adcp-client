@@ -92,6 +92,7 @@ export type {
   ReportingConsumerStatusPlanV1,
   ReportingEscalationV1,
   ReportingReconciliationClient,
+  ReportingRevisionReadObligation,
   ReportingReconciliationResult,
   ReportingRevisionContentRejectionCodeV1,
   ReportingRevisionReadTiming,
