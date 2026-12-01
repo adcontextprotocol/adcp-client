@@ -980,7 +980,8 @@
     },
     "minimatch": "^10.2.1",
     "launch-editor": "^2.14.2",
-    "markdown-it": "^14.3.3"
+    "markdown-it": "^14.3.3",
+    "cross-spawn": "^7.1.0"
   },
   "adcp_version": "3.3.0-rc.3",
   "sideEffects": [

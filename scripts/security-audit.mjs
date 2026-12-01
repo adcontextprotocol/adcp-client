@@ -9,18 +9,12 @@
 
 import { spawnSync } from 'node:child_process';
 
-const ACCEPTED_ADVISORIES = new Map([
-  [
-    'GHSA-fc5q-39xc-vjpf',
-    'picomatch <=4.0.7 ReDoS via single-branch repeated extglobs. No patched release exists ' +
-      '(upstream fix micromatch/picomatch#194 is unmerged; 4.0.7 is the latest version). ' +
-      'picomatch is reached only through build, lint and release tooling (tinyglobby/fdir under ' +
-      'tsup, typescript-eslint, @changesets/cli, ts-to-zod, json-schema-to-typescript, and the ' +
-      'typescript-eslint parser that @adcp/eslint-plugin depends on), which matches glob patterns ' +
-      'from repository and project configuration, not request input. The @adcp/sdk runtime does ' +
-      'not depend on it. Remove this entry once picomatch ships a fix.',
-  ],
-]);
+// Empty by design: every high or critical advisory currently in the tree has a
+// patched release and is pinned through `overrides` in package.json. The
+// picomatch ReDoS entry (GHSA-fc5q-39xc-vjpf) was removed on 2026-12-01 after
+// the advisory stopped appearing in `npm audit` at any severity and the script
+// started warning that the entry had gone stale.
+const ACCEPTED_ADVISORIES = new Map([]);
 
 const BLOCKING_SEVERITIES = new Set(['high', 'critical']);
 
