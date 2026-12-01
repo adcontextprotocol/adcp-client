@@ -35,6 +35,7 @@ import type {
 } from '../types/tools.generated';
 import { injectLegacyEnvelopeStatus, normalizeLegacyMediaBuyStatusForReturn } from './envelope-status-compat';
 import { getLatestA2ADataPartFromResponse } from './a2a-artifacts';
+import { readMcpTextContent } from './mcp-text-content';
 import { getCachedResponseSchemas, type ResponseSchemasModule } from './response-schema-cache';
 
 /**
@@ -626,34 +627,35 @@ function unwrapMCPResponse(response: any): McpUnwrapOutcome {
     return { result: data, extractionPath: 'structured_content' };
   }
 
-  // MCP text content fallback (try parsing as JSON)
-  if (response.content && Array.isArray(response.content)) {
-    const textContent = response.content.find((c: any) => c.type === 'text');
-    if (textContent?.text) {
-      try {
-        return { result: JSON.parse(textContent.text), extractionPath: 'text_fallback' };
-      } catch {
-        // Include snippet of text for debugging (max 100 chars)
-        const snippet = textContent.text.length > 100 ? textContent.text.substring(0, 100) + '...' : textContent.text;
+  // MCP text content fallback (try parsing as JSON).
+  // `readMcpTextContent` is the single parse shared with
+  // `ProtocolResponseParser`, so the status and task handle a text-only
+  // response reports always come from the same bytes as its payload.
+  // See adcp-client#3833.
+  const textOutcome = readMcpTextContent(response.content);
+  if (textOutcome.kind === 'json') {
+    return { result: textOutcome.payload as AdCPResponse, extractionPath: 'text_fallback' };
+  }
+  if (textOutcome.kind === 'invalid') {
+    // Include snippet of text for debugging (max 100 chars)
+    const snippet = textOutcome.text.length > 100 ? textOutcome.text.substring(0, 100) + '...' : textOutcome.text;
 
-        return {
-          result: {
-            // AdCP 3.1.0-beta.2+: envelope `status` is REQUIRED on every
-            // response. Synthetic error envelopes synthesized by the SDK
-            // when the wire doesn't carry a valid AdCP payload need the
-            // same. `failed` matches the error semantics of this branch.
-            status: 'failed' as const,
-            errors: [
-              {
-                code: ERROR_CODES.INVALID_RESPONSE,
-                message: `Response does not contain structured AdCP data. Text content: "${snippet}"`,
-              },
-            ],
-          } as AdCPResponse,
-          extractionPath: 'text_fallback',
-        };
-      }
-    }
+    return {
+      result: {
+        // AdCP 3.1.0-beta.2+: envelope `status` is REQUIRED on every
+        // response. Synthetic error envelopes synthesized by the SDK
+        // when the wire doesn't carry a valid AdCP payload need the
+        // same. `failed` matches the error semantics of this branch.
+        status: 'failed' as const,
+        errors: [
+          {
+            code: ERROR_CODES.INVALID_RESPONSE,
+            message: `Response does not contain structured AdCP data. Text content: "${snippet}"`,
+          },
+        ],
+      } as AdCPResponse,
+      extractionPath: 'text_fallback',
+    };
   }
 
   throw new Error('Invalid MCP response format');

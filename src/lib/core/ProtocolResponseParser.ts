@@ -6,6 +6,7 @@
 import type { InputRequest } from './ConversationTypes';
 import { isTaskStatusResponse } from './task-status';
 import { getLatestA2ADataPartFromTask } from '../utils/a2a-artifacts';
+import { parseMcpTextEnvelope } from '../utils/mcp-text-content';
 import {
   ADCP_STATUS,
   type ADCPStatus,
@@ -86,6 +87,12 @@ function extractAdcpTaskIdFromA2aTaskResult(result: any): string | undefined {
   }
 
   return undefined;
+}
+
+/** Narrow an unknown value to a plain object, else `undefined`. */
+function asPlainObject(value: unknown): Record<string, any> | undefined {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, any>;
 }
 
 /** Return the first argument that passes {@link isSafeSessionId}, else `undefined`. */
@@ -204,7 +211,13 @@ export class ProtocolResponseParser {
   parseInputRequest(response: any): InputRequest {
     const statusMessageData = getLatestDataPartFromParts(response?.result?.status?.message?.parts);
     const artifactData = getLatestA2ADataPartFromTask(response?.result)?.data;
-    const source = statusMessageData ?? artifactData ?? response?.structuredContent ?? response;
+    // A text-only MCP envelope is now routed here when it says `input-required`
+    // (see `getStatus`), so the prompt has to be read from the same text —
+    // otherwise the caller gets the generic 'Please provide input' default.
+    // `parseMcpTextEnvelope` yields `undefined` whenever `structuredContent`
+    // is present, so it never displaces it. See issue #3833.
+    const textEnvelope = asPlainObject(parseMcpTextEnvelope(response));
+    const source = statusMessageData ?? artifactData ?? response?.structuredContent ?? textEnvelope ?? response;
     const question = source.message || source.question || source.prompt || 'Please provide input';
     const field = source.field || source.parameter;
     const suggestions = source.options || source.choices || source.suggestions;
@@ -239,11 +252,24 @@ export class ProtocolResponseParser {
       return a2aTaskState;
     }
 
+    // A seller MAY return the AdCP envelope as MCP text content with no
+    // `structuredContent`. `extractResponseData` parses that text as the
+    // payload, so the status has to come from the same envelope — otherwise an
+    // async create reads as `completed` here while its data says `submitted`.
+    // Parsed once; consulted by the `get_task_status` guard below and by the
+    // task-status check further down. Returns `undefined` for A2A responses
+    // and whenever `structuredContent` is present, so the normal path pays
+    // nothing. See issue #3833.
+    const mcpTextEnvelope = parseMcpTextEnvelope(response);
+
     if (
       response?.isError !== true &&
-      [response, response?.structuredContent, getLatestA2ADataPartFromTask(response?.result)?.data].some(value =>
-        isTaskStatusResponse(value, toolName)
-      )
+      [
+        response,
+        response?.structuredContent,
+        getLatestA2ADataPartFromTask(response?.result)?.data,
+        mcpTextEnvelope,
+      ].some(value => isTaskStatusResponse(value, toolName))
     ) {
       return ADCP_STATUS.COMPLETED;
     }
@@ -304,6 +330,17 @@ export class ProtocolResponseParser {
     if (response?.isError === true) {
       return ADCP_STATUS.FAILED;
     }
+
+    // Text-only AdCP envelope (no `structuredContent`). Same allowlist as the
+    // `structuredContent` branch above: exclusive lifecycle statuses
+    // (submitted/working/input-required/auth-required) are trusted, while
+    // shared literals (completed/canceled/failed/rejected) only count as task
+    // status when the envelope carries no domain fields — so a media buy with
+    // `status: 'completed'` still falls through to the COMPLETED default and
+    // normal data parsing. Deliberately placed after the `isError` check so
+    // error responses stay FAILED. See issue #3833.
+    const textTaskStatus = extractAdcpTaskStatusFromPayload(mcpTextEnvelope);
+    if (textTaskStatus) return textTaskStatus;
 
     // If response has structuredContent or content, assume it's completed
     if (response?.structuredContent || (response?.content && !response?.isError)) {
@@ -460,6 +497,17 @@ export class ProtocolResponseParser {
     }
     const fromFlat = firstSafeSessionId(response.task_id);
     if (fromFlat) return fromFlat;
+
+    // Text-only MCP envelope (no `structuredContent`) — the submitted arm's
+    // work handle lives in the same text `extractResponseData` parses as the
+    // payload. Without this, `getStatus` can report `submitted` while polling
+    // falls back to the runner-side correlation id the seller has never seen.
+    // See issue #3833.
+    const textEnvelope = asPlainObject(parseMcpTextEnvelope(response));
+    if (textEnvelope) {
+      const fromText = firstSafeSessionId(textEnvelope.task_id);
+      if (fromText) return fromText;
+    }
 
     const hasOfficialPayload =
       response.structuredContent !== undefined || response.content !== undefined || response.result !== undefined;
