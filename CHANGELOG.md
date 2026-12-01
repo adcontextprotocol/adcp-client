@@ -1,5 +1,21 @@
 # Changelog
 
+## 17.0.0-rc.6
+
+### Patch Changes
+
+- e2348c5: fix(mcp): read task status and `task_id` from text-only AdCP responses
+
+  An MCP seller that returns the AdCP task envelope as **text content only**, with no `structuredContent`, was reported as `completed` no matter what the envelope said. `extractResponseData` parsed the same text and returned `status: 'submitted'`, so a buyer got `status: 'completed'` and `data.status: 'submitted'` from one response. For `create_media_buy` that meant an async create was treated as finished: no task was recorded to poll and no `media_buy_id` was kept.
+
+  `ProtocolResponseParser.getStatus` now derives the task status from the same parsed text envelope the payload comes from, using the existing task-envelope allowlist — the exclusive lifecycle statuses (`submitted`, `working`, `input-required`, `auth-required`) are trusted, and the shared literals (`completed`, `canceled`, `failed`, `rejected`) count as task status only when the envelope carries no domain fields. A domain payload such as a media buy with `status: 'active'` or `'completed'` still falls through to `completed` and normal data parsing. `getTaskId` reads `task_id` from the same envelope, so a submitted create can actually be polled instead of falling back to the runner-side correlation id.
+
+  `structuredContent`, `isError`, A2A, `get_task_status` and the raw `data` wrapper paths are unchanged, and text that is not JSON — or JSON that is not an AdCP envelope — behaves exactly as before.
+
+  Sellers should still put task status and `task_id` in `structuredContent`; this only stops the client losing a submitted task when they don't.
+
+- 0eebeb9: Internal dependency security maintenance; no API or behavior change. `package.json` `overrides` pins `cross-spawn` to `^7.1.0` (lockfile 7.0.6 → 7.1.2) for GHSA-ghv9-86vm-4v8m, a critical command-injection advisory published on 2026-12-01 that was failing the CI Security Audit lane on every pull request. `cross-spawn` is reached only transitively, through `@modelcontextprotocol/client`, `@modelcontextprotocol/sdk` and `eslint`; npm `overrides` do not propagate to consumers, so an adopter's own tree is unchanged by this and picks up a fixed `cross-spawn` when those packages bump theirs or when the adopter pins it themselves. `scripts/security-audit.mjs` also drops its accepted entry for GHSA-fc5q-39xc-vjpf (picomatch ReDoS), which no longer appears in `npm audit` at any severity and which the script had begun flagging as stale; the accepted set is now empty.
+
 ## 17.0.0-rc.5
 
 ### Minor Changes
