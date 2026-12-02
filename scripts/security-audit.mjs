@@ -73,47 +73,73 @@ const ACCEPTED_ADVISORIES = new Map([
 
 const BLOCKING_SEVERITIES = new Set(['high', 'critical']);
 
-const result = spawnSync('npm', ['audit', '--json'], {
-  encoding: 'utf8',
-  maxBuffer: 64 * 1024 * 1024,
-});
+/**
+ * Run one `npm audit` invocation and return its report, or exit non-zero.
+ *
+ * Both audits go through this, so neither can quietly end up with weaker
+ * checks than the other. Every outcome that means "the audit did not actually
+ * run" fails closed, because an unparsed, errored or empty report is
+ * indistinguishable from a clean tree once it reaches the loops below:
+ *
+ *   - stdout that is not JSON;
+ *   - a parsed `{ "error": {...} }` envelope, which npm emits for registry,
+ *     offline and auth failures — it parses fine and then yields no
+ *     vulnerabilities at all;
+ *   - a report with no `vulnerabilities` map. npm always emits one (`{}` for a
+ *     clean tree), so its absence means this is not an audit report.
+ *
+ * A non-zero exit code is NOT one of those signals: `npm audit` exits non-zero
+ * whenever it finds vulnerabilities at or above the configured level, which is
+ * the normal case here.
+ */
+function runAudit(args, label) {
+  const invocation = spawnSync('npm', args, {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
 
-let report;
-try {
-  report = JSON.parse(result.stdout);
-} catch {
-  console.error('npm audit did not return JSON.');
-  console.error(result.stderr || result.stdout);
-  process.exit(1);
+  let report;
+  try {
+    report = JSON.parse(invocation.stdout);
+  } catch {
+    console.error(`${label} did not return JSON.`);
+    console.error(invocation.stderr || invocation.stdout);
+    process.exit(1);
+  }
+
+  if (report.error) {
+    console.error(`${label} failed: ${report.error.summary ?? JSON.stringify(report.error)}`);
+    console.error(invocation.stderr || '');
+    process.exit(1);
+  }
+
+  if (
+    report.vulnerabilities === null ||
+    typeof report.vulnerabilities !== 'object' ||
+    Array.isArray(report.vulnerabilities)
+  ) {
+    console.error(`${label} returned no vulnerabilities map; treating it as a failed audit rather than a clean tree.`);
+    console.error(invocation.stderr || invocation.stdout);
+    process.exit(1);
+  }
+
+  return report;
 }
 
-if (report.error) {
-  console.error(`npm audit failed: ${report.error.summary ?? JSON.stringify(report.error)}`);
-  process.exit(1);
-}
+const report = runAudit(['audit', '--json'], 'npm audit');
 
 // An acceptance only holds while the advisory stays out of the production
 // tree. Re-run the audit with dev dependencies omitted and collect the
 // high/critical ids it still reports; anything in here is never accepted, so a
 // dev-only exception cannot silently survive the package moving to production.
-const productionAudit = spawnSync('npm', ['audit', '--json', '--omit=dev'], {
-  encoding: 'utf8',
-  maxBuffer: 64 * 1024 * 1024,
-});
-
-let productionReport;
-try {
-  productionReport = JSON.parse(productionAudit.stdout);
-} catch {
-  // Fail closed: without this list we cannot tell a dev-only exposure from a
-  // production one, and the accepted ids are justified only by being dev-only.
-  console.error('npm audit --omit=dev did not return JSON; cannot verify accepted advisories are dev-only.');
-  console.error(productionAudit.stderr || productionAudit.stdout);
-  process.exit(1);
-}
+//
+// This audit is held to exactly the same standard as the one above: an
+// exception justified solely by being dev-only must never be honored on the
+// strength of a production audit that did not run.
+const productionReport = runAudit(['audit', '--json', '--omit=dev'], 'npm audit --omit=dev');
 
 const productionAdvisoryIds = new Set();
-for (const vulnerability of Object.values(productionReport.vulnerabilities ?? {})) {
+for (const vulnerability of Object.values(productionReport.vulnerabilities)) {
   for (const via of vulnerability.via ?? []) {
     if (typeof via !== 'object' || !BLOCKING_SEVERITIES.has(via.severity)) continue;
     productionAdvisoryIds.add(typeof via.url === 'string' ? via.url.split('/').pop() : String(via.source));
@@ -125,7 +151,7 @@ for (const vulnerability of Object.values(productionReport.vulnerabilities ?? {}
 // objects themselves covers the whole tree.
 const blocking = new Map();
 const accepted = new Map();
-for (const [name, vulnerability] of Object.entries(report.vulnerabilities ?? {})) {
+for (const [name, vulnerability] of Object.entries(report.vulnerabilities)) {
   for (const via of vulnerability.via ?? []) {
     if (typeof via !== 'object' || !BLOCKING_SEVERITIES.has(via.severity)) continue;
     const id = typeof via.url === 'string' ? via.url.split('/').pop() : String(via.source);
