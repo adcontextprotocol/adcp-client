@@ -15,8 +15,16 @@
 
 import { spawnSync } from 'node:child_process';
 
-// node-tar, accepted 2026-12-02. Sixteen high advisories landed against
-// node-tar on 2026-12-01/02; every one of them is fixed only in tar 8.x.
+// node-tar, accepted 2026-12-02, topped up 2026-12-03. Sixteen high advisories
+// landed against node-tar on 2026-12-01/02; every one of them is fixed only in
+// tar 8.x.
+//
+// 2026-12-03: GHSA-xm6h-2993-3ch9 and GHSA-9hmx-4f52-v64x were published on
+// 2026-12-02 at 18:28 and 18:33 UTC and added here, bringing the list to
+// eighteen. Both are `tar <8.0.0`, so the whole 7.x line is affected and the
+// 7.5.24 pin below cannot clear either — unlike GHSA-ph3c-p786-j4rp, there is
+// no reachable patch short of tar 8. Same justification and same revisit
+// condition as the rest.
 //
 // Why the exposure is acceptable:
 //   `tar` is a devDependency only. It is absent from the production and
@@ -49,8 +57,8 @@ import { spawnSync } from 'node:child_process';
 const TAR_DEV_ONLY =
   'tar is a devDependency only (absent from `npm audit --omit=dev` and from the published package), ' +
   'reached solely by scripts/sync-schemas.ts to unpack a bundle it downloads itself. Fixed only in ' +
-  'tar 8.x, which requires Node >=22 while this package still supports ^20.19.0. Accepted 2026-12-02; ' +
-  'remove and bump tar to ^8.0.2 when Node 20 support is dropped.';
+  'tar 8.x, which requires Node >=22 while this package still supports ^20.19.0. Accepted 2026-12-02, ' +
+  'extended 2026-12-03; remove and bump tar to ^8.0.2 when Node 20 support is dropped.';
 
 const ACCEPTED_ADVISORIES = new Map([
   ['GHSA-25mm-r35j-6hgm', { package: 'tar', reason: TAR_DEV_ONLY }],
@@ -60,6 +68,7 @@ const ACCEPTED_ADVISORIES = new Map([
   ['GHSA-72fp-85cc-g945', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-7c32-79xj-j3jp', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-98v3-7xjr-fg83', { package: 'tar', reason: TAR_DEV_ONLY }],
+  ['GHSA-9hmx-4f52-v64x', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-ffhw-4r4q-5cwv', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-gvrf-jx37-rjv5', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-hqgx-p3r3-2cfg', { package: 'tar', reason: TAR_DEV_ONLY }],
@@ -69,6 +78,7 @@ const ACCEPTED_ADVISORIES = new Map([
   ['GHSA-qv2w-fc3h-pm27', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-rgjp-p5j7-w36x', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-wpwg-r92p-fjjh', { package: 'tar', reason: TAR_DEV_ONLY }],
+  ['GHSA-xm6h-2993-3ch9', { package: 'tar', reason: TAR_DEV_ONLY }],
 ]);
 
 const BLOCKING_SEVERITIES = new Set(['high', 'critical']);
