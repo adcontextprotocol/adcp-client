@@ -169,6 +169,29 @@ const LAST_3_2_GA_PATCH = 8;
 /** First published AdCP 3.2 GA patch; 3.2.0 was withdrawn before GA. */
 const FIRST_3_2_GA_PATCH = 1;
 
+/**
+ * The AdCP 3.x GA lines this script will pin, oldest first.
+ *
+ * `lastPatch` is the final GA patch of a line the SDK keeps wire compat with;
+ * `null` marks the line that is still open, whose upper bound is whatever
+ * `ADCP_VERSION` pins. `firstPatch` is 0 everywhere except 3.2, whose 3.2.0 was
+ * withdrawn before GA.
+ *
+ * Adding a stable minor line is one row here. Before this table, 3.1, 3.2 and
+ * 3.3 would each have needed its own near-identical branch below — the 3.2 GA
+ * pin (#3085) added one by copying 3.1's — and the branch for a line that had
+ * not been added yet failed closed with "outside the ... range this script
+ * enumerates". That failure is retained for any minor absent from this table,
+ * so a future 3.4 still has to be added deliberately rather than inheriting
+ * stale compat semantics.
+ */
+const GA_MINOR_LINES: readonly { minor: number; firstPatch: number; lastPatch: number | null }[] = [
+  { minor: 0, firstPatch: 0, lastPatch: LAST_3_0_GA_PATCH },
+  { minor: 1, firstPatch: 0, lastPatch: LAST_3_1_GA_PATCH },
+  { minor: 2, firstPatch: FIRST_3_2_GA_PATCH, lastPatch: LAST_3_2_GA_PATCH },
+  { minor: 3, firstPatch: 0, lastPatch: null },
+];
+
 function withVersionAliases(versions: readonly string[]): string[] {
   const out: string[] = [];
   const add = (value: string) => {
@@ -242,16 +265,19 @@ function buildCompatibleVersions(adcpVersion: string): string[] {
     process.exit(1);
   }
 
-  // 3.2 GA line. AdCP 3.2.0 was withdrawn before GA (its June 2026 preview
-  // artifacts remain on the CDN but are not the 3.2 contract), so the stable
-  // enumeration starts at FIRST_3_2_GA_PATCH and never advertises `3.2.0`.
-  // Peers negotiate the release-precision `3.2` alias on the wire. Keep
-  // every supported 3.0/3.1 GA patch for pinned peers.
-  if (major === 3 && minor === 2) {
-    if (patch < FIRST_3_2_GA_PATCH) {
+  // Stable 3.x GA lines, derived from GA_MINOR_LINES. Enumerate every older
+  // line in full for pinned peers, then the pinned line up to its own patch.
+  // Peers negotiate the release-precision `3.x` alias on the wire.
+  //
+  // AdCP 3.2.0 was withdrawn before GA (its June 2026 preview artifacts remain
+  // on the CDN but are not the 3.2 contract), so that line starts at
+  // FIRST_3_2_GA_PATCH and `3.2.0` is never advertised.
+  const pinnedLine = major === 3 ? GA_MINOR_LINES.find(line => line.minor === minor) : undefined;
+  if (pinnedLine) {
+    if (patch < pinnedLine.firstPatch) {
       console.error(
-        `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} is the withdrawn AdCP 3.2.0 release. ` +
-          `Pin 3.2.${FIRST_3_2_GA_PATCH} or later.`
+        `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} is the withdrawn AdCP ${major}.${minor}.${patch} release. ` +
+          `Pin ${major}.${minor}.${pinnedLine.firstPatch} or later.`
       );
       process.exit(1);
     }
@@ -263,50 +289,27 @@ function buildCompatibleVersions(adcpVersion: string): string[] {
       );
       process.exit(1);
     }
-    const range3_0_x: string[] = [];
-    for (let p = 0; p <= LAST_3_0_GA_PATCH; p++) range3_0_x.push(`3.0.${p}`);
-    const range3_1_x: string[] = [];
-    for (let p = 0; p <= LAST_3_1_GA_PATCH; p++) range3_1_x.push(`3.1.${p}`);
-    const range3_2_x: string[] = [];
-    for (let p = FIRST_3_2_GA_PATCH; p <= patch; p++) range3_2_x.push(`3.2.${p}`);
-    return withVersionAliases([...PRE_3_1_COMPATIBLE_PREFIX, ...range3_0_x, ...range3_1_x, ...range3_2_x]);
-  }
-
-  if (major === 3 && minor === 1) {
-    if (patch > MAX_PATCH_ENUMERATION) {
-      console.error(
-        `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} exceeds MAX_PATCH_ENUMERATION ` +
-          `(${MAX_PATCH_ENUMERATION}). If the spec has genuinely produced this many patches, ` +
-          `raise the constant in scripts/sync-version.ts deliberately.`
-      );
-      process.exit(1);
+    const stableRange: string[] = [];
+    for (const line of GA_MINOR_LINES) {
+      if (line.minor > minor) continue;
+      // The pinned line stops at the pinned patch; closed older lines run to
+      // their recorded last GA patch.
+      const lastPatch = line.minor === minor ? patch : line.lastPatch;
+      if (lastPatch === null) continue;
+      for (let p = line.firstPatch; p <= lastPatch; p++) stableRange.push(`${major}.${line.minor}.${p}`);
     }
-    const range3_0_x: string[] = [];
-    for (let p = 0; p <= LAST_3_0_GA_PATCH; p++) range3_0_x.push(`3.0.${p}`);
-    const range3_1_x: string[] = [];
-    for (let p = 0; p <= patch; p++) range3_1_x.push(`3.1.${p}`);
-    return withVersionAliases([...PRE_3_1_COMPATIBLE_PREFIX, ...range3_0_x, ...range3_1_x]);
+    // 3.0 predates the 3.1 prefix split; every later GA line drops the 3.1.x
+    // legacy aliases.
+    const prefix = minor === 0 ? COMPATIBLE_PREFIX : PRE_3_1_COMPATIBLE_PREFIX;
+    return withVersionAliases([...prefix, ...stableRange]);
   }
 
-  if (major !== 3 || minor !== 0) {
-    console.error(
-      `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} is outside the 3.0.x range this ` +
-        `script enumerates. Extend buildCompatibleVersions in scripts/sync-version.ts ` +
-        `to cover the new major/minor range, then re-run npm run sync-version.`
-    );
-    process.exit(1);
-  }
-  if (patch > MAX_PATCH_ENUMERATION) {
-    console.error(
-      `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} exceeds MAX_PATCH_ENUMERATION ` +
-        `(${MAX_PATCH_ENUMERATION}). If the spec has genuinely produced this many patches, ` +
-        `raise the constant in scripts/sync-version.ts deliberately.`
-    );
-    process.exit(1);
-  }
-  const range3_0_x: string[] = [];
-  for (let p = 0; p <= patch; p++) range3_0_x.push(`3.0.${p}`);
-  return withVersionAliases([...COMPATIBLE_PREFIX, ...range3_0_x]);
+  console.error(
+    `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} is outside the 3.x GA lines this ` +
+      `script enumerates. Add the new minor to GA_MINOR_LINES in scripts/sync-version.ts ` +
+      `to cover the new major/minor range, then re-run npm run sync-version.`
+  );
+  process.exit(1);
 }
 
 // Generate version.ts file with library and AdCP versions
