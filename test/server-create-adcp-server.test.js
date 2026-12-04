@@ -216,8 +216,11 @@ describe('createAdcpServer', () => {
     assert.ok(enhancedContexts.every(Object.isFrozen));
   });
 
-  it('selects only exact prereleases and never downshifts a stable pin to a preview', async () => {
-    const preview = ADCP_VERSION;
+  it('selects only exact prereleases and never downshifts a stable pin to a preview', async t => {
+    // SDK 17 pins 3.3.0 GA, so the preview is a relabelled external schema root.
+    const { SYNTHETIC_PREVIEW_PIN, registerSyntheticPreviewRoot } = require('./helpers/synthetic-preview-root.js');
+    t.after(registerSyntheticPreviewRoot(SYNTHETIC_PREVIEW_PIN));
+    const preview = SYNTHETIC_PREVIEW_PIN;
     const previewWire = toReleasePrecisionVersion(preview);
     const otherPreview = preview.replace(/(\d+)$/, (_, n) => String(Number(n) + 1));
     const otherPatch = preview.replace(/\.0-/, '.1-');

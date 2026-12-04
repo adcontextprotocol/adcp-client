@@ -1,20 +1,24 @@
 # Migrating from SDK 16 to 17
 
-SDK 17 beta pins the signed AdCP `3.3.0-rc.3` release. Use the beta in
-development and staging; production remains on SDK 16 and AdCP 3.2.
+SDK 17 is the stable AdCP 3.3 line and pins the signed AdCP `3.3.0` release.
+Read the [SDK 17.0.0 release notes](./releases/17.0.0.md) for the summary of
+breaking changes; this guide has the recipes. SDK 16 stays available on the
+`adcp-3.2` npm tag.
 
 ## Companion packages
 
-The next release pairs **`@adcp/sdk@17.0.0-beta.2`** with
-**`@adcp/reporting-storage@0.3.0-beta.1`**. The storage package requires SDK
-`^17.0.0-beta.2`; install and lock both packages together after publication:
+The GA release pairs **`@adcp/sdk@17.0.0`** with
+**`@adcp/reporting-storage@0.3.0`**. Changesets rewrites the storage package's
+`@adcp/sdk` peer range to the SDK version released with it; install and lock
+both packages together:
 
 ```bash
-npm install --save-exact @adcp/sdk@17.0.0-beta.2 @adcp/reporting-storage@0.3.0-beta.1
+npm install --save-exact @adcp/sdk@17.0.0 @adcp/reporting-storage@0.3.0
 npm ls @adcp/sdk @adcp/reporting-storage
 ```
 
-The `beta` tags select that release train once published. Stable storage
+The SDK 17 previews paired `17.0.0-beta.N` and `17.0.0-rc.N` with
+`0.3.0-beta.N` and `0.3.0-rc.N` storage prereleases. Stable storage
 `0.2.0` accepts SDK `^16.5.0`, including SDK 16.6; it does not accept SDK 17.
 The earlier SDK 17 beta.0/beta.1 pair used storage `0.2.1-beta.0`, whose code
 and SQL migrations matched `0.2.0` and whose peer range was `^17.0.0-beta.0`.
@@ -126,8 +130,8 @@ validation only; the reader remains responsible for sending the matching
 request release. Existing cursor, account identity, and acknowledgement checks
 still apply.
 
-A `3.3.0` or `3.3` configuration pin does not select a beta. Use the exact
-`3.3.0-rc.3` bundle (wire alias `3.3-rc.3`); unavailable pins now produce a
+A `3.3.0` or `3.3` configuration pin selects the packaged AdCP 3.3.0 bundle; a
+3.3 beta or release-candidate pin is not packaged. Unavailable pins produce a
 short list of bundled release lines instead of every compatible patch.
 
 ## Zod schemas for closed objects may tighten in 17.x
@@ -205,11 +209,11 @@ move one of those imports.
 
 ## Protocol and discovery
 
-The SDK packages the exact 3.3 beta schema and compliance bundle alongside
+The SDK packages the AdCP 3.3.0 schema and compliance bundle alongside
 maintained AdCP 3.2.8, 3.1.31 and 3.0.25 bundles. A seller must advertise
-`3.3-rc.3` (or its full bundle version, `3.3.0-rc.3`) before the buyer
-selects that preview. A different beta, a moving `3.3-beta` alias, or a
-served-version echo alone does not establish support. The buyer can negotiate
+`3.3` (or the full bundle version, `3.3.0`) before the buyer selects it. A 3.3
+beta or release candidate, or a served-version echo alone, does not establish
+support. The buyer can negotiate
 an older stable release the seller advertises. Missing or synthetic capability
 evidence cannot authorize a preview request.
 
@@ -346,7 +350,7 @@ the MCP SDK's bare `-32602` text result, with no `structuredContent` and no
   },
   "context": { "trace": "tr-1" },
   "status": "failed",
-  "adcp_version": "3.3-rc.3"
+  "adcp_version": "3.3"
 }
 ```
 
@@ -415,6 +419,30 @@ Selectors are `format_option_id` values, or `{ publisher_domain,
 format_option_id }` for publisher-catalog options. A beta.3 catalog that only
 publishes `capability_id` has no beta.5 equivalent; pick its declaration from
 `product.format_options[]` and pass it to `legacyFormatIdsFromOptions`.
+
+## AdCP 3.3.0
+
+SDK 17.0.0 pins the AdCP `3.3.0` GA release and no longer packages or
+advertises `3.3.0-rc.3`. Replace an explicit `adcpVersion: '3.3.0-rc.3'` (or
+`'3.3-rc.3'`) with `'3.3.0'` or `'3.3'`; an rc.3 pin fails with a
+configuration error. An rc.3 peer and a 17.0.0 peer settle on a stable release
+they share.
+
+- **Bounds on experimental and new-in-3.3 fields (adcontextprotocol/adcp#8512).**
+  3.3.0 adds 657 `maxItems` and `maxLength` bounds, only on fields that are
+  experimental or new in 3.3. The Zod schemas and JSON Schema validation
+  enforce them. Where a bounded array also had a minimum length, its generated
+  TypeScript type changes from a non-empty tuple (`[T, ...T[]]`) to `T[]`; the
+  minimum is still validated at runtime. Code that relied on the tuple to read
+  `[0]` without a check needs one.
+- **`targeting_kvs` is not length-bounded in 17.0.0.** The two `maxItems`
+  bounds on `targeting_kvs` in the context-match and provider context-match
+  responses are deferred upstream until `@adcp/sdk` 17.0.1, whose code generator
+  accepts a bounded list there. 17.0.0 still enforces 255 characters on each
+  item's `key` and `value`.
+- **Unchanged.** The proposal-terms review table, the canonical storyboard
+  fixtures and the reporting-subscription vectors are the same as rc.3; the
+  fixtures and vectors are rebound to the `v3.3.0` tag.
 
 ## AdCP 3.3.0-rc.3
 

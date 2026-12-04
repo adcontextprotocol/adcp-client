@@ -29,19 +29,18 @@ AdCP operations are **distributed and asynchronous by default**. An agent might:
 ## Installation
 
 ```bash
-npm install @adcp/sdk              # 16.x, AdCP 3.2
-npm install @adcp/sdk@beta         # 17.x beta, AdCP 3.3.0-rc.3 (development/staging)
+npm install @adcp/sdk              # 17.x, AdCP 3.3 (also on the adcp-3.3 tag)
+npm install @adcp/sdk@adcp-3.2     # 16.7.x, maintained AdCP 3.2 line
 npm install @adcp/sdk@adcp-3.1     # 13.x, maintained AdCP 3.1 line
 npm install @adcp/sdk@adcp-3.0     # 7.11.x, AdCP 3.0
 ```
 
-SDK 17 beta adopts the signed AdCP `3.3.0-rc.3` bundle and includes the breaking
-HTML-markup `display_tag` mapping. See the [beta release notes](./docs/releases/17.0.0-beta.0.md)
-and [16 → 17 migration guide](./docs/migration-16-to-17.md). Keep production on SDK 16.
+SDK 17 is the stable line for AdCP 3.3 and pins the signed AdCP `3.3.0` bundle. Upgrading from SDK 16?
+Read the [SDK 17 release notes](./docs/releases/17.0.0.md) and the [16 → 17 migration guide](./docs/migration-16-to-17.md).
 
 AdCP 2 reached end of life on August 1, 2026. This checkout supports AdCP 3 agents only; review the [AdCP 2 retirement guide](./docs/migration-drop-adcp-2.md) before upgrading an integration that still calls AdCP 2 sellers.
 
-Upgrading to SDK 16? Read the [SDK 16 release notes](./docs/releases/16.0.0.md) and [release-bound upgrade worksheet](./docs/migration-14.x-rc-worksheet.md). The npm `latest` tag tracks SDK 16 (AdCP 3.2); SDK 13 stays available on `adcp-3.1` as the maintained AdCP 3.1 line. SDK 16 requires Node.js `^20.19.0 || >=22.12.0`. Earlier migration guides: [SDK 15 OAuth](./docs/migration-oauth-issuer-bindings.md), [13-to-14](./docs/migration-13-to-14.md), [12-to-14](./docs/migration-12-to-14.md), [12-to-13](./docs/migration-12-to-13.md), **[MIGRATION-v8.md](./MIGRATION-v8.md)**, and [8.0-to-8.1](./docs/migration-8.0-to-8.1.md).
+Upgrading to SDK 16? Read the [SDK 16 release notes](./docs/releases/16.0.0.md) and [release-bound upgrade worksheet](./docs/migration-14.x-rc-worksheet.md). The npm `latest` tag tracks SDK 17 (AdCP 3.3); SDK 16 stays available on `adcp-3.2` and SDK 13 on `adcp-3.1` as maintained lines. SDK 16 and 17 require Node.js `^20.19.0 || >=22.12.0`. Earlier migration guides: [SDK 15 OAuth](./docs/migration-oauth-issuer-bindings.md), [13-to-14](./docs/migration-13-to-14.md), [12-to-14](./docs/migration-12-to-14.md), [12-to-13](./docs/migration-12-to-13.md), **[MIGRATION-v8.md](./MIGRATION-v8.md)**, and [8.0-to-8.1](./docs/migration-8.0-to-8.1.md).
 
 ### Narrow type imports (`@adcp/sdk/types/<tool>`)
 

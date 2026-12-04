@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "protocol_version": "3.3.0-rc.3",
+  "protocol_version": "3.3.0",
   "source_repository": "adcontextprotocol/adcp",
-  "source_tag": "v3.3.0-rc.3",
-  "source_commit": "c5f39849d5be6d8521d089ba35fe7faaa1b68380",
-  "bundle_sha256": "9c0f4b2b61bee902931b68b581c979dab1620d718f5ca16fa0c30dc066520dd7",
+  "source_tag": "v3.3.0",
+  "source_commit": "77d5bcd58053111abd44e5911a1222bd677c0d9b",
+  "bundle_sha256": "4592b26a4467ea7609aee29f4fd6427b6072db49f57accc87db13c386296aa89",
   "files": {
     "principal": {
       "source_path": "static/compliance/source/universal/principal.yaml",

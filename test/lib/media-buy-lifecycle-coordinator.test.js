@@ -3799,13 +3799,17 @@ describe('MediaBuyLifecycleCoordinator negotiation matrix', () => {
   });
 
   test('fails closed when a future seller serves a release newer than the buyer pin', async () => {
-    const caps = capabilities({ version: '3.3', tools: COMPACT_TOOLS });
-    caps.servedVersion = '3.3';
+    // The release after the SDK pin, at release precision ('3.4' for a 3.3.0 pin).
+    const future = ONE_BEYOND_SDK_PIN.replace(/^(\d+\.\d+)\.\d+/, '$1');
+    const caps = capabilities({ version: future, tools: COMPACT_TOOLS });
+    caps.servedVersion = future;
     const agent = clientWithCaps(caps);
 
     await assert.rejects(
       agent.negotiateMediaBuyLifecycle(),
-      new RegExp(`served AdCP 3\\.3, which is newer than the client pin ${SDK_PIN.replace(/\./g, '\\.')}`)
+      new RegExp(
+        `served AdCP ${future.replace(/\./g, '\\.')}, which is newer than the client pin ${SDK_PIN.replace(/\./g, '\\.')}`
+      )
     );
   });
 

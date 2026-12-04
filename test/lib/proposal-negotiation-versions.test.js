@@ -17,6 +17,10 @@ const verify = (req, payload, options = {}) =>
 
 const VERSION = toReleasePrecisionVersion(ADCP_VERSION);
 const BUNDLE_VERSION = ADCP_VERSION;
+// Whether the SDK pin is a 3.3 prerelease. On a prerelease pin, the identity-only
+// `3.3` alias borrows that preview bundle and proposal verification must refuse
+// it; on the 3.3.0 GA pin `3.3` is the genuine bundle.
+const PRERELEASE_PIN = ADCP_VERSION.includes('-');
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const refinement = { proposal_id: 'source-1', action: 'revise', ask: 'Improve the terms' };
 const request = (refinements = [refinement]) => buildRefineProposalsRequest({ adcp_version: VERSION, refinements });
@@ -448,15 +452,16 @@ test('the public buyer refines and finalizes over the official MCP transport on 
       }
       invalidEcho = '3.3';
       capabilityVersion = '3.3';
-      await withIdentity33SchemaScope(async () => {
-        // The identity-only client scope may construct this pin without a
-        // real stable-3.3 bundle, but public proposal verification must refuse it.
-        const identityBuyer = AgentClient.fromMCPClient(mcp, { adcpVersion: '3.3', experimentalIdentity33: true });
-        await assert.rejects(
-          () => identityBuyer.refineProposals({ refinements: [refinement] }),
-          new RegExp(`AdCP 3\\.3 resolved to "${escapeRegExp(BUNDLE_VERSION)}`)
-        );
-      });
+      if (PRERELEASE_PIN)
+        await withIdentity33SchemaScope(async () => {
+          // The identity-only client scope may construct this pin without a
+          // real stable-3.3 bundle, but public proposal verification must refuse it.
+          const identityBuyer = AgentClient.fromMCPClient(mcp, { adcpVersion: '3.3', experimentalIdentity33: true });
+          await assert.rejects(
+            () => identityBuyer.refineProposals({ refinements: [refinement] }),
+            new RegExp(`AdCP 3\\.3 resolved to "${escapeRegExp(BUNDLE_VERSION)}`)
+          );
+        });
     } finally {
       await mcp.close();
       await seller.close();
@@ -475,12 +480,14 @@ test('a lower actual served contract selects its bundle, including when task ech
       false,
       'same-response metadata cannot contradict the response echo'
     );
-    const newerRequest = buildRefineProposalsRequest({ adcp_version: '3.3-rc.4', refinements: [refinement] });
-    assert.equal(
-      verify(newerRequest, response(), { adcpVersion: '3.3.0-rc.4' }).ok,
-      true,
-      'a lower genuine prerelease uses its actual registered beta bundle, not an unavailable rc bundle'
-    );
+    if (PRERELEASE_PIN) {
+      const newerRequest = buildRefineProposalsRequest({ adcp_version: '3.3-rc.4', refinements: [refinement] });
+      assert.equal(
+        verify(newerRequest, response(), { adcpVersion: '3.3.0-rc.4' }).ok,
+        true,
+        'a lower genuine prerelease uses its actual registered beta bundle, not an unavailable rc bundle'
+      );
+    }
   }));
 
 test('same-minor wire-only overrides preserve the configured schema without relabelled fixture bundles', () => {
@@ -604,9 +611,15 @@ test('identity-only 3.3 aliases cannot replace a genuine proposal schema bundle'
   const req = buildRefineProposalsRequest({ adcp_version: '3.3', refinements: [refinement] });
   const payload = { ...response(), adcp_version: '3.3' };
   const aliased = withIdentity33SchemaScope(() => verifyRefineProposalsResponse(req, payload, { adcpVersion: '3.3' }));
-  assert.equal(aliased.ok, false);
-  assert.match(aliased.issues[0].message, new RegExp(`AdCP 3\\.3 resolved to "${escapeRegExp(BUNDLE_VERSION)}`));
-  assert.match(aliased.issues[0].message, /actual matching schema bundle/);
+  if (PRERELEASE_PIN) {
+    assert.equal(aliased.ok, false);
+    assert.match(aliased.issues[0].message, new RegExp(`AdCP 3\\.3 resolved to "${escapeRegExp(BUNDLE_VERSION)}`));
+    assert.match(aliased.issues[0].message, /actual matching schema bundle/);
+  } else {
+    // On the GA pin `3.3` is the packaged bundle, so the identity scope changes
+    // nothing and the response verifies against it.
+    assert.equal(aliased.ok, true, JSON.stringify(aliased.issues));
+  }
   await withCandidateSchema(() =>
     withIdentity33SchemaScope(() => {
       assert.equal(verify(request(), response()).ok, true, 'a real matching external preview bundle remains valid');

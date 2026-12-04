@@ -1,8 +1,8 @@
-// AUTO-GENERATED FROM schemas/cache/3.3.0-rc.3/manifest.json — DO NOT EDIT.
+// AUTO-GENERATED FROM schemas/cache/3.3.0/manifest.json — DO NOT EDIT.
 // Run `npm run generate-manifest-derived` to regenerate.
 
 /**
- * Manifest-derived constants for AdCP 3.3.0-rc.3.
+ * Manifest-derived constants for AdCP 3.3.0.
  *
  * Single source of truth for tool↔protocol grouping, error-code metadata
  * (description + recovery + suggestion), and specialism→required-tools
@@ -12,8 +12,8 @@
  * previously lived in `src/lib/utils/capabilities.ts` and
  * `src/lib/types/error-codes.ts`.
  *
- * Source: `schemas/cache/3.3.0-rc.3/manifest.json` (adcp_version: 3.3.0-rc.3, generated_at:
- * 2026-11-22T18:24:07.643Z). Re-run `npm run sync-schemas` then
+ * Source: `schemas/cache/3.3.0/manifest.json` (adcp_version: 3.3.0, generated_at:
+ * 2026-12-03T16:47:02.349Z). Re-run `npm run sync-schemas` then
  * `npm run generate-manifest-derived` to refresh after a spec bump.
  */
 
@@ -584,7 +584,7 @@ export const STANDARD_ERROR_CODES_FROM_MANIFEST = {
     suggestion: "initiate a new session via si_initiate_session"
   },
   "SIGNAL_NOT_FOUND": {
-    description: "Referenced signal does not exist in the agent's catalog. Sellers MUST return this code uniformly for any signal_ref not accessible to the calling account — never distinguish 'exists but unauthorized' from 'does not exist', which would enable cross-tenant enumeration.",
+    description: "Referenced signal does not exist in the agent's catalog. Sellers MUST return this code uniformly for any signal_id not accessible to the calling account — never distinguish 'exists but unauthorized' from 'does not exist', which would enable cross-tenant enumeration. SIGNAL_NOT_FOUND covers signal_id only (a data-provider catalog reference); an unresolvable signal_agent_segment_id (an opaque agent-internal segment ID) uses REFERENCE_NOT_FOUND.",
     recovery: "correctable",
     suggestion: "verify signal_id via get_signals, or confirm the signal is available from this agent"
   },

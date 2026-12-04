@@ -252,9 +252,10 @@ describe('dispatched: false on local refusals', () => {
 
   test('the release and feature gates', async t => {
     const calls = captureDispatch(t);
-    // The SDK's own 3.3 preview pin against a seller that advertises only an older
-    // preview: exact preview negotiation refuses the 3.3-only tool before dispatch.
-    const client = makeClient(caps(['3.3-beta.0']), { adcpVersion: ADCP_VERSION });
+    // The SDK's 3.3 pin against a seller that advertises only 3.2: negotiation
+    // settles on 3.2, which has no list_collections, so the 3.3-only tool is
+    // refused before dispatch.
+    const client = makeClient(caps(['3.2']), { adcpVersion: ADCP_VERSION });
     client.ensureEndpointDiscovered = async () => client.agent;
     const err = await client.listCollections().then(
       () => assert.fail('expected a feature error'),

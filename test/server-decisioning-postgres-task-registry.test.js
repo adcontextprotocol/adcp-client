@@ -924,7 +924,7 @@ describe('createPostgresTaskRegistry', { skip: !DATABASE_URL && 'DATABASE_URL no
       seller_id: 'p',
     });
     // Served at 3.3: both names.
-    const at33 = (await settle('pid-op-33', '3.3.0-rc.3')).audiences[0];
+    const at33 = (await settle('pid-op-33', '3.3.0')).audiences[0];
     assert.strictEqual(at33.platform_id, 'p');
     assert.strictEqual(at33.seller_id, 'p');
     // No served release: the payload is in this SDK's release, so both names.

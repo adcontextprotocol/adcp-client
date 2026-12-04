@@ -158,12 +158,13 @@ test('targeting key lists exactly enumerate bundled schema properties', () => {
   }
 });
 
-test('stable 3.3 pin gives a concise exact-beta suggestion', () => {
+test('the stable 3.3 pin resolves, and a retired 3.3 prerelease pin gives a concise suggestion', () => {
+  assert.equal(sdk.resolveAdcpVersion('3.3.0'), '3.3.0');
   assert.throws(
-    () => sdk.resolveAdcpVersion('3.3.0'),
+    () => sdk.resolveAdcpVersion('3.3.0-' + 'rc.3'),
     error => {
       assert.ok(error.message.length < 600, error.message);
-      assert.ok(error.message.includes(sdk.ADCP_VERSION), error.message);
+      assert.match(error.message, /Currently bundled: .*\b3\.3\b/);
       assert.match(error.message, /stable version does not select a prerelease/);
       return true;
     }

@@ -291,7 +291,10 @@ export function resolveSchemaRoot(version: string): string {
   const externalRoot = externalSchemaRoots.get(key);
   if (externalRoot && existsSync(externalRoot)) return externalRoot;
 
-  if (isIdentity33SchemaScope() && key === '3.3') return resolveSchemaRoot(ADCP_VERSION);
+  // An identity33 instance on a 3.3 prerelease pin reads the 3.3 drafts from the pinned preview
+  // bundle. Once the pin is 3.3 GA, `3.3` is that bundle's own key and resolves below.
+  if (isIdentity33SchemaScope() && key === '3.3' && resolveBundleKey(ADCP_VERSION) !== key)
+    return resolveSchemaRoot(ADCP_VERSION);
   const distCandidate = path.join(__dirname, '..', 'schemas-data', key);
   if (existsSync(distCandidate)) return distCandidate;
 
@@ -978,7 +981,7 @@ export function getActiveSchemaArtifactLocation(version: string): {
  */
 export function isExternalSchemaRootActive(version: string): boolean {
   const key = resolveBundleKey(version);
-  if (isIdentity33SchemaScope() && key === '3.3') return true;
+  if (isIdentity33SchemaScope() && key === '3.3' && resolveBundleKey(ADCP_VERSION) !== key) return true;
   const scopedRoot = scopedExternalSchemaRoots.getStore()?.get(key);
   if (scopedRoot && existsSync(scopedRoot)) return true;
   const registeredRoot = externalSchemaRoots.get(key);

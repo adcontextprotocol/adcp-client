@@ -10956,11 +10956,11 @@ describe('createAdcpServerFromPlatform refuses options.capabilities', () => {
 
   it('advertises exactly the platform-declared supported_versions', async () => {
     const platform = buildPlatform();
-    platform.capabilities.supported_versions = ['3.2', '3.3-rc.3'];
+    platform.capabilities.supported_versions = ['3.2', '3.3'];
     const server = createAdcpServerFromPlatform(platform, baseOpts);
     const result = await dispatchCapabilities(server);
     assert.notStrictEqual(result.isError, true, JSON.stringify(result.structuredContent));
-    assert.deepStrictEqual(result.structuredContent.adcp.supported_versions, ['3.2', '3.3-rc.3']);
+    assert.deepStrictEqual(result.structuredContent.adcp.supported_versions, ['3.2', '3.3']);
   });
 
   it('keeps the default supported_versions when the platform declares none', async () => {
@@ -10969,12 +10969,17 @@ describe('createAdcpServerFromPlatform refuses options.capabilities', () => {
     const server = createAdcpServerFromPlatform(platform, baseOpts);
     const result = await dispatchCapabilities(server);
     assert.notStrictEqual(result.isError, true, JSON.stringify(result.structuredContent));
-    // Observed default: ['3.0', '3.1', '3.2', <release-precision pin>]. Assert its
-    // shape rather than the literal so a pin bump does not break the test.
     const advertised = result.structuredContent.adcp.supported_versions;
-    assert.ok(Array.isArray(advertised) && advertised.length > 0, JSON.stringify(advertised));
-    assert.strictEqual(advertised[0], '3.0');
-    assert.strictEqual(advertised.at(-1), toReleasePrecisionVersion(ADCP_VERSION));
+    if (ADCP_VERSION.includes('-')) {
+      // A prerelease pin derives the bundled window: ['3.0', '3.1', '3.2', <preview>].
+      assert.ok(Array.isArray(advertised) && advertised.length > 0, JSON.stringify(advertised));
+      assert.strictEqual(advertised[0], '3.0');
+      assert.strictEqual(advertised.at(-1), toReleasePrecisionVersion(ADCP_VERSION));
+    } else {
+      // A stable pin (3.3.0 GA) derives no window; the seller advertises its majors.
+      assert.strictEqual(advertised, undefined, JSON.stringify(advertised));
+      assert.deepStrictEqual(result.structuredContent.adcp.major_versions, [3]);
+    }
   });
 
   it('omits adcp.supported_versions for a 3.0 caller', async () => {

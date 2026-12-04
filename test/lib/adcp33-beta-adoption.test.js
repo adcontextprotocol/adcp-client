@@ -5,7 +5,7 @@ const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 const { AgentClient, ADCP_VERSION } = require('../../dist/lib/index.js');
 const { toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 
-// The 3.3 preview the SDK advertises, at release precision ('3.3-rc.3').
+// The 3.3 release the SDK pins, at release precision ('3.3').
 const WIRE = toReleasePrecisionVersion(ADCP_VERSION);
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
 const { InMemoryStateStore } = require('../../dist/lib/server/state-store.js');
@@ -67,8 +67,9 @@ test('the official MCP client reaches both 3.3 discovery tools without provision
     method: 'tools/call',
     params: { name: 'get_adcp_capabilities', arguments: { adcp_version: WIRE } },
   });
-  assert.ok(betaCapabilities.structuredContent.adcp.supported_versions.includes(WIRE));
-  assert.ok(betaCapabilities.structuredContent.adcp.supported_versions.includes('3.2'));
+  // A stable pin without configured supported_versions advertises none; the
+  // response is still served at the requested 3.3 release.
+  assert.equal(betaCapabilities.structuredContent.adcp_version, WIRE);
   for (const feature of [
     'media_buy.collection_catalog',
     'media_buy.collection_cards',
@@ -167,7 +168,7 @@ test('proposal discovery enforces caller and account scope with request validati
   }
 });
 
-test('a preview buyer discovers a stable seller without sending an unsupported preview marker', async t => {
+test('a 3.3 buyer negotiates down to a 3.2-only seller', async t => {
   const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
   const { z } = require('zod');
   const probes = [];
@@ -175,7 +176,7 @@ test('a preview buyer discovers a stable seller without sending an unsupported p
   const seller = new McpServer({ name: 'Stable-only seller', version: '1.0.0' });
   seller.registerTool(
     'get_adcp_capabilities',
-    { inputSchema: { adcp_major_version: z.literal(3).optional(), adcp_version: z.never().optional() } },
+    { inputSchema: { adcp_major_version: z.literal(3).optional(), adcp_version: z.string().optional() } },
     async params => {
       probes.push(params);
       return {
@@ -213,15 +214,17 @@ test('a preview buyer discovers a stable seller without sending an unsupported p
   const result = await buyer.getProducts({ buying_mode: 'wholesale' });
   assert.equal(result.success, true, result.error);
   assert.ok(probes.length > 0);
-  assert.ok(probes.every(probe => probe.adcp_version === undefined));
+  // A stable pin discovers at its own release; the seller's answer then
+  // downshifts the operation to the highest release both sides speak.
+  assert.ok(probes.every(probe => probe.adcp_version === undefined || probe.adcp_version === WIRE));
   assert.equal(requests.length, 1);
   assert.equal(requests[0].adcp_version, '3.2');
 });
 
-test('a buyer pinned to the 3.3 beta bundle negotiates its preview and sends typed request_account changes', async t => {
+test('a buyer pinned to the 3.3 bundle negotiates 3.3 and sends typed request_account changes', async t => {
   const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
   const { z } = require('zod');
-  assert.equal(ADCP_VERSION, '3.3.0-rc.3');
+  assert.equal(ADCP_VERSION, '3.3.0');
   const requests = [];
   const seller = new McpServer({ name: 'AdCP 3.3 beta seller', version: '1.0.0' });
   seller.registerTool('get_adcp_capabilities', { inputSchema: { adcp_version: z.string().optional() } }, async () => ({

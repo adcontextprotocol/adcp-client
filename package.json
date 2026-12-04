@@ -715,7 +715,7 @@
     "compliance/cache/3.0.25/**/*",
     "compliance/cache/3.1.31/**/*",
     "compliance/cache/3.2.8/**/*",
-    "compliance/cache/3.3.0-rc.3/**/*",
+    "compliance/cache/3.3.0/**/*",
     "!compliance/cache/*/domains/**/*",
     "ADCP_VERSION",
     "docs/README.md",
@@ -984,7 +984,7 @@
     "cross-spawn": "^7.1.0",
     "ws": "^8.23.0"
   },
-  "adcp_version": "3.3.0-rc.3",
+  "adcp_version": "3.3.0",
   "sideEffects": [
     "**/default-invariants.*"
   ]

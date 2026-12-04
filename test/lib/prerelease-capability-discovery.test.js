@@ -30,8 +30,17 @@ const {
 const { executeStoryboardTask } = require('../../dist/lib/testing/storyboard/task-map.js');
 const { comply } = require('../../dist/lib/testing/compliance/comply.js');
 
-const PREVIEW_PIN = '3.3.0-rc.3';
+const { SYNTHETIC_PREVIEW_PIN, registerSyntheticPreviewRoot } = require('../helpers/synthetic-preview-root.js');
+
+// SDK 17 pins the 3.3.0 GA release, so the preview pin is served from a
+// relabelled external schema root (see test/helpers/synthetic-preview-root.js).
+const PREVIEW_PIN = SYNTHETIC_PREVIEW_PIN;
 const PREVIEW_WIRE = '3.3-rc.3';
+let removeSyntheticPreviewRoot;
+before(() => {
+  removeSyntheticPreviewRoot = registerSyntheticPreviewRoot(PREVIEW_PIN);
+});
+after(() => removeSyntheticPreviewRoot?.());
 
 const CAPABILITIES = {
   adcp: {
@@ -359,7 +368,9 @@ describe('testing discovery with a preview pin against a 3.0-only seller', () =>
       error => {
         assert.equal(error.name, 'CapabilityResolutionError');
         assert.equal(error.code, 'unsupported_adcp_version');
-        assert.equal(error.complianceVersion, PREVIEW_PIN);
+        // The synthetic preview has a schema root but no compliance corpus, so
+        // comply runs the packaged 3.3 corpus.
+        assert.equal(error.complianceVersion, require('../../dist/lib/version.js').ADCP_VERSION);
         assert.deepEqual(error.supportedVersions, ['3.0']);
         return true;
       }

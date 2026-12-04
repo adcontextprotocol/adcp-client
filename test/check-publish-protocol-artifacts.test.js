@@ -8,18 +8,8 @@ const modulePromise = import(
   pathToFileURL(path.resolve(__dirname, '..', 'scripts', 'check-publish-protocol-artifacts.mjs')).href
 );
 
-const currentProtocolVersion = '3.3.0-rc.3';
-const compatibleVersions = [
-  'v3',
-  '3.0.1',
-  '3.0.25',
-  '3.1.24',
-  '3.1.31',
-  '3.2.8',
-  '3.2',
-  currentProtocolVersion,
-  '3.3-rc.3',
-];
+const currentProtocolVersion = '3.3.0';
+const compatibleVersions = ['v3', '3.0.1', '3.0.25', '3.1.24', '3.1.31', '3.2.8', '3.2', currentProtocolVersion, '3.3'];
 
 function fixture(overrides = {}) {
   return {
@@ -28,7 +18,7 @@ function fixture(overrides = {}) {
         { path: 'dist/lib/schemas-data/3.0/bundled.schemas.br' },
         { path: 'dist/lib/schemas-data/3.1/bundled.schemas.br' },
         { path: 'dist/lib/schemas-data/3.2/bundled.schemas.br' },
-        { path: `dist/lib/schemas-data/${currentProtocolVersion}/bundled.schemas.br` },
+        { path: 'dist/lib/schemas-data/3.3/bundled.schemas.br' },
         { path: 'compliance/cache/3.0.25/index.json' },
         { path: 'compliance/cache/3.1.31/index.json' },
         { path: 'compliance/cache/3.2.8/index.json' },
