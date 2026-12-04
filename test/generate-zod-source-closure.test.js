@@ -771,6 +771,86 @@ test('trusted-match response schemas take each unknown-key policy from their own
   }
 });
 
+test('a bounded targeting_kvs list keeps its bounds and still takes its item policy from source', () => {
+  // AdCP 3.3.0 deferred `targeting_kvs` maxItems until the generator accepted
+  // a bounded list: a `maxItems` source bound ends the generated expression in
+  // `.max(N)` rather than `.passthrough())`.
+  const kvsPointer = '/definitions/targeting_kvs/items';
+  const sources = closed =>
+    Object.fromEntries(
+      [
+        'trusted-match/tmpx-chunk.json#',
+        'trusted-match/provider-registration.json#',
+        'trusted-match/publisher-tmpx-config.json#',
+        'trusted-match/identity-match-response.json#/properties/tmpx_providers/additionalProperties',
+        `trusted-match/context-match-response.json#${kvsPointer}`,
+        `trusted-match/provider-context-match-response.json#${kvsPointer}`,
+      ].map(file => [file, { type: 'object', ...(closed ? { additionalProperties: false } : {}) }])
+    );
+  const scenarios = {
+    maxClosed: { bounds: '.max(100)', sources: sources(true) },
+    maxOpen: { bounds: '.max(100)', sources: sources(false) },
+    minMaxOpen: { bounds: '.min(1).max(100)', sources: sources(false) },
+    unbounded: { bounds: '', sources: sources(false) },
+    notAnArray: { bounds: '.max(100)', sources: sources(false), expression: 'z.object({ key: z.string() })' },
+  };
+
+  const results = runHarness(
+    `
+    const out: Record<string, unknown> = {};
+    for (const [name, scenario] of Object.entries(data.scenarios as Record<string, { bounds: string; sources: Record<string, unknown>; expression?: string }>)) {
+      const expression = scenario.expression ?? 'z.array(z.object({ key: z.string() }).passthrough())';
+      const input = [
+        'TMPXChunkSchema',
+        'IdentityMatchResponseProviderRouterSchema',
+        'TMPProviderRegistrationSchema',
+        'PublisherTMPXMacroMappingSchema',
+        'GroupImageAssetSchema',
+        'IdentityMatchResponseSchema',
+        'GetProductsResponseSchema',
+      ].map(n => 'export const ' + n + ' = z.any();').join('\\n\\n') +
+        '\\n\\nexport const TargetingKvsSchema = ' + expression + scenario.bounds + ';';
+      const result = attempt(() => __test__.postProcessTrustedMatchResponseSchemas(input, reader(scenario.sources)));
+      if ('error' in result) {
+        out[name] = result;
+        continue;
+      }
+      const output = result.value as string;
+      const kvsSource = output.slice(output.indexOf('export const TargetingKvsSchema'));
+      const { TargetingKvsSchema: kvs } = await load('bounded_kvs_' + name, kvsSource);
+      const items = (count: number) => Array.from({ length: count }, (_, i) => ({ key: 'k' + i, extra: 1 }));
+      out[name] = {
+        expression: kvsSource.trim(),
+        accepts100: kvs.safeParse(items(100)).success,
+        accepts101: kvs.safeParse(items(101)).success,
+        acceptsEmpty: kvs.safeParse([]).success,
+      };
+    }
+    return out;
+  `,
+    { scenarios }
+  );
+
+  assert.equal(
+    results.maxClosed.expression,
+    'export const TargetingKvsSchema = z.array(z.object({ key: z.string() }).strict()).max(100);'
+  );
+  // Closed items reject the extra key even within the bound.
+  assert.equal(results.maxClosed.accepts100, false);
+  assert.equal(
+    results.maxOpen.expression,
+    'export const TargetingKvsSchema = z.array(z.object({ key: z.string() }).passthrough()).max(100);'
+  );
+  assert.equal(results.maxOpen.accepts100, true);
+  assert.equal(results.maxOpen.accepts101, false);
+  assert.equal(results.maxOpen.acceptsEmpty, true);
+  assert.match(results.minMaxOpen.expression, /\.passthrough\(\)\)\.min\(1\)\.max\(100\);$/);
+  assert.equal(results.minMaxOpen.acceptsEmpty, false);
+  assert.equal(results.minMaxOpen.accepts101, false);
+  assert.equal(results.unbounded.accepts101, true);
+  assert.match(results.notAnArray.error, /TargetingKvsSchema is no longer an array of objects/);
+});
+
 test('placement-presentation schemas are strict per object, following core/placement-presentation.json', () => {
   const pointers = {
     rectangle: '/definitions/rectangle',

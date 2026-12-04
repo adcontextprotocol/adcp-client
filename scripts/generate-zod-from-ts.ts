@@ -4507,12 +4507,18 @@ export const IdentityMatchResponseSchema = IdentityMatchResponseRouterPublisherS
   const targetingKvs = findSchemaExportExpressions(content).find(entry => entry.name === 'TargetingKvsSchema');
   if (!targetingKvs) throw new Error('postProcessTrustedMatchResponseSchemas: TargetingKvsSchema was not generated.');
   const targetingKvsExpression = content.slice(targetingKvs.expressionStart, targetingKvs.expressionEnd);
-  if (!/\.passthrough\(\)\)$/.test(targetingKvsExpression)) {
+  // The list may carry its own `minItems`/`maxItems` bounds, emitted as
+  // trailing `.min(N)`/`.max(N)`/`.length(N)` on the array. Close the item
+  // and keep those bounds (adcp's deferred 3.3.x `targeting_kvs` maxItems).
+  const targetingKvsItemEnd = /\.passthrough\(\)\)((?:\.(?:min|max|length)\(\d+\))*)$/;
+  if (!targetingKvsItemEnd.test(targetingKvsExpression)) {
     throw new Error('postProcessTrustedMatchResponseSchemas: TargetingKvsSchema is no longer an array of objects.');
   }
   content =
     content.slice(0, targetingKvs.expressionStart) +
-    targetingKvsExpression.replace(/\.passthrough\(\)\)$/, `${[...targetingKvsPolicies][0]})`) +
+    targetingKvsExpression.replace(targetingKvsItemEnd, (_match, bounds: string) => {
+      return `${[...targetingKvsPolicies][0]})${bounds}`;
+    }) +
     content.slice(targetingKvs.expressionEnd);
 
   return content;
