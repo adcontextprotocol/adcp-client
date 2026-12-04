@@ -748,7 +748,7 @@
     "structured-headers": "2.0.3",
     "tldts": "^7.0.0",
     "undici": "^6.28.0",
-    "ws": "^8.21.3",
+    "ws": "^8.23.0",
     "yaml": "^2.9.0"
   },
   "peerDependencies": {
@@ -789,7 +789,7 @@
     "prettier": "3.8.3",
     "publint": "^0.3.24",
     "redis": "^6.2.1",
-    "tar": "^7.5.22",
+    "tar": "^7.5.24",
     "ts-to-zod": "^5.1.0",
     "tsup": "^8.5.1",
     "tsx": "^4.23.12",
@@ -819,7 +819,9 @@
     },
     "minimatch": "^10.2.1",
     "launch-editor": "^2.14.2",
-    "markdown-it": "^14.3.3"
+    "markdown-it": "^14.3.3",
+    "cross-spawn": "^7.1.0",
+    "ws": "^8.23.0"
   },
   "adcp_version": "3.2.10",
   "sideEffects": [
