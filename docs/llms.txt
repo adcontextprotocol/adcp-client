@@ -1,6 +1,6 @@
 # Ad Context Protocol (AdCP)
 
-> Generated at: 2026-12-01
+> Generated at: 2026-12-04
 > Library: @adcp/sdk v17.0.0-rc.6
 > AdCP major version: 3
 > Canonical URL: https://adcontextprotocol.github.io/adcp-client/llms.txt
@@ -11,7 +11,7 @@
 
 AdCP is an open protocol for AI agents to buy, manage, and optimize advertising programmatically. It defines MCP tools that agents call on publisher ad servers — discover inventory, create media buys, sync creatives, manage brand safety, and track delivery. Every tool follows request/response JSON schemas; the TypeScript client wraps them with async task handling, conversation context, and governance middleware.
 
-## Start here: AdCP 3.3.0-rc.3
+## Start here: AdCP 3.3.0
 
 The SDK requires Node.js `^20.19.0 || >=22.12.0`. Install this reference's release train with `npm install @adcp/sdk@rc`; use the documentation from the exact published SDK version you install. For reproducible CLI runs, pin that exact SDK version. After installation, `node -p "require('@adcp/sdk').ADCP_VERSION"` reports its protocol pin; `ls node_modules/@adcp/sdk/compliance/cache` lists its packaged compliance versions. The `adcp-3.2` npm tag selects the maintained SDK 16 line. SDK 17 previews use `rc` and are intended for development and staging.
 
@@ -1597,6 +1597,18 @@ Flow: `get_products → create_media_buy`
 **Seller honors property_list targeting on create and update** — Verifies that a seller accepts PropertyListReference in package targeting on create_media_buy AND update_media_buy, with parity between both paths.
 Flow: `get_products → create_media_buy → get_media_buys → update_media_buy → get_media_buys`
 
+**Retained get_products returns legacy-only fields members** — Checks that a retained get_products fields projection returns a legacy-only member the seller has, instead of the intersection with compact product-fields, or rejects fields at its original path.
+Flow: `get_products`
+
+**Retained get_products matches the full legacy format identity** — Checks that filters.format_ids on retained get_products compares the declaring agent and format parameters, not the slug alone, or rejects the filter at its original path.
+Flow: `get_products`
+
+**Retained get_products keeps preferred_delivery_types non-excluding** — Checks that preferred_delivery_types on a retained wholesale get_products read does not exclude products of other delivery types, or is rejected at its original path.
+Flow: `get_products`
+
+**Retained get_products applies a refine batch larger than the compact limit** — Checks that a 26-entry refine batch on retained get_products is applied whole, not truncated or split at the compact 25-entry limit, or is rejected before mutation.
+Flow: `get_products`
+
 **Seller accepts supported measurement_terms** — A seller that advertises measurement-term acceptance accepts a supported configuration and returns the confirmed terms.
 Flow: `get_products → create_media_buy`
 
@@ -1827,7 +1839,7 @@ Flow: `comply_test_controller → get_products`
 Flow: `comply_test_controller → get_products`
 
 **Canonical formats and deprecated named-format compatibility** — Validates canonical product formats and the optional, explicitly deprecated named-format compatibility projection.
-Flow: `comply_test_controller → get_products → sync_accounts → get_products → create_media_buy`
+Flow: `comply_test_controller → get_products → sync_accounts → get_products → create_media_buy → comply_test_controller → get_products → create_media_buy`
 
 ### Signals
 
@@ -2166,7 +2178,7 @@ Agents use the `recovery` classification to decide what to do: `transient` → r
 | `SERVICE_UNAVAILABLE` | transient | Seller service is temporarily unavailable. Retry with exponential backoff. |
 | `SESSION_NOT_FOUND` | correctable | SI session ID is invalid, expired, or does not exist. |
 | `SESSION_TERMINATED` | correctable | SI session has already been terminated and cannot accept further messages. |
-| `SIGNAL_NOT_FOUND` | correctable | Referenced signal does not exist in the agent's catalog. Sellers MUST return this code uniformly for any signal_ref not accessible to the calling account — never distinguish 'exists but unauthorized' from 'does not exist', which would enable cross-tenant enumeration. |
+| `SIGNAL_NOT_FOUND` | correctable | Referenced signal does not exist in the agent's catalog. Sellers MUST return this code uniformly for any signal_id not accessible to the calling account — never distinguish 'exists but unauthorized' from 'does not exist', which would enable cross-tenant enumeration. SIGNAL_NOT_FOUND covers signal_id only (a data-provider catalog reference); an unresolvable signal_agent_segment_id (an opaque agent-internal segment ID) uses REFERENCE_NOT_FOUND. |
 | `SIGNAL_TARGETING_INCOMPATIBLE` | correctable | A creative carrying a signal_condition (from build_creative signal_conditions fan-out, #5240) was assigned to a package whose signal targeting is incompatible — e.g. a sun creative routed to a rain-targeted package. The trafficking-compatibility invariant: a creative built FOR one signal condition MUST NOT serve into a package targeting an incompatible condition. Enforced reject-at-trafficking on the sales side (create_media_buy / sync_creatives), NOT at build_creative (per #5280, signal pointers are advisory at the build layer; enforcement lives at the trafficking boundary). Compatibility is matched on shared signal_ref identity: when both sides carry signal_agent_segment_id, compare the opaque handle exactly; when both carry only categorical {signal_id,value}, compare signal_ref + value-set semantics; equal categorical labels from DIFFERENT providers are NOT compatible absent an explicit equivalence mechanism; when one side has a segment handle and the other only a categorical value, the seller MAY accept only if it can resolve both to the same provider-issued segment, else reject/warn. For value_type:numeric the comparison is range-overlap (WG-open: range-overlap vs exact-match — see RFC #5240 open decisions). error.field SHOULD point at the offending assignment path (e.g. packages[N].creative_assignments[M] or creatives[N]); error.details SHOULD carry the creative's signal_condition and the package's incompatible signal targeting so the buyer can re-route. Distinct from SIGNAL_NOT_FOUND (signal unknown/inaccessible) by being a compatibility mismatch between a known creative condition and a known package condition. |
 | `SIGNED_RESPONSE_ENVELOPE_EXPIRED` | transient | The `signed_response.payload.exp` timestamp is at or past the current time after applying the verifier's clock-skew tolerance. The signed envelope was valid when issued but the verification window has closed. Raised by verifiers consuming a designated-task signed response (`verify_brand_claim` / `verify_brand_claims`) during step 7 of the [response-signing verifier checklist](/docs/building/by-layer/L1/security#verifier-checklist-responses). Online verifiers MUST reject expired envelopes; audit verifiers MAY verify after `exp` as historical evidence that the brand-agent signed the payload during the stated `iat`/`exp` window, but MUST NOT treat the result as current truth. Distinct from `STALE_RESPONSE` (cache-staleness advisory on a populated success payload) by being a cryptographic freshness failure on a signed response envelope. |
 | `SIGNED_RESPONSE_REQUEST_HASH_MISMATCH` | correctable | The `signed_response.payload.request_hash` does not match the verifier's recomputed SHA-256 hash of the canonical request-binding object `{ task, brand_domain, agent_url, caller_identity, request }` for the actual request sent. Raised during step 8 of the [response-signing verifier checklist](/docs/building/by-layer/L1/security#verifier-checklist-responses). This indicates either a replay of a signed response from a different request, a JCS request-binding canonicalization divergence between signer and verifier, or payload tampering. Verifiers MUST reject the envelope when the recomputed hash does not byte-match the signed `request_hash`. `error.details` SHOULD carry `expected_request_hash` (the verifier's recomputed value) when safe to disclose — the hash binds the response to the exact request that produced it, and divergence is the signal that the binding has been broken. |

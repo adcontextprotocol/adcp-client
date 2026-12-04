@@ -426,7 +426,7 @@ export type CatalogFieldMapping = {
   ext?: ExtensionObject;
 };
 /**
- * Discriminator naming one of the 15 AdCP 3.2 canonical creative formats, plus `custom` for adopter-defined shapes. AdCP 3.2 adds `audio_vast` for VAST-tag-delivered audio (the standards-conformant profile starts at VAST 4.1, with older versions available only as seller-declared legacy interoperability) and promotes the legacy `multi_state_display` and `multi_placement_takeover` custom shapes to `seller_rendered_stateful_display` and `coordinated_placements`. When `format_kind` is `custom`, the declaration also carries `format_shape` and `format_schema`. The enum mirrors the branches in `product-format-declaration.json` and is closed for producer validation: sellers do not mint ad-hoc values. SDKs may retain unknown future values in tolerant in-memory parsers, but that does not change versioned JSON Schema validation. A seller responding to a 3.1-or-earlier request MUST project away 3.2-only kinds and emit a compatible legacy declaration; a strict older schema correctly rejects an unprojected newer kind. See adcp#3666 and the promotion migration contract in canonical-formats.mdx.
+ * Discriminator naming one of the 15 AdCP 3.2 canonical creative formats, plus `custom` for adopter-defined shapes. AdCP 3.2 adds `audio_vast` for VAST-tag-delivered audio (the standards-conformant profile starts at VAST 4.1, with older versions available only as seller-declared legacy interoperability) and promotes the legacy `multi_state_display` and `multi_placement_takeover` custom shapes to `seller_rendered_stateful_display` and `coordinated_placements`. When `format_kind` is `custom`, the declaration also carries `format_shape` and `format_schema`. The enum mirrors the branches in `product-format-declaration.json` and is closed for producer validation: sellers do not mint ad-hoc values. SDKs may retain unknown future values in tolerant in-memory parsers, but that does not change versioned JSON Schema validation. In a product format declaration, `format_kind` is the discriminator: each kind has its own branch in `product-format-declaration.json`, and an older release has no branch for a newer kind. A seller serving 3.1 or earlier MUST project a declaration with a 3.2-only kind to a compatible legacy declaration or omit it; a strict older schema correctly rejects an unprojected declaration. Everywhere else, a newer kind is a new enum value: it is exempt from projection ([Serving an older pin](/docs/reference/versioning#serving-an-older-pin)), and clients tolerate it under the [Enums](/docs/reference/versioning#3-x-stability-guarantees) rule. See adcp#3666 and the promotion migration contract in canonical-formats.mdx.
  */
 export type CanonicalFormatKind =
   | 'image'
@@ -1757,9 +1757,9 @@ export interface ProductFilters {
    * Filter to products whose audience_activation.methods matches at least one requested entry (OR across entries). Within an entry every specified field must match (AND); omitted optional fields are wildcards; directions matches on non-empty intersection, and a method that omits directions matches any requested directions; vendor matches on domain, plus brand_id when specified. Fields inapplicable to the requested pattern (e.g. transport on a clean_room entry) make that entry unsatisfiable. Sellers MUST exclude products with no audience_activation declaration when this filter is present; exclusions MAY be reported via filter_diagnostics.excluded_by. Experimental: part of the media_buy.audience_activation surface — buyers SHOULD check the seller's experimental_features before filtering on it; sellers that do not list the feature ignore this filter.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  audience_activation_methods?: [
-    (
+  audience_activation_methods?: (
       | {
           pattern: 'sync_audiences';
         }
@@ -1779,6 +1779,7 @@ export interface ProductFilters {
            * Require a non-empty intersection with the method's declared directions (file_transfer only).
            *
            * @minItems 1
+           * @maxItems 32
            */
           directions?: ['buyer_to_seller' | 'seller_to_buyer', ...('buyer_to_seller' | 'seller_to_buyer')[]];
           vendor?: BrandReference;
@@ -1795,45 +1796,7 @@ export interface ProductFilters {
           pattern: 'platform_distribution';
           vendor?: BrandReference;
         }
-    ),
-    ...(
-      | {
-          pattern: 'sync_audiences';
-        }
-      | {
-          pattern: 'tmp_identity_match';
-          /**
-           * Require this buyer agent on tmp_identity_match entries. Buyers typically filter on their own agent_url.
-           */
-          buyer_agent?: {
-            agent_url: string;
-          };
-        }
-      | {
-          pattern: 'file_transfer';
-          transport?: CloudStorageProtocol;
-          /**
-           * Require a non-empty intersection with the method's declared directions (file_transfer only).
-           *
-           * @minItems 1
-           */
-          directions?: ['buyer_to_seller' | 'seller_to_buyer', ...('buyer_to_seller' | 'seller_to_buyer')[]];
-          vendor?: BrandReference;
-        }
-      | {
-          pattern: 'dataset_query';
-          vendor?: BrandReference;
-        }
-      | {
-          pattern: 'clean_room';
-          vendor?: BrandReference;
-        }
-      | {
-          pattern: 'platform_distribution';
-          vendor?: BrandReference;
-        }
-    )[]
-  ];
+    )[];
   required_features?: MediaBuyFeatures;
   /**
    * @deprecated
@@ -2225,8 +2188,9 @@ export interface DemographicGender {
    * Nonempty set of selected gender categories. Sellers MUST execute every selected category exactly or reject the request.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  values: ['female' | 'male' | 'non_binary', ...('female' | 'male' | 'non_binary')[]];
+  values: ('female' | 'male' | 'non_binary')[];
   /**
    * Include unstated/unknown gender: unavailable or explicitly withheld (prefer not to say). Required; no default. Independent of unknown age; known categories outside values are excluded.
    */
@@ -3143,8 +3107,9 @@ export type Product = {
        * Activation capabilities available on this product, as an unordered set. Entries are usually independent options; a clean_room entry may compose with dataset_query or platform_distribution to declare how a targetable result leaves the room or reaches the buying platform.
        *
        * @minItems 1
+       * @maxItems 32
        */
-      methods: [AudienceActivationMethod, ...AudienceActivationMethod[]];
+      methods: AudienceActivationMethod[];
       preferred_method?: AudienceActivationMethod;
       /**
        * Free-text caveats (onboarding lead times, data-format constraints, regional restrictions).
@@ -4450,8 +4415,9 @@ export type SignalListing = {
      * User-level bases by which the ages of this signal's members were established: verified, declared, and/or inferred. Sibling of demographic_predicate, not nested in it; only valid when demographic_predicate.age is present. Population estimates are out of scope (aggregate composition cannot establish an individual's age; use audience_evidence). Absent means the signal makes no basis claim (for a listing that projects a data_provider or signal_source definition, resolve the value from that definition; only the resolved value counts), and a buyer whose request names accepted_bases MUST NOT treat a signal with no resolved basis as satisfying the age predicate. A signal satisfies a requested age predicate with accepted_bases only when its demographic_predicate.age is within the request AND every value in age_determination_bases is in accepted_bases. The bases describe how known ages were established; unknown-age membership is governed only by include_unknown. Forward note: when gender targeting (#7925, experimental) graduates, gender will need an equivalent disclosure; this field is age-specific and the enum is not generalized. For product-scoped listings this listing is authoritative; for data_provider and signal_source refs, any projected value MUST match the referenced authoritative definition, the same rule demographic_predicate follows.
      *
      * @minItems 1
+     * @maxItems 32
      */
-    age_determination_bases?: [AgeDeterminationBasis, ...AgeDeterminationBasis[]];
+    age_determination_bases?: AgeDeterminationBasis[];
   } & (
     | {
       }
@@ -4511,8 +4477,9 @@ export type SignalListing = {
      * User-level bases by which the ages of this signal's members were established: verified, declared, and/or inferred. Sibling of demographic_predicate, not nested in it; only valid when demographic_predicate.age is present. Population estimates are out of scope (aggregate composition cannot establish an individual's age; use audience_evidence). Absent means the signal makes no basis claim (for a listing that projects a data_provider or signal_source definition, resolve the value from that definition; only the resolved value counts), and a buyer whose request names accepted_bases MUST NOT treat a signal with no resolved basis as satisfying the age predicate. A signal satisfies a requested age predicate with accepted_bases only when its demographic_predicate.age is within the request AND every value in age_determination_bases is in accepted_bases. The bases describe how known ages were established; unknown-age membership is governed only by include_unknown. Forward note: when gender targeting (#7925, experimental) graduates, gender will need an equivalent disclosure; this field is age-specific and the enum is not generalized. For product-scoped listings this listing is authoritative; for data_provider and signal_source refs, any projected value MUST match the referenced authoritative definition, the same rule demographic_predicate follows.
      *
      * @minItems 1
+     * @maxItems 32
      */
-    age_determination_bases?: [AgeDeterminationBasis, ...AgeDeterminationBasis[]];
+    age_determination_bases?: AgeDeterminationBasis[];
   } & (
     | {
       }
@@ -4572,8 +4539,9 @@ export type SignalListing = {
      * User-level bases by which the ages of this signal's members were established: verified, declared, and/or inferred. Sibling of demographic_predicate, not nested in it; only valid when demographic_predicate.age is present. Population estimates are out of scope (aggregate composition cannot establish an individual's age; use audience_evidence). Absent means the signal makes no basis claim (for a listing that projects a data_provider or signal_source definition, resolve the value from that definition; only the resolved value counts), and a buyer whose request names accepted_bases MUST NOT treat a signal with no resolved basis as satisfying the age predicate. A signal satisfies a requested age predicate with accepted_bases only when its demographic_predicate.age is within the request AND every value in age_determination_bases is in accepted_bases. The bases describe how known ages were established; unknown-age membership is governed only by include_unknown. Forward note: when gender targeting (#7925, experimental) graduates, gender will need an equivalent disclosure; this field is age-specific and the enum is not generalized. For product-scoped listings this listing is authoritative; for data_provider and signal_source refs, any projected value MUST match the referenced authoritative definition, the same rule demographic_predicate follows.
      *
      * @minItems 1
+     * @maxItems 32
      */
-    age_determination_bases?: [AgeDeterminationBasis, ...AgeDeterminationBasis[]];
+    age_determination_bases?: AgeDeterminationBasis[];
   };
 /**
  * DEPRECATED. Use signal_ref instead. Legacy SignalId retained for compatibility with older Signals Protocol clients.
@@ -4726,14 +4694,16 @@ export type DemographicTargetingCapability = {
      * native compiles gender values into seller controls; signals uses authoritative demographic_predicate metadata, never labels or approximate mappings.
      *
      * @minItems 1
+     * @maxItems 32
      */
-    execution_modes: ['native' | 'signals', ...('native' | 'signals')[]];
+    execution_modes: ('native' | 'signals')[];
     /**
      * Nonempty set of selected gender categories. Sellers MUST execute every selected category exactly or reject the request.
      *
      * @minItems 1
+     * @maxItems 32
      */
-    values: ['female' | 'male' | 'non_binary', ...('female' | 'male' | 'non_binary')[]];
+    values: ('female' | 'male' | 'non_binary')[];
     /**
      * Unstated/unknown gender: selectable allows either include_unknown value; always_excluded only false; always_included only true. MUST reject incompatible requests.
      */
@@ -4875,13 +4845,10 @@ export type ProductIdentity = {
    * Identifiers this product resolves, with scopes and uses. When present, authoritative for this product over media_buy.supported_match_keys, and each entry MUST be covered by a seller-wide entry with the same uid_type and vendor. Keys inherit the product's channels and property types; a seller whose resolution differs across them MUST split the product or omit the key. Requires media_buy.match_keys in experimental_features. When persistent_identifier is false, no entry may list frequency_cap or identity_match; an identity_match entry requires trusted_match.identity_match: true.
    *
    * @minItems 1
+   * @maxItems 64
    */
-  match_keys?: [
-    MatchKey & {
-    },
-    ...(MatchKey & {
-    })[]
-  ];
+  match_keys?: (MatchKey & {
+    })[];
 };
 /**
  * One identifier a party can resolve, the entity scopes it resolves at, and the uses it supports. Capability only: MUST NOT carry match rates, audience sizes, coverage, or per-user or per-graph data. Two keys are compatible at scope S when they share uid_type, both list S in scopes, and their vendor domains are equal when both declare vendor. Sellers using this shape list media_buy.match_keys in experimental_features.
@@ -6949,6 +6916,8 @@ export interface SpotReportingCapability {
   available_metrics: AvailableMetric[];
   /**
    * Spot lifecycle statuses this product reports in by_spot. Absent, or an empty array, means the seller reports only aired rows without a spot_status, the AdCP 3.2 behavior. When present, a status that is not listed is not reported: the absence of scheduled, preempted, or makegood rows then proves nothing about whether any such spots exist, and a buyer MUST NOT read it as nothing scheduled, nothing preempted, or no makegoods. 'aired' is always reported and need not be listed. Sellers MUST NOT emit this field to callers pinned below AdCP 3.3, or to callers with no declared pin.
+   *
+   * @maxItems 32
    */
   available_statuses?: SpotStatus[];
   /**
@@ -6989,8 +6958,9 @@ export interface DOOHInventorySummary {
    * Aggregate venue/screen counts broken out by geography and, optionally, venue type.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  venue_counts: [DOOHVenueCount, ...DOOHVenueCount[]];
+  venue_counts: DOOHVenueCount[];
 }
 /**
  * Creative requirements and restrictions for a product
@@ -7206,8 +7176,9 @@ export interface SignalTargetingRules {
    * Experimental (signals.pricing_groups). Product-scoped rules for how fees of signals sharing a pricing_group combine; they override get_signals signal_pricing_group_rules for the same pricing_group. A group with no rule is charged 'each', so a seller opts in to 'highest' explicitly. Ungrouped signals are always 'each'.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  signal_pricing_group_rules?: [SignalPricingGroupRule, ...SignalPricingGroupRule[]];
+  signal_pricing_group_rules?: SignalPricingGroupRule[];
 }
 /**
  * Product-scoped override for one ProductSignalTargetingOption.selection_group value. Use this when a product has mixed signal-selection behavior, such as fixed suppressions plus a required pick-one include tier.
@@ -8245,6 +8216,9 @@ export type CanonicalAccountReference =
     }
   | {
       brand: BrandKey;
+      /**
+       * Registrable domain (eTLD+1 under the Public Suffix List, ICANN and private sections) of the organization operating on the brand's behalf, or the brand's domain when the brand operates directly, as in account-ref.json.
+       */
       operator: string;
       operator_unit?: OperatorUnit;
       /**
@@ -8938,6 +8912,7 @@ export type ListProductsResponse = {
     /**
      * Opaque token for the account's readiness state, independent of `feed_version` and `pricing_version`. Compare for equality only. Equal versions MUST imply identical entries for any product present in both responses.
      * @minLength 1
+     * @maxLength 64
      */
     version: string;
     /**
@@ -8997,6 +8972,7 @@ export type ListProductsResponse = {
         /**
          * Opaque token for the account's readiness state, independent of `feed_version` and `pricing_version`. Compare for equality only. Equal versions MUST imply identical entries for any product present in both responses.
          * @minLength 1
+         * @maxLength 64
          */
         version: string;
         /**
@@ -9056,6 +9032,7 @@ export type ListProductsResponse = {
         /**
          * Opaque token for the account's readiness state, independent of `feed_version` and `pricing_version`. Compare for equality only. Equal versions MUST imply identical entries for any product present in both responses.
          * @minLength 1
+         * @maxLength 64
          */
         version: string;
         /**
@@ -10224,9 +10201,9 @@ export type ExecutionRequirementReadiness = {
    * Resources the account has, when `selection_required`, for `event_source` and `catalog`. Account-scoped, never disclosed across accounts. Lists resources the seller has no evidence would fail the requirement; MAY include one whose event types or catalog type it cannot verify.
    *
    * @minItems 2
+   * @maxItems 100
    */
-  candidates?: [
-    {
+  candidates?: {
       /**
        * Directly usable in `binding_field`, as for `resolved.resource_id`.
        */
@@ -10236,30 +10213,7 @@ export type ExecutionRequirementReadiness = {
        */
       name?: string;
       ext?: ExtensionObject;
-    },
-    {
-      /**
-       * Directly usable in `binding_field`, as for `resolved.resource_id`.
-       */
-      resource_id: string;
-      /**
-       * Human-readable name of the resource on the seller's platform.
-       */
-      name?: string;
-      ext?: ExtensionObject;
-    },
-    ...{
-      /**
-       * Directly usable in `binding_field`, as for `resolved.resource_id`.
-       */
-      resource_id: string;
-      /**
-       * Human-readable name of the resource on the seller's platform.
-       */
-      name?: string;
-      ext?: ExtensionObject;
-    }[]
-  ];
+    }[];
   connection_state?: DownstreamConnectionRequirement;
   /**
    * Why the seller could not check; REQUIRED when `unknown`. `permission_denied`: its credential cannot read this resource kind. `platform_unavailable`: the read failed or timed out. `not_evaluated`: skipped, for example past its evaluation budget.
@@ -10267,6 +10221,8 @@ export type ExecutionRequirementReadiness = {
   unknown_reason?: 'permission_denied' | 'platform_unavailable' | 'not_evaluated';
   /**
    * Actionable detail for a non-`ready` status. SHOULD be limited to the 3-5 most actionable items.
+   *
+   * @maxItems 100
    */
   issues?: DiagnosticIssue[];
   ext?: ExtensionObject;
@@ -10295,9 +10251,9 @@ export type ExecutionRequirementReadiness = {
    * Resources the account has, when `selection_required`, for `event_source` and `catalog`. Account-scoped, never disclosed across accounts. Lists resources the seller has no evidence would fail the requirement; MAY include one whose event types or catalog type it cannot verify.
    *
    * @minItems 2
+   * @maxItems 100
    */
-  candidates?: [
-    {
+  candidates?: {
       /**
        * Directly usable in `binding_field`, as for `resolved.resource_id`.
        */
@@ -10307,30 +10263,7 @@ export type ExecutionRequirementReadiness = {
        */
       name?: string;
       ext?: ExtensionObject;
-    },
-    {
-      /**
-       * Directly usable in `binding_field`, as for `resolved.resource_id`.
-       */
-      resource_id: string;
-      /**
-       * Human-readable name of the resource on the seller's platform.
-       */
-      name?: string;
-      ext?: ExtensionObject;
-    },
-    ...{
-      /**
-       * Directly usable in `binding_field`, as for `resolved.resource_id`.
-       */
-      resource_id: string;
-      /**
-       * Human-readable name of the resource on the seller's platform.
-       */
-      name?: string;
-      ext?: ExtensionObject;
-    }[]
-  ];
+    }[];
   connection_state?: DownstreamConnectionRequirement;
   /**
    * Why the seller could not check; REQUIRED when `unknown`. `permission_denied`: its credential cannot read this resource kind. `platform_unavailable`: the read failed or timed out. `not_evaluated`: skipped, for example past its evaluation budget.
@@ -10338,6 +10271,8 @@ export type ExecutionRequirementReadiness = {
   unknown_reason?: 'permission_denied' | 'platform_unavailable' | 'not_evaluated';
   /**
    * Actionable detail for a non-`ready` status. SHOULD be limited to the 3-5 most actionable items.
+   *
+   * @maxItems 100
    */
   issues?: DiagnosticIssue[];
   ext?: ExtensionObject;
@@ -10452,15 +10387,17 @@ export interface CanonicalInstallment {
    * Content topics for this installment. Uses the same taxonomy as the collection's genre_taxonomy when present. Enables installment-level brand safety evaluation beyond content_rating.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  topics?: [string, ...string[]];
+  topics?: string[];
   special?: Special;
   /**
    * Installment-specific guests and talent. Additive to the collection's recurring talent.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  guest_talent?: [Talent, ...Talent[]];
+  guest_talent?: Talent[];
   ad_inventory?: AdInventoryConfiguration;
   deadlines?: InstallmentDeadlines;
   derivative_of?: CanonicalInstallmentDerivation;
@@ -10527,12 +10464,9 @@ export interface CanonicalForecastPoint {
    * Experimental (media_buy.dooh_impression_basis). For a DOOH point covering plays expected on different tiers, one entry per tier with the expected plays and impressions behind the point's midpoints: at least two entries, whose tiers MUST be distinct and whose `plays` and `impressions` MUST sum exactly to `metrics.plays.mid` and `metrics.impressions.mid`, which a point carrying a breakdown therefore carries. It SHOULD include the fallback the seller expects: the plays sensor-equipped screens are expected to estimate on `seller_modeled` while their sensor is not reporting. A point never carries both this and `impression_basis`. Tiers are different units with no exchange rate, so compare impressions within a tier (and for `sensor_measured`, within the same metric), and plays and spend across tiers.
    *
    * @minItems 2
+   * @maxItems 100
    */
-  impression_basis_breakdown?: [
-    ImpressionBasisBreakdownEntry,
-    ImpressionBasisBreakdownEntry,
-    ...ImpressionBasisBreakdownEntry[]
-  ];
+  impression_basis_breakdown?: ImpressionBasisBreakdownEntry[];
   metrics: {
     coverage_rate?: ForecastRateRange;
     [k: string]: ForecastRange | undefined;
@@ -10593,6 +10527,8 @@ export interface CanonicalReportingCapabilities {
   supports_installment_breakdown?: boolean;
   /**
    * Installment lifecycle statuses this product reports in by_installment. Meaningful only with supports_installment_breakdown: true. Absent, or an empty array, means by_installment carries delivery rows only, with no installment_status, as in AdCP 3.2. When present, a status that is not listed is not reported, so the absence of such rows proves nothing and a buyer MUST NOT read it as nothing scheduled, postponed, or cancelled. 'published', 'aired', and 'live' are delivery statuses and need not be listed. Sellers MUST NOT emit this field to callers pinned below AdCP 3.3, or to callers with no declared pin.
+   *
+   * @maxItems 32
    */
   available_installment_statuses?: InstallmentStatus[];
   supports_collection_property_breakdown?: boolean;
@@ -10828,8 +10764,9 @@ export interface ProductExecutionReadiness {
    * Readiness of each declared `execution_requirements[]` entry, once each. A seller that did not evaluate one reports it `unknown` with `unknown_reason: not_evaluated`.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  requirements: [ExecutionRequirementReadiness, ...ExecutionRequirementReadiness[]];
+  requirements: ExecutionRequirementReadiness[];
   ext?: ExtensionObject;
 }
 
@@ -10857,6 +10794,7 @@ export interface ListProposalsRequest {
   /**
    * MCP compatibility field: servers ignore this value; A2A uses transport-native Message/Task contextId.
    * @minLength 1
+   * @maxLength 255
    */
   context_id?: string;
   context?: ContextObject;
@@ -10890,10 +10828,12 @@ export interface ListProposalsRequest {
   proposal_ids?: string[];
   /**
    * Return only proposals in these dispositions. Defaults to every disposition. Terminal snapshots are retained for at least 30 days after their disposition changed.
+   * @maxItems 32
    */
   dispositions?: ProposalDisposition[];
   /**
    * @minLength 1
+   * @maxLength 4096
    */
   cursor?: string;
   /**
@@ -11119,6 +11059,9 @@ export interface ListProposalsResponse {
    */
   payload?: {};
   outcome: 'listed';
+  /**
+   * @maxItems 100
+   */
   proposals: {
     proposal: CanonicalProposal;
     disposition: ProposalDisposition;
@@ -11136,6 +11079,7 @@ export interface ListProposalsResponse {
   }[];
   /**
    * Current state of each opportunity referenced by a returned proposal or named in opportunity_ids. One entry per opportunity_id; unknown or inaccessible opportunity IDs are omitted, not errors.
+   * @maxItems 100
    */
   opportunities: {
     /**
@@ -11157,6 +11101,7 @@ export interface ListProposalsResponse {
   }[];
   /**
    * @minLength 1
+   * @maxLength 4096
    */
   next_cursor?: string;
   ext?: ExtensionObject;
@@ -11464,30 +11409,37 @@ export interface ListCollectionsRequest {
   filters?: {
     /**
      * Include only collections of these kinds. Same semantics as kinds in collection/collection-list-filters.json.
+     * @maxItems 32
      */
     kinds?: CollectionKind[];
     /**
      * Include only collections with any of these genres; collections without genre metadata are excluded. Values are interpreted against genre_taxonomy when present. Same semantics as in collection/collection-list-filters.json.
+     * @maxItems 100
      */
     genres_include?: string[];
     /**
      * Exclude collections tagged with any of these genres, applied after genres_include. Values are interpreted against genre_taxonomy when present.
+     * @maxItems 100
      */
     genres_exclude?: string[];
     genre_taxonomy?: GenreTaxonomy;
     /**
      * Include only collections with any of these statuses.
+     * @maxItems 32
      */
     statuses?: CollectionStatus[];
     /**
      * Include only collections whose language matches any of these BCP 47 language ranges under RFC 4647 basic filtering, compared case-insensitively: 'en' matches 'en' and 'en-US', but 'en-US' does not match 'en'.
+     * @maxItems 256
      */
     languages?: LanguageTag[];
     /**
      * Include only collections with a talent entry whose brand_ref matches any of these brands. Only domain and brand_id are compared, as on talent; brand_id omitted matches any brand_ref at that domain.
+     * @maxItems 100
      */
     talent?: {
       /**
+       * @maxLength 253
        * @pattern ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
        */
       domain: string;
@@ -11495,11 +11447,13 @@ export interface ListCollectionsRequest {
     }[];
     /**
      * Include only collections with a distribution entry whose publisher_domain is any of these domains.
+     * @maxItems 32
      */
     platforms?: string[];
     /**
      * Include only collections whose name contains this string, compared case-insensitively.
      * @minLength 1
+     * @maxLength 255
      */
     name_contains?: string;
   };
@@ -11507,6 +11461,7 @@ export interface ListCollectionsRequest {
   /**
    * Opaque collections_version from a prior list_collections response for the same scope: the canonicalized collections selectors and filters (arrays compared as sets, pagination.cursor excluded), plus account identity when that response's cache_scope was account. When it matches, the seller returns outcome unchanged without collections. A token from a different scope is a mismatch and gets a full listed response. Unrelated to feed_version and wholesale_feed_version. A webhook-fed mirror repairing after a gap sends its last applied version, never a newer webhook version.
    * @minLength 1
+   * @maxLength 255
    */
   if_collections_version?: string;
   ext?: ExtensionObject;
@@ -11568,6 +11523,7 @@ export type ListCollectionsResponse = {
   /**
    * Opaque version of the selected catalog, scoped to the canonicalized collections selectors and filters (arrays compared as sets, pagination.cursor excluded), plus account identity when cache_scope is account. It changes whenever any copy the selection would return, or the set of collections it selects, changes. A follower refresh that leaves a count's bounds and precision unchanged is not a change. Independent of feed_version and wholesale_feed_version: a change to one says nothing about the others. The unfiltered read (no collections selectors, no filters) carries the same version token as collection_card.* and collection_catalog.bulk_change webhooks for that cache_scope.
    * @minLength 1
+   * @maxLength 255
    */
   collections_version?: string;
   /**
@@ -11589,6 +11545,7 @@ export type ListCollectionsResponse = {
       /**
        * Opaque version of the selected catalog, scoped to the canonicalized collections selectors and filters (arrays compared as sets, pagination.cursor excluded), plus account identity when cache_scope is account. It changes whenever any copy the selection would return, or the set of collections it selects, changes. A follower refresh that leaves a count's bounds and precision unchanged is not a change. Independent of feed_version and wholesale_feed_version: a change to one says nothing about the others. The unfiltered read (no collections selectors, no filters) carries the same version token as collection_card.* and collection_catalog.bulk_change webhooks for that cache_scope.
        * @minLength 1
+       * @maxLength 255
        */
       collections_version: string;
       /**
@@ -11606,6 +11563,7 @@ export type ListCollectionsResponse = {
       /**
        * Opaque version of the selected catalog, scoped to the canonicalized collections selectors and filters (arrays compared as sets, pagination.cursor excluded), plus account identity when cache_scope is account. It changes whenever any copy the selection would return, or the set of collections it selects, changes. A follower refresh that leaves a count's bounds and precision unchanged is not a change. Independent of feed_version and wholesale_feed_version: a change to one says nothing about the others. The unfiltered read (no collections selectors, no filters) carries the same version token as collection_card.* and collection_catalog.bulk_change webhooks for that cache_scope.
        * @minLength 1
+       * @maxLength 255
        */
       collections_version: string;
       /**
@@ -13930,11 +13888,9 @@ export interface CanonicalProjectionReference {
    * Delivery types the projected `display_tag` declaration accepts. Copied to the projected declaration's `params.supported_delivery_types` (rule 6). Only valid with `kind: "display_tag"`; uses the same closed set as the `display_tag` canonical parameter. Lets a catalog entry state that its legacy format takes byte-preserved inline markup (`inline_markup`) rather than the default single ad-request URL.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  supported_delivery_types?: [
-    'tag_url' | 'inline_markup' | 'paired_redirect',
-    ...('tag_url' | 'inline_markup' | 'paired_redirect')[]
-  ];
+  supported_delivery_types?: ('tag_url' | 'inline_markup' | 'paired_redirect')[];
 }
 /**
  * A single slot override used when projecting a legacy named format to a v2 canonical ProductFormatDeclaration. The override replaces the canonical format's default slot with an asset-group-vocabulary entry.
@@ -14650,17 +14606,12 @@ export type DisplayTagAsset = {
    * Selectable entry-canvas sizes in logical pixels at which the same representation can render, rather than placement constraints or expanded states. Mutually exclusive with width/height. Omit all size fields for an unsized or responsive asset; absence does not establish compatibility with a size-constrained option.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  sizes?: [
-    {
+  sizes?: {
       width: number;
       height: number;
-    },
-    ...{
-      width: number;
-      height: number;
-    }[]
-  ];
+    }[];
   provenance?: Provenance;
 } & (TagURL | InlineMarkup | PairedRedirect) & {
     /**
@@ -14685,17 +14636,12 @@ export type DisplayTagAsset = {
      * Selectable entry-canvas sizes in logical pixels at which the same representation can render, rather than placement constraints or expanded states. Mutually exclusive with width/height. Omit all size fields for an unsized or responsive asset; absence does not establish compatibility with a size-constrained option.
      *
      * @minItems 1
+     * @maxItems 32
      */
-    sizes?: [
-      {
+    sizes?: {
         width: number;
         height: number;
-      },
-      ...{
-        width: number;
-        height: number;
-      }[]
-    ];
+      }[];
     provenance?: Provenance;
   } & (TagURL | InlineMarkup | PairedRedirect) & {
     /**
@@ -14720,17 +14666,12 @@ export type DisplayTagAsset = {
      * Selectable entry-canvas sizes in logical pixels at which the same representation can render, rather than placement constraints or expanded states. Mutually exclusive with width/height. Omit all size fields for an unsized or responsive asset; absence does not establish compatibility with a size-constrained option.
      *
      * @minItems 1
+     * @maxItems 32
      */
-    sizes?: [
-      {
+    sizes?: {
         width: number;
         height: number;
-      },
-      ...{
-        width: number;
-        height: number;
-      }[]
-    ];
+      }[];
     provenance?: Provenance;
   } & (TagURL | InlineMarkup | PairedRedirect);
 /**
@@ -15640,17 +15581,12 @@ export interface HTMLAsset {
    * Selectable entry-canvas sizes in logical pixels at which the same representation can render, rather than placement constraints or expanded states. Mutually exclusive with width/height. Omit all size fields for an unsized or responsive asset; absence does not establish compatibility with a size-constrained option.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  sizes?: [
-    {
+  sizes?: {
       width: number;
       height: number;
-    },
-    ...{
-      width: number;
-      height: number;
-    }[]
-  ];
+    }[];
   provenance?: Provenance;
 }
 /**
@@ -15754,17 +15690,12 @@ export interface ZipAsset {
    * Selectable entry-canvas sizes in logical pixels at which the same representation can render, rather than placement constraints or expanded states. Mutually exclusive with width/height. Omit all size fields for an unsized or responsive asset; absence does not establish compatibility with a size-constrained option.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  sizes?: [
-    {
+  sizes?: {
       width: number;
       height: number;
-    },
-    ...{
-      width: number;
-      height: number;
-    }[]
-  ];
+    }[];
   provenance?: Provenance;
 }
 /**
@@ -17595,8 +17526,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17630,8 +17562,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17665,8 +17598,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17700,8 +17634,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17735,8 +17670,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17770,8 +17706,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17805,8 +17742,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17840,8 +17778,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17875,8 +17814,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17910,8 +17850,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17945,8 +17886,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -17980,8 +17922,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -18015,8 +17958,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -18050,8 +17994,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -18085,8 +18030,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 } & {
   configuration: ReportingDeliveryConfiguration;
   state: ReportingDeliveryConfigurationLifecycleState;
@@ -18120,8 +18066,9 @@ export type ReportingDeliveryConfigurationState = {
   };
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  issues?: [ReportingStatusIssue, ...ReportingStatusIssue[]];
+  issues?: ReportingStatusIssue[];
 };
 /**
  * Desired durable reporting delivery for one account. Entries are owned by (authenticated caller, account) and keyed by (delivery_config_id, delivery_config_version). The generation's feed, report definition, profile, scope, coverage requirement, finality, schedule, method, and immutable destination generation are fixed; only lifecycle intent (`active` and `revocation_effective_at`) may change without a new generation. Sellers reject a reused version with different immutable content. sync_accounts replacement semantics apply only to the calling principal's set. Omission leaves that set unchanged; [] deactivates that caller's set and stops new publication without affecting another caller. Sellers implementing this schema MUST advertise media_buy.reporting_delivery in experimental_features.
@@ -18162,8 +18109,9 @@ export type ReportingDeliveryConfiguration = {
     all_media_buys?: true;
     /**
      * @minItems 1
+     * @maxItems 1000
      */
-    media_buy_ids?: [ReportingMediaBuyID, ...ReportingMediaBuyID[]];
+    media_buy_ids?: ReportingMediaBuyID[];
   };
   /**
    * Whether every package in the resolved media-buy scope must support the exact selected offering. full fails closed when any package is unsupported or unknown. allow_partial permits publication only for the explicitly covered package denominator; every revision and status response still exposes partial coverage and MUST NOT present covered-subset totals as whole-buy totals.
@@ -18306,12 +18254,14 @@ export type ReportingStatusIssue = {
   feed_purpose?: ReportingFeedPurpose;
   /**
    * @minItems 1
+   * @maxItems 1000
    */
-  media_buy_ids?: [ReportingMediaBuyID, ...ReportingMediaBuyID[]];
+  media_buy_ids?: ReportingMediaBuyID[];
   /**
    * @minItems 1
+   * @maxItems 1000
    */
-  package_ids?: [ReportingPackageID, ...ReportingPackageID[]];
+  package_ids?: ReportingPackageID[];
   period_start?: string;
   period_end?: string;
   expected_at?: string;
@@ -18377,12 +18327,14 @@ export type ReportingStatusIssue = {
   feed_purpose?: ReportingFeedPurpose;
   /**
    * @minItems 1
+   * @maxItems 1000
    */
-  media_buy_ids?: [ReportingMediaBuyID, ...ReportingMediaBuyID[]];
+  media_buy_ids?: ReportingMediaBuyID[];
   /**
    * @minItems 1
+   * @maxItems 1000
    */
-  package_ids?: [ReportingPackageID, ...ReportingPackageID[]];
+  package_ids?: ReportingPackageID[];
   period_start?: string;
   period_end?: string;
   expected_at?: string;
@@ -18605,8 +18557,9 @@ export type DemographicTargetingResolution = {
                * Seller-scoped interval identifiers whose union produced applied.
                *
                * @minItems 1
+               * @maxItems 1000
                */
-              interval_ids: [string, ...string[]];
+              interval_ids: string[];
               ext?: ExtensionObject;
             }
           | {
@@ -18615,8 +18568,9 @@ export type DemographicTargetingResolution = {
                * Authoritative signal references whose demographic predicates were unioned to produce applied. Signal names alone never establish equivalence.
                *
                * @minItems 1
+               * @maxItems 1000
                */
-              signal_refs: [SignalRef, ...SignalRef[]];
+              signal_refs: SignalRef[];
               ext?: ExtensionObject;
             };
         /**
@@ -18633,8 +18587,9 @@ export type DemographicTargetingResolution = {
                * Authoritative signal references whose demographic predicates were unioned to produce applied. Signal names alone never establish equivalence.
                *
                * @minItems 1
+               * @maxItems 1000
                */
-              signal_refs: [SignalRef, ...SignalRef[]];
+              signal_refs: SignalRef[];
               ext?: ExtensionObject;
             };
         ext?: ExtensionObject;
@@ -19121,7 +19076,7 @@ export interface AccountIdentityChangePending {
  */
 export interface OperatorIdentity {
   /**
-   * Domain of the entity operating on the brand's behalf. When the brand operates directly, this is the brand's domain.
+   * Registrable domain (eTLD+1 under the Public Suffix List, ICANN and private sections) of the organization operating on the brand's behalf. When the brand operates directly, this is the brand's domain.
    */
   operator: string;
   operator_unit?: OperatorUnit;
@@ -19230,21 +19185,48 @@ export interface ReportingCoverage {
   evaluated_at: string;
   /**
    * Exact media-buy denominator, including unsupported and unknown buys. An empty array is an explicitly evaluated zero-buy scope.
+   *
+   * @maxItems 1000
    */
   media_buy_ids: ReportingMediaBuyID[];
+  /**
+   * @maxItems 1000
+   */
   fully_covered_media_buy_ids: ReportingMediaBuyID[];
+  /**
+   * @maxItems 1000
+   */
   partially_covered_media_buy_ids: ReportingMediaBuyID[];
+  /**
+   * @maxItems 1000
+   */
   unsupported_media_buy_ids: ReportingMediaBuyID[];
+  /**
+   * @maxItems 1000
+   */
   unknown_media_buy_ids: ReportingMediaBuyID[];
   /**
    * Exact package denominator for the evaluated media buys.
+   *
+   * @maxItems 1000
    */
   package_ids: ReportingPackageID[];
+  /**
+   * @maxItems 1000
+   */
   covered_package_ids: ReportingPackageID[];
+  /**
+   * @maxItems 1000
+   */
   unsupported_package_ids: ReportingPackageID[];
+  /**
+   * @maxItems 1000
+   */
   unknown_package_ids: ReportingPackageID[];
   /**
    * Stable reasons that some requested scope is not covered by the exact selected offering. These are capability facts, not delivery failures.
+   *
+   * @maxItems 100
    */
   limitations: {
     reason:
@@ -19256,8 +19238,9 @@ export interface ReportingCoverage {
     media_buy_id: ReportingMediaBuyID;
     /**
      * @minItems 1
+     * @maxItems 1000
      */
-    package_ids?: [ReportingPackageID, ...ReportingPackageID[]];
+    package_ids?: ReportingPackageID[];
   }[];
 }
 /**
@@ -19791,6 +19774,7 @@ export interface GetMediaBuysResponseMediaBuy {
   account?: Account;
   /**
    * Media buy this one succeeds, as set at creation. Same seller and account; the predecessor carries no reverse link and may no longer be retrievable. Sellers MUST echo it for buys created with it. Experimental in AdCP 3.3 (`media_buy.lineage`).
+   * @maxLength 255
    */
   predecessor_media_buy_id?: string;
   lineage_reason?: MediaBuyLineageReason;
@@ -20183,6 +20167,7 @@ export interface PackageStatus {
     creative_id: string;
     /**
      * The complete assignment-scoped tracker list for this creative on this package, retaining the accepted URL templates, events, multiplicity, and order. Sellers supporting creative.supports_assignment_trackers MUST return this array, using [] when no assignment trackers exist. Excludes the creative's own trackers, which remain in its assets and also fire for this placement; this is not a combined effective tracker list.
+     * @maxItems 100
      */
     trackers?: AssignmentTracker[];
     landing_page_url?: MacroBearingURL1;
@@ -20645,6 +20630,8 @@ export type ReportingRevision = {
   account_id: string;
   /**
    * Exact frozen media-buy denominator inherited from the obligation, including buys with zero rows. An empty array proves a zero-buy period rather than an unknown denominator.
+   *
+   * @maxItems 1000
    */
   media_buy_ids: ReportingMediaBuyID[];
   coverage: ReportingCoverage;
@@ -20688,6 +20675,8 @@ export type ReportingRevision = {
   row_count: number;
   /**
    * Profile-defined totals computed from the canonical logical revision. Names MUST be unique.
+   *
+   * @maxItems 100
    */
   control_totals: ReportingControlTotal[];
   canonical_content_digest?: ReportingCanonicalContentDigest;
@@ -21562,6 +21551,7 @@ export interface GetMediaBuyDeliveryResponse {
         /**
          * The spot_id of the preempted spot that this replacement airing replaces. Required when spot_status is makegood. A planned replacement carries it from the time it is scheduled, so the buyer sees the link before the spot airs; it keeps the value if it is then preempted, which preserves the chain back to the original spot. MUST be absent on aired rows and on rows without spot_status. The replaced spot_id SHOULD appear in the same response as a preempted row when it falls in the reporting period.
          * @minLength 1
+         * @maxLength 255
          */
         replaces_spot_id?: string;
         /**
@@ -21583,6 +21573,7 @@ export interface GetMediaBuyDeliveryResponse {
           /**
            * Optional seller-scoped identifier for the break. Spots that share a break_id ran in the same break.
            * @minLength 1
+           * @maxLength 255
            */
           break_id?: string;
         };
@@ -21878,8 +21869,9 @@ export interface VendorMetricProvenance {
    * Mechanisms whose events enter the row's value; not every mechanism the vendor operates, and not cross-check mechanisms. `mechanisms` is the union across the row's aggregation scope. A set: order carries no meaning and values MUST NOT repeat.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  mechanisms: [CollectionMechanism, ...CollectionMechanism[]];
+  mechanisms: CollectionMechanism[];
   /**
    * Whether the vendor deduplicated across all feeds behind the listed `mechanisms` (if only some, omit and describe in the methodology). `false` means a simple union, so overlap may be double-counted; senders MUST serialize an explicit `false`. Absent means unspecified, never `false`. SHOULD be omitted for a single feed. Says nothing about dedup level (household, person, device).
    */
@@ -21928,8 +21920,9 @@ export interface InstallmentPublication {
    * Each place the installment was published. Cross-posts are separate entries. A buyer can pass an entry to sync_creatives for paid amplification.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  posts: [PublishedPostAsset, ...PublishedPostAsset[]];
+  posts: PublishedPostAsset[];
   evidence?: PlacementEvidence;
   verified_by?: BrandReference;
 }
@@ -21964,6 +21957,7 @@ export interface GetReportingStatusRequest {
   delivery_config_ids?: string[];
   /**
    * Optional summary/periods feed filter. The response echoes exact resolved configuration generations so this never creates an opaque aggregate.
+   * @maxItems 32
    */
   feed_purposes?: ReportingFeedPurpose[];
   /**
@@ -21981,8 +21975,12 @@ export interface GetReportingStatusRequest {
   };
   /**
    * Periods-view result filter only; it never changes summary health.
+   * @maxItems 32
    */
   health?: ReportingHealth[];
+  /**
+   * @maxItems 32
+   */
   finality?: ReportingFinality[];
   /**
    * Exact retained revision to resolve in revision view.
@@ -22067,6 +22065,7 @@ export type GetReportingStatusResponse = {
   /**
    * Resolved seller/storefront account identifier.
    * @minLength 1
+   * @maxLength 255
    */
   account_id?: string;
   /**
@@ -22085,6 +22084,9 @@ export type GetReportingStatusResponse = {
      * True only when no new obligation can enter this evaluated scope.
      */
     scope_closed: boolean;
+    /**
+     * @maxItems 1000
+     */
     media_buy_ids?: ReportingMediaBuyID[];
     /**
      * True when media_buy_ids was omitted and the scope covers all caller-accessible account buys.
@@ -22092,6 +22094,7 @@ export type GetReportingStatusResponse = {
     all_accessible_media_buys: boolean;
     /**
      * Exact independently reconciled configuration generations in the denominator. A generation derived from a reporting subscription is listed once per resolved offering, with offering_id, because one subscription version can resolve several offerings (match all, different products, or a resolution change).
+     * @maxItems 1000
      */
     delivery_config_generations: {
       /**
@@ -22113,7 +22116,13 @@ export type GetReportingStatusResponse = {
        */
       offering_id?: string;
     }[];
+    /**
+     * @maxItems 32
+     */
     feed_purposes: ReportingFeedPurpose[];
+    /**
+     * @maxItems 32
+     */
     finality: ReportingFinality[];
     /**
      * Earliest period boundary for which anti-entropy metadata is retained for every selected configuration generation.
@@ -22175,35 +22184,53 @@ export type GetReportingStatusResponse = {
      */
     consumer_status_pending?: number;
   };
+  /**
+   * @maxItems 100
+   */
   issues?: ReportingStatusIssue[];
+  /**
+   * @maxItems 1000
+   */
   periods?: ReportingObligation[];
   /**
    * Revision ledger records on this page. Pagination is over the flat union of obligations, revisions, adjustments, materializations, consumer status statements, revision receipts, and adjustment receipts, avoiding unbounded nested history.
+   * @maxItems 1000
    */
   revisions?: ReportingRevision[];
   /**
    * Immutable post-official accounting corrections on this page. They preserve the original invoice-to-revision binding and are included in flat ledger pagination.
+   * @maxItems 1000
    */
   adjustments?: ReportingAdjustment[];
   /**
    * Authenticated caller's append-only reporting status history on this page. Current leaves are identified by obligation current_consumer_status_id or, for a missing seller obligation, by the supersession chain over configuration generation, report definition, offering when the generation is subscription-derived, and period. No other consumer's status is disclosed.
+   * @maxItems 1000
    */
   consumer_statuses?: ReportingConsumerStatus[];
   /**
    * Authenticated Reconciled Billing outcomes for adjustments on this page.
+   * @maxItems 1000
    */
   adjustment_receipts?: ReportingAdjustmentReceipt[];
   pagination?: PaginationResponse;
   revision?: ReportingRevision;
+  /**
+   * @maxItems 1000
+   */
   materializations?: ReportingMaterialization[];
   /**
    * Authenticated caller's durable reconciliation receipts. Receipts from another consumer principal are never disclosed.
+   * @maxItems 1000
    */
   receipts?: ReportingReceipt[];
   /**
    * Summary and periods views (experimental, media_buy.reporting_subscriptions): coverage exceptions, one entry per caller reporting subscription whose scope includes this account, including inactive subscriptions with retained obligations, which carry status inactive, and subscriptions the account was removed from in place while its excluded_by_buyer entry is retained. Omitted when the seller does not advertise subscriptions.
+   * @maxItems 1000
    */
   subscription_coverage?: ReportingSubscriptionCoverage[];
+  /**
+   * @maxItems 100
+   */
   errors?: Error[];
   ext?: ExtensionObject;
 } & (SuccessfulLookup | FailedLookup);
@@ -22229,6 +22256,8 @@ export type ReportingObligation = {
   account_id: string;
   /**
    * Exact frozen media-buy denominator resolved for this period, including buys with zero rows. An empty array is the definitive zero-buy set; omission is never used to mean all, empty, or unknown.
+   *
+   * @maxItems 1000
    */
   media_buy_ids: ReportingMediaBuyID[];
   /**
@@ -22302,6 +22331,9 @@ export type ReportingObligation = {
    * Number of applicable adjustments without an accepted receipt. Reconciled Billing complete/healthy requires zero.
    */
   pending_adjustment_count?: number;
+  /**
+   * @maxItems 100
+   */
   issues: ReportingStatusIssue[];
   /**
    * Minimum time through which at least one verified materialization for a completed obligation remains readable. Managed-delivery only; Core revisions are retained per status_retention_days and readable through the existing API transports.
@@ -22414,8 +22446,9 @@ export type ReportingAdjustmentReceipt = {
   observed_adjustment_sha256: string;
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  rejection_codes?: [string, ...string[]];
+  rejection_codes?: string[];
   observed_at: string;
   received_at?: string;
 };
@@ -22496,6 +22529,8 @@ export type ReportingResource = {
   expires_at: string;
   /**
    * Reader features or format constraints required to consume this resource. Readiness verification MUST use a representative supported reader.
+   *
+   * @maxItems 100
    */
   reader_compatibility?: ReportingReaderCompatibilityItem[];
 };
@@ -22524,6 +22559,8 @@ export type ReportingVerification = {
   row_count: number;
   /**
    * Profile-defined totals recomputed through verification_path. Names MUST be unique.
+   *
+   * @maxItems 100
    */
   control_totals: ReportingControlTotal[];
   canonical_content_digest?: ReportingCanonicalContentDigest;
@@ -22531,11 +22568,9 @@ export type ReportingVerification = {
    * Method-specific byte/object checksums. Different encodings of the same logical revision normally have different values.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  physical_checksums?: [
-    SHA256PhysicalChecksum | SHA512PhysicalChecksum,
-    ...(SHA256PhysicalChecksum | SHA512PhysicalChecksum)[]
-  ];
+  physical_checksums?: (SHA256PhysicalChecksum | SHA512PhysicalChecksum)[];
   /**
    * Provider-native immutable version evidence observed through the named consumer or destination path.
    */
@@ -22568,6 +22603,9 @@ export type ReportingReceipt = {
   status: 'accepted' | 'rejected';
   verification_profile: ReportingVerificationProfile;
   observed_row_count: number;
+  /**
+   * @maxItems 100
+   */
   observed_control_totals: ReportingControlTotal[];
   observed_canonical_content_digest?: ReportingCanonicalContentDigest;
   observed_manifest_sha256?: string;
@@ -22578,8 +22616,9 @@ export type ReportingReceipt = {
   consumer_commit_ref?: string;
   /**
    * @minItems 1
+   * @maxItems 100
    */
-  rejection_codes?: [string, ...string[]];
+  rejection_codes?: string[];
   observed_at: string;
   received_at?: string;
 };
@@ -22601,11 +22640,15 @@ export type ReportingSubscriptionCoverage = {
   pending_action?: PendingAction;
   /**
    * Exceptions that remove periods. An entry without media_buy_id applies to the whole account. Opening or closing one fires principal.changed with reason reporting_subscription_changed. Retained for status_retention_days after until. When the account's covered offerings have different period boundaries, the seller lists one entry per offering_id, each with that offering's cutover instants, as for gaps and timezone_cutovers.
+   *
+   * @maxItems 100
    */
   excluded: {
   }[];
   /**
    * Account timezone changes affecting account_timezone-aligned periods, retained for status_retention_days. A cutover: periods under the old timezone are owed when they start before the change, so they end by effective_at; periods under the new timezone are owed when they start at or after effective_at. Any stretch from effective_at to the first new-timezone boundary is owed under neither, except on a billing offering, where it is owed as one stub period [effective_at, first new-timezone boundary) whose obligation carries stub true, so no billable hour goes unreported. Period boundaries differ between offerings, so when the account's covered offerings have different boundaries the seller lists one entry per offering_id; an entry without offering_id applies to every offering on the account.
+   *
+   * @maxItems 100
    */
   timezone_cutovers?: {
     /**
@@ -22627,6 +22670,8 @@ export type ReportingSubscriptionCoverage = {
   }[];
   /**
    * Intervals between a loss of authority and re-grant that the seller did not backfill (backfill_on_regrant false or absent). Periods starting in [from, until) are not owed. With backfill_on_regrant true no gap is recorded. A re-grant after the accounts_unauthorized entry expired is a fresh coverage start from authorized_at, with no gap. Retained for status_retention_days after until. Period boundaries differ between offerings, so when the account's covered offerings have different boundaries the seller lists one entry per offering_id, each with that offering's boundaries; an entry without offering_id applies to every offering on the account.
+   *
+   * @maxItems 100
    */
   gaps?: {
     /**
@@ -22681,8 +22726,9 @@ export interface ReportingAdjustment {
    * Signed deltas to apply to the named official control totals. Names and units use the adjusted revision's pinned report definition. Names MUST be unique.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  control_total_deltas: [ReportingControlTotal, ...ReportingControlTotal[]];
+  control_total_deltas: ReportingControlTotal[];
   /**
    * SHA-256 of the RFC 8785 JCS serialization of this adjustment with canonical_adjustment_sha256 omitted. Reconciled Billing consumers recompute this digest before accepting or rejecting the adjustment.
    */
@@ -22756,6 +22802,9 @@ export interface OperationalFailure {
   view: 'summary' | 'periods' | 'revision';
   failure_kind: 'operational';
   context?: ContextObject;
+  /**
+   * @maxItems 100
+   */
   errors: Error[];
 }
 
@@ -23007,6 +23056,7 @@ export interface ReportMediaBuyIssueRequest {
   account: CanonicalAccountReference;
   /**
    * @minLength 1
+   * @maxLength 255
    */
   media_buy_id: string;
   context?: ContextObject;
@@ -23019,10 +23069,12 @@ export interface ReportMediaBuyIssueRequest {
   idempotency_key: string;
   /**
    * @minLength 1
+   * @maxLength 255
    */
   package_id?: string;
   /**
    * @minLength 1
+   * @maxLength 255
    */
   creative_id?: string;
   severity: 'critical' | 'warning';
@@ -23054,6 +23106,9 @@ export type ReportMediaBuyIssueResponse = ProtocolEnvelope &
       }
     | {
         outcome: 'failed';
+        /**
+         * @maxItems 100
+         */
         errors: Error[];
         context?: ContextObject;
         ext?: ExtensionObject;
@@ -23106,12 +23161,14 @@ export interface GetMediaBuyIssueRequest {
   account: CanonicalAccountReference;
   /**
    * @minLength 1
+   * @maxLength 255
    */
   media_buy_id: string;
   context?: ContextObject;
   ext?: ExtensionObject;
   /**
    * @minLength 1
+   * @maxLength 255
    */
   issue_id: string;
   /**
@@ -23143,6 +23200,9 @@ export type GetMediaBuyIssueResponse = ProtocolEnvelope &
       }
     | {
         outcome: 'failed';
+        /**
+         * @maxItems 100
+         */
         errors: Error[];
         context?: ContextObject;
         ext?: ExtensionObject;
@@ -23341,6 +23401,7 @@ export interface ProvidePerformanceFeedbackSuccess {
   /**
    * Receiver-issued identifier for this immutable assertion. Orchestrator gateways and sellers declaring media_buy.performance_feedback MUST return it; legacy sellers may omit it. The identifier is local to the receiving hop. Use it in supersedes_feedback_id when revising that hop's assertion.
    * @minLength 1
+   * @maxLength 255
    */
   feedback_id?: string;
   /**
@@ -23537,6 +23598,7 @@ export interface SyncEventSourcesSuccess {
     name?: string;
     /**
      * Platform-specific ID assigned to the event source by the seller's ad platform. Introduced in AdCP 3.3. When reporting a platform identifier in 3.3 and later 3.x responses, sellers MUST emit both platform_id and the deprecated seller_id alias with identical values. Buyers MUST prefer platform_id and fall back to seller_id only when platform_id is absent. This identifies the object on the platform, not the seller.
+     * @maxLength 255
      */
     platform_id?: string;
     /**
@@ -24147,6 +24209,7 @@ export interface SyncAudiencesSuccess {
     name?: string;
     /**
      * Platform-specific ID assigned to the audience by the seller's ad platform. Introduced in AdCP 3.3. When reporting a platform identifier in 3.3 and later 3.x responses, sellers MUST emit both platform_id and the deprecated seller_id alias with identical values. Buyers MUST prefer platform_id and fall back to seller_id only when platform_id is absent. This identifies the object on the platform, not the seller.
+     * @maxLength 255
      */
     platform_id?: string;
     /**
@@ -24226,14 +24289,17 @@ export interface SyncAudiencesSuccess {
       vendor: BrandReference;
       /**
        * Dataset locator, echoed from the request (kind: dataset).
+       * @maxLength 2048
        */
       locator?: string;
       /**
        * Segment reference, echoed from the request (kind: platform_segment).
+       * @maxLength 255
        */
       segment_ref?: string;
       /**
        * Canonical identifier columns the seller actually read from the shared object on the most recent ingest (kind: dataset). Lets a buyer distinguish bad identifier data from a column the seller never read — match_breakdown reveals what resolved, not what was offered.
+       * @maxItems 100
        */
       columns_read?: string[];
       /**
@@ -24792,10 +24858,12 @@ export type BuildCreativeRequest = {
     max_creatives?: number;
     /**
      * Advisory keep-all PRODUCTION axis: produce one distinct creative group per signal condition, each kept and trafficked with its own signal targeting (e.g. a rain creative AND a sun creative). Sibling to max_creatives (catalog axis), NOT a variant_axis value (which is choose-among). Each item reuses SignalTargeting (value_type-discriminated binary/categorical/numeric over signal_ref) so the produced group's signal_condition resolves condition identity through the SAME schema the sales-side package targeting uses, plus an optional signal_agent_segment_id carrying the RESOLVED-segment identity (vs signal_ref's definition identity) — echo a provider-exposed handle verbatim; it is the primary trafficking-compatibility key, with categorical signal_ref+value as the weaker fallback. Per #5280 this is an ADVISORY context pointer — it informs production and MUST NOT hard-block at the build_creative layer; trafficking-compatibility (a sun creative MUST NOT serve into rain-targeted packages) is enforced reject-at-trafficking on the sales side (SIGNAL_TARGETING_INCOMPATIBLE), not here. Triggers the BuildCreativeVariantSuccess shape. Supported only when the agent advertises creative.multiplicity.supports_signal_fanout; condition counts above max_signal_conditions_limit are CLAMPED (not rejected), consistent with max_creatives. Composes with max_creatives (catalog × conditions cross-product) and max_variants (variants per group).
+     * @maxItems 100
      */
     signal_conditions?: (SignalTargeting & {
       /**
        * Optional opaque resolved-segment handle for this fan-out condition — the RESOLVED condition identity, distinct from signal_ref's DEFINITION identity. When get_signals or a product signal_targeting_options entry exposed a signal_agent_segment_id for the targeted signal, echo it here verbatim so the produced creative's signal_condition carries the resolved-segment identity that the trafficking-compatibility check (SIGNAL_TARGETING_INCOMPATIBLE) matches on exactly. Providers MAY namespace it (e.g. provider_a:weather:rain_realtime vs provider_b:precip:high) so cross-provider conditions stay distinct without a shared taxonomy registry; treat as opaque, do not parse the namespace for business logic. Prefer it over reconstructing condition identity from categorical values — categorical {signal_ref,value} identity is the weaker fallback, appropriate only for inherently-categorical signals with no resolved handle, and never a cross-provider equivalence claim.
+       * @maxLength 255
        */
       signal_agent_segment_id?: string;
     })[];
@@ -24970,15 +25038,16 @@ export type EvaluatorSpec = {
    * Optional hard GATE over creative-feature values — the predicates a leaf MUST satisfy for the producing agent to recommend/return it. Reuses the feature-requirement shape (min_value/max_value for quantitative features like creative_quality_score, allowed_values for binary/categorical) — the same predicate vocabulary that gates property/audience filters, which its own schema names as an intended creative-gate reuse. A leaf that fails any predicate is DROPPED from the agent's best_of_n survivors before ranking — this is internal pruning of which leaves the agent recommends, not an AdCP-layer block of an already-produced billable leaf (what is produced/billed is governed by max_variants/max_creatives/max_spend). Distinct from `rank_by`: the gate is a pass/fail predicate (drop on fail), `rank_by` is an ordering over survivors. Each predicate's `if_not_covered` (exclude|include, default exclude) is the fail-open knob when the source cannot measure that feature. A pass/warn/fail verdict is expressed as a categorical string feature value gated via `allowed_values` (e.g. ["pass"] or ["pass","warn"]) — the buyer's predicate decides whether warn passes; the verdict is derived, never stored on creative-feature-result. Omit to leave evaluation advisory (no leaf is dropped).
    *
    * @minItems 1
+   * @maxItems 100
    */
-  feature_requirement?: [FeatureRequirement, ...FeatureRequirement[]];
+  feature_requirement?: FeatureRequirement[];
   /**
    * Optional RANK ordering over creative-feature values — an ordered list (most significant first) the agent uses to order the gate survivors into recommended/rank. An explicit {feature_id, direction} ordering rather than the feature-requirement predicate (which has no sort direction): the gate decides pass/fail, rank_by decides better/worse. Soft preference, never a gate: leaves are not dropped by rank_by, they are only ordered. Omit to let the evaluator/seller choose the ordering.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  rank_by?: [
-    {
+  rank_by?: {
       /**
        * Creative feature to order by (discovered via get_adcp_capabilities; the same feature_id space the chosen evaluator form returns in eval.features[]).
        */
@@ -24987,18 +25056,7 @@ export type EvaluatorSpec = {
        * Sort direction for this feature: `maximize` ranks higher feature values first (e.g. creative_quality_score), `minimize` ranks lower values first (e.g. predicted_cpa).
        */
       direction?: 'maximize' | 'minimize';
-    },
-    ...{
-      /**
-       * Creative feature to order by (discovered via get_adcp_capabilities; the same feature_id space the chosen evaluator form returns in eval.features[]).
-       */
-      feature_id: string;
-      /**
-       * Sort direction for this feature: `maximize` ranks higher feature values first (e.g. creative_quality_score), `minimize` ranks lower values first (e.g. predicted_cpa).
-       */
-      direction?: 'maximize' | 'minimize';
-    }[]
-  ];
+    }[];
   /**
    * Optional buyer-attached pointer to a get_creative_features-capable creative-feature / governance agent the producing agent calls to evaluate each leaf (the gate's SOURCE of feature values). This is the buyer-represents → seller-calls pattern #5280 established for provenance, generalized to the evaluator gate: the buyer REPRESENTS which agent it used, but the seller is the verifier-of-record and decides which agent it actually calls. `agent_url` MUST appear (canonicalized per /docs/reference/url-canonicalization) in the seller's `creative_policy.accepted_verifiers[].agent_url`; an off-list agent is rejected with `EVALUATOR_AGENT_NOT_ACCEPTED` (mirrors PROVENANCE_VERIFIER_NOT_ACCEPTED) before any outbound call. The outbound evaluator call authenticates on the transport; this pointer MUST NOT carry API keys, bearer tokens, client secrets, authorization values, JWKs, JWKS documents, or JWKS URIs. Reuses the same allowlist mechanism — no new allowlist is introduced. Distinct from the `agent_url` oneOf form, which names the evaluator's source directly; `feature_agent` attaches the gate's measurement source alongside either form.
    */
@@ -25034,10 +25092,14 @@ export type EvaluatorSpec = {
       exemplars: {
         /**
          * Artifacts exemplifying variants the buyer considers good — the high end (≈1) of the calibrated prediction feature.
+         *
+         * @maxItems 100
          */
         pass?: Artifact[];
         /**
          * Artifacts exemplifying variants the buyer considers bad — the low end (≈0) of the calibrated prediction feature.
+         *
+         * @maxItems 100
          */
         fail?: Artifact[];
       };
@@ -25864,6 +25926,7 @@ export interface BuildCreativeVariantSuccess {
       eval?: {
         /**
          * Creative-feature values the evaluator measured for this leaf — `creative-feature-result[]` (e.g., a `creative_quality_score` number, an `on_brief` categorical, a calibrated `predicted_performance` in [0,1] from the exemplars form). The gate (evaluator.feature_requirement[]) and ranking (evaluator.rank_by) are evaluated over these values. Same shape get_creative_features returns.
+         * @maxItems 32
          */
         features?: CreativeFeatureResult[];
         /**
@@ -27227,8 +27290,9 @@ export type CreativeStagedUpdate = {
    * Kinds of change the staged update makes relative to the serving version.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  change_kinds: [CreativeChangeKind, ...CreativeChangeKind[]];
+  change_kinds: CreativeChangeKind[];
   /**
    * When the seller accepted the staged update.
    */
@@ -27425,6 +27489,7 @@ export interface ListedCreativeNamedFormatReference {
   creative_id: string;
   /**
    * The seller's identifier for this creative in its source of truth. Same meaning as platform_id in the sync_creatives response, readable after that response is gone. May equal creative_id for seller-assigned creatives.
+   * @maxLength 255
    */
   platform_id?: string;
   revision_id?: CreativeRevisionID;
@@ -27555,6 +27620,7 @@ export interface ListedCreativeNamedFormatReference {
       assigned_date: string;
       /**
        * The complete assignment-scoped tracker list for this creative on this package, retaining the accepted URL templates, events, multiplicity, and order. Sellers supporting creative.supports_assignment_trackers MUST return this array, using [] when no assignment trackers exist. Excludes the creative's own trackers, which remain in its assets and also fire for this placement; this is not a combined effective tracker list.
+       * @maxItems 100
        */
       trackers?: AssignmentTracker[];
       landing_page_url?: MacroBearingURL;
@@ -27780,6 +27846,7 @@ export interface ListedCreativeCanonicalFormatKind {
   creative_id: string;
   /**
    * The seller's identifier for this creative in its source of truth. Same meaning as platform_id in the sync_creatives response, readable after that response is gone. May equal creative_id for seller-assigned creatives.
+   * @maxLength 255
    */
   platform_id?: string;
   revision_id?: CreativeRevisionID;
@@ -27910,6 +27977,7 @@ export interface ListedCreativeCanonicalFormatKind {
       assigned_date: string;
       /**
        * The complete assignment-scoped tracker list for this creative on this package, retaining the accepted URL templates, events, multiplicity, and order. Sellers supporting creative.supports_assignment_trackers MUST return this array, using [] when no assignment trackers exist. Excludes the creative's own trackers, which remain in its assets and also fire for this placement; this is not a combined effective tracker list.
+       * @maxItems 100
        */
       trackers?: AssignmentTracker[];
       landing_page_url?: MacroBearingURL;
@@ -28160,6 +28228,7 @@ export interface AssignOrUpdate {
   package_id: string;
   /**
    * Additional measurement trackers for this creative on this package only, fired alongside the creative's own trackers without changing the library creative, its revision, or its approval. Requires creative.supports_assignment_trackers: true; buyers MUST NOT send this field otherwise and unsupported agents MUST reject it with UNSUPPORTED_FEATURE. The seller MUST fire every accepted tracker at its declared event or reject the assignment through existing assignment errors; trackers MUST NOT be silently dropped. Creative and assignment trackers together count against the effective format's tracker-slot limits, including canonical params.slots[].max and legacy repeatable-group max_count. Each assignment tracker consumes one compatible tracker-slot occurrence without moving creative assets (impression_tracker takes impression, click_tracker takes click, viewability_tracker takes viewable_* and audible_video_complete, any other pixel_tracker slot takes any event); reject if no allocation satisfies each slot's event and count constraints. These limits apply only when the effective format declares at least one tracker slot: a format that declares none makes no slot-limit claim, and the seller still fires every accepted tracker or rejects the assignment. Each accepted occurrence fires once per logical event; identical URLs are not deduplicated. A supplied list replaces the prior assignment tracker list. Omission on an additive upsert preserves existing assignment trackers. To clear them, atomically unassign then assign without this field, retaining any other authored assignment settings. Empty arrays and null are not accepted.
+   * @maxItems 100
    */
   trackers?: AssignmentTracker[];
   landing_page_url?: MacroBearingURL;
@@ -28238,6 +28307,7 @@ export interface MergeSellerCopy {
   /**
    * Seller-created creative (one that entered the library outside sync_creatives, under a seller-assigned creative_id) currently assigned to package_id that the seller verifies is the same creative as creative_id.
    * @minLength 1
+   * @maxLength 255
    */
   merged_creative_id: string;
 }
@@ -28387,20 +28457,24 @@ export interface SyncCreativesSuccess {
   }[];
   /**
    * One entry per merge assignment operation the seller applied, in request order (under dry_run, one per merge that would be applied). Present exactly when the request contained merge operations and succeeded. A merge that fails verification fails the whole request with CREATIVE_MERGE_REJECTED, whose details list every rejected merge and its reason; a merge awaiting a person's confirmation is reported on the submitted task's completion artifact, never as a partial result here.
+   * @maxItems 100
    */
   merges?: {
     /**
      * Buyer's creative that now holds the assignment.
      * @minLength 1
+     * @maxLength 255
      */
     creative_id: string;
     /**
      * @minLength 1
+     * @maxLength 255
      */
     package_id: string;
     /**
      * Seller-assigned creative whose assignment on package_id was merged into creative_id.
      * @minLength 1
+     * @maxLength 255
      */
     merged_creative_id: string;
     approval_status: CreativeApprovalStatus;
@@ -29244,6 +29318,7 @@ export interface GetSignalsResponse {
     signal_status?: SignalStatus;
     /**
      * Seed audience this signal was derived from, for example a lookalike or custom segment built from a first-party seed. When present, this is the audience_id the buyer synced with sync_audiences (typically audience_type 'lookalike_seed') on the same account, at the agent that holds the seed. Lineage only: AdCP does not transport seed membership through get_signals, and the audience remains governed by its sync_audiences consent and residency terms. Agents MUST NOT return it to a caller that did not supply an account, or in a response with cache_scope 'public', because the value is buyer-scoped. Experimental (x-status: experimental): part of the signals.signal_lifecycle surface. Per docs/reference/experimental-status, this surface MAY change between 3.x releases with notice.
+     * @maxLength 255
      */
     source_audience_id?: string;
     /**
@@ -29257,6 +29332,7 @@ export interface GetSignalsResponse {
   }[];
   /**
    * Experimental (signals.pricing_groups). Signal-agent default rules for how fees of signals sharing a pricing_group combine. Product-scoped signal_targeting_rules.signal_pricing_group_rules override these for the same pricing_group. A group with no rule is charged 'each'.
+   * @maxItems 1000
    */
   signal_pricing_group_rules?: SignalPricingGroupRule[];
   /**
@@ -32636,10 +32712,12 @@ export interface SyncPlansRequest {
   idempotency_key: string;
   /**
    * One or more campaign plans to sync.
+   * @maxItems 100
    */
   plans: {
     /**
      * Identifier for this plan, unique per owner principal. Two principals may use the same `plan_id`; neither can read, change or detect the other's plan.
+     * @maxLength 255
      */
     plan_id: string;
     brand: BrandReference;
@@ -32659,6 +32737,7 @@ export interface SyncPlansRequest {
           total: number;
           /**
            * ISO 4217 currency code.
+           * @maxLength 64
            */
           currency: string;
           /**
@@ -32730,6 +32809,7 @@ export interface SyncPlansRequest {
           total: number;
           /**
            * ISO 4217 currency code.
+           * @maxLength 64
            */
           currency: string;
           /**
@@ -32799,10 +32879,12 @@ export interface SyncPlansRequest {
     channels?: {
       /**
        * Channels that must be included in the media mix.
+       * @maxItems 32
        */
       required?: MediaChannel[];
       /**
        * Channels the orchestrator may use.
+       * @maxItems 32
        */
       allowed?: MediaChannel[];
       /**
@@ -32834,27 +32916,33 @@ export interface SyncPlansRequest {
     };
     /**
      * ISO 3166-1 alpha-2 country codes for authorized markets (e.g., ['US', 'GB']). The governance agent rejects governed actions targeting outside these countries and resolves applicable policies by matching against policy jurisdictions.
+     * @maxItems 256
      */
     countries?: string[];
     /**
      * ISO 3166-2 subdivision codes for authorized sub-national markets (e.g., ['US-MA', 'US-CA']). When present, the governance agent restricts governed actions to these specific regions rather than the full country. Use for plans limited to specific states or provinces (e.g., cannabis in legal states). Policy resolution matches against both the subdivision and its parent country.
+     * @maxItems 1000
      */
     regions?: string[];
     /**
      * Registry policy IDs to enforce for this plan. Each ID MUST appear at most once. The governance agent resolves full policy definitions from the registry and evaluates actions against them. Intersected with the plan's countries/regions to activate only geographically relevant policies.
+     * @maxItems 100
      */
     policy_ids?: string[];
     /**
      * Regulatory categories that apply to this campaign. Determines which policy regimes the governance agent enforces (e.g., 'children_directed' activates COPPA/AADC, 'political_advertising' activates disclosure requirements). The governance agent resolves categories to specific policies based on the plan's jurisdictions. When omitted, governance agents MAY infer categories from the brand's industries and the plan's objectives. Values are registry-defined category IDs (intentionally freeform strings, not an enum — new categories are added as regulations evolve).
+     * @maxItems 32
      */
     policy_categories?: string[];
     audience?: AudienceConstraints;
     /**
      * Personal data categories that must not be used for targeting in this campaign. Applies horizontally across all audience criteria. Used for EU DSA Article 26 compliance (prohibits targeting on GDPR Article 9 special categories) and similar regulations. The governance agent flags any audience targeting that references these attributes.
+     * @maxItems 32
      */
     restricted_attributes?: RestrictedAttribute[];
     /**
      * Additional restricted attributes not covered by the restricted-attribute enum. Freeform strings for jurisdiction-specific or brand-specific restrictions beyond GDPR Article 9 categories (e.g., 'financial_status', 'immigration_status'). Governance agents use semantic matching for these.
+     * @maxItems 100
      */
     restricted_attributes_custom?: string[];
     /**
@@ -32869,6 +32957,7 @@ export interface SyncPlansRequest {
     human_review_required?: boolean;
     /**
      * Bespoke policies specific to this campaign, using the same shape as registry entries. Each policy has a policy_id, enforcement (must|should), and natural-language policy text. A policy_id MUST NOT equal an ID in policy_ids. Governance findings reference policy_id to identify which policy triggered. For quick authoring, omit version/name/category — servers default them.
+     * @maxItems 100
      */
     custom_policies?: PolicyEntry[];
     /**
@@ -32877,6 +32966,7 @@ export interface SyncPlansRequest {
     approved_sellers?: string[] | null;
     /**
      * Agents authorized to execute against this plan. Each delegation scopes an agent's authority by budget, markets, and expiration. The governance agent validates that the requesting agent matches a delegation before approving actions.
+     * @maxItems 100
      */
     delegations?: {
       /**
@@ -32889,10 +32979,14 @@ export interface SyncPlansRequest {
        */
       budget_limit?: {
         amount: number;
+        /**
+         * @maxLength 64
+         */
         currency: string;
       };
       /**
        * ISO 3166-1/3166-2 codes this agent is authorized for. When omitted, the agent can operate in all plan markets.
+       * @maxItems 100
        */
       markets?: string[];
       /**
@@ -32907,6 +33001,7 @@ export interface SyncPlansRequest {
     portfolio?: {
       /**
        * Plan IDs governed by this portfolio plan. The governance agent validates member plan actions against portfolio constraints.
+       * @maxItems 100
        */
       member_plan_ids: string[];
       /**
@@ -32914,14 +33009,19 @@ export interface SyncPlansRequest {
        */
       total_budget_cap?: {
         amount: number;
+        /**
+         * @maxLength 64
+         */
         currency: string;
       };
       /**
        * Registry policy IDs enforced across all member plans, regardless of individual brand configuration.
+       * @maxItems 100
        */
       shared_policy_ids?: string[];
       /**
        * Bespoke exclusion policies applied across all member plans, using the same shape as registry entries. Authored typically as enforcement: must policies with exclusion language in the policy text (e.g., 'No advertising on properties owned by competitor holding companies').
+       * @maxItems 100
        */
       shared_exclusions?: PolicyEntry[];
     };
@@ -32977,10 +33077,12 @@ export interface SyncPlansResponse {
   payload?: {};
   /**
    * Status for each synced plan.
+   * @maxItems 100
    */
   plans: {
     /**
      * Plan identifier.
+     * @maxLength 255
      */
     plan_id: string;
     /**
@@ -32994,10 +33096,12 @@ export interface SyncPlansResponse {
     version: number;
     /**
      * Validation categories active for this plan.
+     * @maxItems 32
      */
     categories?: {
       /**
        * Validation category identifier.
+       * @maxLength 255
        */
       category_id: string;
       /**
@@ -33007,10 +33111,12 @@ export interface SyncPlansResponse {
     }[];
     /**
      * Policies the governance agent will enforce for this plan. Includes explicitly referenced policies from the brand compliance configuration and auto-applied policies matched by jurisdiction or policy category. Present when the governance agent supports policy resolution.
+     * @maxItems 100
      */
     resolved_policies?: {
       /**
        * Registry policy ID.
+       * @maxLength 255
        */
       policy_id: string;
       /**
@@ -33020,6 +33126,7 @@ export interface SyncPlansResponse {
       enforcement: PolicyEnforcementLevel;
       /**
        * Why this policy was included (e.g., 'Matched jurisdiction US and policy category pharmaceutical_advertising').
+       * @maxLength 2000
        */
       reason?: string;
     }[];
@@ -33043,10 +33150,12 @@ export interface ReportPlanOutcomeRequest {
   adcp_major_version?: number;
   /**
    * The plan this outcome is for. The plan is owned by the authenticated buyer that synchronized it; plan_id is an identifier, not an account credential. Completed and failed settlements inherit their commercial binding from the exact approved check tuple.
+   * @maxLength 255
    */
   plan_id: string;
   /**
    * The check_id from check_governance. Required for completed and failed outcomes and for buyer delivery observations. A delivery observation names the exact seller delivery check whose canonical statement is being compared.
+   * @maxLength 255
    */
   check_id?: string;
   /**
@@ -33074,6 +33183,7 @@ export interface ReportPlanOutcomeRequest {
     committed_budget?: number;
     /**
      * Confirmed packages with actual budget and targeting.
+     * @maxItems 100
      */
     packages?: {
       /**
@@ -33109,6 +33219,7 @@ export interface ReportPlanOutcomeRequest {
         observed_at: string;
         /**
          * Seller statement identifier as received by the buyer. Required for seller_statement_copy.
+         * @maxLength 255
          */
         seller_statement_id: string;
         /**
@@ -33165,6 +33276,7 @@ export interface ReportPlanOutcomeRequest {
         observed_at: string;
         /**
          * Seller statement identifier as received by the buyer. Required for seller_statement_copy.
+         * @maxLength 255
          */
         seller_statement_id?: string;
         /**
@@ -33366,6 +33478,7 @@ export interface ReportPlanOutcomeResponse {
   payload?: {};
   /**
    * Unique identifier for this outcome record.
+   * @maxLength 255
    */
   outcome_id: string;
   /**
@@ -33391,15 +33504,18 @@ export interface ReportPlanOutcomeResponse {
   delivery_period_state?: 'open' | 'closed';
   /**
    * Issues detected. Present only when outcome_state is 'findings'.
+   * @maxItems 100
    */
   findings?: {
     /**
      * Which validation category flagged the issue.
+     * @maxLength 255
      */
     category_id: string;
     severity: EscalationSeverity;
     /**
      * Human-readable description of the issue.
+     * @maxLength 2000
      */
     explanation: string;
     /**
@@ -33444,15 +33560,18 @@ export interface ReportPlanAdjustmentRequest {
   /**
    * Plan containing the source outcome.
    * @minLength 1
+   * @maxLength 255
    */
   plan_id: string;
   /**
    * Completed outcome whose authoritative commitment is being adjusted.
    * @minLength 1
+   * @maxLength 255
    */
   outcome_id?: string;
   /**
    * Adjustment to accept or dispute. Required for review.
+   * @maxLength 255
    */
   adjustment_id?: string;
   /**
@@ -33577,6 +33696,7 @@ export interface ReportPlanAdjustmentResponse {
   payload?: {};
   /**
    * Governance-agent identifier for the adjustment record.
+   * @maxLength 255
    */
   adjustment_id: string;
   /**
@@ -33647,18 +33767,22 @@ export interface GetPlanAuditLogsRequest {
   adcp_major_version?: number;
   /**
    * Plan IDs to retrieve. For a single plan, pass a one-element array. Plans uniquely scope account and operator; do not include a separate `account` field — the governance agent resolves account from each plan.
+   * @maxItems 100
    */
   plan_ids?: string[];
   /**
    * Portfolio plan IDs. The governance agent expands each to its member_plan_ids and returns combined audit data.
+   * @maxItems 100
    */
   portfolio_plan_ids?: string[];
   /**
    * Filter audit entries by governance context. Returns only checks and outcomes that share these governance contexts, enabling lifecycle tracing across purchase types.
+   * @maxItems 100
    */
   governance_contexts?: string[];
   /**
    * Filter audit entries by purchase type. Returns only checks and outcomes matching these purchase types (e.g., ['rights_license'] to see all rights activity).
+   * @maxItems 32
    */
   purchase_types?: PurchaseType[];
   /**
@@ -33715,10 +33839,12 @@ export interface GetPlanAuditLogsResponse {
   payload?: {};
   /**
    * Audit data for each requested plan.
+   * @maxItems 100
    */
   plans: {
     /**
      * Plan identifier.
+     * @maxLength 255
      */
     plan_id: string;
     /**
@@ -33850,18 +33976,22 @@ export interface GetPlanAuditLogsResponse {
       findings_count?: number;
       /**
        * All escalations and their resolutions.
+       * @maxItems 100
        */
       escalations?: {
         /**
          * The escalated governance check.
+         * @maxLength 255
          */
         check_id: string;
         /**
          * Why it was escalated.
+         * @maxLength 2000
          */
         reason: string;
         /**
          * How it was resolved (e.g., 'approved_by_human', 'rejected_by_human').
+         * @maxLength 500
          */
         resolution?: string;
         /**
@@ -33935,10 +34065,12 @@ export interface GetPlanAuditLogsResponse {
     };
     /**
      * Ordered audit trail. Only present when include_entries is true.
+     * @maxItems 10000
      */
     entries?: {
       /**
        * Entry identifier.
+       * @maxLength 255
        */
       id: string;
       /**
@@ -33952,6 +34084,7 @@ export interface GetPlanAuditLogsResponse {
       timestamp: string;
       /**
        * Plan this entry belongs to. Present when querying multiple plans or a portfolio.
+       * @maxLength 255
        */
       plan_id?: string;
       /**
@@ -33960,6 +34093,7 @@ export interface GetPlanAuditLogsResponse {
       caller?: string;
       /**
        * The AdCP tool (present for check entries).
+       * @maxLength 500
        */
       tool?: string;
       verdict?: GovernanceDecision;
@@ -33970,27 +34104,41 @@ export interface GetPlanAuditLogsResponse {
       mode?: GovernanceMode;
       /**
        * Human-readable explanation of the governance decision (present for check entries).
+       * @maxLength 2000
        */
       explanation?: string;
       /**
        * Policy IDs evaluated during this check. Includes registry policy IDs (resolved via the policy registry) and any inline `policy_id`s declared in the plan's `custom_policies`. Present for check entries.
+       * @maxItems 100
        */
       policies_evaluated?: string[];
       /**
        * Governance categories evaluated (e.g., 'budget_authority', 'regulatory_compliance'). Present for check entries.
+       * @maxItems 100
        */
       categories_evaluated?: string[];
       /**
        * Findings from this check or outcome. Same structure as check_governance response findings.
+       * @maxItems 100
        */
       findings?: {
+        /**
+         * @maxLength 255
+         */
         category_id: string;
+        /**
+         * @maxLength 255
+         */
         policy_id?: string;
         /**
          * Plan whose policy triggered this finding when the audit entry aggregates findings across plans.
+         * @maxLength 255
          */
         source_plan_id?: string;
         severity: EscalationSeverity;
+        /**
+         * @maxLength 2000
+         */
         explanation: string;
         /**
          * Structured finding details retained exactly as emitted by check_governance.
@@ -34003,6 +34151,7 @@ export interface GetPlanAuditLogsResponse {
         confidence?: number;
         /**
          * Reason the finding carries less than full confidence, retained exactly as emitted by check_governance.
+         * @maxLength 2000
          */
         uncertainty_reason?: string;
         /**
@@ -34015,6 +34164,9 @@ export interface GetPlanAuditLogsResponse {
        * Canonical seller statement retained on a delivery check entry.
        */
       delivery_statement?: {
+        /**
+         * @maxLength 255
+         */
         statement_id: string;
         /**
          * @pattern ^sha256:[a-f0-9]{64}$
@@ -34029,6 +34181,9 @@ export interface GetPlanAuditLogsResponse {
          * @format date-time
          */
         issued_at: string;
+        /**
+         * @maxLength 255
+         */
         seller_reference: string;
         /**
          * @minimum 0
@@ -34052,6 +34207,9 @@ export interface GetPlanAuditLogsResponse {
          * Exact retained payload used to verify statement_digest after removing delivery_metrics.statement_digest.
          */
         canonical_payload: {
+          /**
+           * @maxLength 255
+           */
           seller_reference: string;
           delivery_metrics: {};
         };
@@ -34060,10 +34218,12 @@ export interface GetPlanAuditLogsResponse {
       error?: ReportedOutcomeError;
       /**
        * Source completed outcome (present for adjustment entries).
+       * @maxLength 255
        */
       outcome_id?: string;
       /**
        * Seller-issued source adjustment identifier (present for adjustment entries).
+       * @maxLength 255
        */
       seller_adjustment_id?: string;
       /**
@@ -34087,6 +34247,7 @@ export interface GetPlanAuditLogsResponse {
       headroom_restored?: number;
       /**
        * Seller-supplied adjustment reason.
+       * @maxLength 2000
        */
       reason?: string;
       /**
@@ -34105,6 +34266,7 @@ export interface GetPlanAuditLogsResponse {
       reported_committed_budget?: number;
       /**
        * Seller resource identifier retained on an outcome entry.
+       * @maxLength 255
        */
       seller_reference?: string;
       /**
@@ -34127,6 +34289,7 @@ export interface GetPlanAuditLogsResponse {
         observed_at?: string;
         /**
          * Seller statement identifier as received by the buyer. Required for seller_statement_copy.
+         * @maxLength 255
          */
         seller_statement_id?: string;
         /**
@@ -34168,6 +34331,7 @@ export interface GetPlanAuditLogsResponse {
       };
       /**
        * Governance context for this entry (present for check and outcome entries).
+       * @maxLength 4096
        */
       governance_context?: string;
       /**
@@ -34191,6 +34355,7 @@ export interface GetPlanAuditLogsResponse {
       purchase_type?: PurchaseType;
       /**
        * Outcome status (present for outcome entries).
+       * @maxLength 500
        */
       outcome_status?: string;
       delivery_reconciliation_status?:
@@ -34209,6 +34374,9 @@ export interface GetPlanAuditLogsResponse {
        */
       verified_amount?: number;
       evidence?: {
+        /**
+         * @maxLength 255
+         */
         evidence_id: string;
         evidence_type: 'decommitment_agreement' | 'refund_settlement' | 'credit_note' | 'makegood_agreement';
         /**
@@ -34225,14 +34393,19 @@ export interface GetPlanAuditLogsResponse {
        * @format date-time
        */
       reviewed_at?: string;
+      /**
+       * @maxLength 2000
+       */
       review_reason?: string;
     }[];
     /**
      * Per-action breakdown joined by the governance agent's stable opaque action binding. governance_context is the original intent context exposed for correlation; lifecycle tokens may differ because each approval is freshly signed.
+     * @maxItems 100
      */
     governed_actions: {
       /**
        * Governance context correlating this action's lifecycle.
+       * @maxLength 4096
        */
       governance_context: string;
       purchase_type: PurchaseType;
@@ -34307,6 +34480,7 @@ export interface GetPlanAuditLogsResponse {
       check_count: number;
       /**
        * The seller's identifier for the resource (e.g., media_buy_id, rights_grant_id). Present when reported via report_plan_outcome.
+       * @maxLength 255
        */
       seller_reference?: string;
     }[];
@@ -34331,6 +34505,7 @@ export type CheckGovernanceRequest = {
   adcp_major_version?: number;
   /**
    * Campaign governance plan identifier. Required on the initial intent or availability check, before a governance_context exists. Optional on subsequent checks: the governance agent derives the plan from its own signed governance_context. If both are present, the governance agent MUST reject the request when plan_id does not match the token's plan binding. Services MUST treat governance_context as authoritative and MUST NOT require a buyer to disclose plan_id. A plan is owned by the authenticated buyer principal that synchronized it; plan_id is an identifier, not an account credential.
+   * @maxLength 255
    */
   plan_id?: string;
   /**
@@ -34377,6 +34552,7 @@ export type CheckGovernanceRequest = {
   };
   /**
    * The AdCP tool being checked (e.g., 'create_media_buy', 'acquire_rights', 'activate_signal'). Present on intent checks (orchestrator). The governance agent uses the presence of tool+payload to identify an intent check.
+   * @maxLength 500
    */
   tool?: string;
   /**
@@ -34500,6 +34676,7 @@ export type CheckGovernanceRequest = {
       baseline: 'census' | 'platform' | 'custom';
       /**
        * Description of the baseline when baseline is 'custom' (e.g., 'US adults 18+ with broadband access').
+       * @maxLength 2000
        */
       baseline_description?: string;
       /**
@@ -34588,6 +34765,7 @@ export interface CheckGovernanceResponse {
   payload?: {};
   /**
    * Unique identifier for this governance check record. Use in report_plan_outcome to link outcomes to the check that authorized them.
+   * @maxLength 255
    */
   check_id: string;
   verdict: GovernanceDecision;
@@ -34597,6 +34775,7 @@ export interface CheckGovernanceResponse {
   check_type?: 'intent' | 'execution';
   /**
    * Plan identifier echoed on an initial plan-addressed check. Optional on continuation checks addressed by governance_context; services do not need this value and MUST treat the token binding as authoritative.
+   * @maxLength 255
    */
   plan_id?: string;
   /**
@@ -34608,27 +34787,33 @@ export interface CheckGovernanceResponse {
   budget_period_id?: string;
   /**
    * Human-readable explanation of the governance decision.
+   * @maxLength 2000
    */
   explanation: string;
   /**
    * Specific issues found during the governance check. Present when verdict is 'denied' or 'conditions'. MAY also be present on 'approved' for informational findings (e.g., budget approaching limit).
+   * @maxItems 100
    */
   findings?: {
     /**
      * Validation category that flagged the issue (e.g., 'budget_compliance', 'regulatory_compliance', 'brand_safety'). This is an **agent-internal** taxonomy: the string is defined by the governance agent's own policy model and is not constrained to any protocol-level enum. Sellers and buyers MUST NOT pattern-match `category_id` values against a fixed list — treat them as opaque labels with human-readable significance for audit but no machine-level contract. See the Campaign Governance specification for how an agent composes internal specialist review behind one endpoint.
+     * @maxLength 255
      */
     category_id: string;
     /**
      * ID of the policy that triggered this finding. May reference a registry policy (with source: registry) or a bespoke inline policy (with source: inline). Bespoke policy_ids are unique within their authoring container; use source_plan_id when findings aggregate across multiple plans (e.g., portfolio evaluations). When the violation traces to a producer-tagged surface (feature-requirement, creative-feature-result, or validation-result feature) carrying policy_id, governance agents SHOULD echo that policy_id here for end-to-end traceability, and MUST NOT invent a policy_id that wasn't present on the originating surface. See /docs/governance/policy-attribution.
+     * @maxLength 255
      */
     policy_id?: string;
     /**
      * For portfolio or aggregated evaluations where findings draw on bespoke policies from multiple member plans: identifies the plan whose policy triggered this finding. Omit when the finding's policy_id is unambiguous within the response context (e.g., single-plan check_governance).
+     * @maxLength 255
      */
     source_plan_id?: string;
     severity: EscalationSeverity;
     /**
      * Human-readable description of the issue.
+     * @maxLength 2000
      */
     explanation: string;
     /**
@@ -34643,6 +34828,7 @@ export interface CheckGovernanceResponse {
     confidence?: number;
     /**
      * Explanation of why confidence is below 1.0 (e.g., 'Targeting includes regions that partially overlap jurisdiction boundaries'). Present when confidence is below a governance-agent-defined threshold.
+     * @maxLength 2000
      */
     uncertainty_reason?: string;
     /**
@@ -34653,10 +34839,12 @@ export interface CheckGovernanceResponse {
   }[];
   /**
    * Intent-phase counterproposal. Present only when verdict is 'conditions'. It does not authorize execution and MUST NOT be returned for execution or lifecycle checks. Each field path is rooted at the complete check_governance request arguments, so both payload.* and proposed_commitment.* can be addressed. After applying conditions, the caller MUST re-call check_governance with the adjusted parameters and receive approved before proceeding.
+   * @maxItems 100
    */
   conditions?: {
     /**
      * Dot-path rooted at the complete check_governance request arguments (for example payload.total_budget.amount or proposed_commitment.amount). Conditions are not valid for committed execution checks.
+     * @maxLength 500
      */
     field: string;
     /**
@@ -34665,6 +34853,7 @@ export interface CheckGovernanceResponse {
     required_value?: unknown;
     /**
      * Why this condition is required.
+     * @maxLength 2000
      */
     reason: string;
   }[];
@@ -34689,6 +34878,9 @@ export interface CheckGovernanceResponse {
    * Canonical seller-attributed delivery statement retained by governance. Present on delivery execution checks. The buyer binds any later observation to this exact statement through report_plan_outcome.
    */
   delivery_statement?: {
+    /**
+     * @maxLength 255
+     */
     statement_id: string;
     /**
      * @pattern ^sha256:[a-f0-9]{64}$
@@ -34703,6 +34895,9 @@ export interface CheckGovernanceResponse {
      * @format date-time
      */
     issued_at: string;
+    /**
+     * @maxLength 255
+     */
     seller_reference: string;
     reporting_period: {
       /**
@@ -34726,16 +34921,21 @@ export interface CheckGovernanceResponse {
      * Exact retained digest-bearing payload. To verify statement_digest, apply RFC 8785 JCS after removing delivery_metrics.statement_digest.
      */
     canonical_payload: {
+      /**
+       * @maxLength 255
+       */
       seller_reference: string;
       delivery_metrics: {};
     };
   };
   /**
    * Governance categories evaluated during this check. Each value is an **agent-internal** label (e.g., `budget_authority`, `regulatory_compliance`, or any internal-reviewer key the agent's policy model defines) — not a protocol-level enum. Since one governance agent per account composes all specialist review behind its single endpoint, `categories_evaluated` is how that internal decomposition surfaces to auditors. Consumers MUST treat values as opaque labels for display and audit, not as a machine-level contract.
+   * @maxItems 100
    */
   categories_evaluated?: string[];
   /**
    * Policy IDs evaluated during this check. Includes registry policy IDs (resolved via the policy registry) and any inline `policy_id`s declared in the plan's `custom_policies`.
+   * @maxItems 100
    */
   policies_evaluated?: string[];
   mode?: GovernanceMode;
@@ -34772,10 +34972,12 @@ export interface SIGetOfferingRequest {
   adcp_major_version?: number;
   /**
    * Offering identifier from the catalog to get details for
+   * @maxLength 255
    */
   offering_id: string;
   /**
    * Optional natural language description of user intent for personalized results (e.g., 'mens size 14 near Cincinnati'). Must be anonymous - no PII.
+   * @maxLength 255
    */
   intent?: string;
   context?: ContextObject;
@@ -34848,6 +35050,7 @@ export interface SIGetOfferingResponse {
   available: boolean;
   /**
    * Token to pass to si_initiate_session for session continuity. Brand stores the full query context server-side (products shown, order, context) so they can resolve references like 'the second one' when the session starts.
+   * @maxLength 4096
    */
   offering_token?: string;
   /**
@@ -34867,18 +35070,22 @@ export interface SIGetOfferingResponse {
   offering?: {
     /**
      * Offering identifier
+     * @maxLength 255
      */
     offering_id?: string;
     /**
      * Offering title
+     * @maxLength 2000
      */
     title?: string;
     /**
      * Brief summary of the offering
+     * @maxLength 2000
      */
     summary?: string;
     /**
      * Short promotional tagline
+     * @maxLength 255
      */
     tagline?: string;
     /**
@@ -34889,6 +35096,7 @@ export interface SIGetOfferingResponse {
     availability_status?: OfferingAvailabilityStatus;
     /**
      * Price indication (e.g., 'from $199', '50% off')
+     * @maxLength 64
      */
     price_hint?: string;
     /**
@@ -34902,22 +35110,27 @@ export interface SIGetOfferingResponse {
   };
   /**
    * Products matching the request context. Only included if include_products was true.
+   * @maxItems 100
    */
   matching_products?: {
     /**
      * Product identifier
+     * @maxLength 255
      */
     product_id: string;
     /**
      * Product name
+     * @maxLength 255
      */
     name: string;
     /**
      * Display price (e.g., '$129', '$89.99')
+     * @maxLength 64
      */
     price?: string;
     /**
      * Original price if on sale
+     * @maxLength 64
      */
     original_price?: string;
     /**
@@ -34926,6 +35139,7 @@ export interface SIGetOfferingResponse {
     image_url?: string;
     /**
      * Brief availability info (e.g., 'In stock', 'Size 14 available', '3 left')
+     * @maxLength 2000
      */
     availability_summary?: string;
     availability_status?: OfferingAvailabilityStatus;
@@ -34943,14 +35157,17 @@ export interface SIGetOfferingResponse {
   total_matching?: number;
   /**
    * If not available, why (e.g., 'expired', 'sold_out', 'region_restricted')
+   * @maxLength 2000
    */
   unavailable_reason?: string;
   /**
    * Alternative offerings to consider if this one is unavailable
+   * @maxItems 1000
    */
   alternative_offering_ids?: string[];
   /**
    * Errors during offering lookup
+   * @maxItems 100
    */
   errors?: Error[];
   ext?: ExtensionObject;
@@ -34974,7 +35191,7 @@ export interface SISponsoredContext {
       account_id: string;
     };
     /**
-     * Domain of the operator acting for the paying principal, when different from the brand domain.
+     * Registrable domain (eTLD+1 under the Public Suffix List, ICANN and private sections) of the operator acting for the paying principal, when different from the brand domain.
      */
     operator?: string;
     /**
@@ -35007,9 +35224,9 @@ export interface SISponsoredContext {
      * Jurisdictions where this declared disclosure obligation applies.
      *
      * @minItems 1
+     * @maxItems 100
      */
-    jurisdictions?: [
-      {
+    jurisdictions?: {
         /**
          * ISO 3166-1 alpha-2 country code.
          */
@@ -35022,22 +35239,7 @@ export interface SISponsoredContext {
          * Regulation or policy identifier.
          */
         regulation: string;
-      },
-      ...{
-        /**
-         * ISO 3166-1 alpha-2 country code.
-         */
-        country: string;
-        /**
-         * Optional sub-national region code.
-         */
-        region?: string;
-        /**
-         * Regulation or policy identifier.
-         */
-        regulation: string;
-      }[]
-    ];
+      }[];
   };
   /**
    * When this sponsored-context declaration was made.
@@ -35088,25 +35290,30 @@ export interface SIInitiateSessionRequest {
   adcp_major_version?: number;
   /**
    * Natural language description of user intent — the conversation handoff from the host describing what the user needs from the brand agent
+   * @maxLength 255
    */
   intent: string;
   context?: ContextObject;
   identity: SIIdentity;
   /**
    * AdCP media buy ID if session was triggered by advertising
+   * @maxLength 255
    */
   media_buy_id?: string;
   /**
    * Where this session was triggered (e.g., 'chatgpt_search', 'claude_chat')
+   * @maxLength 500
    */
   placement?: string;
   /**
    * Brand-specific offering identifier to apply
+   * @maxLength 255
    */
   offering_id?: string;
   supported_capabilities?: SICapabilities;
   /**
    * Token from si_get_offering response for session continuity. Brand uses this to recall what products were shown to the user, enabling natural references like 'the second one' or 'that blue shoe'.
+   * @maxLength 4096
    */
   offering_token?: string;
   sponsored_context_receipt?: SISponsoredContextReceipt;
@@ -35133,6 +35340,8 @@ export interface SIIdentity {
   consent_timestamp?: string;
   /**
    * What data was consented to share
+   *
+   * @maxItems 32
    */
   consent_scope?: ('name' | 'email' | 'shipping_address' | 'phone' | 'locale')[];
   /**
@@ -35360,6 +35569,7 @@ export interface SIInitiateSessionResponse {
   payload?: {};
   /**
    * Unique session identifier for subsequent messages
+   * @maxLength 255
    */
   session_id: string;
   /**
@@ -35368,10 +35578,12 @@ export interface SIInitiateSessionResponse {
   response?: {
     /**
      * Conversational message from brand agent
+     * @maxLength 2000
      */
     message?: string;
     /**
      * Visual components to render
+     * @maxItems 100
      */
     ui_elements?: SIUIElement[];
   };
@@ -35386,6 +35598,7 @@ export interface SIInitiateSessionResponse {
   session_ttl_seconds?: number;
   /**
    * Errors during session initiation
+   * @maxItems 100
    */
   errors?: Error[];
   ext?: ExtensionObject;
@@ -35414,10 +35627,12 @@ export interface SISendMessageRequest {
   idempotency_key: string;
   /**
    * Active session identifier
+   * @maxLength 255
    */
   session_id: string;
   /**
    * User's message to the brand agent
+   * @maxLength 2000
    */
   message?: string;
   /**
@@ -35426,6 +35641,7 @@ export interface SISendMessageRequest {
   action_response?: {
     /**
      * The action that was triggered
+     * @maxLength 255
      */
     action?: string;
     /**
@@ -35484,6 +35700,7 @@ export interface SISendMessageResponse {
   payload?: {};
   /**
    * Session identifier
+   * @maxLength 255
    */
   session_id: string;
   /**
@@ -35492,17 +35709,20 @@ export interface SISendMessageResponse {
   response?: {
     /**
      * Conversational message from brand agent
+     * @maxLength 2000
      */
     message?: string;
     surface?: A2UISurface;
     /**
      * @deprecated
      * Visual components to render (DEPRECATED: use surface instead)
+     * @maxItems 100
      */
     ui_elements?: SIUIElement[];
   };
   /**
    * MCP resource URI for hosts with MCP Apps support (e.g., ui://si/session-abc123)
+   * @maxLength 2048
    */
   mcp_resource_uri?: string;
   sponsored_context?: SISponsoredContext;
@@ -35521,6 +35741,7 @@ export interface SISendMessageResponse {
     intent?: {
       /**
        * The commerce action (e.g., 'purchase')
+       * @maxLength 255
        */
       action?: string;
       /**
@@ -35532,6 +35753,9 @@ export interface SISendMessageResponse {
        */
       price?: {
         amount?: number;
+        /**
+         * @maxLength 64
+         */
         currency?: string;
       };
     };
@@ -35541,14 +35765,19 @@ export interface SISendMessageResponse {
     context_for_checkout?: {
       /**
        * Summary of the conversation leading to purchase
+       * @maxLength 2000
        */
       conversation_summary?: string;
       /**
        * Offer IDs that were applied during the conversation
+       * @maxItems 100
        */
       applied_offers?: string[];
     };
   };
+  /**
+   * @maxItems 100
+   */
   errors?: Error[];
   ext?: ExtensionObject;
 }
@@ -35617,6 +35846,7 @@ export interface SITerminateSessionRequest {
   adcp_major_version?: number;
   /**
    * Session identifier to terminate
+   * @maxLength 255
    */
   session_id: string;
   /**
@@ -35629,6 +35859,7 @@ export interface SITerminateSessionRequest {
   termination_context?: {
     /**
      * Summary of the conversation
+     * @maxLength 2000
      */
     summary?: string;
     /**
@@ -35643,6 +35874,7 @@ export interface SITerminateSessionRequest {
     };
     /**
      * For host_terminated - why host ended session
+     * @maxLength 500
      */
     cause?: string;
   };
@@ -35696,6 +35928,7 @@ export interface SITerminateSessionResponse {
   payload?: {};
   /**
    * Terminated session identifier
+   * @maxLength 255
    */
   session_id: string;
   /**
@@ -35713,6 +35946,7 @@ export interface SITerminateSessionResponse {
     checkout_url?: string;
     /**
      * Opaque token for the checkout flow. The host passes this to the checkout endpoint to correlate the SI session with the transaction.
+     * @maxLength 4096
      */
     checkout_token?: string;
     /**
@@ -35735,6 +35969,9 @@ export interface SITerminateSessionResponse {
      */
     data?: {};
   };
+  /**
+   * @maxItems 100
+   */
   errors?: Error[];
   ext?: ExtensionObject;
 }
@@ -39771,8 +40008,9 @@ export interface FileTransferDestination {
    * Physical formats accepted by this file-transfer destination.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  accepted_formats: ['jsonl' | 'csv' | 'parquet' | 'avro' | 'orc', ...('jsonl' | 'csv' | 'parquet' | 'avro' | 'orc')[]];
+  accepted_formats: ('jsonl' | 'csv' | 'parquet' | 'avro' | 'orc')[];
   accepted_verification_profiles: ReportingVerificationProfileSet;
 }
 /**
@@ -39865,8 +40103,9 @@ export interface AgentDeclarations {
    * RFC 9421 webhook-signing algorithms the caller can verify. The accepted intersection with the seller's webhook_signing.algorithms MUST be non-empty when the caller has any active webhook subscriber; an empty intersection fails the sync request with UNSUPPORTED_FEATURE because delivery would be unverifiable.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  webhook_signing_algorithms?: ['ed25519' | 'ecdsa-p256-sha256', ...('ed25519' | 'ecdsa-p256-sha256')[]];
+  webhook_signing_algorithms?: ('ed25519' | 'ecdsa-p256-sha256')[];
   /**
    * Experimental feature identifiers, matching the seller's experimental_features vocabulary, that the caller opts into receiving in asynchronous payloads. Unknown identifiers are accepted and excluded from the intersection rather than rejected, so a caller can declare once across sellers with different surfaces.
    *
@@ -40196,11 +40435,9 @@ export interface ReportingSubscriptionAccountExceptions {
    * Reasons of the open exceptions, account- or buy-level.
    *
    * @minItems 1
+   * @maxItems 32
    */
-  reasons: [
-    'offering_unsupported' | 'capacity' | 'overridden' | 'excluded_by_buyer' | 'action_required',
-    ...('offering_unsupported' | 'capacity' | 'overridden' | 'excluded_by_buyer' | 'action_required')[]
-  ];
+  reasons: ('offering_unsupported' | 'capacity' | 'overridden' | 'excluded_by_buyer' | 'action_required')[];
 }
 export interface ReportingSubscriptionUnauthorizedAccount {
   account_id: string;
@@ -40574,6 +40811,9 @@ export type ListAccountChangesResponse = {
      */
     resource_types: string[];
   }[];
+  /**
+   * @maxItems 100
+   */
   errors?: Error[];
   ext?: ExtensionObject;
 } & (
@@ -40644,6 +40884,9 @@ export type ListAccountChangesResponse = {
          */
         resource_types: string[];
       }[];
+      /**
+       * @maxItems 100
+       */
       errors?: Error[];
       context?: ContextObject;
       ext?: ExtensionObject;
@@ -40716,6 +40959,9 @@ export type ListAccountChangesResponse = {
          */
         resource_types: string[];
       }[];
+      /**
+       * @maxItems 100
+       */
       errors: Error[];
       context?: ContextObject;
       ext?: ExtensionObject;
@@ -40953,8 +41199,9 @@ export type AccountRequest = {
    * Present when state is rejected. Why the seller declined, or that a buyer action expired.
    *
    * @minItems 1
+   * @maxItems 100
    */
-  errors?: [Error, ...Error[]];
+  errors?: Error[];
   /**
    * When the seller recorded the request.
    */
@@ -41111,6 +41358,7 @@ export interface RequestAccountRequest {
   idempotency_key: string;
   /**
    * Change, or select, an existing account. With other fields present, the request changes those attributes on this account; the account keeps its account_id, media buys, and history. With no other fields, it selects the account: a candidate from an ambiguous request, or, on a platform that owns its account namespace, an account the caller's credential does not reach yet. For an account_id the caller cannot reach, the seller MUST answer the same way whether or not the account exists: either always rejected with ACCOUNT_NOT_FOUND, or, for sellers that support access requests, always in_review with waiting_on: buyer and kind: grant. Mutually exclusive with operator; brand is allowed only to change countries.
+   * @maxLength 255
    */
   account_id?: string;
   /**
@@ -41131,7 +41379,8 @@ export interface RequestAccountRequest {
   allow_separate_account?: boolean;
   brand?: BrandKey;
   /**
-   * Domain of the entity operating on the brand's behalf. When the brand operates directly, the brand's domain. The seller verifies it against the brand's authorized_operators and, where grants are supported, the operator's grant to the calling agent. Required unless account_id is sent.
+   * Registrable domain (eTLD+1 under the Public Suffix List, ICANN and private sections) of the organization operating on the brand's behalf, not a subdomain of it. When the brand operates directly, the brand's domain. The seller verifies it against the brand's authorized_operators and, where grants are supported, the operator's grant to the calling agent, and MAY refuse an operator that is neither a registrable domain nor the brand's domain, treating reserved .example names as account-ref.json says. Required unless account_id is sent.
+   * @maxLength 255
    * @pattern ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
    */
   operator?: string;
@@ -41144,6 +41393,7 @@ export interface RequestAccountRequest {
   /**
    * Buyer-selected timezone when the seller declares account_fixed, buyer_selected timezones, as in sync_accounts. An account attribute set when the account opens.
    * @minLength 1
+   * @maxLength 64
    */
   timezone?: string;
   /**
@@ -41202,11 +41452,17 @@ export type RequestAccountResponse = {
    */
   payload?: {};
   request?: AccountRequest;
+  /**
+   * @maxItems 100
+   */
   errors?: Error[];
   ext?: ExtensionObject;
 } & (
   | {
       request: AccountRequest;
+      /**
+       * @maxItems 100
+       */
       errors?: Error[];
       context?: ContextObject;
       ext?: ExtensionObject;
@@ -41214,6 +41470,9 @@ export type RequestAccountResponse = {
     }
   | {
       request?: AccountRequest;
+      /**
+       * @maxItems 100
+       */
       errors: Error[];
       context?: ContextObject;
       ext?: ExtensionObject;
@@ -41273,7 +41532,7 @@ export interface SyncAccountsRequest {
 export interface ProvisioningMode {
   brand: BrandReference;
   /**
-   * Domain of the entity operating on the brand's behalf (e.g., 'pinnacle-media.com'). When the brand operates directly, this is the brand's domain. Verified against the brand's authorized_operators in brand.json. Required for **provisioning mode**; MUST be absent in settings-update mode.
+   * Registrable domain (eTLD+1 under the Public Suffix List, ICANN and private sections) of the organization operating on the brand's behalf, such as 'pinnacle-media.com', not a subdomain of it such as 'team.pinnacle-media.com'. When the brand operates directly, this is the brand's domain. Verified against the brand's authorized_operators in brand.json and trust.json grants, which name organizations by registrable domain. A seller MAY refuse an operator that is neither a registrable domain nor the brand's domain, treating reserved .example names as account-ref.json says. Required for **provisioning mode**; MUST be absent in settings-update mode.
    * @pattern ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$
    */
   operator: string;
@@ -42097,10 +42356,12 @@ export interface GetAccountFinancialsSuccess {
     /**
      * For a credit note or a rebill, the invoice_id of the invoice this record changes. Reference only: the field does not itself alter, void, or settle the referenced invoice; that invoice's status is reported on its own record. Experimental in AdCP 3.3 (account.invoice_lines).
      * @minLength 1
+     * @maxLength 255
      */
     adjusts_invoice_id?: string;
     /**
      * Itemised lines tying this invoice's amount to the media buys, packages, official reporting revisions, and reporting adjustments it bills. Reference only, never settles: lines let a buyer reconcile an invoice against delivery and do not create, approve, or settle invoices. Optional; sellers that do not itemise return invoices without lines. Buyers MUST NOT assume lines are exhaustive: the sum of line amounts SHOULD NOT exceed amount, and the remainder is unitemised. Experimental in AdCP 3.3 (account.invoice_lines): a seller that returns lines MUST list account.invoice_lines in experimental_features on get_adcp_capabilities.
+     * @maxItems 100
      */
     lines?: InvoiceLine[];
   }[];
@@ -42123,14 +42384,16 @@ export interface InvoiceLine {
    * Official reporting revisions this line bills from. Each MUST belong to this line's media_buy_id (and package_id when present) and MUST be an official revision (enums/reporting-finality.json); a snapshot revision is provisional and is not invoice-addressable. A line MAY carry both revisions and adjustments; reporting_revision_ids and reporting_adjustment_ids are opaque references from the media_buy.reporting_delivery surface, and the seller's billing system, not this schema, defines how they net into billed_quantity and amount.
    *
    * @minItems 1
+   * @maxItems 1000
    */
-  reporting_revision_ids?: [string, ...string[]];
+  reporting_revision_ids?: string[];
   /**
    * Reporting adjustments this line applies (each MUST belong to this line's media_buy_id and package_id when present), for post-official corrections billed in a later period than the revision they adjust.
    *
    * @minItems 1
+   * @maxItems 1000
    */
-  reporting_adjustment_ids?: [string, ...string[]];
+  reporting_adjustment_ids?: string[];
   billed_quantity?: ReportingControlTotal;
   /**
    * Line amount in the response currency. Non-negative on every line; on a credit note the invoice_kind carries the sign. The sum of line amounts SHOULD NOT exceed the invoice amount; the remainder is unitemised tax, fees, or other charges.
@@ -42446,8 +42709,9 @@ export type GetSignalsCompletion = ProtocolEnvelope & {
    * Experimental (signals.pricing_groups). Signal-agent default rules for how fees of signals sharing a pricing_group combine. Product-scoped signal_targeting_rules.signal_pricing_group_rules override these for the same pricing_group. A group with no rule is charged 'each'.
    *
    * @minItems 1
+   * @maxItems 1000
    */
-  signal_pricing_group_rules?: [SignalPricingGroupRule, ...SignalPricingGroupRule[]];
+  signal_pricing_group_rules?: SignalPricingGroupRule[];
   /**
    * Task-specific errors and warnings (e.g., signal discovery or pricing issues)
    */
@@ -42750,6 +43014,7 @@ export interface ComplyTestControllerRequest {
     }[];
     /**
      * Installment rows for simulate_delivery on single-package buys; each MUST be a complete core/installment-delivery-metrics.json row, including installment_status and publication when set; this item schema is loose, so sellers SHOULD validate each row against the full row schema. Same replace, undated, and rejection rules as installment_property_delivery; sandbox sellers MUST build by_installment from exactly these rows.
+     * @maxItems 100
      */
     installment_delivery?: {
       installment_ref: {};
@@ -42996,12 +43261,9 @@ export interface DoohMetrics {
    * Experimental (media_buy.dooh_impression_basis). For a row that aggregates plays estimated on different tiers — a product mixing sensor-equipped screens and screens without a sensor, or a sensor-equipped screen whose fallback plays, estimated while its sensor was not reporting, are `seller_modeled` — one entry per tier present: at least two entries, whose tiers MUST be distinct and whose `plays` and `impressions` MUST sum exactly to the row's. Each entry of a parent row (totals, a package) MUST equal the sum of its child rows' entries for that tier, a single-tier child counting as one entry. A row never carries both this and `impression_basis`. Tiers are different units with no exchange rate, so compare impressions within a tier (and for `sensor_measured`, within the same `basis_metric`), and plays and spend across tiers. Billing is unchanged: a CPM bills the row's total `impressions`, all tiers together. Sellers that emit it MUST list `media_buy.dooh_impression_basis` in `experimental_features`.
    *
    * @minItems 2
+   * @maxItems 100
    */
-  impression_basis_breakdown?: [
-    ImpressionBasisBreakdownEntry,
-    ImpressionBasisBreakdownEntry,
-    ...ImpressionBasisBreakdownEntry[]
-  ];
+  impression_basis_breakdown?: ImpressionBasisBreakdownEntry[];
   /**
    * Per-venue performance breakdown
    */
