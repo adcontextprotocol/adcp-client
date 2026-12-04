@@ -3506,13 +3506,16 @@ export function fitCreativeToPackages(
   options: CreativePackageFitOptions
 ): CreativePackageFitResult {
   const version = parseAdcpRelease(options.adcpVersion);
-  if (!version || version.major !== 3) throw new TypeError('adcpVersion must name an AdCP 3.x version');
-  const minor = version.minor;
+  if (!version || version.major < 3) throw new TypeError('adcpVersion must name an AdCP 3.x or later version');
+  // AdCP 3.0 is legacy-only; 3.2 and every later release (4.x included) are
+  // canonical-only; 3.1 carries both wires.
+  const legacyOnly = version.major === 3 && version.minor === 0;
+  const canonicalOnly = version.major > 3 || version.minor >= 2;
   if (
     options.wireMode !== undefined &&
     (!['canonical', 'legacy', 'unknown'].includes(options.wireMode) ||
-      (minor === 0 && options.wireMode === 'canonical') ||
-      (minor >= 2 && options.wireMode !== 'canonical'))
+      (legacyOnly && options.wireMode === 'canonical') ||
+      (canonicalOnly && options.wireMode !== 'canonical'))
   ) {
     throw new TypeError('wireMode conflicts with the negotiated AdCP version');
   }
@@ -3525,7 +3528,7 @@ export function fitCreativeToPackages(
     decideCreativePackageFit(
       creative as unknown as Record<string, unknown>,
       packages as ReadonlyArray<CreativeFormatSelectorContainer>,
-      options.wireMode ?? (minor >= 2 ? 'canonical' : 'legacy'),
+      options.wireMode ?? (canonicalOnly ? 'canonical' : 'legacy'),
       options,
       undefined,
       options

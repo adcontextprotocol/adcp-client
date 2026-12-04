@@ -4724,7 +4724,12 @@ function resolveEffectiveSignedRequestPolicy(
   const coversContentDigest: ContentDigestPolicy =
     signedRequests.covers_content_digest ??
     capabilityRequestSigning?.covers_content_digest ??
-    (signingRelease?.major === 3 && signingRelease.minor >= 2 ? 'required' : 'either');
+    // 3.2 and every later release advertise `required` (see the capability
+    // projection); the verifier's default must not be weaker than that.
+    (signingRelease !== undefined &&
+    (signingRelease.major > 3 || (signingRelease.major === 3 && signingRelease.minor >= 2))
+      ? 'required'
+      : 'either');
   return {
     ...capabilityRequestSigning,
     supported: true,
@@ -5775,9 +5780,11 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     ? defineProposalRefinementCapabilities(config.proposalNegotiation.capabilities)
     : undefined;
   const proposalRelease = parseAdcpRelease(adcpVersion);
+  // Proposal negotiation exists from AdCP 3.2 on, including every later
+  // major: reject only a pin below 3.2, never a 4.x pin.
   if (
     proposalRefinementCapabilities &&
-    (!proposalRelease || proposalRelease.major !== 3 || proposalRelease.minor < 2)
+    (!proposalRelease || proposalRelease.major < 3 || (proposalRelease.major === 3 && proposalRelease.minor < 2))
   ) {
     throw new Error('createAdcpServer: proposalNegotiation requires adcpVersion 3.2 or newer');
   }
@@ -5786,15 +5793,14 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       const release = parseAdcpRelease(value);
       return (
         release !== undefined &&
-        release.major === 3 &&
-        release.minor >= 2 &&
+        (release.major > 3 || (release.major === 3 && release.minor >= 2)) &&
         proposalRelease !== undefined &&
         compareAdcpRelease(release, proposalRelease) <= 0
       );
     });
     if (!supportsProposalRelease) {
       throw new Error(
-        'createAdcpServer: proposalNegotiation requires capabilities.supported_versions to include a served AdCP 3.2 release'
+        'createAdcpServer: proposalNegotiation requires capabilities.supported_versions to include a served AdCP 3.2 or later release'
       );
     }
   }
@@ -5802,10 +5808,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     proposalRefinementCapabilities &&
     !capConfig?.supported_versions?.length &&
     capConfig?.major_versions?.length &&
-    !capConfig.major_versions.includes(3)
+    !capConfig.major_versions.some(major => major >= 3)
   ) {
     throw new Error(
-      'createAdcpServer: proposalNegotiation requires capabilities.major_versions to include AdCP major 3'
+      'createAdcpServer: proposalNegotiation requires capabilities.major_versions to include AdCP major 3 or later'
     );
   }
   if (proposalRefinementCapabilities && proposalRefinementCapabilities.supported_dimensions === undefined) {

@@ -165,7 +165,7 @@ describe('refine_proposals server integration', () => {
   test('rejects capability negotiation that advertises only pre-3.2 releases', () => {
     assert.throws(
       () => negotiationServer(undefined, { serverCapabilities: { supported_versions: ['3.1'] } }),
-      /supported_versions to include a served AdCP 3.2 release/
+      /supported_versions to include a served AdCP 3.2 or later release/
     );
   });
 
