@@ -1,5 +1,0 @@
----
-'@adcp/sdk': patch
----
-
-`createAdcpServer` accepts `proposalNegotiation` on an AdCP 4.x pin. The check was effectively `major === 3 && minor >= 2`, so any 4.x pin threw `proposalNegotiation requires adcpVersion 3.2 or newer`; it now rejects only a pin below 3.2. Its capability checks widen the same way: `capabilities.supported_versions` must include a served release of 3.2 or later (no newer than the pin), and `capabilities.major_versions` must include major 3 or later. The `refine_proposals` request and response contract itself still covers the AdCP 3.2 and 3.3 wire, so a 4.x server serves proposal refinement to its 3.2 and 3.3 callers. Two other version gates that wrongly treated a later major as pre-3.2 are fixed the same way: the signed-request verifier's default `covers_content_digest` is `required` on 3.2 and every later release, matching what the capabilities response already advertises, and `fitCreativeToPackages` accepts a 4.x `adcpVersion` and treats it as canonical-only, like 3.2 and 3.3.
