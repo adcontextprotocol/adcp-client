@@ -279,7 +279,10 @@ test('a TaskTimeoutError carries the derived taskId and the key; retrying with t
   assert.equal(sent[2].operation_id, derived);
 });
 
-test('a same-key call issued while the first is in flight is rejected with ConfigurationError', async t => {
+test('a same-key replay issued while the first is in flight reaches the seller with the same push_notification_config', async t => {
+  // AdCP security.mdx idempotency rule 9: the seller, not the buyer SDK,
+  // resolves a concurrent same-key retry (replay, IDEMPOTENCY_IN_FLIGHT, or
+  // IDEMPOTENCY_CONFLICT). The SDK must forward it.
   const h = await createHarness();
   const release = deferred();
   t.after(async () => {
@@ -295,20 +298,66 @@ test('a same-key call issued while the first is in flight is rejected with Confi
   const first = sync(h.agent, key, { transport: { requestTimeoutMs: 0 } });
   await started.promise;
 
-  await assert.rejects(sync(h.agent, key), error => {
-    assert.ok(error instanceof ConfigurationError, `unexpected error: ${error}`);
-    assert.match(error.message, /idempotency_key/);
-    return true;
-  });
-  assert.equal(h.callsTo('sync_accounts').length, 2, 'the rejected call never reached the seller');
+  const replay = await sync(h.agent, key);
+  assert.equal(replay.success, true, replay.error);
+  const sent = h.callsTo('sync_accounts');
+  assert.equal(sent.length, 3, 'the replay reached the seller while the first call was still in flight');
+  assert.equal(sent[1].args.idempotency_key, key);
+  assert.equal(sent[2].args.idempotency_key, key);
+  assert.equal(
+    JSON.stringify(sent[1].args.push_notification_config),
+    JSON.stringify(sent[2].args.push_notification_config),
+    'the seller hashes push_notification_config, so a replay must send it byte-identical'
+  );
+  const derived = idempotentOperationId(AGENT_ID, 'sync_accounts', key);
+  assert.equal(sent[2].args.push_notification_config.operation_id, derived);
+  const registered = h.registrationsFor('sync_accounts').filter(r => r.operationId === derived);
+  assert.equal(registered.length, 2, 'both dispatches register the same wire operation id');
+
+  // The replay is tracked under its own local key, so the two dispatches
+  // never share task state.
+  assert.notEqual(replay.metadata.taskId, derived);
+  assert.ok(replay.metadata.taskId.startsWith(`${derived}.replay-`), replay.metadata.taskId);
 
   release.resolve();
   const settled = await first;
   assert.equal(settled.success, true, settled.error);
+  assert.equal(settled.metadata.taskId, derived);
 
-  // Once the first call has finished, the same key is reusable.
+  // Once both calls have finished, a later retry takes the derived id again.
   const again = await sync(h.agent, key);
   assert.equal(again.success, true, again.error);
+  assert.equal(again.metadata.taskId, derived);
+});
+
+test('a caller-supplied operationId is still exclusive while its call is in flight', async t => {
+  const h = await createHarness();
+  const release = deferred();
+  t.after(async () => {
+    release.resolve();
+    await h.close();
+  });
+
+  await sync(h.agent, 'warmup-key-000000-0010');
+  const started = deferred();
+  h.gate.current = { started, release };
+
+  const first = sync(h.agent, 'explicit-op-key-000-0011', {
+    operationId: 'caller-op-exclusive',
+    transport: { requestTimeoutMs: 0 },
+  });
+  await started.promise;
+
+  await assert.rejects(sync(h.agent, 'explicit-op-key-000-0011', { operationId: 'caller-op-exclusive' }), error => {
+    assert.ok(error instanceof ConfigurationError, `unexpected error: ${error}`);
+    assert.match(error.message, /operationId is already in use/);
+    return true;
+  });
+  assert.equal(h.callsTo('sync_accounts').length, 2, 'the refused call never reached the seller');
+
+  release.resolve();
+  const settled = await first;
+  assert.equal(settled.success, true, settled.error);
 });
 
 test('a listener that aborts the call and retries the same key synchronously keeps the retry fenced', async t => {
@@ -354,18 +403,17 @@ test('a listener that aborts the call and retries the same key synchronously kee
   await reached.promise; // the retry is now parked in its seller call
   assert.equal(sellerCalls, 1);
 
-  await assert.rejects(run({}), error => {
-    assert.ok(error instanceof ConfigurationError, `unexpected error: ${error}`);
-    assert.match(error.message, /idempotency_key/);
-    return true;
-  });
-  assert.equal(sellerCalls, 1, 'the refused third call never reached the seller');
-
+  // A third same-key call while the retry is live is a deliberate replay: it
+  // reaches the seller under its own local key and never displaces the retry.
+  const derived = idempotentOperationId(agent.id, 'sync_accounts', key);
+  const third = run({});
   release.resolve();
-  const settled = await retry;
+  const [settled, replayed] = await Promise.all([retry, third]);
   assert.equal(settled.success, true, settled.error);
-  assert.equal(settled.metadata.taskId, idempotentOperationId(agent.id, 'sync_accounts', key));
-  assert.equal(sellerCalls, 1);
+  assert.equal(settled.metadata.taskId, derived);
+  assert.equal(replayed.success, true, replayed.error);
+  assert.ok(replayed.metadata.taskId.startsWith(`${derived}.replay-`), replayed.metadata.taskId);
+  assert.equal(sellerCalls, 2);
 });
 
 test('a child dispatch does not re-point a caller-supplied parent operationId on timeout', async t => {

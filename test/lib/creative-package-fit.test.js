@@ -626,8 +626,24 @@ test('packages can each fit VAST while legacy dimensions prevent one shared refe
   assert.equal(fit(creative, packages).wire.mode, 'canonical');
 });
 test('unrecognized versions throw before any projection', () => {
-  for (const version of ['latest', '3.10garbage', '4.0.0'])
+  for (const version of ['latest', '3.10garbage', '2.5.0'])
     assert.throws(() => fit(image(), [], { adcpVersion: version }), TypeError);
+});
+
+test('a later major (4.x) is canonical-only, like 3.2 and 3.3', () => {
+  const packages = [
+    pkg('A', declaration({ width: 300, height: 250 })),
+    pkg('B', declaration({ width: 728, height: 90 })),
+  ];
+  const fitted = fit(image(), packages, { adcpVersion: '4.0.0-beta.0' });
+  assert.deepEqual(
+    fitted.perPackage.map(entry => entry.verdict),
+    ['fits', 'does_not_fit']
+  );
+  assert.deepEqual(fitted, fit(image(), packages, { adcpVersion: '3.3.0' }));
+  assert.deepEqual(fit(image(), packages, { adcpVersion: '4.0.0' }), fitted);
+  assert.equal(fit(image(), packages.slice(0, 1), { adcpVersion: '4.0.0-beta.0' }).wire.mode, 'canonical');
+  assert.throws(() => fit(image(), [], { adcpVersion: '4.0.0', wireMode: 'legacy' }), /wireMode/);
 });
 
 test('unique same-kind option is pinned on canonical wire and sync uses that selection', () => {
