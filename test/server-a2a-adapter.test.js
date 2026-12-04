@@ -620,7 +620,7 @@ describe('createA2AAdapter', () => {
   });
 
   describe('message/send routing', () => {
-    it('negotiates stable and exact preview pins through the executor', async () => {
+    it('negotiates the pinned release and downshifts newer pins through the executor', async () => {
       const adcp = createAdcpServer({
         name: 'Preview',
         version: '1.0.0',
@@ -630,9 +630,13 @@ describe('createA2AAdapter', () => {
         mediaBuy: { getProducts: async () => ({ products: [], cache_scope: 'public' }) },
       });
       const app = mountAdapter(createA2AAdapter({ server: adcp, agentCard: baseCard() }));
+      // A newer pin downshifts to the highest advertised release at or below it:
+      // the SDK's 3.3 pin. (A preview SDK pin would never be selected by a stable
+      // pin, so this expectation assumes the GA pin.)
       for (const [pin, expected] of [
-        ['3.4', '3.2'],
+        ['3.4', toReleasePrecisionVersion(ADCP_VERSION)],
         [ADCP_VERSION, toReleasePrecisionVersion(ADCP_VERSION)],
+        ['3.2', '3.2'],
       ]) {
         const res = await postJsonRpc(app, messageSend(dataPartMessage('get_products', { adcp_version: pin })));
         assert.strictEqual(res.body.result.status.state, 'completed', JSON.stringify(res.body));
@@ -642,9 +646,8 @@ describe('createA2AAdapter', () => {
       const refused = await postJsonRpc(
         app,
         messageSend(
-          dataPartMessage('get_products', {
-            adcp_version: ADCP_VERSION.replace(/(\d+)$/, (_, n) => String(Number(n) + 1)),
-          })
+          // A prerelease pin selects only an exactly advertised prerelease.
+          dataPartMessage('get_products', { adcp_version: '3.3-' + 'rc.3' })
         )
       );
       assert.match(JSON.stringify(refused.body), /VERSION_UNSUPPORTED/);

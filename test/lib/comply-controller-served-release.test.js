@@ -24,7 +24,7 @@ const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decision
 const { __resetObservedAccountModes } = require('../../dist/lib/server/decisioning/runtime/observed-modes');
 const { validateResponse } = require('../../dist/lib/validation/schema-validator');
 
-const SERVED = ['3.2', '3.3-rc.3'];
+const SERVED = ['3.2', '3.3'];
 const CTX = { correlation_id: 'c-3769' };
 
 const open = [];
@@ -168,12 +168,12 @@ for (const [label, setup] of PATHS) {
 
     it('a 3.3 caller gets the body unchanged', async () => {
       const { client } = await setup();
-      const sc = (await call(client, armArgs({ adcp_version: '3.3-rc.3' }))).structuredContent;
+      const sc = (await call(client, armArgs({ adcp_version: '3.3' }))).structuredContent;
       assert.equal(sc.success, true, JSON.stringify(sc));
       assert.deepEqual(sc.forced, { arm: 'submitted', task_id: 't1' });
-      assert.equal(sc.adcp_version, '3.3-rc.3');
+      assert.equal(sc.adcp_version, '3.3');
       assert.deepEqual(sc.context, CTX);
-      const outcome = validateResponse('comply_test_controller', sc, '3.3.0-rc.3');
+      const outcome = validateResponse('comply_test_controller', sc, '3.3.0');
       assert.equal(outcome.valid, true, JSON.stringify(outcome.issues ?? outcome));
     });
 
@@ -314,16 +314,16 @@ async function unableServer(register) {
 
 describe('comply_test_controller served release — unrepresentable values', () => {
   it('the fixture is a valid 3.3 body', () => {
-    const outcome = validateResponse('comply_test_controller', UNABLE_BODY(), '3.3.0-rc.3');
+    const outcome = validateResponse('comply_test_controller', UNABLE_BODY(), '3.3.0');
     assert.equal(outcome.valid, true, JSON.stringify(outcome.issues ?? outcome));
   });
 
   it('a 3.3 caller gets arm: unable unchanged', async () => {
     const client = await unableServer((server, store) => registerTestController(server, store));
-    const sc = (await call(client, armArgs({ adcp_version: '3.3-rc.3' }))).structuredContent;
+    const sc = (await call(client, armArgs({ adcp_version: '3.3' }))).structuredContent;
     assert.equal(sc.success, true, JSON.stringify(sc));
     assert.deepEqual(sc.forced, { arm: 'unable', proposal_id: 'p1' });
-    assert.equal(sc.adcp_version, '3.3-rc.3');
+    assert.equal(sc.adcp_version, '3.3');
   });
 
   it('a 3.2 caller gets VERSION_UNSUPPORTED, not a malformed success', async () => {
@@ -347,8 +347,8 @@ describe('comply_test_controller served release — cached store bodies', () => 
     registerTestController(server, { forceCreateMediaBuyArm: async () => cached });
     const client = await connect(server);
 
-    const first = (await call(client, armArgs({ adcp_version: '3.3-rc.3' }))).structuredContent;
-    assert.equal(first.adcp_version, '3.3-rc.3');
+    const first = (await call(client, armArgs({ adcp_version: '3.3' }))).structuredContent;
+    assert.equal(first.adcp_version, '3.3');
     const second = (await call(client, armArgs({ adcp_version: '3.2' }))).structuredContent;
     assert.equal(second.success, true, JSON.stringify(second));
     assert.equal(second.adcp_version, '3.2');
@@ -413,7 +413,7 @@ describe('comply_test_controller served release — platform sandbox denial', ()
     return { client: await connect(server), force };
   }
 
-  for (const pin of ['3.2', '3.3-rc.3']) {
+  for (const pin of ['3.2', '3.3']) {
     it(`PERMISSION_DENIED is finished at the ${pin} pin, with context and ext echoed`, async () => {
       const { client, force } = await denialClient();
       const ext = { trace: 'x-3769' };

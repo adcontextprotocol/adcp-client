@@ -27,9 +27,8 @@ const {
 } = require('../../dist/lib/adapters/version/index.js');
 
 const CLIENT_VERSION = '3.2.5';
-// The SDK's own 3.3 preview pin, as a bundle version and at release precision.
-const { ADCP_VERSION: BETA_PIN, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
-const BETA_WIRE = toReleasePrecisionVersion(BETA_PIN);
+// The SDK's own 3.3 pin, as a bundle version.
+const { ADCP_VERSION: BETA_PIN } = require('../../dist/lib/version.js');
 
 function caps(supportedVersions, overrides = {}) {
   return {
@@ -445,36 +444,6 @@ function captureDispatch(t, response = { status: 'completed' }) {
 }
 
 describe('SingleAgentClient against an older seller', () => {
-  test('both public buyers refuse an unadvertised beta before any tool dispatch', async t => {
-    const calls = captureDispatch(t);
-    for (const evidence of [
-      caps(['3.3-beta.1']),
-      caps(undefined, { servedVersion: BETA_WIRE }),
-      caps([BETA_WIRE], { _synthetic: true }),
-    ]) {
-      for (const useWrapper of [false, true]) {
-        const client = makeClient(evidence, { adcpVersion: BETA_PIN });
-        let buyer = client;
-        if (useWrapper) {
-          buyer = new AgentClient(client.agent, { adcpVersion: BETA_PIN });
-          buyer.client = client;
-        }
-        await assert.rejects(() => buyer.listCollections(), ProtocolFeatureUnsupportedError);
-      }
-    }
-    assert.deepEqual(calls, []);
-  });
-
-  test('a beta buyer retains the 3.0 downgrade for real metadata-free v3 discovery', async t => {
-    const calls = captureDispatch(t);
-    const client = makeClient(caps(undefined), { adcpVersion: BETA_PIN });
-    await assert.rejects(() => client.listCollections(), ProtocolFeatureUnsupportedError);
-    assert.deepEqual(calls, []);
-    const negotiated = client.negotiateCallRelease(caps(undefined), undefined);
-    assert.equal(negotiated.version, '3.0');
-    assert.equal(negotiated.downgraded, true);
-  });
-
   test('converts the request down, sends the negotiated release and reports the drops', async t => {
     const calls = captureDispatch(t, {
       structuredContent: { adcp_version: '3.1', status: 'active', media_buy_id: 'mb_1', packages: [] },

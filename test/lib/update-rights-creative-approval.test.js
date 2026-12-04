@@ -260,7 +260,7 @@ describe('creative_approval builders are valid per release (#3777)', () => {
   };
 
   for (const [decision, build] of Object.entries(BUILT)) {
-    for (const version of ['3.1', '3.3.0-rc.3']) {
+    for (const version of ['3.1', '3.3.0']) {
       it(`${decision} validates against creative_approval at ${version}`, () => {
         const outcome = validateResponse('creative_approval', build(), version);
         assert.ok(outcome.valid, `expected valid at ${version}: ${JSON.stringify(outcome.issues)}`);

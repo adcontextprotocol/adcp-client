@@ -9,7 +9,7 @@
  * once more, pinned, and uses (and caches) that answer.
  */
 
-const { describe, test } = require('node:test');
+const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 
@@ -19,12 +19,20 @@ const { createInMemoryAgentDiscoveryCache } = require('../../dist/lib/core/agent
 const { closeMCPConnections } = require('../../dist/lib/protocols/mcp.js');
 const { advertisesExactAdcpRelease } = require('../../dist/lib/adapters/version/index.js');
 const { createTestClient, discoverAgentProfile } = require('../../dist/lib/testing/client.js');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
+const { toReleasePrecisionVersion } = require('../../dist/lib/version.js');
+const { SYNTHETIC_PREVIEW_PIN, registerSyntheticPreviewRoot } = require('../helpers/synthetic-preview-root.js');
 
-// The preview release the SDK ships (e.g. '3.3.0-rc.3'), and its wire form ('3.3-rc.3').
-const PREVIEW_PIN = ADCP_VERSION;
-const PREVIEW_WIRE = toReleasePrecisionVersion(ADCP_VERSION);
-assert.match(PREVIEW_PIN, /-/, 'these tests need the SDK default ADCP_VERSION to be a preview release');
+// SDK 17 pins the 3.3.0 GA release and packages no preview, so the preview pin
+// ('3.3.0-rc.3', wire '3.3-rc.3') is served from a relabelled external schema
+// root (see test/helpers/synthetic-preview-root.js).
+const PREVIEW_PIN = SYNTHETIC_PREVIEW_PIN;
+const PREVIEW_WIRE = toReleasePrecisionVersion(PREVIEW_PIN);
+assert.match(PREVIEW_PIN, /-/, 'these tests need a preview release pin');
+let removeSyntheticPreviewRoot;
+before(() => {
+  removeSyntheticPreviewRoot = registerSyntheticPreviewRoot(PREVIEW_PIN);
+});
+after(() => removeSyntheticPreviewRoot?.());
 // The preview's release line ('3.3') and a different prerelease on that line.
 const PREVIEW_LINE = PREVIEW_WIRE.split('-')[0];
 const OTHER_PREVIEW_WIRE = `${PREVIEW_LINE}-alpha.0`;

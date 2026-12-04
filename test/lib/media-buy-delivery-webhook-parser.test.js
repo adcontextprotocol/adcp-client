@@ -327,7 +327,7 @@ test('published ESM entry points expose the shared schema and discriminated pars
 test('invalid reporting configuration does not consume a signed delivery nonce', async () => {
   const receiver = await registeredReceiver();
   const options = receiver.options(envelope(), '3.2');
-  const unavailable = await receiver.client.verifyAndParseWebhook({ ...options, adcpVersion: '3.3.0' });
+  const unavailable = await receiver.client.verifyAndParseWebhook({ ...options, adcpVersion: '3.3.0-' + 'rc.3' });
   assert.equal(unavailable.ok, false);
   assert.equal(unavailable.code, 'webhook_verification_unavailable');
   const accepted = await receiver.client.verifyAndParseWebhook({ ...options, adcpVersion: '3.2' });

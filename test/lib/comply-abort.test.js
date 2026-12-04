@@ -302,7 +302,7 @@ describe('comply() signal option', () => {
 });
 
 describe('comply() exact-version capability refusal', () => {
-  test('does not retry major-only or misclassify VERSION_UNSUPPORTED as auth', async () => {
+  test('retries a refused stable pin once unpinned and does not misclassify VERSION_UNSUPPORTED as auth', async () => {
     const complianceDir = writeTimeoutComplianceCache();
     const agent = await startTimeoutAgent({
       capabilitiesResponse: {
@@ -331,11 +331,11 @@ describe('comply() exact-version capability refusal', () => {
       assert.deepStrictEqual(result.storyboards_executed, []);
       assert.deepStrictEqual(result.tracks, []);
       assert.strictEqual(result.agent_profile.raw_capabilities, undefined);
-      assert.strictEqual(
-        agent.requests.filter(request => request.tool === 'get_adcp_capabilities').length,
-        1,
-        'must not retry with a major-only version envelope'
-      );
+      // The SDK's stable pin is refused, so discovery retries exactly once
+      // without a release pin (adcp-client prerelease-discovery rule), then stops.
+      const discovery = agent.requests.filter(request => request.tool === 'get_adcp_capabilities');
+      assert.strictEqual(discovery.length, 2, 'a refused stable pin is retried once, unpinned');
+      assert.strictEqual(discovery[1].args.adcp_version, undefined);
     } finally {
       await closeServer(agent.server);
       fs.rmSync(complianceDir, { recursive: true, force: true });

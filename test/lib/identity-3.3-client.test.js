@@ -61,11 +61,11 @@ for (const scenario of [
       if (!scenario.omit)
         assert.equal(webhook.authentication.credentials, 'configured-secret-of-at-least-32-characters');
       await client.createMediaBuy(
-        params({ authentication: { schemes: ['Bearer'], credentials: 'caller-supplied-bearer' } })
+        params({ authentication: { schemes: ['Bearer'], credentials: 'caller-supplied-bearer-of-at-least-32-chars' } })
       );
       assert.equal(
         calls.filter(c => c.task === 'create_media_buy')[1].parameters.reporting_webhook.authentication.credentials,
-        'caller-supplied-bearer'
+        'caller-supplied-bearer-of-at-least-32-chars'
       );
       // A caller URL without credentials is valid only once 3.3 signed webhooks
       // are negotiated; below that the client refuses rather than pair its own
@@ -221,15 +221,18 @@ test('persisted WBA webhook profile survives receiver restart and never falls ba
   assert.equal((await parse(calls[1])).ok, false);
 });
 
-test('experimental instance schema scope does not enable 3.3 constructors or loaders for other instances', () => {
+test('experimental instance schema scope stays on its instance, and 3.3 GA needs no scope', () => {
   const loader = require('../../dist/lib/validation/schema-loader');
   const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server');
   new SingleAgentClient(agent, { experimentalIdentity33: true });
-  assert.equal(loader.hasSchemaBundle('3.3'), false);
+  assert.equal(loader.isIdentity33SchemaScope(), false);
+  // On the 3.3.0 GA pin the 3.3 bundle is the SDK's own packaged snapshot, not a
+  // preview root borrowed for identity instances.
+  assert.equal(loader.hasSchemaBundle('3.3'), true);
   assert.equal(loader.isExternalSchemaRootActive('3.3'), false);
-  loader.withIdentity33SchemaScope(() => assert.throws(() => new SingleAgentClient(agent, { adcpVersion: '3.3' })));
-  assert.throws(() => new SingleAgentClient(agent, { adcpVersion: '3.3' }));
-  assert.throws(() => createAdcpServer({ name: 'plain', version: '1.0.0', adcpVersion: '3.3' }));
+  loader.withIdentity33SchemaScope(() => assert.equal(loader.isExternalSchemaRootActive('3.3'), false));
+  assert.doesNotThrow(() => new SingleAgentClient(agent, { adcpVersion: '3.3' }));
+  assert.doesNotThrow(() => createAdcpServer({ name: 'plain', version: '1.0.0', adcpVersion: '3.3' }));
 });
 
 test('explicit RFC webhook selection persists and overrides a WBA emitter default on recovery', async t => {

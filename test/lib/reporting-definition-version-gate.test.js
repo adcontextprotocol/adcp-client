@@ -349,7 +349,7 @@ describe('installConfiguration servedAdcpVersion gate', () => {
     );
   });
 
-  for (const served of ['3.3', '3.3.0-rc.3', '3.3.0-beta.1', undefined]) {
+  for (const served of ['3.3', '3.3.0', '3.3.0-beta.1', undefined]) {
     test(`does not refuse a 1.2 offering for a caller served ${String(served)}`, async () => {
       // A refusal would be the AdcpError; anything later in installation is out of scope here.
       await install(served, ID_12).catch(error => {
@@ -408,7 +408,7 @@ async function capabilities(server, adcpVersion) {
   return result.structuredContent;
 }
 
-const CALLER_3_3 = '3.3-rc.3';
+const CALLER_3_3 = '3.3';
 const FEATURE = 'media_buy.reporting_delivery';
 
 describe('get_adcp_capabilities per caller pin', () => {

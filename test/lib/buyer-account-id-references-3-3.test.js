@@ -16,7 +16,7 @@ const rows = () => [{ ...account, account_id: 'seller-id', status: 'active', act
 const result = () => ({ success: true, status: 'completed', metadata: {}, data: { accounts: rows() } });
 
 // `stable` undefined omits the flag; false sends an explicit stable_account_id: false.
-function client(config = {}, { versions = ['3.3-rc.3'], stable } = {}) {
+function client(config = {}, { versions = ['3.3'], stable } = {}) {
   const c = new SingleAgentClient(agent, config);
   c.getCapabilities = async () =>
     parseCapabilitiesResponse({
@@ -62,7 +62,7 @@ for (const policy of ['off', 'auto', 'strict']) {
     tool('get_adcp_capabilities', () => ({
       adcp: {
         major_versions: [3],
-        supported_versions: ['3.3-rc.3'],
+        supported_versions: ['3.3'],
         idempotency: { supported: true, replay_ttl_seconds: 86400 },
       },
       supported_protocols: ['media_buy'],
@@ -185,7 +185,7 @@ test('the caller params object is not mutated when the account is swapped for an
 const { computeGovernedPayloadHash } = require('../../dist/lib/index.js');
 const { validateRequest } = require('../../dist/lib/validation/schema-validator.js');
 
-const WIRE_VERSION = '3.3.0-rc.3';
+const WIRE_VERSION = '3.3.0';
 
 test('a request carrying governance_context keeps its authored natural-key account', async () => {
   const c = client({ accountPolicy: 'auto' });
@@ -260,7 +260,7 @@ test('learned format routes survive the account swap: no SDK-minted format_optio
     tool('get_adcp_capabilities', () => ({
       adcp: {
         major_versions: [3],
-        supported_versions: ['3.3-rc.3'],
+        supported_versions: ['3.3'],
         idempotency: { supported: true, replay_ttl_seconds: 86400 },
       },
       supported_protocols: ['media_buy'],
@@ -347,7 +347,7 @@ test("a caller's brand_manifest, not the account's brand, supplies brand on the 
     tool('get_adcp_capabilities', () => ({
       adcp: {
         major_versions: [3],
-        supported_versions: ['3.3-rc.3'],
+        supported_versions: ['3.3'],
         idempotency: { supported: true, replay_ttl_seconds: 86400 },
       },
       supported_protocols: ['media_buy'],
