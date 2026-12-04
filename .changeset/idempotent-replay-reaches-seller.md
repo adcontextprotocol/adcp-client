@@ -1,0 +1,7 @@
+---
+'@adcp/sdk': patch
+---
+
+A same-key replay reaches the seller again. Since 17.0.0 (adcp-client#3796), a request replayed under the same `idempotency_key` while the first call was still in flight, or after it returned `submitted`, threw `ConfigurationError: A call with this idempotency_key is already in progress on this client` and never left the client. AdCP's idempotency contract lets the seller decide that case: it replays the cached response (`replayed: true`, same `task_id`), answers `IDEMPOTENCY_IN_FLIGHT`, or rejects a changed payload with `IDEMPOTENCY_CONFLICT`. The AdCP 3.3.0 `media_buy_seller/get_products_async` storyboard runs exactly that replay and conflict, and failed.
+
+The replay now goes to the seller with the same wire operation id, so its `push_notification_config` and `{operation_id}` webhook URL stay byte-identical to the first call's (the adcp-client#3693 guarantee). It is tracked under its own local task id (`<operation id>.replay-<uuid>` in `metadata.taskId` and activity `operation_id`; the new optional `metadata.wireOperationId` carries the id the seller saw), so the two dispatches never share task state. A terminal push for the operation id settles the original task and every live replay of the same seller task. A caller-supplied `operationId` stays exclusive while its call is live. A replay is still refused when either call owns durable settlement for the operation id (a settlement-owning dispatch hook or `durableContinuationRecovery`), whether or not its claim has committed.

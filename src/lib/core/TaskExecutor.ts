@@ -1005,6 +1005,8 @@ export class TaskExecutor {
   private readonly deferredAgents = new Map<string, AgentConfig>();
   private responseParser: ProtocolResponseParser;
   private activeTasks = new Map<string, TaskState>();
+  /** Local ids of live same-key replays, by the wire operation id they share. */
+  private readonly replayAliases = new Map<string, Set<string>>();
   private compactedTaskIds = new Map<string, true>();
   /** Settles when the dispatch that registered the operation id has fully unwound. */
   private executionsInProgress = new Map<string, Promise<void>>();
@@ -1251,7 +1253,42 @@ export class TaskExecutor {
     if (task && task.serverTaskId === undefined && identity.serverTaskId !== undefined)
       task.serverTaskId = identity.serverTaskId;
     if (task && !TERMINAL_TASK_STATUSES.has(task.status)) this.updateTaskStatus(taskId, status, result);
+    // A same-key replay shares this wire operation id under its own local id
+    // and the seller replays the same task to it, so the terminal push settles
+    // it too. A replay whose seller task or tool differs is left alone.
+    for (const aliasId of this.liveReplayAliases(taskId)) {
+      const alias = this.activeTasks.get(aliasId)!;
+      if (TERMINAL_TASK_STATUSES.has(alias.status)) continue;
+      if (identity.taskType !== undefined && identity.taskType !== alias.taskName) continue;
+      const sellerTask = alias.serverTaskId ?? task?.serverTaskId;
+      if (identity.serverTaskId !== undefined && sellerTask !== undefined && identity.serverTaskId !== sellerTask)
+        continue;
+      if (alias.serverTaskId === undefined && identity.serverTaskId !== undefined)
+        alias.serverTaskId = identity.serverTaskId;
+      this.updateTaskStatus(aliasId, status, result);
+    }
     return { settled: false, result };
+  }
+
+  /** Record a live same-key replay under the wire operation id it shares. */
+  private registerReplayAlias(wireOperationId: string, aliasId: string): void {
+    if (this.replayAliases.size > COMPACTED_TASK_STATE_LIMIT) {
+      for (const wire of [...this.replayAliases.keys()]) this.liveReplayAliases(wire);
+    }
+    const aliases = this.replayAliases.get(wireOperationId) ?? new Set<string>();
+    aliases.add(aliasId);
+    this.replayAliases.set(wireOperationId, aliases);
+  }
+
+  /** Local ids of the replays still tracked under a wire operation id, pruning released ones. */
+  private liveReplayAliases(wireOperationId: string): string[] {
+    const aliases = this.replayAliases.get(wireOperationId);
+    if (!aliases) return [];
+    for (const aliasId of aliases) {
+      if (this.activeTasks.get(aliasId)?.wireOperationId !== wireOperationId) aliases.delete(aliasId);
+    }
+    if (aliases.size === 0) this.replayAliases.delete(wireOperationId);
+    return [...aliases];
   }
 
   /** Whether this process can safely settle or reject a durable callback for the operation. */
@@ -1330,6 +1367,7 @@ export class TaskExecutor {
       meta.serverVersionSynthetic = taskState.serverVersionSynthetic;
     }
     if (args.inputRequest) meta.inputRequest = args.inputRequest;
+    if (taskState?.wireOperationId !== undefined) meta.wireOperationId = taskState.wireOperationId;
     const key = this.activeTasks.get(args.taskId)?.idempotencyKey;
     if (key) meta.idempotency_key = key;
     if (args.response !== undefined) {
@@ -1466,24 +1504,67 @@ export class TaskExecutor {
     // Resolved after the key: a request with one defaults to an operation id
     // derived from it, so a retry under the same key reproduces the webhook URL
     // and push_notification_config the seller hashed (adcp-client#3693).
-    const { operationId: taskId, derivedFromIdempotencyKey } = resolveDispatchOperationId(options, {
+    //
+    // `wireOperationId` is what the seller sees and hashes: the
+    // `{operation_id}` webhook URL macro, `push_notification_config.operation_id`
+    // and the webhook registration. `taskId` is this client's local tracking
+    // key (activeTasks, events, activity, result metadata). They are the same
+    // value except for a deliberate same-key replay issued while the first
+    // call is still live; see below.
+    const { operationId: wireOperationId, derivedFromIdempotencyKey } = resolveDispatchOperationId(options, {
       agentId: agent.id,
       taskName,
       idempotencyKey,
     });
-    const releasing = this.releaseFinishedOperationId(taskId, options.signal);
+    const releasing = this.releaseFinishedOperationId(wireOperationId, options.signal);
     if (releasing) await releasing;
-    if (
-      this.activeTasks.has(taskId) ||
-      this.compactedTaskIds.has(taskId) ||
-      this.deferredTerminalPublicationTaskIds.has(taskId) ||
-      this.closedExternalTaskSettlementTaskIds.has(taskId) ||
-      this.externalTaskSettlementHandlers.has(taskId)
-    ) {
+    let taskId = wireOperationId;
+    const durableDispatch =
+      options.durableContinuationRecovery !== undefined ||
+      (beforeProtocolDispatch !== undefined && beforeProtocolDispatch.terminalSettlement !== 'executor');
+    const liveWireTask = this.activeTasks.get(wireOperationId);
+    // The live call owns durable settlement for this operation id, whether or
+    // not its claim has committed yet, or a committed claim still fences it.
+    const durablyHeld =
+      liveWireTask?.durableDispatch === true ||
+      this.deferredTerminalPublicationTaskIds.has(wireOperationId) ||
+      this.closedExternalTaskSettlementTaskIds.has(wireOperationId) ||
+      this.externalTaskSettlementHandlers.has(wireOperationId);
+    if (durablyHeld || liveWireTask !== undefined || this.compactedTaskIds.has(wireOperationId)) {
+      // AdCP's idempotency contract (security.mdx rules 4, 5 and 9) lets a
+      // buyer replay a request under the same idempotency_key while the first
+      // is still executing or has returned `submitted`: the seller replays the
+      // cached response, reports IDEMPOTENCY_IN_FLIGHT, or rejects a changed
+      // payload with IDEMPOTENCY_CONFLICT. Only the seller can decide which,
+      // so the replay must reach it. The replay keeps the wire operation id,
+      // so its push_notification_config stays byte-identical to the first
+      // call's (adcp-client#3693), and gets its own local tracking key, so the
+      // two dispatches never share task state or publish into each other.
+      // Terminal pushes for the wire id fan out to it (see
+      // observeExternalTaskStatus).
+      //
+      // A caller-supplied operationId is still exclusive, as it always was.
+      // Durable settlement is keyed by the operation id, one claim per id, so
+      // a replay is refused when either side is a durable dispatch.
+      if (!derivedFromIdempotencyKey) {
+        throw new ConfigurationError('operationId is already in use by this client; track the existing task instead.');
+      }
+      if (durablyHeld) {
+        throw new ConfigurationError(
+          `A durably settled call with this idempotency_key is already in progress on this client (operationId ${wireOperationId}); track the existing task instead of resubmitting.`
+        );
+      }
+      if (durableDispatch) {
+        throw new ConfigurationError(
+          `A durably settled dispatch cannot replay an idempotency_key whose call is still in progress on this client (operationId ${wireOperationId}); wait for that call to finish or track it instead.`
+        );
+      }
+      taskId = `${wireOperationId}.replay-${randomUUID()}`;
+    } else if (durableDispatch && this.liveReplayAliases(wireOperationId).length > 0) {
+      // The first call finished, but a replay of it is still live under the
+      // same wire operation id; a durable claim on that id would race it.
       throw new ConfigurationError(
-        derivedFromIdempotencyKey
-          ? `A call with this idempotency_key is already in progress on this client (operationId ${taskId}); track the existing task instead of resubmitting.`
-          : 'operationId is already in use by this client; track the existing task instead.'
+        `A durably settled dispatch cannot replay an idempotency_key whose call is still in progress on this client (operationId ${wireOperationId}); wait for that call to finish or track it instead.`
       );
     }
     // Register task in active tasks
@@ -1511,8 +1592,11 @@ export class TaskExecutor {
           ),
         }),
       idempotencyKey,
+      ...(taskId !== wireOperationId && { wireOperationId }),
+      ...(durableDispatch && { durableDispatch: true as const }),
     };
     this.activeTasks.set(taskId, taskState);
+    if (taskId !== wireOperationId) this.registerReplayAlias(wireOperationId, taskId);
 
     // Reserve the id before anything below can re-enter: task-event listeners,
     // the abort listener and the webhook tools predicate run synchronously,
@@ -1577,7 +1661,7 @@ export class TaskExecutor {
     // Generate webhook URL if template is configured
     let webhookUrl: string | undefined;
     try {
-      webhookUrl = this.generateWebhookUrl(taskName, taskId, options);
+      webhookUrl = this.generateWebhookUrl(taskName, wireOperationId, options);
     } catch (error) {
       // A throwing webhook tools predicate ends the call before dispatch.
       // Release what the dispatch below would have released.
@@ -1657,7 +1741,7 @@ export class TaskExecutor {
               toolName: taskName,
               webhookUrl,
               webhookSecret: this.config.signedIdentity33Webhooks?.() ? undefined : this.config.webhookSecret,
-              operationId: taskId,
+              operationId: wireOperationId,
               serverVersion: effectiveServerVersion,
               adcpVersion: this.config.adcpVersion,
               wireAdcpVersion,
@@ -1733,7 +1817,7 @@ export class TaskExecutor {
         toolName: taskName,
         webhookUrl,
         webhookSecret: this.config.signedIdentity33Webhooks?.() ? undefined : this.config.webhookSecret,
-        operationId: taskId,
+        operationId: wireOperationId,
         serverVersion: effectiveServerVersion,
         adcpVersion: this.config.adcpVersion,
         wireAdcpVersion,
@@ -1782,7 +1866,7 @@ export class TaskExecutor {
           await this.config.onWebhookRegistration({
             agent,
             taskType: taskName,
-            operationId: taskId,
+            operationId: wireOperationId,
             ...(options.delegatedOperatorAuthorization !== undefined && {
               delegatedOperatorAuthorization: options.delegatedOperatorAuthorization,
             }),
@@ -1878,7 +1962,7 @@ export class TaskExecutor {
         debugLogs,
         webhookUrl,
         webhookSecret: this.config.signedIdentity33Webhooks?.() ? undefined : this.config.webhookSecret,
-        operationId: taskId,
+        operationId: wireOperationId,
         serverVersion: effectiveServerVersion,
         session: { contextId: options.contextId, taskId: options.taskId },
         adcpVersion: this.config.adcpVersion,
@@ -3116,7 +3200,9 @@ export class TaskExecutor {
 
   /** Release short-lived task inspection state without dropping a live durable push fence. */
   private cleanupTerminalTaskInspectionState(taskId: string): void {
+    const wireOperationId = this.activeTasks.get(taskId)?.wireOperationId;
     this.activeTasks.delete(taskId);
+    if (wireOperationId !== undefined) this.liveReplayAliases(wireOperationId);
     this.compactedTaskIds.delete(taskId);
     if (
       this.deferredTerminalPublicationTaskIds.has(taskId) ||

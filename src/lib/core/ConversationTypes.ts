@@ -332,6 +332,14 @@ export interface TaskState {
   wireAdcpVersion?: string;
   /** Unique task identifier */
   taskId: string;
+  /**
+   * The operation id the seller sees, when it differs from {@link taskId}: set
+   * only on a same-key replay issued while the first call is still live, which
+   * shares the first call's wire operation id under its own local task id.
+   */
+  wireOperationId?: string;
+  /** Set when the dispatch's hook owns durable terminal settlement for its operation id. */
+  durableDispatch?: true;
   /** Seller work handle, distinct from the local operation id. */
   serverTaskId?: string;
   /** Task name (tool name) */
@@ -579,8 +587,20 @@ export interface TaskResultMetadata {
    * for internal tracking (activeTasks map, webhook URL macros, debug
    * logs) and retried/refired across attempts — NOT the A2A task id the
    * server is tracking. For the server-side id, use {@link serverTaskId}.
+   *
+   * A same-key replay issued while the first call is still live gets its own
+   * local id (`<operation id>.replay-<uuid>`) so the two calls never share task
+   * state; see {@link wireOperationId}.
    */
   taskId: string;
+  /**
+   * The operation id the seller saw, present only when it differs from
+   * {@link taskId}: on a same-key replay issued while the first call was still
+   * live. It fills the replay's `push_notification_config.operation_id` and
+   * `{operation_id}` webhook URL, byte-identical to the first call's, and
+   * webhooks for it carry this id.
+   */
+  wireOperationId?: string;
   /**
    * Server-returned A2A `contextId` / AdCP `context_id` that binds this
    * response to a server-side conversation. Present when the server surfaced
