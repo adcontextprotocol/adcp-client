@@ -1959,6 +1959,50 @@ export function getToolSchemaDocument(
 }
 
 /**
+ * @internal The modular documents of the selected AdCP bundle: every
+ * authored schema with a `$id`, outside `bundled/` and the transport
+ * projections, once per `$id`. A tool document that is not pre-bundled (the
+ * flat-tree domains, and every 3.3.0 tool outside `bundled/`) names these by
+ * absolute `$ref`, such as `core/version-envelope.json`, so an Ajv instance
+ * compiling it needs them registered. `root` identifies the bundle, for
+ * callers that cache per bundle. Callers must clone a document before
+ * changing it.
+ */
+export function getSchemaDependencyDocuments(version: string = ADCP_VERSION): {
+  root: string;
+  documents: readonly Readonly<LoadedSchema>[];
+} {
+  const state = ensureInit(version);
+  const cached = schemaDependencyDocuments.get(state);
+  if (cached) return { root: state.root, documents: cached };
+  const byId = new Map<string, LoadedSchema>();
+  for (const schemaFile of walkJsonFiles(state.root)) {
+    // Classify by the path inside the bundle: a schema root that itself lives
+    // under a directory named `bundled` or `mcp` must not exclude every file.
+    const segments = path.relative(state.root, schemaFile).split(path.sep).slice(0, -1);
+    if (segments.includes('bundled') || segments.some(segment => TRANSPORT_PROJECTION_DIRECTORIES.has(segment))) {
+      continue;
+    }
+    const schema = loadJson(schemaFile);
+    if (typeof schema.$id !== 'string') continue;
+    const previous = byId.get(schema.$id);
+    if (previous) {
+      // Bundles mirror some documents. Identical copies are harmless;
+      // conflicting definitions must not shadow audited files.
+      if (!isDeepStrictEqual(previous, schema)) {
+        throw new ConfigurationError('Schema validation requires unambiguous schema identities', 'schemaRoot');
+      }
+      continue;
+    }
+    byId.set(schema.$id, schema);
+  }
+  const documents = [...byId.values()];
+  schemaDependencyDocuments.set(state, documents);
+  return { root: state.root, documents };
+}
+const schemaDependencyDocuments = new WeakMap<LoaderState, readonly LoadedSchema[]>();
+
+/**
  * Return an unmodified JSON Schema fragment from the selected AdCP bundle.
  *
  * This is the document counterpart to {@link getSchemaValidatorByRef}. It is
