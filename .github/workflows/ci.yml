@@ -128,7 +128,19 @@ jobs:
             npm run generate-types
             npm run generate-wellknown-schemas
           fi
-          npm run generate-registry-types -- --sync
+          # main tracks the live registry OpenAPI spec; maintenance branches
+          # (16.x, ...) generate from their committed schemas/registry/registry.yaml
+          # so a live-spec change can't fail unrelated maintenance PRs. Resync a
+          # maintenance branch on purpose with `npm run generate-registry-types -- --sync`.
+          registry_target="${GITHUB_BASE_REF:-$GITHUB_REF_NAME}"
+          if [ "$registry_target" = "main" ]; then
+            registry_args=(-- --sync)
+            registry_fix_cmd="npm run generate-registry-types -- --sync"
+          else
+            registry_args=()
+            registry_fix_cmd="npm run generate-registry-types"
+          fi
+          npm run generate-registry-types "${registry_args[@]}"
 
           if ! git diff --exit-code -I '// Generated at:' -- "${generated_paths[@]}" 2>/dev/null; then
             echo ""
@@ -141,7 +153,7 @@ jobs:
             echo "  npm run sync-schemas:all"
             echo "  npm run generate-types:all"
             echo "  npm run generate-wellknown-schemas"
-            echo "  npm run generate-registry-types -- --sync"
+            echo "  $registry_fix_cmd"
             echo ""
             echo "Then commit the updated generated files."
             exit 1
