@@ -9,13 +9,13 @@ dist-tag:
 
 | Tag | SDK line | AdCP line | Published from |
 |---|---|---|---|
-| `latest` | 16.x | 3.2 | `16.x` |
-| `adcp-3.2` | 16.x | 3.2 (stable line) | `16.x`; moved manually after each release (see below) |
-| `beta` | 17.x beta | 3.3 beta | `main`, in Changesets pre-mode |
+| `latest` | 17.x | 3.3 | `main` |
+| `adcp-3.3` | 17.x | 3.3 (stable line) | `main`; moved manually after each release (see below) |
+| `adcp-3.2` | 16.7.x | 3.2 (maintenance line) | `16.x` branch, with `ADCP_NPM_TAG=adcp-3.2` (see Release Automation) |
 | `adcp-3.1` | 13.x | 3.1 (maintenance line) | `13.x` branch, with `ADCP_NPM_TAG=adcp-3.1` |
 | `adcp-3.0` | 7.11.x | 3.0 | 7.x maintenance releases, with `ADCP_NPM_TAG=adcp-3.0` |
 
-The `rc` tag is a historical SDK 14 channel and is no longer maintained. Do not recommend it.
+The `beta` and `rc` tags hold the SDK 17 previews (`17.0.0-beta.N`, `17.0.0-rc.N`; `rc` was also the SDK 14 preview channel) and are no longer maintained. Do not recommend them.
 
 Compatibility tags are long-lived CI targets. They should move forward within a
 protocol minor line, but should not move across protocol minor lines. For
@@ -27,9 +27,9 @@ names because it parses them as semver ranges.
 
 ## Release Automation
 
-The release workflow runs on `main` and `16.x`. SDK 16 releases publish with `npm publish --tag latest` via
-`npm run release`; `main` publishes SDK 17 prereleases under `beta` while Changesets pre-mode is active. `latest` intentionally tracks the default stable SDK release,
-not a branch name.
+The release workflow runs on `main` and `16.x`. SDK 17 releases from `main` publish with `npm publish --tag latest` via
+`npm run release`. SDK 16 maintenance releases from `16.x` must publish under `adcp-3.2`, not `latest`, or they
+move `latest` back to SDK 16. `latest` intentionally tracks the default stable SDK release, not a branch name.
 
 Set `ADCP_NPM_TAG` only when intentionally publishing a maintenance or alternate
 channel, for example `ADCP_NPM_TAG=adcp-3.1 npm run release` from the `13.x`
@@ -42,27 +42,36 @@ is a separate registry operation and is not covered by OIDC. Emergency retags ca
 still be repaired manually with `npm dist-tag add`, but normal releases should
 not need a registry token.
 
-The current-line tag is the one exception. A stable release from `16.x` publishes with
-`latest`, so OIDC cannot also move `adcp-3.2`. After each stable AdCP 3.2 SDK release, a
-maintainer with registry access moves it by hand:
+The current-line tag is the one exception. A stable release from `main` publishes with
+`latest`, so OIDC cannot also move `adcp-3.3`. After each stable AdCP 3.3 SDK release, starting
+with 17.0.0 (which creates the tag), a maintainer with registry access moves it by hand:
 
 ```bash
-npm dist-tag add @adcp/sdk@<version> adcp-3.2
-npm dist-tag ls @adcp/sdk   # confirm latest and adcp-3.2 match
+npm dist-tag add @adcp/sdk@<version> adcp-3.3
+npm dist-tag ls @adcp/sdk   # confirm latest and adcp-3.3 match
 ```
 
-Until that runs, `adcp-3.2` lags `latest` by one release.
+Until that runs, `adcp-3.3` lags `latest` by one release. `adcp-3.2` stays on the last 16.7.x
+release; a `16.x` maintenance release that publishes with `ADCP_NPM_TAG=adcp-3.2` moves it
+through OIDC with no manual step.
 
 Changesets pre-mode normally uses the pre-mode tag for both the npm dist-tag and
 the semver prerelease identifier. The release wrapper keeps that pre-mode tag
 unless `ADCP_NPM_TAG` is set. That prevents prereleases from moving `latest`
 accidentally.
 
+## SDK 17 GA
+
+SDK 17.0.0 is the stable AdCP 3.3 line (`ADCP_VERSION=3.3.0`). Its release preparation sets
+`.changeset/pre.json` to `"mode": "exit"`, so the next release PR runs `npm run version` without a prerelease
+identifier, deletes `pre.json` and consumes the pending and archived Changesets. The release publishes under
+`latest`; `adcp-3.3` is then added by hand as described above. See the [SDK 17 release notes](../releases/17.0.0.md).
+
 ## SDK 16 and SDK 17 release boundary
 
 SDK 16 is the stable AdCP 3.2 line (`ADCP_VERSION=3.2.8`). Exit Changesets pre-mode and run `npm run version` to produce its GA versions, lockfile, changelogs and generated documentation. Merge and verify the stable npm publication before entering another prerelease cycle.
 
-SDK 17 beta adopts the published AdCP 3.3 beta protocol bundle. Its release preparation enters Changesets pre-mode with `npx changeset pre enter beta` and adds a major SDK changeset. Sync the exact published protocol beta, regenerate its types and schemas, and validate the integration before publishing. Keep `latest` on SDK 16 throughout the SDK 17 beta cycle, and maintain SDK 16 fixes from a stable branch with `ADCP_NPM_TAG=latest`.
+SDK 17 beta adopts the published AdCP 3.3 beta protocol bundle. Its release preparation enters Changesets pre-mode with `npx changeset pre enter beta` and adds a major SDK changeset. Sync the exact published protocol beta, regenerate its types and schemas, and validate the integration before publishing. `latest` stayed on SDK 16 throughout the SDK 17 beta and rc cycle, with SDK 16 fixes released from the `16.x` branch. Once SDK 17.0.0 is on `latest`, `16.x` releases publish under `adcp-3.2` instead (see Release Automation).
 
 The experimental identity preview already shipped in SDK 16 remains explicitly opt-in; SDK 16 GA does not make AdCP 3.3 the default or stabilize that preview. See the [SDK 16 release notes](../releases/16.0.0.md).
 
@@ -71,7 +80,7 @@ The experimental identity preview already shipped in SDK 16 remains explicitly o
 The repository publishes more than `@adcp/sdk`. Changesets versions and publishes every non-private workspace
 package in one release, with the same pre-mode tag:
 
-| Package                      | Directory                      | SDK 16 stable dist-tag | Notes                                                                        |
+| Package                      | Directory                      | SDK 17 stable dist-tag | Notes                                                                        |
 | ---------------------------- | ------------------------------ | -------------------------------- | ---------------------------------------------------------------------------- |
 | `@adcp/sdk`                  | `.`                            | `latest`                           | The SDK.                                                                     |
 | `@adcp/reporting-storage`    | `packages/reporting-storage`   | `latest`                           | Reliable Reporting storage. Pre-1.0 (`0.x`); depends on `@adcp/sdk` as a peer. |

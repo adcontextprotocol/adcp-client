@@ -136,9 +136,9 @@ Pick the specialisms you want to claim in `get_adcp_capabilities`. Each maps to 
 
 **IMPORTANT**: This project uses **Changesets** for version management and releases.
 
-### 🧪 SDK 17 is in changesets pre-mode (beta)
+### 📦 SDK 17 is the stable line (AdCP 3.3)
 
-`.changeset/pre.json` puts `main` into pre-mode with the `beta` tag. Every release from `main` publishes as `17.0.0-beta.N` under the npm `beta` dist-tag, and `latest` stays on SDK 16, which is maintained from the `16.x` branch (see [`docs/development/NPM-DIST-TAGS.md`](./docs/development/NPM-DIST-TAGS.md)). This repo uses `@changesets/cli` 3.x, whose `pre.json` holds only `mode` and `tag` (3.x drops the 2.x `initialVersions`/`changesets` fields). Don't add them back. Leaving pre-mode with `npx changeset pre exit` is a release-owner decision, so don't run it unprompted.
+SDK 17 left changesets pre-mode for its 17.0.0 GA: `.changeset/pre.json` is set to `"mode": "exit"`, and the release PR's `changeset version` deletes it. Releases from `main` publish SDK 17 under the npm `latest` dist-tag; the `adcp-3.3` tag is moved by hand after each release, and SDK 16 is maintained from the `16.x` branch under `adcp-3.2` (see [`docs/development/NPM-DIST-TAGS.md`](./docs/development/NPM-DIST-TAGS.md)). This repo uses `@changesets/cli` 3.x, whose `pre.json` holds only `mode` and `tag` (3.x drops the 2.x `initialVersions`/`changesets` fields). Don't add them back. Entering pre-mode again with `npx changeset pre enter <tag>` is a release-owner decision, so don't run it unprompted.
 
 ### 📦 When to Create a Changeset
 
