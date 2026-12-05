@@ -1408,37 +1408,43 @@ describe('createInlineReportingSourceExecutor', () => {
     }
   });
 
-  test('fetches sub-day windows with exact RFC 3339 period bounds', async () => {
-    const offering = structuredClone(redactedReportingSourceOfferingV1);
-    offering.grain = 'source_interval';
-    offering.windowing.minimumWindow = 'PT5M';
-    offering.windowing.maximumWindow = 'PT5M';
-    offering.sourceTimezone.ianaTimezone = 'America/New_York';
-    let fetched;
-    const source = createInlineReportingSourceExecutor(input => {
-      fetched = input;
-      return {
-        reporting_period: { start: input.start_date, end: input.end_date },
-        reporting_rows: [],
+  test('fetches fixed sub-day source periods with exact RFC 3339 bounds', async () => {
+    for (const { duration, start, end } of [
+      { duration: 'PT5M', start: '2026-03-08T06:55:00.000Z', end: '2026-03-08T07:00:00.000Z' },
+      { duration: 'PT1H', start: '2026-03-08T07:00:00.000Z', end: '2026-03-08T08:00:00.000Z' },
+      { duration: 'PT6H', start: '2026-03-08T08:00:00.000Z', end: '2026-03-08T14:00:00.000Z' },
+    ]) {
+      const offering = structuredClone(redactedReportingSourceOfferingV1);
+      offering.grain = 'source_interval';
+      offering.windowing.minimumWindow = duration;
+      offering.windowing.maximumWindow = duration;
+      offering.sourceTimezone.ianaTimezone = 'America/New_York';
+      let fetched;
+      const source = createInlineReportingSourceExecutor(input => {
+        fetched = input;
+        return {
+          reporting_period: { start: input.start_date, end: input.end_date },
+          reporting_rows: [],
+        };
+      }, offering);
+      const slice = request(`fixture-inline-${duration}-window`);
+      slice.period = {
+        ...slice.period,
+        sourceLocalDate: '2026-03-08',
+        start,
+        end,
+        sourceTimezone: 'America/New_York',
+        sourceReadCutoffAt: end,
+        grain: offering.grain,
+        windowing: structuredClone(offering.windowing),
       };
-    }, offering);
-    const slice = request('fixture-inline-five-minute-window');
-    slice.period = {
-      ...slice.period,
-      sourceLocalDate: '2026-03-08',
-      start: '2026-03-08T06:55:00.000Z',
-      end: '2026-03-08T07:00:00.000Z',
-      sourceTimezone: 'America/New_York',
-      sourceReadCutoffAt: '2026-03-08T07:00:00.000Z',
-      grain: offering.grain,
-      windowing: structuredClone(offering.windowing),
-    };
 
-    const result = await source.execute(slice, context());
+      const result = await source.execute(slice, context());
 
-    assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(fetched.start_date, slice.period.start);
-    assert.equal(fetched.end_date, slice.period.end);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(fetched.start_date, slice.period.start);
+      assert.equal(fetched.end_date, slice.period.end);
+    }
   });
 
   test('advertises only the one wire format the inline executor emits', () => {
