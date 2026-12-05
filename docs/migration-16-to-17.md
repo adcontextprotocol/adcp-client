@@ -234,11 +234,17 @@ a versioned discovery call outright. 17.0 sent the GA pin on discovery, so a
 17.0 buyer failed discovery against such a seller where a preview buyer
 succeeded.
 
-When the unpinned answer lists the client's exact release in
-`adcp.supported_versions` but echoes another `adcp_version`, the client asks
-once more at its pin and keeps that answer, so cached capabilities are shaped
-to the client's release. An answer without an echo (a 3.0-era seller) is used
-as is.
+The client then negotiates from the unpinned answer's
+`adcp.supported_versions`, as every later call does. When the negotiated
+release differs from the `adcp_version` the seller echoed, the client asks once
+more, pinned to the negotiated release, and keeps that answer, so cached
+capabilities are shaped to the release it will speak. For example, a 3.3
+client and a seller listing `['3.2', '4.0']` re-probe at 3.2, and a 3.1
+client and a seller listing `['3.0', '3.2', '3.3']` re-probe at 3.0. A client
+pinned below the seller's newest release may therefore make two discovery
+calls. Discovery never takes more than two calls, and if the second one fails
+(a 429, say) the unpinned answer is kept. A stable client keeps an answer that
+has no `adcp_version` echo (a 3.0-era seller) as it is.
 
 To send the versioned probe on purpose, pass an explicit envelope:
 `versionEnvelope: 'auto'` in the client config or in the
@@ -286,10 +292,9 @@ if (!result.success && isMCPNegotiationTransportError(result.errorInstance)) {
 }
 ```
 
-The root entry also re-exports the MCP client classes the SDK can throw, as
-the copies the SDK itself depends on: `MCPSdkError`, `MCPSdkHttpError` and
-`MCPSdkErrorCode` from `@modelcontextprotocol/client`, and
-`MCPStreamableHTTPError` from `@modelcontextprotocol/sdk`.
+`@modelcontextprotocol/client` brands its error classes, so `instanceof
+SdkHttpError` holds even across two installed copies. Prefer the marks above,
+which don't need the MCP package at all.
 
 ### Origin-only `authorized_agents[].url` entries
 

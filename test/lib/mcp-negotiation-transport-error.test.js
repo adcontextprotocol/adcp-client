@@ -142,18 +142,6 @@ describe('MCPNegotiationTransportError', () => {
   });
 });
 
-describe('the MCP client error classes are re-exported from @adcp/sdk', () => {
-  test('MCPSdkError, MCPSdkHttpError, MCPSdkErrorCode and MCPStreamableHTTPError', () => {
-    const client = require('@modelcontextprotocol/client');
-    assert.equal(sdk.MCPSdkError, client.SdkError);
-    assert.equal(sdk.MCPSdkHttpError, client.SdkHttpError);
-    assert.equal(sdk.MCPSdkErrorCode, client.SdkErrorCode);
-    assert.equal(sdk.MCPSdkErrorCode.EraNegotiationFailed, 'ERA_NEGOTIATION_FAILED');
-    const v1 = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
-    assert.equal(sdk.MCPStreamableHTTPError, v1.StreamableHTTPError);
-  });
-});
-
 describe('a seller failing the negotiation probe', () => {
   const call = url =>
     callMCPTool(url, 'get_adcp_capabilities', {}, undefined, [], undefined, undefined, undefined, {
@@ -171,7 +159,8 @@ describe('a seller failing the negotiation probe', () => {
         assert.equal(error.code, 'ERA_NEGOTIATION_FAILED');
         assert.equal(error.status, status);
         assert.match(error.message, /Version negotiation failed/);
-        assert.ok(error instanceof sdk.MCPSdkHttpError, 'the re-exported class is the one the SDK throws');
+        // @modelcontextprotocol/client brands its errors, so instanceof holds across copies.
+        assert.ok(error instanceof require('@modelcontextprotocol/client').SdkHttpError);
         // The new marks.
         assert.equal(error.transient, true);
         assert.equal(error.retryable, true);

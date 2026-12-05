@@ -70,7 +70,6 @@ import {
   creativeStartPolicyOptInFields,
 } from '../media-buy/creative-start-policy';
 import {
-  advertisesExactAdcpRelease,
   capabilityDiscoveryEnvelope,
   convertRequest,
   convertResponse,
@@ -2153,23 +2152,54 @@ function isCapabilityEvidence(value: unknown): value is AdcpCapabilities {
 }
 
 /**
- * Whether an unpinned capabilities answer lists the exact `pin` in
- * `supported_versions` while it was served at another release.
+ * The release to re-probe capability discovery at, or `undefined` when the
+ * unpinned answer can be kept.
  *
- * For a preview pin, an answer without an `adcp_version` echo counts as served
- * elsewhere: a seller serves a preview only to an exact pin. For a stable pin
- * the echo must name another release. AdCP 3.1+ sellers echo the served
- * release, so a missing echo marks a 3.0-era seller, whose unpinned answer is
- * already the one it would give at the pin.
+ * The release the client would negotiate from the unpinned answer
+ * (`negotiateAdcpRelease(pin, supported_versions)`) is compared with the
+ * release the seller echoed. When they differ, the answer was shaped to a
+ * release the client will not speak (a newer line, another major, or a
+ * prerelease served elsewhere), so discovery is asked again at the negotiated
+ * release: a 3.3 client and a seller listing `['3.2', '4.0']` re-probe at 3.2,
+ * a 3.1 client and `['3.0', '3.2', '3.3']` at 3.0.
+ *
+ * No re-probe when negotiation fails or has no evidence, or when the answer
+ * has no `adcp_version` echo: AdCP 3.1+ sellers echo the served release, so a
+ * missing echo marks a 3.0-era seller whose unpinned answer is already the one
+ * it would give at any 3.x pin. The exception is a preview pin listed exactly
+ * in `supported_versions`, since a seller serves a preview only to an exact
+ * pin.
  */
-function advertisesPinElsewhere(result: TaskResult<unknown>, pin: string | undefined): boolean {
-  if (pin === undefined || !result.success || result.status !== 'completed') return false;
+function capabilityReprobeRelease(result: TaskResult<unknown>, pin: string | undefined): string | undefined {
+  if (pin === undefined || !result.success || result.status !== 'completed') return undefined;
   const data = result.data as { adcp_version?: unknown; adcp?: { supported_versions?: unknown } } | null | undefined;
   const advertised = data?.adcp?.supported_versions;
-  if (!Array.isArray(advertised) || !advertisesExactAdcpRelease(pin, advertised)) return false;
-  const served = data?.adcp_version;
-  if (parseAdcpRelease(pin)?.prerelease === undefined && typeof served !== 'string') return false;
-  return !advertisesExactAdcpRelease(pin, [served]);
+  const supportedVersions = Array.isArray(advertised)
+    ? advertised.filter((value): value is string => typeof value === 'string')
+    : undefined;
+  const served = typeof data?.adcp_version === 'string' ? data.adcp_version : undefined;
+  if (!supportedVersions?.length && served === undefined) return undefined;
+  const negotiated = negotiateAdcpRelease(pin, {
+    ...(supportedVersions?.length && { supportedVersions }),
+    ...(served !== undefined && { servedVersion: served }),
+    _synthetic: false,
+  });
+  if (negotiated === undefined || isNegotiationFailure(negotiated)) return undefined;
+  if (served === undefined) {
+    // Without an echo, only an exactly listed preview is worth a second call.
+    const exactPreview = negotiated.source === 'same_release' && parseAdcpRelease(pin)?.prerelease !== undefined;
+    return exactPreview ? negotiated.version : undefined;
+  }
+  return sameAdcpRelease(served, negotiated.version) ? undefined : negotiated.version;
+}
+
+/** Whether two AdCP identifiers name the same release (major, minor and prerelease tag). */
+function sameAdcpRelease(left: string, right: string): boolean {
+  const a = parseAdcpRelease(left);
+  const b = parseAdcpRelease(right);
+  return (
+    a !== undefined && b !== undefined && a.major === b.major && a.minor === b.minor && a.prerelease === b.prerelease
+  );
 }
 
 /** Collapse a full-semver `adcp_version` param to its wire form: `3.3.0-rc.3` → `3.3-rc.3`. */
@@ -10289,12 +10319,17 @@ export class SingleAgentClient {
   /**
    * Get AdCP capabilities
    *
-   * A client pinned to a preview release (e.g. `adcpVersion: '3.3.0-rc.3'`)
-   * discovers unpinned first, so a seller that does not offer the preview still
-   * answers. When that answer lists the exact preview in
-   * `adcp.supported_versions`, the client asks again pinned to it and returns
-   * the pinned answer, so preview-only `experimental_features` are declared.
-   * If the pinned request fails, the unpinned answer is returned.
+   * Discovery goes out unpinned first for every client pin, stable or preview
+   * (no `adcp_version` or `adcp_major_version`), so a seller on any release,
+   * including a strict 3.0 seller, answers. When the release the client would
+   * negotiate from that answer's `adcp.supported_versions` differs from the
+   * release the seller echoed, the client asks again pinned to the negotiated
+   * release and returns that answer: a 3.1 client and a seller listing
+   * `['3.0', '3.2', '3.3']` get the 3.0 answer, and a preview client whose
+   * exact preview is listed gets the preview answer, with its preview-only
+   * `experimental_features`. If the pinned request fails, the unpinned answer
+   * is returned. Pass `versionEnvelope: 'auto'` to send the versioned call
+   * instead.
    *
    * To pin one call, pass `adcp_version` in `params` at release precision
    * (`'3.3-rc.3'`); a full-semver value (`'3.3.0-rc.3'`) is collapsed to that
@@ -10306,7 +10341,7 @@ export class SingleAgentClient {
    * seller's echoed release, also `data.adcp_version`. Compare it with your pin
    * at release precision; a different release means the seller did not answer
    * at your pin. On a re-probed answer, `result.metadata.wireAdcpVersion` also
-   * carries the client pin the re-probe was sent at.
+   * carries the release the re-probe was sent at.
    *
    * @param params - Capabilities request parameters
    * @param inputHandler - Handler for clarification requests
@@ -10362,10 +10397,10 @@ export class SingleAgentClient {
    * Discovery goes out version-neutral by default, for every client pin (see
    * {@link capabilityDiscoveryEnvelope}): it is the call that establishes the
    * version, and a strict 3.0 seller may refuse a versioned discovery call.
-   * When that unpinned answer lists the client's exact pin in
-   * `supported_versions` but was served at another release, discovery is
-   * re-probed once at the pin, so the capabilities the client caches are shaped
-   * to its own release. The re-probe does not apply when the caller chose the
+   * When the release negotiated from that unpinned answer differs from the
+   * release the seller echoed (see {@link capabilityReprobeRelease}),
+   * discovery is re-probed once at the negotiated release, so the capabilities
+   * the client caches are shaped to the release it will speak. The re-probe does not apply when the caller chose the
    * pin, with version fields in `params` or an `explicitEnvelope` (for example
    * `versionEnvelope: 'auto'`, the opt-in for a versioned probe): the seller's
    * answer, or its refusal carrying `supported_versions` in
@@ -10392,16 +10427,19 @@ export class SingleAgentClient {
       ...options,
       versionEnvelope: envelope,
     });
-    if (callerPinned || options.operationId !== undefined || !advertisesPinElsewhere(result, wirePin)) {
-      return result;
-    }
+    const reprobeRelease =
+      callerPinned || options.operationId !== undefined ? undefined : capabilityReprobeRelease(result, wirePin);
+    if (reprobeRelease === undefined) return result;
     throwIfAborted(options.signal);
-    // A separate physical dispatch at the pin: its own correlation id, the
-    // same deadline. `selectedAdcpVersion` reports the pin as the release sent.
+    // A separate physical dispatch at the negotiated release: its own
+    // correlation id, the same deadline. `selectedAdcpVersion` reports it as
+    // the release sent. At most two calls; a failed re-probe (a 429, say)
+    // keeps the unpinned answer.
     const pinned = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
       ...childTaskOptions(options),
       versionEnvelope: 'auto',
-      selectedAdcpVersion: wirePin,
+      wireAdcpVersion: reprobeRelease,
+      selectedAdcpVersion: reprobeRelease,
     });
     return pinned.success && pinned.status === 'completed' ? pinned : result;
   }

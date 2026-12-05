@@ -348,57 +348,136 @@ describe('a GA client against a strict 3.0 seller that refuses versioned discove
   });
 });
 
-describe('a stable pin the seller advertises but did not serve unpinned', () => {
-  test('discovery re-probes once at the pin and keeps the pinned answer', async t => {
-    const calls = [];
-    const server = http.createServer(async (req, res) => {
-      let body = '';
-      for await (const chunk of req) body += chunk;
-      const rpc = body ? JSON.parse(body) : undefined;
-      if (!rpc || rpc.id === undefined) return res.writeHead(202).end();
-      const reply = result => {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
+/**
+ * A seller listing `supported` that serves an unpinned call at `unpinnedServes`
+ * and a pinned call at the pinned release (a major-only call at the oldest
+ * listed release, DR-0034). `failPinnedWith` answers every pinned call with
+ * that HTTP status instead.
+ */
+async function startWindowSeller({ supported, unpinnedServes, failPinnedWith }) {
+  const calls = [];
+  const server = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const rpc = body ? JSON.parse(body) : undefined;
+    if (!rpc || rpc.id === undefined) return res.writeHead(202).end();
+    const reply = result => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
+    };
+    if (rpc.method === 'initialize') {
+      return reply({
+        protocolVersion: '2025-06-18',
+        capabilities: { tools: {} },
+        serverInfo: { name: 's', version: '1' },
+      });
+    }
+    if (rpc.method === 'tools/list') {
+      return reply({ tools: [{ name: 'get_adcp_capabilities', inputSchema: { type: 'object' } }] });
+    }
+    if (rpc.method === 'tools/call') {
+      const args = rpc.params?.arguments ?? {};
+      calls.push(args);
+      const pinned = args.adcp_version !== undefined || args.adcp_major_version !== undefined;
+      if (pinned && failPinnedWith) {
+        res.writeHead(failPinnedWith, { 'content-type': 'text/plain' });
+        return res.end('slow down');
+      }
+      const served = args.adcp_version ?? (args.adcp_major_version !== undefined ? supported[0] : unpinnedServes);
+      const payload = {
+        adcp_version: served,
+        adcp: { major_versions: [3], supported_versions: supported, idempotency: { supported: false } },
+        supported_protocols: ['media_buy'],
       };
-      if (rpc.method === 'initialize') {
-        return reply({
-          protocolVersion: '2025-06-18',
-          capabilities: { tools: {} },
-          serverInfo: { name: 's', version: '1' },
-        });
-      }
-      if (rpc.method === 'tools/list') {
-        return reply({ tools: [{ name: 'get_adcp_capabilities', inputSchema: { type: 'object' } }] });
-      }
-      if (rpc.method === 'tools/call') {
-        const args = rpc.params?.arguments ?? {};
-        calls.push(args.adcp_version);
-        const served = args.adcp_version ?? '3.3';
-        const payload = {
-          adcp_version: served,
-          adcp: { major_versions: [3], supported_versions: ['3.0', '3.1', '3.3'], idempotency: { supported: false } },
-          supported_protocols: ['media_buy'],
-        };
-        return reply({ content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload });
-      }
-      res.writeHead(400).end();
-    });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      return reply({ content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload });
+    }
+    res.writeHead(400).end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}/mcp`,
+    calls,
+    stop: () => new Promise(resolve => server.close(resolve)),
+  };
+}
+
+describe('discovery re-probes at the release negotiated from the unpinned answer', () => {
+  async function withWindowSeller(t, options) {
+    const seller = await startWindowSeller(options);
     t.after(async () => {
       await closeMCPConnections();
-      await new Promise(resolve => server.close(resolve));
+      await seller.stop();
     });
-    const url = `http://127.0.0.1:${server.address().port}/mcp`;
+    return seller;
+  }
 
-    const older = await agentFor(url, { adcpVersion: '3.1' }).getAdcpCapabilities({});
-    assert.equal(older.success, true, String(older.error));
+  test('a 3.3 client and a seller listing 3.2 and 4.0 settle on the 3.2 answer, never the 4.0 one', async t => {
+    const seller = await withWindowSeller(t, { supported: ['3.2', '4.0'], unpinnedServes: '4.0' });
+
+    const result = await agentFor(seller.url, { adcpVersion: '3.3' }).getAdcpCapabilities({});
+    assert.equal(result.success, true, String(result.error));
+    assert.equal(result.data.adcp_version, '3.2');
+    assert.deepEqual(
+      seller.calls.map(args => args.adcp_version),
+      [undefined, '3.2']
+    );
+
+    seller.calls.length = 0;
+    const capabilities = await agentFor(seller.url, { adcpVersion: '3.3' }).getCapabilities();
+    assert.equal(capabilities.servedVersion, '3.2', 'the cached capabilities are the 3.2 answer');
+    assert.deepEqual(
+      seller.calls.map(args => args.adcp_version),
+      [undefined, '3.2']
+    );
+  });
+
+  test('a 3.1 client and a seller listing 3.0, 3.2 and 3.3 settle on the 3.0 answer', async t => {
+    const seller = await withWindowSeller(t, { supported: ['3.0', '3.2', '3.3'], unpinnedServes: '3.3' });
+
+    const result = await agentFor(seller.url, { adcpVersion: '3.1' }).getAdcpCapabilities({});
+    assert.equal(result.success, true, String(result.error));
+    assert.equal(result.data.adcp_version, '3.0');
+    // A 3.0 pin goes out major-only.
+    assert.deepEqual(seller.calls, [{}, { adcp_major_version: 3 }]);
+  });
+
+  test('a stable pin the seller listed but did not serve unpinned is re-probed at the pin', async t => {
+    const seller = await withWindowSeller(t, { supported: ['3.0', '3.1', '3.3'], unpinnedServes: '3.3' });
+
+    const older = await agentFor(seller.url, { adcpVersion: '3.1' }).getAdcpCapabilities({});
     assert.equal(older.data.adcp_version, '3.1');
-    assert.deepEqual(calls, [undefined, '3.1']);
+    assert.deepEqual(
+      seller.calls.map(args => args.adcp_version),
+      [undefined, '3.1']
+    );
 
-    calls.length = 0;
-    const current = await agentFor(url, { adcpVersion: '3.3' }).getAdcpCapabilities({});
-    assert.equal(current.success, true, String(current.error));
-    assert.deepEqual(calls, [undefined], 'an unpinned answer already served at the pin is used as-is');
+    seller.calls.length = 0;
+    const current = await agentFor(seller.url, { adcpVersion: '3.3' }).getAdcpCapabilities({});
+    assert.equal(current.data.adcp_version, '3.3');
+    assert.deepEqual(seller.calls, [{}], 'an unpinned answer already at the negotiated release is used as-is');
+  });
+
+  test('a throttled re-probe keeps the unpinned answer, in at most two calls', async t => {
+    const seller = await withWindowSeller(t, {
+      supported: ['3.2', '3.3'],
+      unpinnedServes: '3.3',
+      failPinnedWith: 429,
+    });
+
+    const result = await agentFor(seller.url, { adcpVersion: '3.2' }).getAdcpCapabilities({});
+    assert.equal(result.success, true, String(result.error));
+    assert.equal(result.data.adcp_version, '3.3');
+    assert.deepEqual(
+      seller.calls.map(args => args.adcp_version),
+      [undefined, '3.2']
+    );
+  });
+
+  test('no common release means no re-probe', async t => {
+    const seller = await withWindowSeller(t, { supported: ['4.0'], unpinnedServes: '4.0' });
+
+    await agentFor(seller.url, { adcpVersion: '3.3' }).getAdcpCapabilities({});
+    assert.deepEqual(seller.calls, [{}]);
   });
 });
 
