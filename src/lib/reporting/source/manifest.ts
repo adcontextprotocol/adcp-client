@@ -50,6 +50,7 @@ export const ReportingInstantV1Schema = z.iso.datetime({ offset: true }).refine(
   const precision = /\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/.exec(value)?.[1];
   return precision === undefined || precision.length <= 3;
 }, 'Reporting instants support at most millisecond precision');
+export const ReportingDataThroughPrecisionV1Schema = z.enum(['exact', 'lower_bound', 'unknown']);
 
 export const ReportingSourceScopeV1Schema = z
   .record(z.string().min(1).max(128), z.unknown())
@@ -236,7 +237,8 @@ const period = z.strictObject({
   sourceTimezone: z.string().trim().min(1).max(255),
   sourceReadCutoffAt: ReportingInstantV1Schema,
   observedAt: ReportingInstantV1Schema,
-  dataThrough: ReportingInstantV1Schema,
+  dataThrough: ReportingInstantV1Schema.nullable(),
+  dataThroughPrecision: ReportingDataThroughPrecisionV1Schema.optional(),
   grain: ReportingExternalIdV1Schema,
   windowing,
 });
@@ -441,10 +443,18 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
   const end = Date.parse(manifest.period.end);
   const cutoff = Date.parse(manifest.period.sourceReadCutoffAt);
   const observed = Date.parse(manifest.period.observedAt);
-  const dataThrough = Date.parse(manifest.period.dataThrough);
+  const dataThrough = manifest.period.dataThrough === null ? null : Date.parse(manifest.period.dataThrough);
+  const dataThroughPrecision = manifest.period.dataThroughPrecision ?? 'exact';
   const acquired = Date.parse(manifest.acquiredAt);
   const finalityObserved = Date.parse(manifest.finality.evidence.observedAt);
-  if (![start, end, cutoff, observed, dataThrough, acquired, finalityObserved].every(Number.isFinite)) return;
+  if (![start, end, cutoff, observed, acquired, finalityObserved].every(Number.isFinite)) return;
+  if (dataThrough !== null && !Number.isFinite(dataThrough)) return;
+  if (dataThroughPrecision === 'unknown' && dataThrough !== null) {
+    issue(['period', 'dataThrough'], 'Unknown dataThrough precision requires a null watermark');
+  }
+  if (dataThroughPrecision !== 'unknown' && dataThrough === null) {
+    issue(['period', 'dataThrough'], 'Exact and lower-bound precision require a watermark');
+  }
   if (!isIanaTimezone(manifest.period.sourceTimezone)) {
     issue(['period', 'sourceTimezone'], 'Source timezone must be a valid IANA timezone');
   } else if (
@@ -453,11 +463,14 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
     issue(['period', 'sourceLocalDate'], 'sourceLocalDate must be the source-local date at period start');
   }
   if (end <= start) issue(['period', 'end'], 'Period must be a nonempty half-open window');
-  if (dataThrough < start || dataThrough > end || dataThrough > cutoff || dataThrough > observed) {
+  if (
+    dataThrough !== null &&
+    (dataThrough < start || dataThrough > end || dataThrough > cutoff || dataThrough > observed)
+  ) {
     issue(['period', 'dataThrough'], 'dataThrough must be bounded by the period, observation, and source read cutoff');
   }
   if (acquired < observed) issue(['acquiredAt'], 'Acquisition cannot precede observation');
-  if (finalityObserved < dataThrough || finalityObserved > acquired) {
+  if ((dataThrough !== null && finalityObserved < dataThrough) || finalityObserved > acquired) {
     issue(['finality', 'evidence', 'observedAt'], 'Finality evidence must fall between dataThrough and acquisition');
   }
   const snapshot = manifest.publication.publicationClass === 'PROVISIONAL_SNAPSHOT';
@@ -578,7 +591,14 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
       issue(['coverage', 'constituents', index, 'reason'], 'Unavailable constituents require a reason');
     if (available && !item.dataThrough)
       issue(['coverage', 'constituents', index, 'dataThrough'], 'Available constituents require dataThrough');
-    if (item.dataThrough && (Date.parse(item.dataThrough) < start || Date.parse(item.dataThrough) > dataThrough))
+    if (
+      item.dataThrough &&
+      (Date.parse(item.dataThrough) < start ||
+        Date.parse(item.dataThrough) > end ||
+        Date.parse(item.dataThrough) > cutoff ||
+        Date.parse(item.dataThrough) > observed ||
+        (dataThrough !== null && Date.parse(item.dataThrough) > dataThrough))
+    )
       issue(
         ['coverage', 'constituents', index, 'dataThrough'],
         'Constituent dataThrough must remain within the admitted manifest window'
@@ -590,7 +610,14 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
       issue(['metricAvailability', index, 'reason'], 'Unavailable metrics require a reason');
     if (available && !item.dataThrough)
       issue(['metricAvailability', index, 'dataThrough'], 'Available metrics require dataThrough');
-    if (item.dataThrough && (Date.parse(item.dataThrough) < start || Date.parse(item.dataThrough) > dataThrough))
+    if (
+      item.dataThrough &&
+      (Date.parse(item.dataThrough) < start ||
+        Date.parse(item.dataThrough) > end ||
+        Date.parse(item.dataThrough) > cutoff ||
+        Date.parse(item.dataThrough) > observed ||
+        (dataThrough !== null && Date.parse(item.dataThrough) > dataThrough))
+    )
       issue(
         ['metricAvailability', index, 'dataThrough'],
         'Metric dataThrough must remain within the admitted manifest window'
@@ -602,8 +629,7 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
       issue(['metricAvailability', index, 'status'], 'Metric status must be consistent with its constituent roll-up');
   }
   if (!snapshot && manifest.coverage.status === 'full') {
-    if (Date.parse(manifest.period.dataThrough) !== end)
-      issue(['period', 'dataThrough'], 'Full authoritative coverage must reach period end');
+    if (dataThrough !== end) issue(['period', 'dataThrough'], 'Full authoritative coverage must reach period end');
     for (const [index, item] of manifest.coverage.constituents.entries())
       if (['present', 'explicit_zero'].includes(item.status) && Date.parse(item.dataThrough) !== end)
         issue(
@@ -647,7 +673,8 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
       eventEnd <= eventStart ||
       eventStart < start ||
       eventEnd > end ||
-      eventEnd > dataThrough ||
+      (dataThrough !== null && eventEnd > dataThrough) ||
+      eventEnd > observed ||
       eventEnd > cutoff
     )
       issue(['eventTimeRange'], 'Event range exceeds the admitted window');
@@ -898,6 +925,7 @@ export const SourceBatchManifestV1Schema = z
 export const ReportingSourceManifestV1Schema = z.union([BasicSourceBatchManifestV1Schema, SourceBatchManifestV1Schema]);
 
 export type ReportingSourceScopeV1 = z.output<typeof ReportingSourceScopeV1Schema>;
+export type ReportingDataThroughPrecisionV1 = z.output<typeof ReportingDataThroughPrecisionV1Schema>;
 export type ReportingAccountIdentityV1 = z.output<typeof ReportingAccountIdentityV1Schema>;
 export type ReportingContractIdentityV1 = z.output<typeof ReportingContractIdentityV1Schema>;
 export type ReportingAdapterBuildIdentityV1 = z.output<typeof ReportingAdapterBuildIdentityV1Schema>;
