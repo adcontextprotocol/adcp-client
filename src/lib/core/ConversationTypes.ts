@@ -795,6 +795,9 @@ export interface TaskResultFailure<T> extends TaskResultBase<T> {
    * - an authentication rejection: `AuthenticationRequiredError`, including a
    *   rejected signed request and `AuthenticationCredentialsRejectedError` for
    *   a rejected static credential;
+   * - a transient HTTP failure (408, 425, 429, 500, 502, 503, 504) while
+   *   negotiating the MCP connection: `MCPNegotiationTransportError`, with
+   *   `retryable` and `status`;
    * - in a multi-agent collection result, the `ADCPError` the agent's call threw.
    *
    * A `NeedsAuthorizationError` is kept only when its MCP OAuth requirements

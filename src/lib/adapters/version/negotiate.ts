@@ -162,22 +162,26 @@ export function negotiateAdcpRelease(
 }
 
 /**
- * Version envelope for a `get_adcp_capabilities` call, or `undefined` for the
- * default envelope.
+ * Version envelope for a `get_adcp_capabilities` discovery call.
  *
- * A preview pin is sent only to a seller that advertises that exact release,
- * and discovery is how the buyer learns what a seller advertises. So when the
- * release the envelope would carry (`wirePin`: the wire override, else the
- * client release) is a preview, discovery goes out unpinned. An `explicit`
- * envelope, from the caller or the client config, always wins: conformance
- * harnesses pin discovery on purpose.
+ * Discovery is the call that establishes the version, so by default it goes
+ * out version-neutral (`'none'`): no `adcp_version`, no `adcp_major_version`.
+ * AdCP 3.3 lets a buyer send a release only to a peer that lists it, and a
+ * strict 3.0 seller may refuse a versioned discovery call outright, so this
+ * holds for every client pin, stable or preview. When the unpinned answer
+ * lists the client's exact pin while it was served at another release, the
+ * client re-probes once at the pin (see `SingleAgentClient`).
+ *
+ * An `explicit` envelope, from the caller or the client config, always wins:
+ * pass `versionEnvelope: 'auto'` to send the versioned probe on purpose, as
+ * conformance harnesses do. `wirePin` is accepted for signature compatibility
+ * and no longer changes the result.
  */
 export function capabilityDiscoveryEnvelope(
   explicit: VersionEnvelopeMode | undefined,
-  wirePin: string | undefined
-): VersionEnvelopeMode | undefined {
-  if (explicit !== undefined) return explicit;
-  return wirePin !== undefined && parseAdcpRelease(wirePin)?.prerelease !== undefined ? 'none' : undefined;
+  _wirePin?: string | undefined
+): VersionEnvelopeMode {
+  return explicit ?? 'none';
 }
 
 /**
