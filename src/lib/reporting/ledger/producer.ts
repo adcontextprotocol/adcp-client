@@ -786,14 +786,16 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           const nextAt = nextPublicationAt(obligation, completedAfterRead);
           obligation.state = nextAt ? 'pending' : 'terminal';
           obligation.nextAttemptAt = nextAt ?? nowValue.toISOString();
-          obligation.publicationReadCount = completedAfterRead;
-          obligation.lastSourceRead = {
-            sourcePublicationId: manifest.publication.publicationId,
-            sourceContentFingerprint: manifest.publication.contentFingerprint,
-            observedAt: manifest.period.observedAt,
-            dataThrough: manifest.period.dataThrough,
-            sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
-          };
+          if (obligation.publicationOffsets.length > 0) {
+            obligation.publicationReadCount = completedAfterRead;
+            obligation.lastSourceRead = {
+              sourcePublicationId: manifest.publication.publicationId,
+              sourceContentFingerprint: manifest.publication.contentFingerprint,
+              observedAt: manifest.period.observedAt,
+              dataThrough: manifest.period.dataThrough,
+              sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
+            };
+          }
           obligation.attemptCount += 1;
           await options.store.updateObligation(obligation, lease);
           await options.store.resolveIssue(sourceExecutionIssueId(obligation), nowValue.toISOString());
@@ -1045,7 +1047,6 @@ function planObligation(
     publicationOffsets: [...new Set(configuration.schedule.restatementMilliseconds ?? [])]
       .filter(value => Number.isSafeInteger(value) && value > expectedOffset)
       .sort((left, right) => left - right),
-    publicationReadCount: 0,
     nextAttemptAt: new Date(expectedAt).toISOString(),
     attemptCount: 0,
     state: 'pending',
@@ -1254,7 +1255,6 @@ function planOwedSetObligation(
     publicationOffsets: [...new Set(configuration.schedule.restatementMilliseconds ?? [])]
       .filter(value => Number.isSafeInteger(value) && value > expectedOffset)
       .sort((left, right) => left - right),
-    publicationReadCount: 0,
     nextAttemptAt: new Date(expectedAt).toISOString(),
     attemptCount: 0,
     state: 'pending',
