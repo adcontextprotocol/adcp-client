@@ -26,6 +26,11 @@ import { spawnSync } from 'node:child_process';
 // no reachable patch short of tar 8. Same justification and same revisit
 // condition as the rest.
 //
+// 2026-12-05: GHSA-9239-v992-p74f (denial of service via unbounded memory
+// allocation bypassing maxDecompressionRatio) was published, also `tar
+// <8.0.0`, bringing the list to nineteen. Same justification and same revisit
+// condition as the rest.
+//
 // Why the exposure is acceptable:
 //   `tar` is a devDependency only. It is absent from the production and
 //   published tree — `npm ls tar --omit=dev` prints "(empty)" — and the
@@ -62,6 +67,7 @@ const TAR_DEV_ONLY =
 
 const ACCEPTED_ADVISORIES = new Map([
   ['GHSA-25mm-r35j-6hgm', { package: 'tar', reason: TAR_DEV_ONLY }],
+  ['GHSA-9239-v992-p74f', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-3wwj-8j6r-q339', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-4pf9-5fpx-xmr6', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-6wwr-g865-f46r', { package: 'tar', reason: TAR_DEV_ONLY }],
