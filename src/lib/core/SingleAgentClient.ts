@@ -12521,29 +12521,27 @@ export class SingleAgentClient {
         // and callback authorization provenance. The active OpenTelemetry
         // context remains in the async chain, correlating both physical tasks.
         const callerOptions = options as CapabilityProbeRequestOptions | undefined;
-        const isPreview = this.discoversPreviewRelease();
+        const probeEnvelope = this.capabilityProbeEnvelope(options);
+        // A version-neutral probe (the default) carries no webhook: it is a
+        // synchronous read sent before the client knows the seller's release,
+        // and an unpinned push_notification_config falls back to the pre-3.1
+        // shape with no application-layer registration. Ordinary calls still
+        // negotiate exact preview evidence or a maintained stable downgrade
+        // afterwards. An explicitly pinned probe keeps the caller's policy.
+        const unpinnedProbe = capabilityDiscoveryEnvelope(probeEnvelope) === 'none';
         const probeOptions: CapabilityProbeRequestOptions = {
-          // Discover the seller's release window before claiming a preview
-          // older sellers may reject. Ordinary calls still negotiate exact
-          // preview evidence or a maintained stable downgrade afterwards.
-          ...(isPreview && { disableWebhook: true }),
+          ...(unpinnedProbe && { disableWebhook: true }),
           ...(options?.signal !== undefined && { signal: options.signal }),
           ...(options?.transport !== undefined && { transport: options.transport }),
           ...(callerOptions?.disableWebhook !== undefined &&
-            !isPreview && {
+            !unpinnedProbe && {
               disableWebhook: callerOptions.disableWebhook,
             }),
           ...(callerOptions?.delegatedOperatorAuthorization !== undefined && {
             delegatedOperatorAuthorization: { ...callerOptions.delegatedOperatorAuthorization },
           }),
         };
-        const result = await this.executeCapabilityDiscovery<any>(
-          agent,
-          {},
-          undefined,
-          probeOptions,
-          this.capabilityProbeEnvelope(options)
-        );
+        const result = await this.executeCapabilityDiscovery<any>(agent, {}, undefined, probeOptions, probeEnvelope);
         throwIfAborted(options?.signal);
         const requestTimeoutMs = resolveRequestTimeoutMs(
           options?.transport?.requestTimeoutMs ?? this.config.transport?.requestTimeoutMs
