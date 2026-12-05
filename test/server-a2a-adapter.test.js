@@ -647,10 +647,16 @@ describe('createA2AAdapter', () => {
         app,
         messageSend(
           // A prerelease pin selects only an exactly advertised prerelease.
-          dataPartMessage('get_products', { adcp_version: '3.3-' + 'rc.3' })
+          dataPartMessage('get_products', { adcp_version: '3.3-' + 'rc.2' })
         )
       );
       assert.match(JSON.stringify(refused.body), /VERSION_UNSUPPORTED/);
+      // 3.3-rc.3 is the one wire alias of 3.3 until SDK 18 (adcontextprotocol/adcp#9223):
+      // served as 3.3 over A2A too, echoing the alias.
+      const alias = await postJsonRpc(app, messageSend(dataPartMessage('get_products', { adcp_version: '3.3-rc.3' })));
+      assert.strictEqual(alias.body.result.status.state, 'completed', JSON.stringify(alias.body));
+      const aliasData = alias.body.result.artifacts[0].parts.find(part => part.kind === 'data').data;
+      assert.strictEqual(aliasData.adcp_version, '3.3-rc.3');
     });
 
     it('Success arm → Task.state=completed + DataPart artifact', async () => {
