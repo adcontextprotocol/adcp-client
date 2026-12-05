@@ -18,7 +18,7 @@
  * spec's default semantics.
  */
 
-import { readFileSync, existsSync } from 'fs';
+import { readFileSync, existsSync, readdirSync } from 'fs';
 import nodePath from 'path';
 import type { CanonicalFormatKind } from './types';
 import { SCHEMA_VERSIONS_TO_TRY } from './cache-versions';
@@ -107,10 +107,104 @@ export function isCanonicalV1Translatable(kind: CanonicalFormatKind): boolean {
   return value;
 }
 
+interface CanonicalParamSchema {
+  properties?: Record<string, unknown>;
+}
+
+let paramSchemas: Map<string, CanonicalParamSchema | null> | null = null;
+let paramDefaults: Map<string, { value: unknown } | null> | null = null;
+
+function jsonEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, index) => jsonEqual(value, right[index]))
+    );
+  }
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  const l = left as Record<string, unknown>;
+  const r = right as Record<string, unknown>;
+  const keys = Object.keys(l);
+  return keys.length === Object.keys(r).length && keys.every(key => Object.hasOwn(r, key) && jsonEqual(l[key], r[key]));
+}
+
+function canonicalParamSchemas(): Map<string, CanonicalParamSchema | null> {
+  if (paramSchemas) return paramSchemas;
+  paramSchemas = new Map();
+  try {
+    const dir = nodePath.join(findCacheRoot(), 'formats', 'canonical');
+    for (const file of readdirSync(dir)) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        paramSchemas.set(
+          file.slice(0, -'.json'.length),
+          JSON.parse(readFileSync(nodePath.join(dir, file), 'utf-8')) as CanonicalParamSchema
+        );
+      } catch {
+        // An unreadable schema declares nothing; callers then fall back to strict comparison.
+      }
+    }
+  } catch {
+    // No schema cache: no defaults are known, so omitted parameters stay strict.
+  }
+  return paramSchemas;
+}
+
+function declaredParam(schema: CanonicalParamSchema | null | undefined, key: string): Record<string, unknown> | false {
+  const property = schema?.properties?.[key];
+  if (property === undefined) return false;
+  return property !== null && typeof property === 'object' && !Array.isArray(property)
+    ? (property as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * The value an omitted canonical format parameter takes, for comparing a
+ * format option against a projected declaration. Returns `undefined` when no
+ * default is known, so callers keep treating the omission as a mismatch.
+ *
+ * - The canonical (or `_base.json`) declares the parameter: its schema
+ *   `default`, or none when it declares no default.
+ * - The canonical does not declare the parameter (its params are open): the
+ *   default every other canonical declaring that parameter agrees on. This is
+ *   how a shared parameter such as `asset_source` resolves to
+ *   `buyer_uploaded` on `display_tag`, whose schema has no `asset_source`.
+ *   No agreement, or no canonical declaring it, means no default.
+ */
+export function canonicalParamDefault(kind: string, key: string): { value: unknown } | undefined {
+  const cacheKey = JSON.stringify([kind, key]);
+  if (paramDefaults?.has(cacheKey)) return paramDefaults.get(cacheKey) ?? undefined;
+  if (paramDefaults === null) paramDefaults = new Map();
+  const schemas = canonicalParamSchemas();
+  const resolve = (): { value: unknown } | undefined => {
+    if (!schemas.has(kind)) return undefined;
+    const own = declaredParam(schemas.get(kind), key) || declaredParam(schemas.get('_base'), key);
+    if (own) return Object.hasOwn(own, 'default') ? { value: own.default } : undefined;
+    let shared: { value: unknown } | undefined;
+    for (const [otherKind, schema] of schemas) {
+      if (otherKind === kind || otherKind === '_base') continue;
+      const declared = declaredParam(schema, key);
+      if (!declared) continue;
+      if (!Object.hasOwn(declared, 'default')) return undefined;
+      if (shared && !jsonEqual(shared.value, declared.default)) return undefined;
+      shared ??= { value: declared.default };
+    }
+    return shared;
+  };
+  const result = resolve();
+  paramDefaults.set(cacheKey, result ?? null);
+  return result;
+}
+
 /** Test hook: reset the memoized canonical properties cache. */
 export function _resetCanonicalPropertiesCache(): void {
   cache = null;
   baseDefault = null;
+  paramSchemas = null;
+  paramDefaults = null;
 }
 
 /** Runtime creative-fact checks. This module does not discover or fetch media. */
