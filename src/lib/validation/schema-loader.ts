@@ -2332,6 +2332,24 @@ function identity33ReferenceSchema(schema: LoadedSchema, version: string): Loade
 export { SCHEMA_FILENAME_SUFFIX };
 
 /**
+ * Absolute path of the schema bundle directory the SDK reads for `version`.
+ *
+ * Bundle directories are keyed by {@link resolveBundleKey}: a GA release by
+ * release precision (`schemas-data/3.3` for `'3.3.0'`, `'3.3'` or `'3.3.5'`),
+ * a prerelease by its full version (`schemas-data/3.3.0-rc.3`). Build paths
+ * from this function rather than from `ADCP_VERSION`: through every 3.3
+ * prerelease `schemas-data/${ADCP_VERSION}` happened to exist, and at GA it
+ * does not. An external schema root registered for the version wins, as it
+ * does for the SDK's own validation.
+ *
+ * Throws `ConfigurationError` for an unrecognized version, and `Error` when no
+ * bundle for it is reachable; use {@link hasSchemaBundle} to test first.
+ */
+export function getSchemaBundleRoot(version: string): string {
+  return resolveSchemaRoot(version);
+}
+
+/**
  * Returns true when the schema bundle for `version` is reachable from the
  * dist build or the source-tree fallback. Cheap synchronous check; safe
  * to call at construction time of clients/servers to fail fast on a pin
