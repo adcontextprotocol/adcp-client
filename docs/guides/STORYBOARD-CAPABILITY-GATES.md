@@ -19,12 +19,13 @@ A predicate is either a path predicate or an `any_of` group.
 
 ## Which response gates read
 
-Gates read the agent profile's `get_adcp_capabilities` response. On a run pinned
-to a prerelease (for example `3.3.0-rc.3`), discovery first goes out unpinned.
-When the agent lists that exact prerelease in `adcp.supported_versions`, the
+Gates read the agent profile's `get_adcp_capabilities` response. Discovery first
+goes out unpinned, whatever release the run is pinned to. When the agent lists
+the run's exact release (for example `3.3` or `3.3-rc.3`) in
+`adcp.supported_versions` but served the unpinned answer at another release, the
 runner asks again at the pin and builds the profile from the pinned answer, so
 preview-only `experimental_features` gates apply. An agent that does not list
-the prerelease is profiled from its unpinned answer.
+the release is profiled from its unpinned answer.
 
 ## Path predicates
 

@@ -20,7 +20,7 @@ import {
 } from '@modelcontextprotocol/client';
 import { createHmac } from 'node:crypto';
 import { createMCPRequestHeaders } from '../auth';
-import { is401Error } from '../errors';
+import { is401Error, markTransientMCPNegotiationFailure } from '../errors';
 import { withSpan, injectTraceHeaders } from '../observability/tracing';
 import {
   currentMCPConnectionScopeKey,
@@ -517,7 +517,7 @@ async function createNegotiatedClient(
         throw legacyFailureSupersedesProbe(legacyError) ? legacyError : withRetryAfter(error, throttleRetryAfter);
       });
     }
-    throw withRetryAfter(error, throttleRetryAfter);
+    throw markTransientMCPNegotiationFailure(withRetryAfter(error, throttleRetryAfter));
   }
 }
 
