@@ -435,6 +435,8 @@ they share.
   TypeScript type changes from a non-empty tuple (`[T, ...T[]]`) to `T[]`; the
   minimum is still validated at runtime. Code that relied on the tuple to read
   `[0]` without a check needs one.
+  The exported types that changed are listed under
+  [Non-empty tuples that became arrays](#non-empty-tuples-that-became-arrays).
 - **`targeting_kvs` is not length-bounded in 17.0.0.** The two `maxItems`
   bounds on `targeting_kvs` in the context-match and provider context-match
   responses are deferred upstream until `@adcp/sdk` 17.0.1, whose code generator
@@ -443,6 +445,69 @@ they share.
 - **Unchanged.** The proposal-terms review table, the canonical storyboard
   fixtures and the reporting-subscription vectors are the same as rc.3; the
   fixtures and vectors are rebound to the `v3.3.0` tag.
+
+### Non-empty tuples that became arrays
+
+Dropping the non-empty tuple types for bounded arrays (#3472, which avoids
+TypeScript's TS2589 "type instantiation is excessively deep") changed these
+exported types between 17.0.0-rc.6 and 17.0.0. Each was `[T, ...T[]]` and is
+now `T[]` with the same `T`. The list comes from diffing the published
+`dist/lib/types/core.generated.d.ts` and `tools.generated.d.ts` of the two
+packages; the per-tool type modules re-export the same types. The minimum
+length is still validated at runtime, so only code that reads `[0]` (or
+destructures the first element) without a length check needs a change.
+
+| Type and property | Type in 17.0.0 |
+| --- | --- |
+| `AccountRequest.errors` | `Error[]` |
+| `AgentDeclarations.webhook_signing_algorithms` | `('ed25519' \| 'ecdsa-p256-sha256')[]` |
+| `CanonicalForecastPoint.impression_basis_breakdown` | `ImpressionBasisBreakdownEntry[]` (was `[T, T, ...T[]]`, at least two) |
+| `CanonicalInstallment.guest_talent` | `Talent[]` |
+| `CanonicalInstallment.topics` | `string[]` |
+| `CanonicalProjectionReference.supported_delivery_types` | `('tag_url' \| 'inline_markup' \| 'paired_redirect')[]` |
+| `CreativeStagedUpdate.change_kinds` | `CreativeChangeKind[]` |
+| `DOOHInventorySummary.venue_counts` | `DOOHVenueCount[]` |
+| `DemographicGender.values` | `('female' \| 'male' \| 'non_binary')[]` |
+| `DemographicTargetingCapability.gender.execution_modes` | `('native' \| 'signals')[]` |
+| `DemographicTargetingCapability.gender.values` | `('female' \| 'male' \| 'non_binary')[]` |
+| `DemographicTargetingResolution.execution.age.interval_ids` | `string[]` |
+| `DemographicTargetingResolution.execution.age.signal_refs` | `SignalRef[]` |
+| `DemographicTargetingResolution.execution.gender.signal_refs` | `SignalRef[]` |
+| `DisplayTagAsset.sizes` | `{ … }[]` |
+| `DoohMetrics.impression_basis_breakdown` | `ImpressionBasisBreakdownEntry[]` (was `[T, T, ...T[]]`, at least two) |
+| `EvaluatorSpec.feature_requirement` | `FeatureRequirement[]` |
+| `EvaluatorSpec.rank_by` | `{ … }[]` |
+| `ExecutionRequirementReadiness.candidates` | `{ … }[]` |
+| `FileTransferDestination.accepted_formats` | `('jsonl' \| 'csv' \| 'parquet' \| 'avro' \| 'orc')[]` |
+| `GetSignalsCompletion.signal_pricing_group_rules` | `SignalPricingGroupRule[]` |
+| `GetSignalsResponse.signal_pricing_group_rules` | `SignalPricingGroupRule[]` |
+| `HTMLAsset.sizes` | `{ … }[]` |
+| `InstallmentPublication.posts` | `PublishedPostAsset[]` |
+| `InvoiceLine.reporting_adjustment_ids` | `string[]` |
+| `InvoiceLine.reporting_revision_ids` | `string[]` |
+| `Product.audience_activation.methods` | `AudienceActivationMethod[]` |
+| `ProductExecutionReadiness.requirements` | `ExecutionRequirementReadiness[]` |
+| `ProductFilters.audience_activation_methods` | `(…)[]` (the outer list; each entry's `directions` stays a non-empty tuple) |
+| `ProductIdentity.match_keys` | `(MatchKey & {})[]` |
+| `ReportingAdjustment.control_total_deltas` | `ReportingControlTotal[]` |
+| `ReportingAdjustmentReceipt.rejection_codes` | `string[]` |
+| `ReportingCoverage.limitations[].package_ids` | `ReportingPackageID[]` |
+| `ReportingDeliveryConfiguration.scope.media_buy_ids` | `ReportingMediaBuyID[]` |
+| `ReportingDeliveryConfigurationState.issues` | `ReportingStatusIssue[]` |
+| `ReportingReceipt.rejection_codes` | `string[]` |
+| `ReportingStatusIssue.media_buy_ids` | `ReportingMediaBuyID[]` |
+| `ReportingStatusIssue.package_ids` | `ReportingPackageID[]` |
+| `ReportingSubscriptionAccountExceptions.reasons` | `('offering_unsupported' \| … \| 'action_required')[]` |
+| `ReportingVerification.physical_checksums` | `(SHA256PhysicalChecksum \| SHA512PhysicalChecksum)[]` |
+| `RightsPricingOption.uses` | `RightUse[]` |
+| `SISponsoredContext.disclosure_obligation.jurisdictions` | `{ … }[]` |
+| `SignalDefinitionEnrichment.age_determination_bases` | `AgeDeterminationBasis[]` |
+| `SignalListing.age_determination_bases` | `AgeDeterminationBasis[]` |
+| `SignalTargetingRules.signal_pricing_group_rules` | `SignalPricingGroupRule[]` |
+| `VendorMetricProvenance.mechanisms` | `CollectionMechanism[]` |
+| `ZipAsset.sizes` | `{ … }[]` |
+
+`impression_basis_breakdown` was a two-element minimum (`[T, T, ...T[]]`).
 
 ## AdCP 3.3.0-rc.3
 
