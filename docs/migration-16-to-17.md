@@ -443,6 +443,35 @@ they share.
 - **Unchanged.** The proposal-terms review table, the canonical storyboard
   fixtures and the reporting-subscription vectors are the same as rc.3; the
   fixtures and vectors are rebound to the `v3.3.0` tag.
+- **Schema bundle directories switch to release precision at GA.** Every
+  prerelease bundle shipped under its full version
+  (`dist/lib/schemas-data/3.3.0-rc.3/`), so code that built
+  `schemas-data/${ADCP_VERSION}` for its own Ajv loader found it through every
+  prerelease. The GA bundle ships under `schemas-data/3.3/`, while
+  `ADCP_VERSION` is `'3.3.0'`, so that path no longer exists. Since 17.1, ask
+  the SDK instead: `getSchemaBundleRoot(ADCP_VERSION)` returns the directory
+  the SDK itself validates against, and `resolveBundleKey(version)` returns its
+  key (`'3.3.0'` and `'3.3'` give `'3.3'`; a prerelease keeps its full
+  version). `hasSchemaBundle(version)` tests for one first. All three are on
+  `@adcp/sdk` and `@adcp/sdk/version`
+  ([adcp-client#3855](https://github.com/adcontextprotocol/adcp-client/issues/3855)).
+- **Sellers accept `3.3-rc.3` as an alias for `3.3` (17.1, until 18.0).** The
+  rc.3 to 3.3.0 schema delta only adds bounds, so a `createAdcpServer` or
+  `createAdcpServerFromPlatform` seller serving 3.3 accepts a request pinned to
+  `adcp_version: '3.3-rc.3'`: it validates and dispatches the request as 3.3
+  (handlers see `adcp_version: '3.3'` and `ctx.servedAdcpVersion` `'3.3'`), and
+  the response echoes `'3.3-rc.3'`. The SDK replaces only an `adcp_version` it
+  stamped, so a response schema without a version field never gains one.
+  `get_adcp_capabilities` lists `'3.3-rc.3'` in `adcp.supported_versions`
+  after `'3.3'`, because a buyer sends a prerelease pin only to a seller that
+  lists it; with no `capabilities.supported_versions` configured, a GA server
+  now advertises the bundled window it serves (`['3.0', '3.1', '3.2', '3.3',
+  '3.3-rc.3']`). A seller that does not serve 3.3 keeps refusing rc.3 with
+  `VERSION_UNSUPPORTED`, since a prerelease pin never negotiates down. The
+  table is `ADCP_WIRE_VERSION_ALIASES`; the alias is a deprecation bridge
+  removed in `@adcp/sdk` 18.0. Set `wireVersionAliases: false` to refuse it
+  now ([adcp#9223](https://github.com/adcontextprotocol/adcp/issues/9223)).
+  Responses delivered later, such as task results and webhooks, carry `'3.3'`.
 
 ## AdCP 3.3.0-rc.3
 

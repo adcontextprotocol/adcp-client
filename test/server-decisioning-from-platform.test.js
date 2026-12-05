@@ -10954,10 +10954,20 @@ describe('createAdcpServerFromPlatform refuses options.capabilities', () => {
     assert.doesNotThrow(() => createAdcpServerFromPlatform(buildPlatform(), { ...baseOpts, capabilities: undefined }));
   });
 
-  it('advertises exactly the platform-declared supported_versions', async () => {
+  it('advertises the platform-declared supported_versions, plus the 3.3-rc.3 alias of a listed 3.3', async () => {
     const platform = buildPlatform();
     platform.capabilities.supported_versions = ['3.2', '3.3'];
     const server = createAdcpServerFromPlatform(platform, baseOpts);
+    const result = await dispatchCapabilities(server);
+    assert.notStrictEqual(result.isError, true, JSON.stringify(result.structuredContent));
+    // adcontextprotocol/adcp#9223: the alias is served as 3.3 until SDK 18.
+    assert.deepStrictEqual(result.structuredContent.adcp.supported_versions, ['3.2', '3.3', '3.3-rc.3']);
+  });
+
+  it('advertises exactly the platform-declared supported_versions with wireVersionAliases: false', async () => {
+    const platform = buildPlatform();
+    platform.capabilities.supported_versions = ['3.2', '3.3'];
+    const server = createAdcpServerFromPlatform(platform, { ...baseOpts, wireVersionAliases: false });
     const result = await dispatchCapabilities(server);
     assert.notStrictEqual(result.isError, true, JSON.stringify(result.structuredContent));
     assert.deepStrictEqual(result.structuredContent.adcp.supported_versions, ['3.2', '3.3']);
@@ -10976,8 +10986,9 @@ describe('createAdcpServerFromPlatform refuses options.capabilities', () => {
       assert.strictEqual(advertised[0], '3.0');
       assert.strictEqual(advertised.at(-1), toReleasePrecisionVersion(ADCP_VERSION));
     } else {
-      // A stable pin (3.3.0 GA) derives no window; the seller advertises its majors.
-      assert.strictEqual(advertised, undefined, JSON.stringify(advertised));
+      // A stable pin (3.3.0 GA) derives the bundled window so it can list the
+      // 3.3-rc.3 wire alias (adcontextprotocol/adcp#9223) after 3.3.
+      assert.deepStrictEqual(advertised, ['3.0', '3.1', '3.2', '3.3', '3.3-rc.3'], JSON.stringify(advertised));
       assert.deepStrictEqual(result.structuredContent.adcp.major_versions, [3]);
     }
   });

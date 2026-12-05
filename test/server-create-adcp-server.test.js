@@ -1,4 +1,5 @@
 const { ADCP_VERSION, COMPATIBLE_ADCP_VERSIONS, toReleasePrecisionVersion } = require('../dist/lib/version.js');
+const { ADCP_WIRE_VERSION_ALIASES } = require('../dist/lib/utils/adcp-version-aliases.js');
 const {
   responseSchemaComposesEnvelope,
   registerExternalSchemaRoot,
@@ -321,7 +322,10 @@ describe('createAdcpServer', () => {
         const caps = await callTool(server, 'get_adcp_capabilities', { adcp_version: '3.2' });
         if (capabilities?.supported_versions === undefined) {
           assert.deepEqual(
-            caps.adcp.supported_versions.filter(version => version.includes('-')),
+            // The 3.3-rc.3 wire alias is served as 3.3, not as a packaged preview.
+            caps.adcp.supported_versions.filter(
+              version => version.includes('-') && !(version in ADCP_WIRE_VERSION_ALIASES)
+            ),
             [previewWire],
             `${label}: advertised ${JSON.stringify(caps.adcp.supported_versions)}`
           );

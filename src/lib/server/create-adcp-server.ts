@@ -89,6 +89,7 @@ import { IdentityAuthorizationError, TrustRecordUnavailableError } from '../iden
 
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ADCP_WIRE_VERSION_ALIASES } from '../utils/adcp-version-aliases';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import {
   COMPATIBLE_ADCP_VERSIONS,
@@ -2033,6 +2034,25 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * releases, and no newer than `adcpVersion`.
    */
   defaultAdcpVersion?: AdcpVersion | (string & {});
+
+  /**
+   * Accept the wire-version aliases in {@link ADCP_WIRE_VERSION_ALIASES}
+   * (today `3.3-rc.3` for `3.3`). Defaults to `true`.
+   *
+   * An alias is accepted only while this server serves its target release
+   * exactly. A request pinned to the alias is then validated and dispatched
+   * as the target release (handlers see `adcp_version: '3.3'`), its response
+   * echoes the alias the buyer sent, and `get_adcp_capabilities` lists the
+   * alias in `adcp.supported_versions` after its target, so buyers that send
+   * a prerelease pin only on exact evidence can find it. When
+   * `capabilities.supported_versions` is unset, that list is the bundled
+   * window this server serves, the same derivation a preview server uses.
+   *
+   * Each alias is a deprecation bridge for buyers still on the last release
+   * candidate, and is removed in the next SDK major (`3.3-rc.3` in 18.0).
+   * Set `false` to refuse them with `VERSION_UNSUPPORTED` now.
+   */
+  wireVersionAliases?: boolean;
 
   /**
    * Called each time the framework converts a request up from, or a
@@ -4686,6 +4706,58 @@ function normalizeMediaBuyStatusCollision(response: McpToolResponse, toolName: s
   syncContentJsonText(response, sc, mirrorsStructuredContent);
 }
 
+/**
+ * Wrap every tool handler registered on `server` so a request pinned to a
+ * wire-version alias runs as the alias's target release, and its response
+ * echoes the alias the buyer sent (see `AdcpServerConfig.wireVersionAliases`).
+ * The echo replaces only an `adcp_version` the SDK already stamped with the
+ * target, so a response whose schema has no version field never gains one.
+ */
+function installWireVersionAliases(server: McpServer, aliases: ReadonlyMap<string, string>): void {
+  const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+  (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (...args: unknown[]) => {
+    const handlerIndex = args.length - 1;
+    const handler = args[handlerIndex];
+    if (typeof handler === 'function') {
+      args[handlerIndex] = async (params: unknown, extra: unknown) => {
+        const claimed = isPlainObject(params) ? params.adcp_version : undefined;
+        const target = typeof claimed === 'string' ? aliases.get(claimed) : undefined;
+        if (target === undefined) return handler(params, extra);
+        const response = await handler({ ...(params as Record<string, unknown>), adcp_version: target }, extra);
+        return echoWireVersionAlias(response, target, claimed as string);
+      };
+    }
+    return register(...args);
+  };
+}
+
+function echoWireVersionAlias(response: unknown, target: string, alias: string): unknown {
+  if (!isPlainObject(response)) return response;
+  const sc = response.structuredContent;
+  if (!isPlainObject(sc) || sc.adcp_version !== target) return response;
+  // Copy rather than mutate: the response may be a replayed or cached object
+  // that a later caller pinned to the target release receives too.
+  const mirrored = contentTextMirrorsStructuredContent(response as McpToolResponse, sc);
+  const structuredContent = { ...sc, adcp_version: alias };
+  const echoed = { ...response, structuredContent } as unknown as McpToolResponse;
+  if (mirrored && Array.isArray(echoed.content)) {
+    echoed.content = echoed.content.map((part, index) => (index === 0 ? { ...part } : part));
+    syncContentJsonText(echoed, structuredContent, true);
+  }
+  return echoed;
+}
+
+/** Append each accepted alias after its target in an advertised `supported_versions` list. */
+function withAdvertisedWireVersionAliases(
+  versions: readonly string[] | undefined,
+  aliases: ReadonlyMap<string, string>
+): readonly string[] | undefined {
+  if (!versions?.length || aliases.size === 0) return versions;
+  const listed = new Set(versions.map(version => parseAdcpRelease(version)?.value ?? version));
+  const extra = [...aliases].filter(([alias, target]) => listed.has(target) && !listed.has(alias)).map(([a]) => a);
+  return extra.length ? [...versions, ...extra] : versions;
+}
+
 function injectVersionIntoResponse(response: McpToolResponse, servedVersion: string | undefined): void {
   if (!servedVersion) return;
   // Normalize to release-precision (`3.1-beta.3`) before emitting — the wire
@@ -5579,6 +5651,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     version,
     adcpVersion: configuredAdcpVersion,
     defaultAdcpVersion: configuredDefaultAdcpVersion,
+    wireVersionAliases: acceptWireVersionAliases = true,
     mcpToolProfile = 'auto',
     requireCompactMutationAccountScope = false,
     strictAccountReferences = false,
@@ -5776,6 +5849,18 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   }
   const defaultAdcpVersion =
     configuredDefaultVersion ?? selectedDefault.advertisedVersion ?? selectedDefault.validationVersion;
+  // Wire-version aliases this server accepts: those whose target it serves
+  // exactly. A prerelease pin never negotiates down, so an alias whose target
+  // would be served as an older release stays refused.
+  const wireVersionAliases = new Map<string, string>();
+  if (acceptWireVersionAliases) {
+    for (const [alias, target] of Object.entries(ADCP_WIRE_VERSION_ALIASES)) {
+      const served = selectServedAdcpRelease({ adcp_version: target }, capConfig, adcpVersion, defaultAdcpVersion);
+      if (!isMcpToolResponse(served) && toReleasePrecisionVersion(served.validationVersion) === target) {
+        wireVersionAliases.set(alias, target);
+      }
+    }
+  }
   const proposalRefinementCapabilities = config.proposalNegotiation
     ? defineProposalRefinementCapabilities(config.proposalNegotiation.capabilities)
     : undefined;
@@ -6228,6 +6313,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     taskMessageQueue,
     instructions: resolvedInstructions,
   });
+  if (wireVersionAliases.size > 0) installWireVersionAliases(server, wireVersionAliases);
 
   // The release a framework error is stamped with when the request selected
   // none, matching the spec-tool dispatcher.
@@ -9948,13 +10034,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
 
   // Preview buyers require explicit exact-release evidence; the default
   // preview server advertises the same bundled window it actually serves.
-  const advertisedSupportedVersions = capConfig?.supported_versions?.length
-    ? capConfig.supported_versions
-    : protocolTaskRelease?.prerelease
-      ? bundledReleasesForMajors(capConfig?.major_versions ?? [protocolTaskRelease.major], protocolTaskRelease).map(
-          release => release.value
-        )
-      : undefined;
+  const advertisedSupportedVersions = withAdvertisedWireVersionAliases(
+    capConfig?.supported_versions?.length
+      ? capConfig.supported_versions
+      : protocolTaskRelease && (protocolTaskRelease.prerelease || wireVersionAliases.size > 0)
+        ? bundledReleasesForMajors(capConfig?.major_versions ?? [protocolTaskRelease.major], protocolTaskRelease).map(
+            release => release.value
+          )
+        : undefined,
+    wireVersionAliases
+  );
   const capabilitiesData: GetAdCPCapabilitiesResponse = {
     status: 'completed',
     adcp: {
