@@ -10,6 +10,7 @@ import {
   SourceBatchManifestV1Schema,
   type BasicSourceBatchManifestV1,
   type ReportingSourceManifestV1,
+  type ReportingDataThroughPrecisionV1,
   type SourceBatchManifestReferenceV1,
   type SourceBatchManifestV1,
   type SourceBatchObjectV1,
@@ -24,7 +25,8 @@ type ManifestEvidenceFields = {
   metricAvailability: ReportingSourceManifestV1['metricAvailability'];
   coverage: Pick<ReportingSourceManifestV1['coverage'], 'status' | 'constituents'>;
   observedAt: string;
-  dataThrough: string;
+  dataThrough: string | null;
+  dataThroughPrecision?: ReportingDataThroughPrecisionV1;
   finalityEvidence: ReportingSourceManifestV1['finality']['evidence'];
   acquiredAt: string;
   explicitZero: boolean;
@@ -92,6 +94,7 @@ export function buildReportingSourceManifestV1(
       ...request.period,
       observedAt: input.observedAt,
       dataThrough: input.dataThrough,
+      ...(input.dataThroughPrecision === undefined ? {} : { dataThroughPrecision: input.dataThroughPrecision }),
     },
     finality: {
       ...request.finality,
