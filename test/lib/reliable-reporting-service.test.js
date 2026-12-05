@@ -151,10 +151,12 @@ function zonedFixture(
     periodTimezone,
     accountResolved,
     retentionDays,
+    evictSettled,
   } = {}
 ) {
   const zoned = adapter();
   if (retentionDays !== undefined) zoned.sourceOffering.retentionDays = retentionDays;
+  if (evictSettled) zoned.inlineReplayRetention = { evictSettled: true };
   // `account_resolved` leaves the zone unknown until the account is resolved,
   // so the construction-time gate cannot see it and install-time validation is
   // what runs. Pinning it instead makes construction the decisive gate.
@@ -164,6 +166,9 @@ function zonedFixture(
   if (accountResolved) delete zoned.sourceOffering.sourceTimezone.ianaTimezone;
   if (minimumWindow) {
     zoned.sourceOffering.windowing = { ...zoned.sourceOffering.windowing, minimumWindow };
+  }
+  if (/^PT/.test(periodDuration) && periodDuration !== 'PT24H') {
+    zoned.sourceOffering.cadence = { ...zoned.sourceOffering.cadence, fastestSafeCadence: periodDuration };
   }
   const { period_timezone_policy, period_timezone, ...base } = zoned.deliveryOffering.schedule;
   zoned.deliveryOffering.schedule =
@@ -1884,6 +1889,25 @@ describe('ReliableReportingService', () => {
     // UTC-aligned offerings need a zero-offset source timezone, and the zone is
     // pinned, so this is decidable before the offering is ever published.
     assert.throws(() => zonedFixture('Asia/Kolkata', { alignment: 'utc' }), /UTC offset is zero/);
+    assert.throws(
+      () =>
+        zonedFixture('Asia/Kolkata', {
+          alignment: 'utc',
+          periodDuration: 'PT5M',
+          minimumWindow: 'PT5M',
+        }),
+      /UTC offset is zero/
+    );
+
+    assert.throws(
+      () =>
+        zonedFixture('Australia/Lord_Howe', {
+          periodDuration: 'PT1H',
+          minimumWindow: 'PT1H',
+        }),
+      /period phase across UTC offset changes/,
+      'a 30-minute offset change cannot be represented by an hourly elapsed grid'
+    );
 
     // An anchor off the protocol period boundary: the executor refuses every
     // slice, so the generation must never install.
@@ -1935,15 +1959,6 @@ describe('ReliableReportingService', () => {
       /UTC offset|schedule-origin offset/
     );
 
-    // Sub-day windows have no source-local midnight boundary, so the offering
-    // is refused at construction and never reaches capabilities. The inline
-    // executor rejects the window first; an injected executor would instead
-    // trip the delivery-offering whole-day gate.
-    assert.throws(
-      () => zonedFixture('UTC', { periodDuration: 'PT12H', minimumWindow: 'PT12H' }),
-      /whole source-day fixed windows|not a whole number of source-local days/
-    );
-
     // A historical anchor whose offset change lands between the anchor and the
     // periods being generated now. Asia/Almaty held UTC+6 through 2023 and
     // moved to UTC+5 on 2024-03-01, so a 2022 generation looks stable for its
@@ -1987,6 +2002,110 @@ describe('ReliableReportingService', () => {
       );
       assert.equal(installed.sourceTimezone, 'Asia/Kolkata');
     }
+  });
+
+  test('plans every elapsed PT5M period across source-timezone DST days', async () => {
+    const cases = [
+      ['2026-02-01T05:00:00.000Z', '2026-02-02T05:00:00.000Z', 288],
+      ['2026-03-08T05:00:00.000Z', '2026-03-09T04:00:00.000Z', 276],
+      ['2026-11-01T04:00:00.000Z', '2026-11-02T05:00:00.000Z', 300],
+    ];
+
+    for (const [start, end, expected] of cases) {
+      const { service } = zonedFixture('America/New_York', {
+        periodDuration: 'PT5M',
+        minimumWindow: 'PT5M',
+        retentionDays: 400,
+      });
+      await service.installConfiguration(
+        configuration({
+          expectedSourceTimezone: 'America/New_York',
+          schedule: {
+            anchor: new Date(reportingScheduleOriginV1('source_timezone', 'America/New_York')).toISOString(),
+            periodMilliseconds: 300_000,
+            deliverySlaMilliseconds: 0,
+            recoveryWindowMilliseconds: 86_400_000,
+          },
+        }),
+        { account: { id: 'account-a', ctx_metadata: {} }, historyStart: start }
+      );
+
+      const planned = await service.producer.planObligations(new Date(end), {
+        account_id: 'account-a',
+        maxObligations: 1_000,
+      });
+
+      assert.equal(planned.length, expected, `${start}..${end}`);
+      assert.ok(planned.every(obligation => Date.parse(obligation.period.end) <= Date.parse(end)));
+    }
+  });
+
+  test('commits and pages 288 zero-row PT5M revisions for one account-day', async () => {
+    const start = '2026-12-01T05:00:00.000Z';
+    const end = '2026-12-02T05:00:00.000Z';
+    const { service, store } = zonedFixture('America/New_York', {
+      periodDuration: 'PT5M',
+      minimumWindow: 'PT5M',
+      retentionDays: 400,
+      evictSettled: true,
+    });
+    await service.installConfiguration(
+      configuration({
+        expectedSourceTimezone: 'America/New_York',
+        schedule: {
+          anchor: new Date(reportingScheduleOriginV1('source_timezone', 'America/New_York')).toISOString(),
+          periodMilliseconds: 300_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      }),
+      { account: { id: 'account-a', ctx_metadata: {} }, historyStart: start }
+    );
+    assert.equal(
+      (
+        await service.producer.planObligations(new Date(Date.parse(start) + 300_000 - 1), {
+          account_id: 'account-a',
+        })
+      ).length,
+      0,
+      'the first PT5M obligation is not exposed before its period ends'
+    );
+
+    const cycle = await service.runCycle({
+      accountId: 'account-a',
+      now: new Date(end),
+      maxObligations: 288,
+      maxWorkerIterations: 288,
+      maxHistorySlicesPerSource: 288,
+    });
+    assert.equal(cycle.planned, 288);
+    assert.equal(cycle.revisionsCommitted, 288);
+    store.ledgerAsOf = new Date(Date.parse(end) + 1).toISOString();
+
+    const periodIds = new Set();
+    const revisionIds = new Set();
+    let cursor;
+    do {
+      const status = await service.platform.getReportingStatus(
+        {
+          account: { account_id: 'account-a' },
+          view: 'periods',
+          period: { start, end },
+          pagination: { max_results: 100, ...(cursor ? { cursor } : {}) },
+        },
+        { account: { id: 'account-a' }, agent: { agent_url: 'https://buyer.example' } }
+      );
+      assert.equal(status.pagination.total_count, 576);
+      for (const period of status.periods) periodIds.add(period.reporting_obligation_id);
+      for (const revision of status.revisions) {
+        revisionIds.add(revision.reporting_revision_id);
+        assert.equal(revision.row_count, 0);
+      }
+      cursor = status.pagination.has_more ? status.pagination.cursor : undefined;
+    } while (cursor);
+
+    assert.equal(periodIds.size, 288);
+    assert.equal(revisionIds.size, 288);
   });
 
   test('keeps a legacy cumulative delivery handler reachable after installing reporting', async () => {

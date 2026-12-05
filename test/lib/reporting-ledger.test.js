@@ -1924,13 +1924,14 @@ describe('seller reporting ledger', () => {
     const store = new MemoryLedgerStore();
     const request = redactedReportingSourceRequestV1();
     let completeNotificationAttempts = 0;
-    const source = createInlineReportingSourceExecutor(
-      () => [
-        { media_buy_id: 'fixture-media-buy', impressions: 3, spend: '1.2500' },
+    let snapshotNumber = 0;
+    const source = createInlineReportingSourceExecutor(() => {
+      snapshotNumber += 1;
+      return [
+        { media_buy_id: 'fixture-media-buy', impressions: snapshotNumber === 1 ? 3 : 4, spend: '1.2500' },
         { media_buy_id: 'fixture-media-buy', impressions: 0, spend: 0 },
-      ],
-      redactedReportingSourceOfferingV1
-    );
+      ];
+    }, redactedReportingSourceOfferingV1);
     const producer = createReportingProducer({
       store,
       source,
@@ -2319,6 +2320,110 @@ describe('seller reporting ledger', () => {
     const restatement = await producer.runWorker({ now: () => new Date(anchor + 3 * 86_400_000), maxIterations: 1 });
     assert.equal(restatement.revisionsCommitted, 1);
     assert.equal((await store.listRevisions(planned[0].reporting_obligation_id)).length, 2);
+  });
+
+  test('publishes only changed PT5M re-reads and recovers a committed revision without duplication', async () => {
+    const store = new MemoryLedgerStore();
+    const request = redactedReportingSourceRequestV1();
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT5M';
+    offering.windowing.maximumWindow = 'PT5M';
+    offering.cadence.fastestSafeCadence = 'PT5M';
+    let fetches = 0;
+    const source = createInlineReportingSourceExecutor(() => {
+      fetches += 1;
+      if (fetches < 3) return [];
+      return [{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 1, spend: '0.10' }];
+    }, offering);
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const anchor = Date.parse(request.period.start);
+    const period = 5 * 60_000;
+    await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'pacing',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: period,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 60 * 60_000,
+        restatementMilliseconds: [10 * 60_000, 15 * 60_000],
+        periodDuration: 'PT5M',
+        alignment: 'source_timezone',
+        periodTimezone: 'UTC',
+        deliverySlaDuration: 'PT0S',
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+    [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+    const [obligation] = await producer.planObligations(new Date(anchor + period).toISOString());
+
+    const initial = await producer.runWorker({ now: () => new Date(anchor + period + 1), maxIterations: 1 });
+    assert.equal(initial.revisionsCommitted, 1, 'the first zero-row snapshot is a committed revision');
+    const storedInitial = [...store.revisions.values()][0];
+    delete storedInitial.sourceContentFingerprint;
+    const unchanged = await producer.runWorker({
+      now: () => new Date(anchor + period + 10 * 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(unchanged.revisionsCommitted, 0);
+    assert.equal((await store.listRevisions(obligation.reporting_obligation_id)).length, 1);
+
+    const successfulRead = structuredClone(store.obligations.get(obligation.reporting_obligation_id).lastSourceRead);
+    store.obligations.get(obligation.reporting_obligation_id).lastSourceRead.observedAt = new Date(
+      anchor + period + 60 * 60_000
+    ).toISOString();
+    const regressed = await producer.runWorker({
+      now: () => new Date(anchor + period + 15 * 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(regressed.failed, 1, 'a changed read cannot regress behind a suppressed successful read');
+    assert.equal((await store.listRevisions(obligation.reporting_obligation_id)).length, 1);
+    store.obligations.get(obligation.reporting_obligation_id).lastSourceRead = successfulRead;
+
+    const commitRevision = store.commitRevision.bind(store);
+    let interruptAfterCommit = true;
+    store.commitRevision = async (...args) => {
+      const committed = await commitRevision(...args);
+      if (interruptAfterCommit) {
+        interruptAfterCommit = false;
+        throw new Error('fixture worker interruption after durable commit');
+      }
+      return committed;
+    };
+    const interrupted = await producer.runWorker({
+      now: () => new Date(anchor + period + 15 * 60_000 + 30_000),
+      maxIterations: 1,
+    });
+    assert.equal(interrupted.failed, 1);
+    store.commitRevision = commitRevision;
+
+    await producer.runWorker({
+      now: () => new Date(anchor + period + 16 * 60_000),
+      maxIterations: 1,
+    });
+    const revisions = await store.listRevisions(obligation.reporting_obligation_id);
+    assert.equal(revisions.length, 2);
+    assert.equal(revisions[0].binding.rowCount, 0);
+    assert.equal(revisions[1].binding.rowCount, 1);
+    assert.equal(fetches, 3, 'crash recovery replays the committed source execution key');
   });
 
   describe('conditional (partial-support) metrics', () => {

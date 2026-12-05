@@ -1493,12 +1493,37 @@ describe('createInlineReportingSourceExecutor', () => {
     }
   });
 
-  test('rejects offerings whose advertised windows cannot be fetched by date', () => {
-    const hourly = structuredClone(redactedReportingSourceOfferingV1);
-    hourly.grain = 'source_hour';
-    hourly.windowing.minimumWindow = 'PT1H';
-    hourly.windowing.maximumWindow = 'PT1H';
-    assert.throws(() => createInlineReportingSourceExecutor(() => [], hourly), /whole source-day fixed windows/);
+  test('fetches sub-day windows with exact RFC 3339 period bounds', async () => {
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT5M';
+    offering.windowing.maximumWindow = 'PT5M';
+    offering.sourceTimezone.ianaTimezone = 'America/New_York';
+    let fetched;
+    const source = createInlineReportingSourceExecutor(input => {
+      fetched = input;
+      return {
+        reporting_period: { start: input.start_date, end: input.end_date },
+        reporting_rows: [],
+      };
+    }, offering);
+    const slice = request('fixture-inline-five-minute-window');
+    slice.period = {
+      ...slice.period,
+      sourceLocalDate: '2026-03-08',
+      start: '2026-03-08T06:55:00.000Z',
+      end: '2026-03-08T07:00:00.000Z',
+      sourceTimezone: 'America/New_York',
+      sourceReadCutoffAt: '2026-03-08T07:00:00.000Z',
+      grain: offering.grain,
+      windowing: structuredClone(offering.windowing),
+    };
+
+    const result = await source.execute(slice, context());
+
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(fetched.start_date, slice.period.start);
+    assert.equal(fetched.end_date, slice.period.end);
   });
 
   test('advertises only the one wire format the inline executor emits', () => {
