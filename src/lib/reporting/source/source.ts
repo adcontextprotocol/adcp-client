@@ -719,6 +719,31 @@ export function reportingUtcOffsetChangesV1(timeZone: string, startMs: number, e
   return reportingUtcOffsetMinutesV1(timeZone, endMs) !== baseline;
 }
 
+/**
+ * True when every UTC offset observed in `[startMs, endMs]` differs from the
+ * first by a whole number of reporting periods. In that case an elapsed grid
+ * retains the same source-local wall-clock phase across each offset change.
+ */
+export function reportingUtcOffsetsPreservePeriodPhaseV1(
+  timeZone: string,
+  startMs: number,
+  endMs: number,
+  periodMs: number
+): boolean {
+  if (!Number.isSafeInteger(periodMs) || periodMs <= 0 || !Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+    throw new TypeError('Reporting period phase requires finite bounds and a positive integer period');
+  }
+  const baseline = reportingUtcOffsetMinutesV1(timeZone, startMs) * 60_000;
+  const preservesPhase = (instant: number) => {
+    const difference = reportingUtcOffsetMinutesV1(timeZone, instant) * 60_000 - baseline;
+    return ((difference % periodMs) + periodMs) % periodMs === 0;
+  };
+  for (let instant = startMs; instant < endMs; instant += REPORTING_OFFSET_PROBE_STEP_MS_V1) {
+    if (!preservesPhase(instant)) return false;
+  }
+  return preservesPhase(endMs);
+}
+
 /** True when `instantMs` is exactly 00:00:00.000 local time in `timeZone`. */
 export function reportingIsSourceLocalMidnightV1(instantMs: number, timeZone: string): boolean {
   if (instantMs % 1_000 !== 0) return false;

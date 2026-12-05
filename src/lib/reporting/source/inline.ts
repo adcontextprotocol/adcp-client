@@ -16,7 +16,6 @@ import {
 } from './manifest';
 import {
   completedReportingSourceResponseV1,
-  reportingIsoDurationMillisecondsV1,
   ReportingMetricOrDimensionNameV1Schema,
   reportingSourceCapabilitiesV1,
   ReportingSourceErrorV1Schema,
@@ -38,7 +37,9 @@ export interface InlineReportingDeliveryRequestV1 {
     | Readonly<{ constituent_id: string; media_buy_id: string; package_id?: never }>
     | Readonly<{ constituent_id: string; media_buy_id: string; package_id: string }>
   >;
+  /** Source-local date for whole-day windows; RFC 3339 instant for sub-day windows. */
   start_date: string;
+  /** Source-local date for whole-day windows; RFC 3339 instant for sub-day windows. */
   end_date: string;
   /** Exact source observation ceiling for snapshot reads within the requested period. */
   source_read_cutoff_at: string;
@@ -406,13 +407,8 @@ function createInlineExecutorWithCapacities(
   if (!parsedOffering.applicability.constituentKinds.includes('media_buy')) {
     throw new TypeError('Inline reporting requires media_buy constituent applicability');
   }
-  if (
-    parsedOffering.grain !== 'source_day' ||
-    parsedOffering.windowing.kind !== 'fixed_closed_window' ||
-    reportingIsoDurationMillisecondsV1(parsedOffering.windowing.minimumWindow) % 86_400_000 !== 0 ||
-    reportingIsoDurationMillisecondsV1(parsedOffering.windowing.maximumWindow) % 86_400_000 !== 0
-  ) {
-    throw new TypeError('Inline reporting requires whole source-day fixed windows');
+  if (parsedOffering.windowing.kind !== 'fixed_closed_window') {
+    throw new TypeError('Inline reporting requires fixed closed windows');
   }
   const format = parsedOffering.formats.find(
     candidate =>
@@ -492,7 +488,7 @@ function createInlineExecutorWithCapacities(
         return failure(
           'UNSUPPORTED_OFFERING',
           'terminal',
-          'Inline reporting requires delivery windows of whole source-local days'
+          'Inline reporting requires delivery bounds that match the requested period'
         );
       }
       if (
@@ -2655,8 +2651,11 @@ function projectSnapshotRow(
 function inlineDeliveryDates(request: ReportingSourceSliceRequestV1): { start: string; end: string } {
   const start = sourceLocalDayStartDate(request.period.start, request.period.sourceTimezone);
   const end = sourceLocalDayStartDate(request.period.end, request.period.sourceTimezone);
-  if (start !== request.period.sourceLocalDate) throw new RangeError('sourceLocalDate does not match period start');
-  return { start, end };
+  if (start !== undefined && start !== request.period.sourceLocalDate) {
+    throw new RangeError('sourceLocalDate does not match period start');
+  }
+  if (start !== undefined && end !== undefined) return { start, end };
+  return { start: request.period.start, end: request.period.end };
 }
 
 /**
@@ -2905,10 +2904,8 @@ function createAdmissionReclaimer(
  * to under `reporting-schedule.json` `period_generation`, so a 23- or 25-hour local day is still one
  * whole date the upstream can be asked for.
  */
-function sourceLocalDayStartDate(instant: string, timeZone: string): string {
-  const date = reportingLocalDayStartDateV1(Date.parse(instant), timeZone);
-  if (date === undefined) throw new RangeError('Reporting boundary does not start a source-local day');
-  return date;
+function sourceLocalDayStartDate(instant: string, timeZone: string): string | undefined {
+  return reportingLocalDayStartDateV1(Date.parse(instant), timeZone);
 }
 
 function deliveryPeriodBoundaryMatches(actual: unknown, wireDate: string, instant: string): boolean {

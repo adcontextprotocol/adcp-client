@@ -3810,7 +3810,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(await otherActivity.pruneProjected({ limit: 2 }), 1);
   });
 
-  test('transactionally emits schema-valid ledger-change and delivery-ready events', async () => {
+  test('transactionally emits ledger-change for a zero-row first revision and delivery-ready events', async () => {
     const isolated = isolatedActivity('all-event-types');
     const accountId = 'account-events';
     await installSubscription('tenant-a', 'principal-events', accountId, 'https://buyer.example/events', {
@@ -3826,7 +3826,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.ok(lease);
 
     const canonicalize = require('@adcp/sdk').canonicalize;
-    const rows = [{ media_buy_id: 'media-buy-all-event-types', impressions: 7 }];
+    const rows = [];
     const reportingRevisionId = 'rrev_all_event_types';
     const bytes = Buffer.from(
       canonicalize({
@@ -3869,6 +3869,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.ok(ledgerDelivery);
     assert.equal(ledgerDelivery.body.notification_type, 'reporting.ledger_changed');
     assert.equal(ledgerDelivery.body.change_kind, 'revision_published');
+    assert.equal(revision.binding.rowCount, 0);
     assert.notEqual(ledgerDelivery.body.fired_at, revision.createdAt, 'the authoritative database clock is used');
 
     const adjustment = {
