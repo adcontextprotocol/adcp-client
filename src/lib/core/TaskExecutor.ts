@@ -39,7 +39,13 @@ import {
 import { withPreparedProtocolToolCall } from '../protocols/prepared-call-context';
 import { getAuthToken } from '../auth';
 import { getSignedRequestRejection } from '../protocols/signedRequestRejection';
-import { is401Error, adcpErrorToTypedError, AuthenticationRequiredError, ConfigurationError } from '../errors';
+import {
+  is401Error,
+  adcpErrorToTypedError,
+  AuthenticationRequiredError,
+  ConfigurationError,
+  MCPNegotiationTransportError,
+} from '../errors';
 import type { ADCPError } from '../errors';
 import type { DeferredTaskState, DeferredTaskStorage } from '../storage/interfaces';
 import {
@@ -6458,7 +6464,9 @@ export class TaskExecutor {
       error: error.message || String(error),
       adcpError: adcpErrorInfo,
       errorInstance:
-        authenticationErrorInstance(error, agent.agent_uri) ?? this.buildErrorInstance(taskId, adcpErrorInfo),
+        authenticationErrorInstance(error, agent.agent_uri) ??
+        this.buildErrorInstance(taskId, adcpErrorInfo) ??
+        MCPNegotiationTransportError.from(error, agent.agent_uri),
       correlationId,
       metadata: this.buildMetadata({
         taskId,

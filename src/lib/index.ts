@@ -776,6 +776,10 @@ export {
   IdempotencyExpiredError,
   ResponseTooLargeError,
   AgentRateLimitedError,
+  MCPNegotiationTransportError,
+  MCP_NEGOTIATION_TRANSPORT_ERROR_CODE,
+  isMCPNegotiationTransportError,
+  isTransientMCPNegotiationFailure,
   ActionNotAllowedError,
   PreparedFixturesDeniedError,
   ReportingSubscriptionError,
@@ -2432,6 +2436,7 @@ export {
   sellerAdvertises31,
   shouldOmit31Fields,
 } from './utils/adcp-version-config';
+export { getSchemaBundleRoot, hasSchemaBundle, resolveBundleKey } from './validation/schema-loader';
 export { redactSecrets } from './utils/redact-secrets';
 
 // ====== OBSERVABILITY ======

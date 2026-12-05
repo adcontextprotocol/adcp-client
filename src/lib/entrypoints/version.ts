@@ -25,3 +25,4 @@ export {
   sellerAdvertises31,
   shouldOmit31Fields,
 } from '../utils/adcp-version-config';
+export { getSchemaBundleRoot, hasSchemaBundle, resolveBundleKey } from '../validation/schema-loader';
