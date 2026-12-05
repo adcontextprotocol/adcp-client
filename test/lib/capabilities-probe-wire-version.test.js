@@ -146,25 +146,24 @@ describe('capabilities probe over MCP sends the wire pin', () => {
 
   after(() => new Promise(resolve => server.close(resolve)));
 
-  const e2eCases = [
-    { label: 'bundle 3.2.1', options: { adcpVersion: '3.2.1' }, wire: '3.2' },
-    { label: 'bundle 3.1.24', options: { adcpVersion: '3.1.24' }, wire: '3.1' },
+  // Only an explicit envelope pins discovery; the report then names the pin,
+  // which is what the seller refused.
+  const pinnedCases = [
+    { label: 'bundle 3.2.1', options: { adcpVersion: '3.2.1', versionEnvelope: 'auto' }, wire: '3.2' },
+    { label: 'bundle 3.1.24', options: { adcpVersion: '3.1.24', versionEnvelope: 'auto' }, wire: '3.1' },
     {
-      label: 'rc.7 bundle with an explicit envelope',
+      label: 'rc.7 bundle',
       options: { adcpVersion: '3.2.1', wireAdcpVersion: '3.2.0-rc.7', versionEnvelope: 'auto' },
       wire: '3.2-rc.7',
-      pinnedOnly: true,
     },
   ];
 
-  for (const { label, options, wire, pinnedOnly } of e2eCases) {
-    test(`${label}: sends and reports "${wire}"`, async () => {
+  for (const { label, options, wire } of pinnedCases) {
+    test(`${label} with an explicit envelope: sends and reports "${wire}"`, async () => {
       seen.length = 0;
       const client = createTestClient(baseUrl, 'mcp', options);
       const { profile } = await discoverAgentProfile(client, undefined, options.adcpVersion);
-      // A refused stable pin is retried once unpinned; an explicit envelope is not.
-      assert.deepStrictEqual(seen, pinnedOnly ? [wire] : [wire, undefined]);
-      // Both refused: the report names the pin, which is what the seller refused.
+      assert.deepStrictEqual(seen, [wire]);
       assert.strictEqual(
         profile.capabilities_probe_error,
         `VERSION_UNSUPPORTED: requested "${wire}"; seller supports "3.0"`
@@ -172,14 +171,24 @@ describe('capabilities probe over MCP sends the wire pin', () => {
     });
   }
 
-  test('a preview wire bundle discovers unpinned and names no requested release', async () => {
-    seen.length = 0;
-    const client = createTestClient(baseUrl, 'mcp', { adcpVersion: '3.2.1', wireAdcpVersion: '3.2.0-rc.7' });
-    const { profile } = await discoverAgentProfile(client, undefined, '3.2.1');
-    assert.deepStrictEqual(seen, [undefined]);
-    assert.strictEqual(
-      profile.capabilities_probe_error,
-      'VERSION_UNSUPPORTED: requested version is unsupported; seller supports "3.0"'
-    );
-  });
+  // Discovery establishes the version, so by default it carries no pin, for a
+  // stable bundle and a preview wire release alike.
+  const unpinnedCases = [
+    { label: 'bundle 3.2.1', options: { adcpVersion: '3.2.1' } },
+    { label: 'bundle 3.1.24', options: { adcpVersion: '3.1.24' } },
+    { label: 'a preview wire bundle', options: { adcpVersion: '3.2.1', wireAdcpVersion: '3.2.0-rc.7' } },
+  ];
+
+  for (const { label, options } of unpinnedCases) {
+    test(`${label}: discovers unpinned and names no requested release`, async () => {
+      seen.length = 0;
+      const client = createTestClient(baseUrl, 'mcp', options);
+      const { profile } = await discoverAgentProfile(client, undefined, options.adcpVersion);
+      assert.deepStrictEqual(seen, [undefined]);
+      assert.strictEqual(
+        profile.capabilities_probe_error,
+        'VERSION_UNSUPPORTED: requested version is unsupported; seller supports "3.0"'
+      );
+    });
+  }
 });

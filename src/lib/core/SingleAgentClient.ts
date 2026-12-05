@@ -217,6 +217,7 @@ import {
   TaskTimeoutError,
   VersionUnsupportedError,
   is401Error,
+  MCPNegotiationTransportError,
 } from '../errors';
 import * as sdkErrors from '../errors';
 import { createAgentTransportFetch, isLikelyPrivateUrl } from '../net';
@@ -2152,18 +2153,23 @@ function isCapabilityEvidence(value: unknown): value is AdcpCapabilities {
 }
 
 /**
- * Whether an unpinned capabilities answer lists the exact preview `pin` in
+ * Whether an unpinned capabilities answer lists the exact `pin` in
  * `supported_versions` while it was served at another release.
+ *
+ * For a preview pin, an answer without an `adcp_version` echo counts as served
+ * elsewhere: a seller serves a preview only to an exact pin. For a stable pin
+ * the echo must name another release. AdCP 3.1+ sellers echo the served
+ * release, so a missing echo marks a 3.0-era seller, whose unpinned answer is
+ * already the one it would give at the pin.
  */
-function advertisesPreviewElsewhere(result: TaskResult<unknown>, pin: string): boolean {
-  if (!result.success || result.status !== 'completed') return false;
+function advertisesPinElsewhere(result: TaskResult<unknown>, pin: string | undefined): boolean {
+  if (pin === undefined || !result.success || result.status !== 'completed') return false;
   const data = result.data as { adcp_version?: unknown; adcp?: { supported_versions?: unknown } } | null | undefined;
   const advertised = data?.adcp?.supported_versions;
-  return (
-    Array.isArray(advertised) &&
-    advertisesExactAdcpRelease(pin, advertised) &&
-    !advertisesExactAdcpRelease(pin, [data?.adcp_version])
-  );
+  if (!Array.isArray(advertised) || !advertisesExactAdcpRelease(pin, advertised)) return false;
+  const served = data?.adcp_version;
+  if (parseAdcpRelease(pin)?.prerelease === undefined && typeof served !== 'string') return false;
+  return !advertisesExactAdcpRelease(pin, [served]);
 }
 
 /** Collapse a full-semver `adcp_version` param to its wire form: `3.3.0-rc.3` → `3.3-rc.3`. */
@@ -4447,6 +4453,7 @@ export class SingleAgentClient {
     let got401 = false;
     let first401Error: unknown;
     let firstWorkingUrl: string | undefined;
+    let providedUriTransientError: MCPNegotiationTransportError | undefined;
 
     // Test each URL
     for (const url of uniqueUrls) {
@@ -4468,6 +4475,10 @@ export class SingleAgentClient {
         got401 = true;
         first401Error ??= result.error;
       }
+      // The registered URL answered the version-negotiation probe with a
+      // transient HTTP failure (502/503/504, ...): the seller is down, which
+      // says nothing about whether agent_uri is the MCP endpoint.
+      if (url === providedUri) providedUriTransientError ??= MCPNegotiationTransportError.from(result.error, url);
     }
 
     if (firstWorkingUrl) {
@@ -4502,6 +4513,8 @@ export class SingleAgentClient {
       });
       throw new AuthenticationRequiredError(providedUri, undefined, undefined, challenge ?? undefined);
     }
+
+    if (providedUriTransientError) throw providedUriTransientError;
 
     // None worked and no 401 - generic discovery failure.
     // The most common cause is `agent_uri` pointing at the host root when the
@@ -10346,17 +10359,20 @@ export class SingleAgentClient {
   /**
    * Dispatch `get_adcp_capabilities` under the discovery version rule.
    *
-   * A preview pin goes out unpinned (see {@link capabilityDiscoveryEnvelope}).
-   * When that unpinned answer lists the exact preview pin in
-   * `supported_versions`, discovery is re-probed once at the pin, because a
-   * seller serves a preview only to an exact pin. A pinned discovery the seller
-   * refuses with `VERSION_UNSUPPORTED` is retried once unpinned. Neither
-   * applies when the caller chose the pin, with version fields in `params` or
-   * an `explicitEnvelope`: the seller's refusal, carrying its
-   * `supported_versions` in `adcpError.details`, is the answer. A caller
-   * `operationId` also skips both, since the second dispatch would need an id
-   * of its own. Only a successful second dispatch replaces the first answer,
-   * whose diagnostics name the release actually sent.
+   * Discovery goes out version-neutral by default, for every client pin (see
+   * {@link capabilityDiscoveryEnvelope}): it is the call that establishes the
+   * version, and a strict 3.0 seller may refuse a versioned discovery call.
+   * When that unpinned answer lists the client's exact pin in
+   * `supported_versions` but was served at another release, discovery is
+   * re-probed once at the pin, so the capabilities the client caches are shaped
+   * to its own release. The re-probe does not apply when the caller chose the
+   * pin, with version fields in `params` or an `explicitEnvelope` (for example
+   * `versionEnvelope: 'auto'`, the opt-in for a versioned probe): the seller's
+   * answer, or its refusal carrying `supported_versions` in
+   * `adcpError.details`, is the answer. A caller `operationId` also skips it,
+   * since the second dispatch would need an id of its own. Only a successful
+   * re-probe replaces the first answer, whose diagnostics name the release
+   * actually sent.
    */
   private async executeCapabilityDiscovery<T>(
     agent: AgentConfig,
@@ -10371,42 +10387,23 @@ export class SingleAgentClient {
       requested.adcp_version !== undefined ||
       requested.adcp_major_version !== undefined;
     const wirePin = options.wireAdcpVersion ?? this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
-    const envelope = capabilityDiscoveryEnvelope(explicitEnvelope, wirePin);
-    const result = await this.executor.executeTask<T>(
-      agent,
-      'get_adcp_capabilities',
-      params,
-      inputHandler,
-      envelope === undefined ? options : { ...options, versionEnvelope: envelope }
-    );
-    if (envelope === 'none' && !callerPinned) {
-      if (options.operationId !== undefined || !advertisesPreviewElsewhere(result, wirePin)) return result;
-      throwIfAborted(options.signal);
-      // A separate physical dispatch at the pin: its own correlation id, the
-      // same deadline. `selectedAdcpVersion` reports the pin as the release sent.
-      const pinned = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
-        ...childTaskOptions(options),
-        versionEnvelope: 'auto',
-        selectedAdcpVersion: wirePin,
-      });
-      return pinned.success && pinned.status === 'completed' ? pinned : result;
-    }
-    if (
-      callerPinned ||
-      envelope === 'none' ||
-      options.operationId !== undefined ||
-      result.success ||
-      result.adcpError?.code !== 'VERSION_UNSUPPORTED'
-    ) {
+    const envelope = capabilityDiscoveryEnvelope(explicitEnvelope);
+    const result = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
+      ...options,
+      versionEnvelope: envelope,
+    });
+    if (callerPinned || options.operationId !== undefined || !advertisesPinElsewhere(result, wirePin)) {
       return result;
     }
     throwIfAborted(options.signal);
-    // A separate physical dispatch: its own correlation id, the same deadline.
-    const unpinned = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
+    // A separate physical dispatch at the pin: its own correlation id, the
+    // same deadline. `selectedAdcpVersion` reports the pin as the release sent.
+    const pinned = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
       ...childTaskOptions(options),
-      versionEnvelope: 'none',
+      versionEnvelope: 'auto',
+      selectedAdcpVersion: wirePin,
     });
-    return unpinned.success ? unpinned : result;
+    return pinned.success && pinned.status === 'completed' ? pinned : result;
   }
 
   // ====== CREATIVE BUILD TASKS ======
@@ -12939,9 +12936,10 @@ export class SingleAgentClient {
    * `undefined` when sharing is off or the call uses a scoped `trustedFetchFn`
    * (whose network boundary is per-call, so its evidence is never shared).
    */
-  /** Whether this client's discovery probe targets a preview release (and so goes out unpinned by default). */
+  /** Whether this client's discovery probe targets a preview release. */
   private discoversPreviewRelease(): boolean {
-    return capabilityDiscoveryEnvelope(undefined, this.config.wireAdcpVersion ?? this.resolvedAdcpVersion) === 'none';
+    const pin = this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
+    return pin !== undefined && parseAdcpRelease(pin)?.prerelease !== undefined;
   }
 
   /**

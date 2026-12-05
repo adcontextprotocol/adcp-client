@@ -1,0 +1,7 @@
+---
+'@adcp/sdk': minor
+---
+
+Capability discovery is version-neutral for every client (#3856). `get_adcp_capabilities` discovery no longer carries `adcp_version` / `adcp_major_version` for a stable pin, only for a preview one as before, so a strict AdCP 3.0 seller that refuses a versioned discovery call no longer fails discovery from a GA buyer. When the unpinned answer lists the client's exact release but echoes another one, the client re-probes once at its pin. An explicit envelope (`versionEnvelope: 'auto'` in the client config or call options) still sends the versioned probe, and is not retried.
+
+Transient failures during MCP version negotiation are marked (#3858). A 408, 425, 429, 500, 502, 503 or 504 answer to `@modelcontextprotocol/client`'s negotiated connect still throws the MCP client's `SdkHttpError` unchanged (`code`, `name`, `status`), now with `transient: true`, `retryable: true` and `retryAfterMs`. New exports: `isTransientMCPNegotiationFailure()`, which matches without `instanceof`; `MCPNegotiationTransportError` (`code: 'MCP_NEGOTIATION_TRANSPORT_FAILED'`), carried as a failed task result's `errorInstance` and thrown by MCP endpoint discovery instead of the "None responded to MCP protocol" error when the registered URL answered that way; `isMCPNegotiationTransportError()`; and `MCP_NEGOTIATION_TRANSPORT_ERROR_CODE`. The root entry re-exports the MCP client error classes the SDK can throw: `MCPSdkError`, `MCPSdkHttpError`, `MCPSdkErrorCode` and `MCPStreamableHTTPError`.

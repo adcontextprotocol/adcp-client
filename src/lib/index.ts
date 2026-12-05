@@ -776,6 +776,10 @@ export {
   IdempotencyExpiredError,
   ResponseTooLargeError,
   AgentRateLimitedError,
+  MCPNegotiationTransportError,
+  MCP_NEGOTIATION_TRANSPORT_ERROR_CODE,
+  isMCPNegotiationTransportError,
+  isTransientMCPNegotiationFailure,
   ActionNotAllowedError,
   PreparedFixturesDeniedError,
   ReportingSubscriptionError,
@@ -790,6 +794,18 @@ export {
   is401Error,
   mapSdkErrorCodeToProtocolErrorCode,
 } from './errors';
+// MCP client error classes the SDK can surface from a connect or call. These
+// are the copies @adcp/sdk itself depends on, so `instanceof` against them
+// matches what the SDK throws even when the workspace holds another copy.
+// `MCPSdkError` / `MCPSdkHttpError` / `MCPSdkErrorCode` come from
+// `@modelcontextprotocol/client` (the negotiated connect path);
+// `MCPStreamableHTTPError` from `@modelcontextprotocol/sdk` (the legacy v1 path).
+export {
+  SdkError as MCPSdkError,
+  SdkHttpError as MCPSdkHttpError,
+  SdkErrorCode as MCPSdkErrorCode,
+} from '@modelcontextprotocol/client';
+export { StreamableHTTPError as MCPStreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 export type {
   OAuthMetadataInfo,
   AuthFailureDiagnostics,

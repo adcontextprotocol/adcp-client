@@ -223,6 +223,74 @@ server handlers are `mediaBuy.listCollections` and `mediaBuy.listProposals`,
 or optional methods on `MediaBuyLifecyclePlatform`. Their synchronous results
 use `outcome` and do not acquire a synthetic task `status` field.
 
+### Capability discovery is version-neutral (17.1)
+
+Since 17.1 the `get_adcp_capabilities` discovery call goes out without
+`adcp_version` or `adcp_major_version` for every client pin, stable or preview
+([adcp-client#3856](https://github.com/adcontextprotocol/adcp-client/issues/3856)).
+Discovery is the call that establishes the version, AdCP 3.3 tells buyers to
+send a release only after the peer lists it, and a strict 3.0 seller may refuse
+a versioned discovery call outright. 17.0 sent the GA pin on discovery, so a
+17.0 buyer failed discovery against such a seller where a preview buyer
+succeeded.
+
+When the unpinned answer lists the client's exact release in
+`adcp.supported_versions` but echoes another `adcp_version`, the client asks
+once more at its pin and keeps that answer, so cached capabilities are shaped
+to the client's release. An answer without an echo (a 3.0-era seller) is used
+as is.
+
+To send the versioned probe on purpose, pass an explicit envelope:
+`versionEnvelope: 'auto'` in the client config or in the
+`getAdcpCapabilities()` options. Version fields you put in the request params
+are also sent as given. Neither is retried: the seller's refusal, with its
+`supported_versions` in `adcpError.details`, is the answer.
+
+### Transient failures during MCP version negotiation (17.1)
+
+Since 17.0.0-rc.4 the MCP client connects through
+`@modelcontextprotocol/client`'s negotiated connect. A seller that answers that
+probe with 408, 425, 429, 500, 502, 503 or 504 still fails the call with the
+MCP client's `SdkHttpError` (code `ERA_NEGOTIATION_FAILED` for a 5xx probe
+answer), and since 17.1 that error is marked as a transport failure
+([adcp-client#3858](https://github.com/adcontextprotocol/adcp-client/issues/3858)):
+
+- The thrown error keeps its class, `name`, `code` and `status`, and gains
+  `transient: true`, `retryable: true` and, for a usable `Retry-After`,
+  `retryAfterMs`.
+- `isTransientMCPNegotiationFailure(error)` recognizes it by `name`, `code`,
+  `status` and those marks, never `instanceof`, so it works when a workspace
+  holds two copies of `@modelcontextprotocol/client`.
+- A failed task result carries `errorInstance: MCPNegotiationTransportError`
+  (`code: 'MCP_NEGOTIATION_TRANSPORT_FAILED'`, `retryable`, `status`,
+  `retryAfterMs`, `cause`). Match it with `isMCPNegotiationTransportError()`
+  or the `code`.
+- MCP endpoint discovery throws `MCPNegotiationTransportError` when the
+  registered `agent_uri` answered that way and no candidate path connected,
+  instead of the "None responded to MCP protocol" error that blamed the path.
+  A 429, or a 503 with `Retry-After`, still throws `AgentRateLimitedError`.
+
+```ts
+import { isTransientMCPNegotiationFailure, isMCPNegotiationTransportError } from '@adcp/sdk';
+
+try {
+  await callMCPTool(url, 'get_adcp_capabilities', {});
+} catch (error) {
+  if (isTransientMCPNegotiationFailure(error)) scheduleRetry((error as { retryAfterMs?: number }).retryAfterMs);
+  else throw error;
+}
+
+const result = await agent.getProducts(request);
+if (!result.success && isMCPNegotiationTransportError(result.errorInstance)) {
+  scheduleRetry(result.errorInstance.retryAfterMs);
+}
+```
+
+The root entry also re-exports the MCP client classes the SDK can throw, as
+the copies the SDK itself depends on: `MCPSdkError`, `MCPSdkHttpError` and
+`MCPSdkErrorCode` from `@modelcontextprotocol/client`, and
+`MCPStreamableHTTPError` from `@modelcontextprotocol/sdk`.
+
 ### Origin-only `authorized_agents[].url` entries
 
 At AdCP 3.3, an `authorized_agents[].url` whose canonical form has the root
