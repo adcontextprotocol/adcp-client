@@ -187,6 +187,16 @@ describe('mcp-tools-list: forEachMcpToolsPage / listAllMcpTools', () => {
       return { client, log };
     }
 
+    it('does not share a partial catalog when the seller repeats a cursor', async () => {
+      const { client } = fakeClient(PAGES);
+      client.request = async () => ({ tools: [tool('a')], nextCursor: 'same' });
+      let captured;
+      await listMcpToolCatalog(client, PARAMS, OPTIONS, undefined, tools => {
+        captured = tools;
+      });
+      assert.equal(captured, undefined);
+    });
+
     it('fetches every page through request() and commits the deduplicated union once, at the end', async () => {
       const { client, log } = fakeClient(PAGES);
       const { tools, metadataCached } = await listMcpToolCatalog(client, PARAMS, OPTIONS);
@@ -594,6 +604,34 @@ describe('MCP tasks: ensureToolsListed reads the whole catalog (callMCPToolWithC
 
     assert.equal(harness.createdTasks(), 1, 'the call must go through task creation, not a plain tools/call');
     assert.deepEqual(harness.listCursors, [undefined, 'page-1'], 'the whole (two-page) catalog was listed once');
+  });
+
+  it('restores required task support and output validators on a fresh client', async t => {
+    const first = await createPagedTasksServer(t, { taskToolPage: 2 });
+    const { tools } = await listMcpToolCatalog(first.mcpClient, {}, undefined);
+    const task = tools.find(tool => tool.name === 'create_media_buy');
+    task.outputSchema = { type: 'object', required: ['media_buy_id'] };
+    const fresh = await createPagedTasksServer(t, { taskToolPage: 2 });
+    await callMCPToolWithClient(fresh.mcpClient, task.name, { campaign_name: 'test' }, [], {
+      readMcpToolCatalog: async () => tools,
+    });
+    assert.deepEqual(first.listCursors, [undefined, 'page-1']);
+    assert.deepEqual(fresh.listCursors, []);
+    assert.equal(fresh.createdTasks(), 1);
+    const validate = fresh.mcpClient.getToolOutputValidator(task.name);
+    assert.equal(validate({}).valid, false);
+    assert.equal(validate({ media_buy_id: 'mb-1' }).valid, true);
+  });
+
+  it('falls back to live pagination if a stored tool definition is malformed or missing', async t => {
+    for (const tools of [[{ name: 'create_media_buy' }], [{ name: 'other', inputSchema: { type: 'object' } }]]) {
+      const fresh = await createPagedTasksServer(t, { taskToolPage: 2 });
+      await callMCPToolWithClient(fresh.mcpClient, 'create_media_buy', { campaign_name: 'test' }, [], {
+        readMcpToolCatalog: async () => tools,
+      });
+      assert.deepEqual(fresh.listCursors, [undefined, 'page-1']);
+      assert.equal(fresh.createdTasks(), 1);
+    }
   });
 
   it('lists the catalog once for later calls on the same client', async t => {
