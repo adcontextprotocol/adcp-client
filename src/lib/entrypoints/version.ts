@@ -26,4 +26,3 @@ export {
   shouldOmit31Fields,
 } from '../utils/adcp-version-config';
 export { getSchemaBundleRoot, hasSchemaBundle, resolveBundleKey } from '../validation/schema-loader';
-export { ADCP_WIRE_VERSION_ALIASES, resolveAdcpWireVersionAlias } from '../utils/adcp-version-aliases';

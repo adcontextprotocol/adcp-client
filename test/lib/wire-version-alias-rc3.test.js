@@ -18,6 +18,7 @@ const assert = require('node:assert/strict');
 const sdk = require('../../dist/lib/index.js');
 const versionEntry = require('../../dist/lib/entrypoints/version.js');
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
+const { z } = require('zod');
 
 const ALIAS = '3.3-rc.3';
 
@@ -51,20 +52,15 @@ function getProducts(server, adcpVersion, extra = {}) {
   });
 }
 
-describe('ADCP_WIRE_VERSION_ALIASES', () => {
-  test('lists 3.3-rc.3 -> 3.3 and is exported from the root and @adcp/sdk/version', () => {
-    assert.deepEqual({ ...sdk.ADCP_WIRE_VERSION_ALIASES }, { [ALIAS]: '3.3' });
-    assert.equal(Object.isFrozen(sdk.ADCP_WIRE_VERSION_ALIASES), true);
-    assert.equal(versionEntry.ADCP_WIRE_VERSION_ALIASES, sdk.ADCP_WIRE_VERSION_ALIASES);
-    assert.equal(versionEntry.resolveAdcpWireVersionAlias, sdk.resolveAdcpWireVersionAlias);
-  });
-
-  test('resolves only the exact release-precision alias', () => {
-    assert.equal(sdk.resolveAdcpWireVersionAlias(ALIAS), '3.3');
-    assert.equal(sdk.resolveAdcpWireVersionAlias('3.3.0-rc.3'), '3.3.0-rc.3');
-    assert.equal(sdk.resolveAdcpWireVersionAlias('3.3-rc.0'), '3.3-rc.0');
-    assert.equal(sdk.resolveAdcpWireVersionAlias('3.3'), '3.3');
-    assert.equal(sdk.resolveAdcpWireVersionAlias('toString'), 'toString');
+describe('the alias table', () => {
+  test('lists 3.3-rc.3 -> 3.3, frozen, and stays internal', () => {
+    const { ADCP_WIRE_VERSION_ALIASES } = require('../../dist/lib/utils/adcp-version-aliases.js');
+    assert.deepEqual({ ...ADCP_WIRE_VERSION_ALIASES }, { [ALIAS]: '3.3' });
+    assert.equal(Object.isFrozen(ADCP_WIRE_VERSION_ALIASES), true);
+    // Not public API: the table empties at 18.0.
+    assert.equal(sdk.ADCP_WIRE_VERSION_ALIASES, undefined);
+    assert.equal(versionEntry.ADCP_WIRE_VERSION_ALIASES, undefined);
+    assert.equal(sdk.resolveAdcpWireVersionAlias, undefined);
   });
 });
 
@@ -107,12 +103,11 @@ describe('a GA seller serving the 3.3-rc.3 alias', () => {
     assert.equal(seen.length, 0);
   });
 
-  test('get_adcp_capabilities lists the alias after 3.3 and echoes it to an rc.3 caller', async () => {
+  test('a server with no configured supported_versions advertises what 17.0.1 did, and still serves the alias', async () => {
     const { server } = buildServer();
     const unpinned = await server.invoke({ toolName: 'get_adcp_capabilities', args: {} });
-    const supported = unpinned.structuredContent.adcp.supported_versions;
-    assert.ok(supported.includes('3.3'), JSON.stringify(supported));
-    assert.equal(supported.at(-1), ALIAS, JSON.stringify(supported));
+    assert.equal(unpinned.structuredContent.adcp.supported_versions, undefined);
+    assert.deepEqual(unpinned.structuredContent.adcp.major_versions, [3]);
 
     const pinned = await server.invoke({ toolName: 'get_adcp_capabilities', args: { adcp_version: ALIAS } });
     assert.notEqual(pinned.isError, true, JSON.stringify(pinned.structuredContent));
@@ -133,14 +128,45 @@ describe('a GA seller serving the 3.3-rc.3 alias', () => {
     assert.equal(seen.length, 0);
   });
 
-  test('wireVersionAliases: false refuses the alias and does not advertise it', async () => {
+  test('wireVersionAliases: false refuses the alias and removes only the alias', async () => {
     const { server, seen } = buildServer({ wireVersionAliases: false });
     const refused = await getProducts(server, ALIAS);
     assert.equal(refused.structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
     assert.equal(seen.length, 0);
-
     const caps = await server.invoke({ toolName: 'get_adcp_capabilities', args: {} });
-    assert.ok(!(caps.structuredContent.adcp.supported_versions ?? []).includes(ALIAS));
+    assert.equal(caps.structuredContent.adcp.supported_versions, undefined);
+
+    const configured = buildServer({
+      wireVersionAliases: false,
+      capabilities: { supported_versions: ['3.2', '3.3'] },
+    }).server;
+    const listed = await configured.invoke({ toolName: 'get_adcp_capabilities', args: {} });
+    assert.deepEqual(listed.structuredContent.adcp.supported_versions, ['3.2', '3.3']);
+  });
+
+  test('custom tools get the alias rewrite too', async () => {
+    const seenCustom = [];
+    const { server } = buildServer({
+      customTools: {
+        echo_release: {
+          description: 'Reports the adcp_version it was called with.',
+          inputSchema: { adcp_version: z.string().optional() },
+          handler: async args => {
+            seenCustom.push(args.adcp_version);
+            return { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true } };
+          },
+        },
+      },
+    });
+    const result = await server.invoke({ toolName: 'echo_release', args: { adcp_version: ALIAS } });
+    assert.notEqual(result.isError, true, JSON.stringify(result.structuredContent));
+    assert.deepEqual(seenCustom, ['3.3']);
+    // A custom tool's response gets no version stamp here, and the alias echo
+    // never adds one; a stamped one would read as the alias.
+    assert.ok(
+      [undefined, ALIAS].includes(result.structuredContent.adcp_version),
+      result.structuredContent.adcp_version
+    );
   });
 });
 

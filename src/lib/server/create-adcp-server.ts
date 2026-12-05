@@ -2036,21 +2036,31 @@ export interface AdcpServerConfig<TAccount = unknown> {
   defaultAdcpVersion?: AdcpVersion | (string & {});
 
   /**
-   * Accept the wire-version aliases in {@link ADCP_WIRE_VERSION_ALIASES}
-   * (today `3.3-rc.3` for `3.3`). Defaults to `true`.
+   * Accept the SDK's wire-version aliases (today `3.3-rc.3` for `3.3`).
+   * Defaults to `true`.
    *
    * An alias is accepted only while this server serves its target release
    * exactly. A request pinned to the alias is then validated and dispatched
-   * as the target release (handlers see `adcp_version: '3.3'`), its response
-   * echoes the alias the buyer sent, and `get_adcp_capabilities` lists the
-   * alias in `adcp.supported_versions` after its target, so buyers that send
-   * a prerelease pin only on exact evidence can find it. When
-   * `capabilities.supported_versions` is unset, that list is the bundled
-   * window this server serves, the same derivation a preview server uses.
+   * as the target release (handlers see `adcp_version: '3.3'` and
+   * `ctx.servedAdcpVersion` `'3.3'`), and the tool call's response echoes the
+   * alias the buyer sent. The rewrite wraps every tool registered on the
+   * server, through its `registerTool`, so `customTools` and tools registered
+   * later (such as the test controller) get it too.
+   *
+   * When `capabilities.supported_versions` lists the target, the alias is
+   * appended to the advertised list, because a buyer sends a prerelease pin
+   * only to a seller that lists it. A server with no configured
+   * `supported_versions` advertises nothing new: adding a list would change
+   * how older buyers negotiate with it. Such a server still accepts the alias.
+   *
+   * Known limit: MCP `tasks/result` and webhook deliveries for a task created
+   * under the alias carry the target release (`3.3`), not the alias.
    *
    * Each alias is a deprecation bridge for buyers still on the last release
    * candidate, and is removed in the next SDK major (`3.3-rc.3` in 18.0).
-   * Set `false` to refuse them with `VERSION_UNSUPPORTED` now.
+   * Set `false` to refuse aliases now. That removes only the alias: requests
+   * pinned to it get `VERSION_UNSUPPORTED`, and the advertised list is the
+   * configured one.
    */
   wireVersionAliases?: boolean;
 
@@ -4710,6 +4720,8 @@ function normalizeMediaBuyStatusCollision(response: McpToolResponse, toolName: s
  * Wrap every tool handler registered on `server` so a request pinned to a
  * wire-version alias runs as the alias's target release, and its response
  * echoes the alias the buyer sent (see `AdcpServerConfig.wireVersionAliases`).
+ * It replaces `server.registerTool`, so framework tools, adopter `customTools`
+ * and tools registered after construction are all covered.
  * The echo replaces only an `adcp_version` the SDK already stamped with the
  * target, so a response whose schema has no version field never gains one.
  */
@@ -10034,16 +10046,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
 
   // Preview buyers require explicit exact-release evidence; the default
   // preview server advertises the same bundled window it actually serves.
-  const advertisedSupportedVersions = withAdvertisedWireVersionAliases(
-    capConfig?.supported_versions?.length
-      ? capConfig.supported_versions
-      : protocolTaskRelease && (protocolTaskRelease.prerelease || wireVersionAliases.size > 0)
-        ? bundledReleasesForMajors(capConfig?.major_versions ?? [protocolTaskRelease.major], protocolTaskRelease).map(
-            release => release.value
-          )
-        : undefined,
-    wireVersionAliases
-  );
+  // Wire-version aliases join only a list the seller configured: deriving a
+  // list here would bind the serve-each-listed-release rule to releases the
+  // seller never claimed, and change how older buyers negotiate.
+  const advertisedSupportedVersions = capConfig?.supported_versions?.length
+    ? withAdvertisedWireVersionAliases(capConfig.supported_versions, wireVersionAliases)
+    : protocolTaskRelease?.prerelease
+      ? bundledReleasesForMajors(capConfig?.major_versions ?? [protocolTaskRelease.major], protocolTaskRelease).map(
+          release => release.value
+        )
+      : undefined;
   const capabilitiesData: GetAdCPCapabilitiesResponse = {
     status: 'completed',
     adcp: {

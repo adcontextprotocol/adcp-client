@@ -10986,9 +10986,9 @@ describe('createAdcpServerFromPlatform refuses options.capabilities', () => {
       assert.strictEqual(advertised[0], '3.0');
       assert.strictEqual(advertised.at(-1), toReleasePrecisionVersion(ADCP_VERSION));
     } else {
-      // A stable pin (3.3.0 GA) derives the bundled window so it can list the
-      // 3.3-rc.3 wire alias (adcontextprotocol/adcp#9223) after 3.3.
-      assert.deepStrictEqual(advertised, ['3.0', '3.1', '3.2', '3.3', '3.3-rc.3'], JSON.stringify(advertised));
+      // A stable pin (3.3.0 GA) derives no window; the seller advertises its
+      // majors. The 3.3-rc.3 wire alias joins only a configured list.
+      assert.strictEqual(advertised, undefined, JSON.stringify(advertised));
       assert.deepStrictEqual(result.structuredContent.adcp.major_versions, [3]);
     }
   });

@@ -458,20 +458,26 @@ they share.
 - **Sellers accept `3.3-rc.3` as an alias for `3.3` (17.1, until 18.0).** The
   rc.3 to 3.3.0 schema delta only adds bounds, so a `createAdcpServer` or
   `createAdcpServerFromPlatform` seller serving 3.3 accepts a request pinned to
-  `adcp_version: '3.3-rc.3'`: it validates and dispatches the request as 3.3
-  (handlers see `adcp_version: '3.3'` and `ctx.servedAdcpVersion` `'3.3'`), and
-  the response echoes `'3.3-rc.3'`. The SDK replaces only an `adcp_version` it
-  stamped, so a response schema without a version field never gains one.
-  `get_adcp_capabilities` lists `'3.3-rc.3'` in `adcp.supported_versions`
-  after `'3.3'`, because a buyer sends a prerelease pin only to a seller that
-  lists it; with no `capabilities.supported_versions` configured, a GA server
-  now advertises the bundled window it serves (`['3.0', '3.1', '3.2', '3.3',
-  '3.3-rc.3']`). A seller that does not serve 3.3 keeps refusing rc.3 with
-  `VERSION_UNSUPPORTED`, since a prerelease pin never negotiates down. The
-  table is `ADCP_WIRE_VERSION_ALIASES`; the alias is a deprecation bridge
-  removed in `@adcp/sdk` 18.0. Set `wireVersionAliases: false` to refuse it
-  now ([adcp#9223](https://github.com/adcontextprotocol/adcp/issues/9223)).
-  Responses delivered later, such as task results and webhooks, carry `'3.3'`.
+  `adcp_version: '3.3-rc.3'`. It validates and dispatches the request as 3.3:
+  handlers see `adcp_version: '3.3'` and `ctx.servedAdcpVersion` `'3.3'`. The
+  tool call's response echoes `'3.3-rc.3'`. The SDK replaces only an
+  `adcp_version` it stamped, so a response schema without a version field
+  never gains one. The rewrite wraps every tool the server registers,
+  `customTools` included.
+
+  When `capabilities.supported_versions` (or the platform's) lists `'3.3'`,
+  `get_adcp_capabilities` lists `'3.3-rc.3'` after it, because a buyer sends a
+  prerelease pin only to a seller that lists it. A server with no configured
+  list advertises exactly what it did in 17.0.1, so to let rc.3 buyers find
+  the alias, configure the list.
+
+  A seller that does not serve 3.3 keeps refusing rc.3 with
+  `VERSION_UNSUPPORTED`, since a prerelease pin never negotiates down.
+  `wireVersionAliases: false` removes only the alias.
+
+  Known limit: MCP `tasks/result` and webhook deliveries for a task created
+  under the alias carry `'3.3'`. The alias is a deprecation bridge, removed in
+  `@adcp/sdk` 18.0 ([adcp#9223](https://github.com/adcontextprotocol/adcp/issues/9223)).
 
 ## AdCP 3.3.0-rc.3
 
