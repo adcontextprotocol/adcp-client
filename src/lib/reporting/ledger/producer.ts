@@ -1508,7 +1508,7 @@ function buildRevision(
       : {}),
     observed_at: manifest.period.observedAt,
     data_through: manifest.period.dataThrough,
-    data_through_precision: 'exact',
+    data_through_precision: manifest.period.dataThroughPrecision ?? 'exact',
     ...(previous.at(-1) ? { supersedes_reporting_revision_id: previous.at(-1)!.reporting_revision_id } : {}),
     row_count: rows.length,
     control_totals: controlTotals,
@@ -1543,6 +1543,9 @@ function buildRevision(
     rows: structuredClone(rows),
     observedAt: manifest.period.observedAt,
     dataThrough: manifest.period.dataThrough,
+    ...(manifest.period.dataThroughPrecision === undefined
+      ? {}
+      : { dataThroughPrecision: manifest.period.dataThroughPrecision }),
     sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
     createdAt: (wireRevision as unknown as { created_at: string }).created_at,
     wireRevision,

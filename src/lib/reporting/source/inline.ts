@@ -13,6 +13,7 @@ import {
   SOURCE_BATCH_MANIFEST_MAX_METRIC_AVAILABILITY_V1,
   SourceBatchContractError,
   type ReportingSourceManifestV1,
+  type ReportingDataThroughPrecisionV1,
 } from './manifest';
 import {
   completedReportingSourceResponseV1,
@@ -84,7 +85,8 @@ export interface InlineReportingDeliveryResponseV1 {
   reporting_rows?: readonly unknown[];
   media_buy_deliveries?: readonly unknown[];
   partial_data?: boolean;
-  data_through?: string;
+  data_through?: string | null;
+  data_through_precision?: ReportingDataThroughPrecisionV1;
   observed_at?: string;
   unavailable_count?: number;
   errors?: readonly unknown[];
@@ -1104,10 +1106,28 @@ async function executeAndSeal(
   // came back terminal STAGING_FAILED instead of the retryable PARTIAL_RESULT its
   // incompleteness earns, and an out-of-scope row was masked the same way.
   const readsPartialPeriod = Date.parse(request.period.sourceReadCutoffAt) < Date.parse(request.period.end);
+  const precisionValue = isRows(fetched) ? undefined : readResponseField('data_through_precision');
+  if (
+    precisionValue !== undefined &&
+    precisionValue !== 'exact' &&
+    precisionValue !== 'lower_bound' &&
+    precisionValue !== 'unknown'
+  ) {
+    return failure('SOURCE_PERMANENT', 'terminal', 'Inline delivery fetch returned invalid temporal evidence');
+  }
+  const dataThroughPrecision = precisionValue as ReportingDataThroughPrecisionV1 | undefined;
+  const sourceDataThrough = isRows(fetched) ? undefined : readResponseField('data_through');
+  if (
+    (dataThroughPrecision === 'unknown' && sourceDataThrough !== null && sourceDataThrough !== undefined) ||
+    ((dataThroughPrecision === 'exact' || dataThroughPrecision === 'lower_bound') &&
+      typeof sourceDataThrough !== 'string')
+  ) {
+    return failure('SOURCE_PERMANENT', 'terminal', 'Inline delivery fetch returned invalid temporal evidence');
+  }
   if (
     readsPartialPeriod &&
     (isRows(fetched) ||
-      readResponseField('data_through') === undefined ||
+      (sourceDataThrough === undefined && dataThroughPrecision !== 'unknown') ||
       readResponseField('observed_at') === undefined)
   ) {
     return failure(
@@ -1129,14 +1149,18 @@ async function executeAndSeal(
       : Date.parse(request.period.sourceReadCutoffAt) < Date.parse(request.period.end)
         ? request.period.sourceReadCutoffAt
         : request.period.end;
-  const dataThrough = isRows(fetched)
-    ? defaultDataThrough
-    : normalizeDeliveryInstant(readResponseField('data_through') ?? defaultDataThrough, deliveryDates, request.period);
+  const dataThrough =
+    dataThroughPrecision === 'unknown'
+      ? null
+      : isRows(fetched)
+        ? defaultDataThrough
+        : normalizeDeliveryInstant(sourceDataThrough ?? defaultDataThrough, deliveryDates, request.period);
+  const availabilityDataThrough = dataThrough ?? defaultDataThrough;
   const acquiredAt = (clock?.() ?? new Date()).toISOString();
   const startMs = Date.parse(request.period.start);
   const endMs = Date.parse(request.period.end);
   const cutoffMs = Date.parse(request.period.sourceReadCutoffAt);
-  const dataThroughMs = Date.parse(dataThrough);
+  const dataThroughMs = Date.parse(availabilityDataThrough);
   const observedMs = Date.parse(observedAt);
   const acquiredMs = Date.parse(acquiredAt);
   if (request.publicationClass === 'AUTHORITATIVE' && dataThroughMs < endMs) {
@@ -1171,7 +1195,7 @@ async function executeAndSeal(
         request,
         declaredMetrics,
         deliveryDates,
-        dataThrough,
+        availabilityDataThrough,
         sourceSnapshots.length,
         constituentIdsWithRows
       );
@@ -1179,7 +1203,12 @@ async function executeAndSeal(
       return failure('INTEGRITY_FAILED', 'terminal', 'Inline delivery availability evidence is contradictory');
     }
   } else {
-    projectedAvailability = projectLegacyAvailability(request, declaredMetrics, dataThrough, sourceSnapshots.length);
+    projectedAvailability = projectLegacyAvailability(
+      request,
+      declaredMetrics,
+      availabilityDataThrough,
+      sourceSnapshots.length
+    );
   }
   if (request.coverage.expected === 'full' && projectedAvailability.coverageStatus !== 'full') {
     return failure('PARTIAL_RESULT', 'retryable', 'Inline delivery evidence does not satisfy full requested coverage');
@@ -1325,6 +1354,7 @@ async function executeAndSeal(
       },
       observedAt,
       dataThrough,
+      ...(dataThroughPrecision === undefined ? {} : { dataThroughPrecision }),
       finalityEvidence: {
         owner: 'adapter' as const,
         basis:
@@ -1336,7 +1366,7 @@ async function executeAndSeal(
       },
       explicitZero: projectedAvailability.explicitZero,
       acquiredAt,
-      ...(rows.length === 0 ? {} : { eventTimeRange: { start: request.period.start, end: dataThrough } }),
+      ...(rows.length === 0 ? {} : { eventTimeRange: { start: request.period.start, end: availabilityDataThrough } }),
       warnings: [],
     });
   } catch (error) {

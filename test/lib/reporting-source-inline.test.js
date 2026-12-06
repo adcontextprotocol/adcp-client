@@ -1279,6 +1279,55 @@ describe('createInlineReportingSourceExecutor', () => {
     assert.equal(manifest.period.dataThrough, cutoff);
   });
 
+  test('preserves explicit data-through precision while omitted precision remains exact', async () => {
+    for (const { precision, dataThrough } of [
+      { precision: undefined, dataThrough: undefined },
+      { precision: 'exact', dataThrough: 'end' },
+      { precision: 'lower_bound', dataThrough: 'end' },
+      { precision: 'unknown', dataThrough: null },
+    ]) {
+      const source = createInlineReportingSourceExecutor(
+        input => ({
+          reporting_period: { start: input.start_date, end: input.end_date },
+          currency: 'USD',
+          reporting_rows: [],
+          observed_at: input.end_date,
+          ...(dataThrough === 'end' ? { data_through: input.end_date } : { data_through: dataThrough }),
+          ...(precision === undefined ? {} : { data_through_precision: precision }),
+        }),
+        redactedReportingSourceOfferingV1
+      );
+      const result = await source.execute(request(`fixture-inline-precision-${precision ?? 'omitted'}`), context());
+      assert.equal(result.ok, true, JSON.stringify(result));
+      const manifest = parseVerifiedReportingSourceManifestV1(result.response.manifest, result.manifestBytes, 'basic');
+      assert.equal(manifest.period.dataThroughPrecision, precision);
+      assert.equal(manifest.period.dataThrough, precision === 'unknown' ? null : manifest.period.end);
+    }
+  });
+
+  test('rejects data-through precision and watermark combinations that overstate source evidence', async () => {
+    for (const { precision, dataThrough } of [
+      { precision: 'unknown', dataThrough: 'end' },
+      { precision: 'exact', dataThrough: null },
+      { precision: 'lower_bound', dataThrough: null },
+    ]) {
+      const source = createInlineReportingSourceExecutor(
+        input => ({
+          reporting_period: { start: input.start_date, end: input.end_date },
+          currency: 'USD',
+          reporting_rows: [],
+          observed_at: input.end_date,
+          data_through: dataThrough === 'end' ? input.end_date : dataThrough,
+          data_through_precision: precision,
+        }),
+        redactedReportingSourceOfferingV1
+      );
+      const result = await source.execute(request(`fixture-inline-invalid-precision-${precision}`), context());
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, 'SOURCE_PERMANENT');
+    }
+  });
+
   test('accepts row-level currency and projects nested dimension evidence', async () => {
     const offering = structuredClone(redactedReportingSourceOfferingV1);
     offering.dimensions.push({ name: 'region', support: 'exact' });
