@@ -63,7 +63,12 @@ import {
 } from './scheduler-support';
 import type { InlineReportingReplayRetentionV1 } from '../source';
 import { listedReportingSourceProductIdsV1 } from '../source/applicability';
-import { assertReportingCalendarDaySource, reportingCalendarDayOrigin } from '../ledger/schedule';
+import {
+  assertReportingCalendarDaySource,
+  assertReportingLocalSubdaySchedule,
+  assertReportingUtcAlignedSourceTimezone,
+  reportingCalendarDayOrigin,
+} from '../ledger/schedule';
 import {
   ReportingCoverageConstituentIdentityV1Schema,
   SOURCE_BATCH_MANIFEST_MAX_METRIC_AVAILABILITY_V1,
@@ -72,7 +77,6 @@ import {
   reportingIsSourceLocalMidnightV1,
   reportingScheduleOriginV1,
   reportingUtcOffsetMinutesV1,
-  reportingUtcOffsetsPreservePeriodPhaseV1,
   createInlineReportingSourceExecutor,
   reportingIsoDurationMillisecondsV1,
   reportingSourceCapabilitiesV1,
@@ -81,7 +85,7 @@ import {
   type ReportingSourceOfferingV1,
 } from '../source';
 
-import { reportingLocalDayStartDateV1 } from '../subscriptions/calendar';
+import { createReportingPeriodCalendarV1, reportingLocalDayStartDateV1 } from '../subscriptions/calendar';
 import type { ReportingSubscriptionFrozenOwedSetV1 } from '../subscriptions/engine';
 import type { PrincipalRef } from '../../server/principal/types';
 import type { PrincipalLifecycleRuntime } from '../../server/principal/runtime';
@@ -1263,12 +1267,8 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       if (owed.report_definition_id !== generation.input.report_definition_id) {
         throw new TypeError('Subscription obligation names a report definition its offering does not publish');
       }
-      if (
-        generation.input.schedule.alignment === 'account_timezone' &&
-        generation.input.schedule.periodMilliseconds >= DAY_MILLISECONDS &&
-        owed.stub !== true
-      ) {
-        assertWholeSourceLocalDays(owed, generation.input.sourceTimezone);
+      if (generation.input.schedule.alignment === 'account_timezone' && owed.stub !== true) {
+        assertSourceLocalOwedPeriod(owed, generation.input.sourceTimezone, generation.input.schedule.periodDuration);
       }
       const owedBuys = new Set(owed.media_buy_ids);
       // Each obligation freezes its own denominator: the host-authorized constituents of exactly
@@ -2025,7 +2025,7 @@ function validateDeliveryOffering(
   } else if (delivery.schedule.alignment !== 'utc' && delivery.schedule.alignment !== 'source_timezone') {
     throw new TypeError(
       `ReliableReportingService cannot honor '${delivery.schedule.alignment}' period alignment; ` +
-        'it generates fixed-length periods from the utc and source_timezone origins'
+        'it generates periods only for utc and source_timezone alignments'
     );
   }
   assertOfferingScheduleShape(delivery);
@@ -2081,8 +2081,9 @@ function validateDeliveryOffering(
       );
     }
   }
-  // Decide pinned-zone feasibility before advertising the offering. Civil
-  // P1D uses the shared resolver; day-sized elapsed grids require a stable offset.
+  // Decide pinned-zone feasibility before advertising the offering. Civil P1D
+  // and source-local sub-day periods use the shared calendar resolver;
+  // day-sized elapsed grids require a stable offset.
   const pinnedTimezone =
     delivery.schedule.period_timezone_policy === 'fixed'
       ? delivery.schedule.period_timezone
@@ -2105,27 +2106,17 @@ function validateDeliveryOffering(
     );
   } else if (pinnedTimezone) {
     const now = Date.now();
-    if (delivery.schedule.alignment === 'utc' && reportingUtcOffsetMinutesV1(pinnedTimezone, now) !== 0) {
-      throw new TypeError('UTC-aligned reporting requires a source timezone whose UTC offset is zero');
-    }
+    if (delivery.schedule.alignment === 'utc') assertReportingUtcAlignedSourceTimezone(pinnedTimezone, now);
     if (
       delivery.schedule.alignment === 'source_timezone' &&
       advertisedPeriod < DAY_MILLISECONDS &&
       /^PT/.test(delivery.schedule.period_duration)
     ) {
-      if (DAY_MILLISECONDS % advertisedPeriod !== 0) {
-        throw new TypeError('Reporting source-local sub-day period must divide 24 hours');
-      }
-      if (
-        !reportingUtcOffsetsPreservePeriodPhaseV1(
-          pinnedTimezone,
-          now - OFFSET_BACKWARD_HORIZON_DAYS * DAY_MILLISECONDS,
-          now + OFFSET_FORWARD_HORIZON_DAYS * DAY_MILLISECONDS,
-          advertisedPeriod
-        )
-      ) {
-        throw new TypeError('Reporting source timezone does not preserve the period phase across UTC offset changes');
-      }
+      createReportingPeriodCalendarV1({
+        period_duration: delivery.schedule.period_duration,
+        alignment: 'source_timezone',
+        timezone: pinnedTimezone,
+      });
     } else if (advertisedPeriod >= DAY_MILLISECONDS) {
       // Boundaries are derived from the protocol origin, so the zone has to hold
       // one offset all the way from 1970 — not merely today. Asia/Singapore
@@ -2187,8 +2178,8 @@ function validateDeliveryWindow(
   const max = reportingIsoDurationMillisecondsV1(source.windowing.maximumWindow);
   if (period < min || period > max) throw new TypeError('Delivery schedule is outside source window bounds');
   // Day-sized elapsed grids still need source-local midnight boundaries.
-  // Sub-day elapsed periods are exact instants and remain valid across an
-  // offset transition inside the source-local day.
+  // Sub-day source windows carry exact instants and remain representable
+  // across an offset transition inside the source-local day.
   if (period >= DAY_MILLISECONDS && period % DAY_MILLISECONDS !== 0) {
     throw new TypeError(
       `Delivery schedule period '${delivery.schedule.period_duration}' is not a whole number of source-local ` +
@@ -2213,7 +2204,31 @@ function validateDeliveryWindow(
  * a midnight DST gap advances to). Refusing here names the cause, where the source would only
  * refuse the window.
  */
-function assertWholeSourceLocalDays(owed: { period_start: string; period_end: string }, sourceTimezone: string): void {
+function assertSourceLocalOwedPeriod(
+  owed: { period_start: string; period_end: string },
+  sourceTimezone: string,
+  periodDuration: string | undefined
+): void {
+  if (
+    periodDuration &&
+    /^PT/.test(periodDuration) &&
+    reportingIsoDurationMillisecondsV1(periodDuration) < DAY_MILLISECONDS
+  ) {
+    const calendar = createReportingPeriodCalendarV1({
+      period_duration: periodDuration,
+      alignment: 'account_timezone',
+      timezone: sourceTimezone,
+    });
+    const start = Date.parse(owed.period_start);
+    const end = Date.parse(owed.period_end);
+    if (calendar.floor(start) !== start || calendar.next(start) !== end) {
+      throw new TypeError(
+        `Subscription owes the account_timezone period [${owed.period_start}, ${owed.period_end}), which is not ` +
+          `a ${periodDuration} source-local period in ${sourceTimezone}`
+      );
+    }
+    return;
+  }
   if (
     reportingLocalDayStartDateV1(Date.parse(owed.period_start), sourceTimezone) === undefined ||
     reportingLocalDayStartDateV1(Date.parse(owed.period_end), sourceTimezone) === undefined
@@ -2378,8 +2393,8 @@ const OFFSET_FORWARD_HORIZON_DAYS = 400;
 /**
  * Refuse a schedule the installed executor could never satisfy.
  *
- * The explicit P1D source-calendar path resolves each civil boundary and checks
- * source feasibility. Other supported schedules retain the elapsed grid
+ * The P1D and source-local sub-day calendar paths resolve civil boundaries and
+ * check source feasibility. Other supported schedules retain the elapsed grid
  * `anchor + n * periodMilliseconds` and its phase constraint:
  *
  *  - **Phase.** `core/reporting-schedule.json` fixes interval zero: `utc` uses
@@ -2387,11 +2402,11 @@ const OFFSET_FORWARD_HORIZON_DAYS = 400;
  *    in the period timezone. A compliant generation anchors on that origin, so
  *    the anchor is validated as "sits on a protocol boundary", not as "is
  *    recent" — a 1970 origin is the compliant case, not a suspect one.
- * Day-sized grids additionally require offset stability. The spec generates calendar durations with local
- *    civil-time arithmetic across DST; this service multiplies fixed
- *    milliseconds. The two agree only while the zone's UTC offset holds still,
- *    so a zone that moves its offset is refused rather than silently drifting
- *    to 23:00 local.
+ * Day-sized elapsed grids additionally require offset stability. The spec
+ *    generates calendar durations with local civil-time arithmetic across DST;
+ *    this service multiplies fixed milliseconds. The two agree only while the
+ *    zone's UTC offset holds still, so a zone that moves its offset is refused
+ *    rather than silently drifting to 23:00 local.
  *
  * Both checks are bounded: the phase test is arithmetic, and the offset scan
  * covers only the operational window around now, never the whole span back to
@@ -2446,10 +2461,23 @@ function assertSupportedScheduleSemantics(
     return;
   }
 
-  // A property of the alignment/zone pairing rather than of this anchor, so it
-  // is reported before any phase or boundary arithmetic derived from it.
-  if (alignment === 'utc' && reportingUtcOffsetMinutesV1(sourceTimezone, anchorMs) !== 0) {
-    throw new TypeError('UTC-aligned reporting requires a source timezone whose UTC offset is zero');
+  const now = Date.now();
+  if (alignment === 'utc') assertReportingUtcAlignedSourceTimezone(sourceTimezone, now);
+
+  if (schedule.periodMilliseconds < DAY_MILLISECONDS && /^PT/.test(offering.schedule.period_duration)) {
+    if (alignment === 'source_timezone') {
+      assertReportingLocalSubdaySchedule(
+        {
+          ...schedule,
+          periodDuration: offering.schedule.period_duration,
+          alignment,
+          periodTimezone: sourceTimezone,
+          deliverySlaDuration: offering.schedule.delivery_sla,
+        },
+        sourceTimezone
+      );
+    }
+    return;
   }
 
   const originMs = reportingScheduleOriginV1(alignment, sourceTimezone);
@@ -2460,23 +2488,6 @@ function assertSupportedScheduleSemantics(
       `Reporting configuration anchor is not on a '${alignment}' period boundary; boundaries are derived from ` +
         'the protocol origin (1970-01-01 local midnight) plus whole periods'
     );
-  }
-
-  if (schedule.periodMilliseconds < DAY_MILLISECONDS && /^PT/.test(offering.schedule.period_duration)) {
-    if (alignment === 'source_timezone') {
-      if (DAY_MILLISECONDS % schedule.periodMilliseconds !== 0) {
-        throw new TypeError('Reporting source-local sub-day period must divide 24 hours');
-      }
-      const now = Date.now();
-      const spanStartMs = Math.max(anchorMs, now - OFFSET_BACKWARD_HORIZON_DAYS * DAY_MILLISECONDS);
-      const spanEndMs = Math.max(now, anchorMs) + OFFSET_FORWARD_HORIZON_DAYS * DAY_MILLISECONDS;
-      if (
-        !reportingUtcOffsetsPreservePeriodPhaseV1(sourceTimezone, spanStartMs, spanEndMs, schedule.periodMilliseconds)
-      ) {
-        throw new TypeError('Reporting source timezone does not preserve the period phase across UTC offset changes');
-      }
-    }
-    return;
   }
 
   // Scan the whole span the planner can generate obligations across, from the
@@ -2492,7 +2503,6 @@ function assertSupportedScheduleSemantics(
   // anchor, which is the same schedule. Validate the operational span instead,
   // and confirm separately that the grid the anchor sits on still lands on
   // source-local midnight today.
-  const now = Date.now();
   const spanStartMs = Math.max(anchorMs, now - OFFSET_BACKWARD_HORIZON_DAYS * DAY_MILLISECONDS);
   const spanEndMs = Math.max(now, anchorMs) + OFFSET_FORWARD_HORIZON_DAYS * DAY_MILLISECONDS;
   if (reportingUtcOffsetMinutesV1(sourceTimezone, originMs) !== reportingUtcOffsetMinutesV1(sourceTimezone, now)) {

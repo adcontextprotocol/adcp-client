@@ -23,17 +23,23 @@ const evidence: InlineReportingAvailabilityEvidenceV1 = {
   cells: [present, delayed],
 };
 
-const fetch: InlineReportingDeliveryFetchV1 = input => ({
-  reporting_period: { start: input.start_date, end: input.end_date },
-  reporting_rows: [],
-  availability_evidence: {
-    ...evidence,
-    cells: evidence.cells.map(cell => ({
-      ...cell,
-      constituent_id: input.constituents[0]!.constituent_id,
-    })),
-  },
-});
+const fetch: InlineReportingDeliveryFetchV1 = input => {
+  const reportingPeriod =
+    input.start_time !== undefined
+      ? { start: input.start_time, end: input.end_time }
+      : { start: input.start_date, end: input.end_date };
+  return {
+    reporting_period: reportingPeriod,
+    reporting_rows: [],
+    availability_evidence: {
+      ...evidence,
+      cells: evidence.cells.map(cell => ({
+        ...cell,
+        constituent_id: input.constituents[0]!.constituent_id,
+      })),
+    },
+  };
+};
 
 void fetch;
 

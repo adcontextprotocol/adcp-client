@@ -95,8 +95,10 @@ function adapter(calls = []) {
     deliveryOffering: deliveryOffering(),
     fetchSlice: (request, context) => {
       calls.push({ request: structuredClone(request), sourceScope: structuredClone(context.sourceScope) });
+      const start = request.start_time ?? request.start_date;
+      const end = request.end_time ?? request.end_date;
       return {
-        reporting_period: { start: request.start_date, end: request.end_date },
+        reporting_period: { start, end },
         currency: context.sourceSettings.currency,
         reporting_rows: [],
       };
@@ -1899,14 +1901,32 @@ describe('ReliableReportingService', () => {
       /UTC offset is zero/
     );
 
-    assert.throws(
+    const realNow = Date.now;
+    try {
+      for (const now of ['2026-01-15T12:00:00.000Z', '2026-07-15T12:00:00.000Z']) {
+        Date.now = () => Date.parse(now);
+        assert.throws(
+          () =>
+            zonedFixture('Europe/London', {
+              alignment: 'utc',
+              periodDuration: 'PT5M',
+              minimumWindow: 'PT5M',
+            }),
+          /UTC offset is zero/,
+          `UTC alignment must reject a seasonally nonzero source timezone when checked in ${now}`
+        );
+      }
+    } finally {
+      Date.now = realNow;
+    }
+
+    assert.doesNotThrow(
       () =>
         zonedFixture('Australia/Lord_Howe', {
           periodDuration: 'PT1H',
           minimumWindow: 'PT1H',
         }),
-      /period phase across UTC offset changes/,
-      'a 30-minute offset change cannot be represented by an hourly elapsed grid'
+      'source-local hourly periods are regenerated from each local day across a 30-minute offset change'
     );
 
     // An anchor off the protocol period boundary: the executor refuses every
@@ -2040,9 +2060,67 @@ describe('ReliableReportingService', () => {
     }
   });
 
-  test('commits and pages 288 zero-row PT5M revisions for one account-day', async () => {
-    const start = '2026-12-01T05:00:00.000Z';
-    const end = '2026-12-02T05:00:00.000Z';
+  test('anchors source-local sub-day grids at each local day start', async () => {
+    const cases = [
+      {
+        zone: 'Asia/Singapore',
+        duration: 'PT1H',
+        periodMilliseconds: 3_600_000,
+        start: '2026-11-30T16:00:00.000Z',
+        end: '2026-12-01T16:00:00.000Z',
+        expected: 24,
+      },
+      {
+        zone: 'Asia/Kathmandu',
+        duration: 'PT30M',
+        periodMilliseconds: 1_800_000,
+        start: '2026-11-30T18:15:00.000Z',
+        end: '2026-12-01T18:15:00.000Z',
+        expected: 48,
+      },
+      {
+        zone: 'Africa/Monrovia',
+        duration: 'PT5M',
+        periodMilliseconds: 300_000,
+        start: '2026-12-01T00:00:00.000Z',
+        end: '2026-12-02T00:00:00.000Z',
+        expected: 288,
+      },
+    ];
+
+    for (const fixture of cases) {
+      const { service } = zonedFixture(fixture.zone, {
+        periodDuration: fixture.duration,
+        minimumWindow: fixture.duration,
+        retentionDays: 400,
+      });
+      await service.installConfiguration(
+        configuration({
+          delivery_config_id: `delivery-config-${fixture.zone}`,
+          expectedSourceTimezone: fixture.zone,
+          schedule: {
+            anchor: new Date(reportingScheduleOriginV1('source_timezone', fixture.zone)).toISOString(),
+            periodMilliseconds: fixture.periodMilliseconds,
+            deliverySlaMilliseconds: 0,
+            recoveryWindowMilliseconds: 86_400_000,
+          },
+        }),
+        { account: { id: 'account-a', ctx_metadata: {} }, historyStart: fixture.start }
+      );
+
+      const planned = await service.producer.planObligations(new Date(fixture.end), {
+        account_id: 'account-a',
+        maxObligations: 1_000,
+      });
+      assert.equal(planned.length, fixture.expected, fixture.zone);
+      assert.equal(planned[0].period.start, fixture.start, fixture.zone);
+      assert.equal(planned.at(-1).period.end, fixture.end, fixture.zone);
+    }
+  });
+
+  test('commits and pages 300 zero-row PT5M revisions for a fall-back account-day', async () => {
+    const start = '2026-11-01T04:00:00.000Z';
+    const end = '2026-11-02T05:00:00.000Z';
     const { service, store } = zonedFixture('America/New_York', {
       periodDuration: 'PT5M',
       minimumWindow: 'PT5M',
@@ -2074,12 +2152,12 @@ describe('ReliableReportingService', () => {
     const cycle = await service.runCycle({
       accountId: 'account-a',
       now: new Date(end),
-      maxObligations: 288,
-      maxWorkerIterations: 288,
-      maxHistorySlicesPerSource: 288,
+      maxObligations: 300,
+      maxWorkerIterations: 300,
+      maxHistorySlicesPerSource: 300,
     });
-    assert.equal(cycle.planned, 288);
-    assert.equal(cycle.revisionsCommitted, 288);
+    assert.equal(cycle.planned, 300);
+    assert.equal(cycle.revisionsCommitted, 300, JSON.stringify(cycle));
     store.ledgerAsOf = new Date(Date.parse(end) + 1).toISOString();
 
     const periodIds = new Set();
@@ -2095,7 +2173,7 @@ describe('ReliableReportingService', () => {
         },
         { account: { id: 'account-a' }, agent: { agent_url: 'https://buyer.example' } }
       );
-      assert.equal(status.pagination.total_count, 576);
+      assert.equal(status.pagination.total_count, 600);
       for (const period of status.periods) periodIds.add(period.reporting_obligation_id);
       for (const revision of status.revisions) {
         revisionIds.add(revision.reporting_revision_id);
@@ -2104,8 +2182,8 @@ describe('ReliableReportingService', () => {
       cursor = status.pagination.has_more ? status.pagination.cursor : undefined;
     } while (cursor);
 
-    assert.equal(periodIds.size, 288);
-    assert.equal(revisionIds.size, 288);
+    assert.equal(periodIds.size, 300);
+    assert.equal(revisionIds.size, 300);
   });
 
   test('keeps a legacy cumulative delivery handler reachable after installing reporting', async () => {

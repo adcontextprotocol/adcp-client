@@ -13,7 +13,6 @@ import {
   reportingSourceCapabilitiesV1,
   reportingScheduleOriginV1,
   reportingUtcOffsetChangesV1,
-  reportingUtcOffsetsPreservePeriodPhaseV1,
   REPORTING_SOURCE_CONTRACT_VERSION_V1,
   ReportingInstantV1Schema,
   validateReportingSourceExecutionV1,
@@ -31,9 +30,12 @@ import {
 import {
   assertReportingCalendarDayPeriod,
   assertReportingCalendarDaySource,
+  assertReportingLocalSubdaySchedule,
+  assertReportingUtcAlignedSourceTimezone,
   frozenCalendarObligationsCoverOwnership,
   isFrozenCalendarRulesMismatch,
   isReportingCalendarDay,
+  isReportingLocalSubday,
   reportingCalendarDayFingerprint,
   reportingCalendarDayRules,
   reportingCalendarDaySchedule,
@@ -169,11 +171,16 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       }
       // Only a genuinely new generation is held to current rules, and only a
       // new generation needs a live offering.
-      validateConfigurationAgainstOffering(normalizedInput, requiredOffering(offeringById, normalizedInput.offeringId));
+      const installedAt = new Date().toISOString();
+      validateConfigurationAgainstOffering(
+        normalizedInput,
+        requiredOffering(offeringById, normalizedInput.offeringId),
+        'grid',
+        Date.parse(installedAt)
+      );
       if (existing.some(value => value.delivery_config_version > normalizedInput.delivery_config_version)) {
         throw new Error('Reporting configuration version cannot regress');
       }
-      const installedAt = new Date().toISOString();
       let calendarRules: ReportingLedgerConfigurationV1['calendarRules'];
       if (isReportingCalendarDay(normalizedInput.schedule, normalizedInput.sourceTimezone)) {
         const schedule = reportingCalendarDaySchedule(normalizedInput.schedule, normalizedInput.sourceTimezone);
@@ -531,7 +538,12 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           continue;
         }
         // The obligation retains the contract selected when its generation was installed.
-        validateConfigurationAgainstOffering(configuration, offeringForConfiguration(configuration), 'owed_set');
+        validateConfigurationAgainstOffering(
+          configuration,
+          offeringForConfiguration(configuration),
+          'owed_set',
+          Date.parse(nowIso)
+        );
         const written = (await store.putConfiguration(configuration)).value;
         if (
           written.configurationId !== configuration.configurationId ||
@@ -894,7 +906,11 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             signal: executionSignal,
           });
           const latestPublication = adjustments.at(-1) ?? previous.at(-1);
-          const latestSuccessfulRead = obligation.lastSourceRead ?? latestPublication;
+          const latestSuccessfulRead = latestSourceRead(
+            obligation.lastSourceRead,
+            latestPublication,
+            publicationCount > (obligation.publicationReadCount ?? publicationCount)
+          );
           const replaysCommittedPublication = sameSourcePublication(latestPublication, manifest);
           const repeatsSuccessfulRead = sameSourcePublication(latestSuccessfulRead, manifest);
           if (!replaysCommittedPublication && !repeatsSuccessfulRead) {
@@ -2198,6 +2214,27 @@ function sameSourcePublication(
   return true;
 }
 
+function latestSourceRead(
+  recorded: ReportingLedgerObligationV1['lastSourceRead'],
+  committed: ReportingLedgerRevisionMetadataV1 | ReportingLedgerAdjustmentMetadataV1 | undefined,
+  recoveredCommittedRead: boolean
+):
+  | ReportingLedgerObligationV1['lastSourceRead']
+  | ReportingLedgerRevisionMetadataV1
+  | ReportingLedgerAdjustmentMetadataV1
+  | undefined {
+  if (!recorded) return committed;
+  if (!committed) return recorded;
+  if (recoveredCommittedRead) return committed;
+  const observedDifference =
+    instant(committed.observedAt, 'committed.observedAt') - instant(recorded.observedAt, 'recorded.observedAt');
+  if (observedDifference !== 0) return observedDifference > 0 ? committed : recorded;
+  return instant(committed.sourceReadCutoffAt, 'committed.sourceReadCutoffAt') >
+    instant(recorded.sourceReadCutoffAt, 'recorded.sourceReadCutoffAt')
+    ? committed
+    : recorded;
+}
+
 function nextPublicationAt(obligation: ReportingLedgerObligationV1, completed: number): string | undefined {
   // The first publication occurs at expectedAt. Subsequent declared offsets
   // are relative to period end and remain immutable with the obligation.
@@ -2339,7 +2376,8 @@ function identityDurationMilliseconds(value: string): number | undefined {
  */
 function assertScheduleIdentityMatchesBoundaries(
   schedule: ReportingLedgerConfigurationV1['schedule'],
-  sourceTimezone: string
+  sourceTimezone: string,
+  now: number
 ): void {
   if (schedule.periodDuration !== undefined) {
     if (identityDurationMilliseconds(schedule.periodDuration) !== schedule.periodMilliseconds) {
@@ -2384,6 +2422,11 @@ function assertScheduleIdentityMatchesBoundaries(
     return;
   }
   const anchorMs = instant(schedule.anchor, 'schedule.anchor');
+  if (isReportingLocalSubday(schedule, sourceTimezone)) {
+    assertReportingLocalSubdaySchedule(schedule, sourceTimezone);
+    return;
+  }
+  if (schedule.alignment === 'utc') assertReportingUtcAlignedSourceTimezone(sourceTimezone, now);
   const originMs = reportingScheduleOriginV1(schedule.alignment, sourceTimezone);
   const offset = anchorMs - originMs;
   const phase = ((offset % schedule.periodMilliseconds) + schedule.periodMilliseconds) % schedule.periodMilliseconds;
@@ -2392,27 +2435,7 @@ function assertScheduleIdentityMatchesBoundaries(
       `Reporting ${schedule.alignment} anchor is not on a period boundary derived from its protocol origin`
     );
   }
-  if (isElapsedSubdaySchedule(schedule)) {
-    if (schedule.alignment === 'source_timezone') {
-      if (DAY_MILLISECONDS % schedule.periodMilliseconds !== 0) {
-        throw new Error('Reporting source-local sub-day period must divide 24 hours');
-      }
-      const now = Date.now();
-      const scanStartMs = Math.max(Math.min(anchorMs, now), now - OFFSET_HORIZON_MILLISECONDS);
-      const scanEndMs = Math.max(anchorMs, now) + OFFSET_HORIZON_MILLISECONDS;
-      if (scanEndMs - scanStartMs > MAX_OFFSET_SCAN_MILLISECONDS) {
-        throw new Error(
-          'Reporting configuration anchor is too far from the operational horizon to verify its timezone'
-        );
-      }
-      if (
-        !reportingUtcOffsetsPreservePeriodPhaseV1(sourceTimezone, scanStartMs, scanEndMs, schedule.periodMilliseconds)
-      ) {
-        throw new Error('Reporting source timezone does not preserve the period phase across UTC offset changes');
-      }
-    }
-    return;
-  }
+  if (isElapsedSubdaySchedule(schedule)) return;
   // Boundaries here advance by fixed milliseconds, while the spec advances
   // calendar durations through local civil time. They agree only while the
   // zone holds one offset: a P1D America/New_York generation anchored at
@@ -2429,7 +2452,6 @@ function assertScheduleIdentityMatchesBoundaries(
   // identical schedule at a recent anchor was accepted. Scan the operational
   // window instead, anchored forward for a future-dated generation so it is
   // still probed.
-  const now = Date.now();
   const scanStartMs = Math.max(Math.min(anchorMs, now), now - OFFSET_HORIZON_MILLISECONDS);
   const scanEndMs = Math.max(anchorMs, now) + OFFSET_HORIZON_MILLISECONDS;
   if (scanEndMs - scanStartMs > MAX_OFFSET_SCAN_MILLISECONDS) {
@@ -2450,7 +2472,8 @@ function isElapsedSubdaySchedule(schedule: ReportingLedgerConfigurationV1['sched
 function validateConfigurationAgainstOffering(
   configuration: Omit<ReportingLedgerConfigurationV1, 'configurationId' | 'installedAt' | 'semanticFingerprint'>,
   offering: ReportingSourceOfferingV1,
-  ownership: 'grid' | 'owed_set' = 'grid'
+  ownership: 'grid' | 'owed_set' = 'grid',
+  now = Date.now()
 ): void {
   // Refuse the reserved capability before any other validation so the buyer
   // gets UNSUPPORTED_FEATURE rather than an incidental complaint about a
@@ -2523,9 +2546,9 @@ function validateConfigurationAgainstOffering(
     }
     instant(configuration.schedule.anchor, 'schedule.anchor');
   } else {
-    assertScheduleIdentityMatchesBoundaries(configuration.schedule, configuration.sourceTimezone);
+    assertScheduleIdentityMatchesBoundaries(configuration.schedule, configuration.sourceTimezone, now);
     if (isReportingCalendarDay(configuration.schedule, configuration.sourceTimezone)) {
-      assertReportingCalendarDaySource(configuration.schedule, configuration.sourceTimezone, offering, Date.now());
+      assertReportingCalendarDaySource(configuration.schedule, configuration.sourceTimezone, offering, now);
     }
     const anchor = instant(configuration.schedule.anchor, 'schedule.anchor');
     if (configuration.supersededAt && instant(configuration.supersededAt, 'supersededAt') <= anchor) {
