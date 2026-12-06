@@ -79,7 +79,10 @@ try {
       { acknowledgeIsolatedDatabase: true }
     );
     assert.equal(typeof storage.REPORTING_LEDGER_MIGRATION, 'string');
-    assert.deepEqual(store.migrations, [storage.REPORTING_LEDGER_MIGRATION]);
+    assert.deepEqual(store.migrations, [
+      storage.REPORTING_LEDGER_MIGRATION,
+      storage.REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+    ]);
     assert.equal(typeof store.sweepRowWriteIntents, 'function');
     assert.equal(typeof managed.PostgresReportingManagedDeliveryStore, 'function');
 
@@ -134,7 +137,10 @@ try {
       resolveCoverage: account => ({ constituents: [{ ...structuredClone(template), constituentId: 'c-' + account.id }] }),
       maintenance: storage.reportingLedgerMaintenance({ retention: { enabled: true } }),
     });
-    assert.deepEqual(reporting.setup.migrations, [storage.REPORTING_LEDGER_MIGRATION]);
+    assert.deepEqual(reporting.setup.migrations, [
+      storage.REPORTING_LEDGER_MIGRATION,
+      storage.REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+    ]);
     assert.equal(typeof reporting.runMaintenance, 'function');
   `;
   const expected = JSON.stringify(SUBPATHS);

@@ -1070,11 +1070,16 @@ export function createPostgresReportingNotificationActivityRuntime(
       }
       const occurredAt = await databaseNow(transaction);
       const activity = withOwner(buildLedgerChangedActivity(namespace, tenantId, occurredAt, input), input.obligation);
+      const notificationRequired =
+        !('revision' in input) ||
+        input.hasEarlierRevisionInSlice !== false ||
+        input.revision.finality !== 'snapshot' ||
+        input.revision.binding.rowCount !== 0;
       await persistActivity(transaction, {
         eventId,
         obligation: input.obligation,
         activity,
-        notificationRequired: true,
+        notificationRequired,
       });
     },
     async recordDeliveryReady(input, transaction) {

@@ -1,7 +1,11 @@
 const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
 
-const { REPORTING_LEDGER_MIGRATION, PostgresReportingLedgerStore } = require('@adcp/reporting-storage');
+const {
+  REPORTING_LEDGER_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+  PostgresReportingLedgerStore,
+} = require('@adcp/reporting-storage');
 const { REPORTING_NOTIFICATION_ACTIVITY_MIGRATION } = require('@adcp/reporting-storage/notifications');
 
 describe('Reliable Reporting migrations', () => {
@@ -10,6 +14,7 @@ describe('Reliable Reporting migrations', () => {
       'configurations',
       'obligations',
       'revisions',
+      'revision_slice_history',
       'adjustments',
       'consumer_statuses',
       'issues',
@@ -24,14 +29,14 @@ describe('Reliable Reporting migrations', () => {
     );
   });
 
-  test('the store lists its ledger migration for service.setup.migrations', () => {
+  test('the store lists its ledger migrations for service.setup.migrations', () => {
     const store = new PostgresReportingLedgerStore(
       { query: async () => ({ rows: [] }), connect: async () => ({}) },
       {
         acknowledgeIsolatedDatabase: true,
       }
     );
-    assert.deepEqual(store.migrations, [REPORTING_LEDGER_MIGRATION]);
+    assert.deepEqual(store.migrations, [REPORTING_LEDGER_MIGRATION, REPORTING_REVISION_SLICE_HISTORY_MIGRATION]);
     assert.equal(Object.isFrozen(store.migrations), true);
   });
 });

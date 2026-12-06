@@ -130,6 +130,14 @@ export interface ReportingPgPool {
   connect(): Promise<ReportingPgClient>;
 }
 
+const REPORTING_REVISION_SLICE_HISTORY_TABLE = `
+CREATE TABLE IF NOT EXISTS adcp_reporting_revision_slice_history (
+  slice_key TEXT PRIMARY KEY CHECK (slice_key ~ '^[a-f0-9]{64}$'),
+  slice_identity JSONB NOT NULL,
+  revision_count BIGINT NOT NULL CHECK (revision_count > 0)
+);
+`;
+
 /**
  * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
  * @deprecated Applied by the versioned migrations: run `npx adcp-reporting-storage migrate` (or `migrate(pool)`), which records each version and lets `postgresStorage().checkSchema()` refuse a schema that is behind. Kept for one beta.
@@ -260,6 +268,8 @@ CREATE INDEX IF NOT EXISTS adcp_reporting_revisions_obligation
   ON adcp_reporting_revisions (obligation_id, revision_number);
 CREATE INDEX IF NOT EXISTS adcp_reporting_revisions_created
   ON adcp_reporting_revisions (obligation_id, recorded_at);
+
+${REPORTING_REVISION_SLICE_HISTORY_TABLE}
 
 CREATE TABLE IF NOT EXISTS adcp_reporting_adjustments (
   adjustment_id TEXT PRIMARY KEY,
@@ -480,6 +490,91 @@ $tombstone_retry$;
 `.trim();
 
 /**
+ * Durable logical-slice commit history used by notification policy.
+ *
+ * Existing live revisions are exact because obligations retain their frozen
+ * scope. A retired configuration with no media-buy set cannot reconstruct its
+ * obligation's frozen denominator, so its backfill is deliberately ambiguous
+ * and forces later notifications for the otherwise-matching slice. Every
+ * commit after this migration records the exact obligation scope before
+ * retention can remove it.
+ *
+ * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
+ * @deprecated Applied by the versioned migrations: run `npx adcp-reporting-storage migrate` (or `migrate(pool)`), which records each version and lets `postgresStorage().checkSchema()` refuse a schema that is behind. Kept for one beta.
+ */
+export const REPORTING_REVISION_SLICE_HISTORY_MIGRATION = `
+${REPORTING_REVISION_SLICE_HISTORY_TABLE}
+
+WITH slice_commits AS (
+  SELECT jsonb_build_object(
+           'account_id', obligation.account_id,
+           'report_definition_id', obligation.data->>'report_definition_id',
+           'reporting_profile', obligation.data#>>'{contract,reportingProfile}',
+           'media_buy_ids', to_jsonb(media_buy_ids.value),
+           'period', jsonb_build_object(
+             'start', to_char(obligation.period_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+             'end', to_char(obligation.period_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+             'source_timezone', obligation.data#>>'{period,sourceTimezone}'
+           )
+         ) AS slice_identity,
+         count(*)::bigint AS revision_count
+    FROM adcp_reporting_revisions revision
+    JOIN adcp_reporting_obligations obligation ON obligation.obligation_id = revision.obligation_id
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
+        FROM jsonb_array_elements_text(obligation.data->'mediaBuyIds') member(value)
+    ) media_buy_ids
+   WHERE obligation.data->>'report_definition_id' IS NOT NULL
+     AND obligation.data#>>'{contract,reportingProfile}' IS NOT NULL
+     AND obligation.data#>>'{period,sourceTimezone}' IS NOT NULL
+   GROUP BY obligation.account_id, obligation.data->>'report_definition_id',
+            obligation.data#>>'{contract,reportingProfile}', media_buy_ids.value,
+            obligation.period_start, obligation.period_end, obligation.data#>>'{period,sourceTimezone}'
+  UNION ALL
+  SELECT jsonb_build_object(
+           'account_id', tombstone.account_id,
+           'report_definition_id', configuration.data->>'report_definition_id',
+           'reporting_profile', configuration.data#>>'{contract,reportingProfile}',
+           'media_buy_ids', CASE
+             WHEN cardinality(media_buy_ids.value) = 0 THEN 'null'::jsonb
+             ELSE to_jsonb(media_buy_ids.value)
+           END,
+           'period', jsonb_build_object(
+             'start', to_char(tombstone.period_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+             'end', to_char(tombstone.period_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+             'source_timezone', configuration.data->>'sourceTimezone'
+           )
+         ) AS slice_identity,
+         tombstone.revision_count::bigint
+    FROM adcp_reporting_obligation_tombstones tombstone
+    JOIN adcp_reporting_configurations configuration
+      ON configuration.configuration_id = tombstone.configuration_id
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
+        FROM jsonb_array_elements_text(configuration.data->'mediaBuyIds') member(value)
+    ) media_buy_ids
+   WHERE tombstone.revision_count > 0
+     AND configuration.data->>'report_definition_id' IS NOT NULL
+     AND configuration.data#>>'{contract,reportingProfile}' IS NOT NULL
+     AND configuration.data->>'sourceTimezone' IS NOT NULL
+), retained_history AS (
+  SELECT slice_identity, sum(revision_count)::bigint AS revision_count
+    FROM slice_commits
+   GROUP BY slice_identity
+)
+INSERT INTO adcp_reporting_revision_slice_history (slice_key, slice_identity, revision_count)
+SELECT md5(slice_identity::text) || md5('adcp.reporting.slice:' || slice_identity::text),
+       slice_identity, revision_count
+  FROM retained_history
+ON CONFLICT (slice_key) DO UPDATE
+  SET revision_count = GREATEST(
+    adcp_reporting_revision_slice_history.revision_count,
+    EXCLUDED.revision_count
+  )
+WHERE adcp_reporting_revision_slice_history.slice_identity = EXCLUDED.slice_identity;
+`.trim();
+
+/**
  * Constraint installed by {@link REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION}.
  *
  * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
@@ -676,10 +771,13 @@ export async function sweepExpiredReportingLedgerState(
  */
 export class PostgresReportingLedgerStore implements ReportingLedgerStore, ReportingIssueEventStoreV1 {
   /**
-   * The ledger migration, which `createReliableReportingService` surfaces as `service.setup.migrations`.
+   * The ledger migrations, which `createReliableReportingService` surfaces as `service.setup.migrations`.
    * The row-storage and change-feed migrations are separate exports, applied when those options are on.
    */
-  readonly migrations: readonly string[] = Object.freeze([REPORTING_LEDGER_MIGRATION]);
+  readonly migrations: readonly string[] = Object.freeze([
+    REPORTING_LEDGER_MIGRATION,
+    REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+  ]);
   /**
    * This store records issue-lifecycle events and serves them to the issue observer (adcp-client#3648).
    * `issueEventsReady()` says whether migration `0012` installed their table; until it has, writes record none.
@@ -1401,6 +1499,7 @@ ${managedDueArm}       )
       revisionLegacyCanonicalDigestReplay,
       async (client, committed) => {
         if (prepared) await this.writePreparedRowSet(client, prepared, upload);
+        const hasEarlierRevisionInSlice = await this.recordRevisionSliceCommit(client, lease.obligation);
         await this.appendChange(
           client,
           'revision',
@@ -1409,7 +1508,11 @@ ${managedDueArm}       )
           revision.reporting_obligation_id
         );
         await port?.recordLedgerChanged!(
-          { obligation: lease.obligation, revision: withRows(committed, revision.rows) },
+          {
+            obligation: lease.obligation,
+            revision: withRows(committed, revision.rows),
+            hasEarlierRevisionInSlice,
+          },
           client
         );
         // A restatement can make a consumer's leaf conflict (or anchor one filed before any revision), or
@@ -1420,6 +1523,66 @@ ${managedDueArm}       )
       }
     );
     return { inserted: result.inserted, value: withRows(result.value, revision.rows) };
+  }
+
+  private async recordRevisionSliceCommit(
+    client: ReportingLedgerTransactionV1,
+    obligation: Readonly<ReportingLedgerObligationV1>
+  ): Promise<boolean> {
+    const history = await client.query<{ revision_count: string; ambiguous_history: boolean }>(
+      `WITH media_buy_ids AS (
+         SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
+           FROM unnest($4::text[]) member(value)
+       ), identity AS (
+         SELECT jsonb_build_object(
+                  'account_id', $1::text,
+                  'report_definition_id', $2::text,
+                  'reporting_profile', $3::text,
+                  'media_buy_ids', to_jsonb(media_buy_ids.value),
+                  'period', jsonb_build_object(
+                    'start', to_char($5::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                    'end', to_char($6::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                    'source_timezone', $7::text
+                  )
+                ) AS value
+           FROM media_buy_ids
+       ), committed AS (
+         INSERT INTO adcp_reporting_revision_slice_history (slice_key, slice_identity, revision_count)
+         SELECT md5(value::text) || md5('adcp.reporting.slice:' || value::text), value, 1
+           FROM identity
+         ON CONFLICT (slice_key) DO UPDATE
+           SET revision_count = adcp_reporting_revision_slice_history.revision_count + 1
+         WHERE adcp_reporting_revision_slice_history.slice_identity = EXCLUDED.slice_identity
+         RETURNING revision_count::text
+       )
+       SELECT committed.revision_count,
+              EXISTS (
+                SELECT 1
+                  FROM adcp_reporting_revision_slice_history prior, identity
+                 WHERE prior.slice_key =
+                         md5(jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text) ||
+                         md5(
+                           'adcp.reporting.slice:' ||
+                           jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text
+                         )
+                   AND prior.slice_identity = jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)
+              ) AS ambiguous_history
+         FROM committed`,
+      [
+        obligation.account.account_id,
+        obligation.report_definition_id,
+        obligation.contract.reportingProfile,
+        obligation.mediaBuyIds,
+        obligation.period.start,
+        obligation.period.end,
+        obligation.period.sourceTimezone,
+      ]
+    );
+    const revisionCount = history.rows[0]?.revision_count;
+    if (revisionCount === undefined) {
+      throw new Error('Reporting revision slice identity conflicts with committed history');
+    }
+    return BigInt(revisionCount) > 1n || history.rows[0]!.ambiguous_history;
   }
 
   async getRevision(id: string, accountId: string): Promise<ReportingLedgerRevisionV1 | null> {
