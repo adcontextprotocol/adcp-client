@@ -1,5 +1,15 @@
 # Changelog
 
+## 17.2.0
+
+### Minor Changes
+
+- 98c8dca: Export `canonicalParamDefault(kind, key)` from `@adcp/sdk/v2/projection`. It returns the value an omitted canonical-format parameter compares as: the parameter's schema `default`, or the default every canonical that declares the parameter agrees on (so `asset_source` on `display_tag` resolves to `buyer_uploaded`). It returns `{ value }`, or `undefined` when no agreed default exists. This is the rule the SDK's own `v1_format_ref` narrowing check uses (#3863), so a downstream readiness check can stop flagging a seller whose format option omits a defaulted parameter. Each call now returns a fresh copy, so a caller cannot mutate the memoized default.
+
+### Patch Changes
+
+- 8182c39: MCP `tools/list` now resolves a wire-version alias the way a tool call does. A buyer pinned to `3.3-rc.3` already got 3.3-shaped tool calls, but `tools/list` treated the alias as an unknown prerelease and listed the server's default release (often 3.2) instead. Discovery on both the legacy and the 2026-07-28 MCP transports now lists the target release's tools and input schemas for an accepted alias. With `wireVersionAliases: false`, discovery leaves the alias as sent, like any unaccepted prerelease, while tool calls keep refusing it. The A2A agent card is not per-caller, so it is unchanged.
+
 ## 17.1.0
 
 ### Minor Changes
