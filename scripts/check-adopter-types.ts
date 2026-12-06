@@ -182,7 +182,7 @@ import {
   withResponseSummary,
 } from '@adcp/sdk/server';
 import { createAdcpServer as createLegacyAdcpServer } from '@adcp/sdk/server/legacy/v5';
-import { normalizeLegacyGetProductsResponse } from '@adcp/sdk/v2/projection';
+import { canonicalParamDefault, normalizeLegacyGetProductsResponse } from '@adcp/sdk/v2/projection';
 import { createSingleAgentClient, extractAdcpErrorFromMcp, extractAdcpErrorFromTransport } from '@adcp/sdk';
 import type {
   CreateMediaBuyPayload as TypesCreateMediaBuyPayload,
@@ -472,6 +472,8 @@ const _invalidSummarizedProducts: GetProductsHandlerResult = withResponseSummary
   { products: 'not-an-array', cache_scope: 'public' },
   'Invalid fixture.'
 );
+const _assetSourceDefault: { value: unknown } | undefined = canonicalParamDefault('display_tag', 'asset_source');
+void _assetSourceDefault;
 const _normalizedRecoveredProducts = normalizeLegacyGetProductsResponse({ products: [] });
 const _invalidForecastNormalization = normalizeLegacyGetProductsResponse({
   products: [{ forecast: [] }],
