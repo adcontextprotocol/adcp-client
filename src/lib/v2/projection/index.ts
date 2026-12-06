@@ -31,6 +31,11 @@
  *     `format_options[]` with `format_ids[]` dropped, surfacing a
  *     diagnostic for any ref that couldn't be carried over.
  *
+ *   - `canonicalParamDefault` — the value an omitted canonical-format
+ *     parameter compares as (its schema default, or the default every
+ *     declaring canonical agrees on). Use it when checking whether one
+ *     format declaration narrows another, instead of comparing literally.
+ *
  *   - Catalog + registry primitives (`lookupV1Format`,
  *     `findCatalogEntryByCanonicalAndSize`, registry exports) for
  *     callers wiring projection into their own code paths.
@@ -166,7 +171,7 @@ export {
   type CanonicalProjectionRef,
 } from './catalog';
 
-export { isCanonicalV1Translatable } from './canonical-properties';
+export { canonicalParamDefault, isCanonicalV1Translatable } from './canonical-properties';
 
 export { normalizeLegacyGetProductsResponse } from './legacy-normalization';
 export type { LegacyProductNormalizationInput, NormalizedLegacyProduct } from './legacy-normalization';
