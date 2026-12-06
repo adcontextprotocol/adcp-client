@@ -52,6 +52,7 @@ import {
   REPORTING_ISSUE_EVENTS_MIGRATION,
   REPORTING_LEDGER_CHANGES_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
   REPORTING_ROW_STORAGE_MIGRATION,
   PostgresReportingLedgerStore,
   sweepExpiredReportingLedgerState,
@@ -455,6 +456,7 @@ export async function createPostgresReliableReportingProductionService<TCtxMeta 
   const subscriptions = core.subscriptionWiring;
   const migrations = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
+    REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
     ...(options.rowStorage ? [REPORTING_ROW_STORAGE_MIGRATION] : []),
     ...(options.changeFeed ? [REPORTING_LEDGER_CHANGES_MIGRATION] : []),
     // The outbox the issue observer reads; without it the core service refuses the observer at its first cycle.

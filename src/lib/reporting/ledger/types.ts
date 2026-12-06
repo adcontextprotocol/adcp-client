@@ -663,6 +663,11 @@ export interface ReportingLedgerNotificationActivityPortV1<TTransaction = unknow
       | {
           obligation: Readonly<ReportingLedgerObligationV1>;
           revision: Readonly<ReportingLedgerRevisionV1>;
+          /**
+           * Authoritative commit history contains an earlier revision for this logical slice.
+           * Omission is conservative: notification ports treat it as possible prior history.
+           */
+          hasEarlierRevisionInSlice?: boolean;
         }
       | {
           obligation: Readonly<ReportingLedgerObligationV1>;

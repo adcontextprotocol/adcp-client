@@ -3810,6 +3810,189 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(await otherActivity.pruneProjected({ limit: 2 }), 1);
   });
 
+  test('does not send ledger_changed for an empty first snapshot revision', async () => {
+    const fixture = await revisionNotificationFixture('empty-first-snapshot');
+    const revision = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_empty_first_snapshot',
+      revisionNumber: 1,
+      rows: [],
+      controlTotals: [{ name: 'impressions', value: '12' }],
+    });
+
+    assert.equal((await fixture.store.commitRevision(revision, fixture.lease)).inserted, true);
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'empty-first-snapshot-worker' })).claimed, 0);
+    assert.equal(notificationCalls(revision.reporting_revision_id).length, 0);
+  });
+
+  test('sends ledger_changed for a non-empty first snapshot revision', async () => {
+    const fixture = await revisionNotificationFixture('non-empty-first-snapshot');
+    const revision = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_non_empty_first_snapshot',
+      revisionNumber: 1,
+      rows: [{ media_buy_id: 'media-buy-non-empty-first-snapshot', impressions: 1 }],
+    });
+
+    assert.equal((await fixture.store.commitRevision(revision, fixture.lease)).inserted, true);
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'non-empty-first-snapshot-worker' })).projected, 1);
+    assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
+  });
+
+  test('sends ledger_changed when an earlier slice revision has aged out of retention', async () => {
+    const mediaBuyIds = ['media-buy-z', 'media-buy-A', 'media-buy-é', 'media-buy-𝄞'];
+    const fixture = await revisionNotificationFixture('retained-commit-history', { mediaBuyIds });
+    const predecessor = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_retained_commit_history_predecessor',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
+    await retireNotificationObligation(fixture, predecessor.reporting_revision_id);
+    await pool.query(`DELETE FROM adcp_reporting_revision_slice_history WHERE slice_identity->>'account_id' = $1`, [
+      fixture.obligation.account.account_id,
+    ]);
+    await pool.query(ledger.REPORTING_REVISION_SLICE_HISTORY_MIGRATION);
+
+    const currentObligation = await putSliceSibling(
+      'retained-commit-history-current',
+      fixture.obligation,
+      fixture.store,
+      { mediaBuyIds: [...mediaBuyIds].reverse() }
+    );
+    const currentLease = await fixture.store.claimObligation({
+      owner: 'retained-commit-history-current-producer',
+      now: new Date().toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: fixture.obligation.account.account_id,
+    });
+    assert.ok(currentLease);
+    const revision = notificationRevision(currentObligation, {
+      reportingRevisionId: 'rrev_retained_commit_history_current',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(revision, currentLease)).inserted, true);
+
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'retained-commit-history-worker' })).projected, 1);
+    assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
+    assert.equal(notificationCalls(revision.reporting_revision_id)[0].body.supersedes_reporting_revision_id, undefined);
+  });
+
+  test('keeps firstness separate across source timezones', async () => {
+    const fixture = await revisionNotificationFixture('source-timezone-identity');
+    const utcRevision = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_source_timezone_utc',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(utcRevision, fixture.lease)).inserted, true);
+
+    const localObligation = await putSliceSibling('source-timezone-identity-local', fixture.obligation, fixture.store, {
+      sourceTimezone: 'America/New_York',
+    });
+    const localLease = await fixture.store.claimObligation({
+      owner: 'source-timezone-identity-local-producer',
+      now: new Date().toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: fixture.obligation.account.account_id,
+    });
+    assert.ok(localLease);
+    const localRevision = notificationRevision(localObligation, {
+      reportingRevisionId: 'rrev_source_timezone_local',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(localRevision, localLease)).inserted, true);
+
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'source-timezone-identity-worker' })).claimed, 0);
+    assert.equal(notificationCalls(utcRevision.reporting_revision_id).length, 0);
+    assert.equal(notificationCalls(localRevision.reporting_revision_id).length, 0);
+  });
+
+  test('rings conservatively when retired subscription scope predates slice history', async () => {
+    const mediaBuyIds = ['media-buy-retired-subscription'];
+    const fixture = await revisionNotificationFixture('retired-subscription-scope', {
+      configurationMediaBuyIds: [],
+      mediaBuyIds,
+    });
+    const predecessor = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_retired_subscription_predecessor',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
+    await retireNotificationObligation(fixture, predecessor.reporting_revision_id);
+    await pool.query(`DELETE FROM adcp_reporting_revision_slice_history WHERE slice_identity->>'account_id' = $1`, [
+      fixture.obligation.account.account_id,
+    ]);
+    await pool.query(ledger.REPORTING_REVISION_SLICE_HISTORY_MIGRATION);
+    const ambiguous = await pool.query(
+      `SELECT 1 FROM adcp_reporting_revision_slice_history
+        WHERE slice_identity->>'account_id' = $1 AND slice_identity->'media_buy_ids' = 'null'::jsonb`,
+      [fixture.obligation.account.account_id]
+    );
+    assert.equal(ambiguous.rowCount, 1);
+
+    const currentObligation = await putSliceSibling(
+      'retired-subscription-scope-current',
+      fixture.obligation,
+      fixture.store
+    );
+    const currentLease = await fixture.store.claimObligation({
+      owner: 'retired-subscription-scope-current-producer',
+      now: new Date().toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: fixture.obligation.account.account_id,
+    });
+    assert.ok(currentLease);
+    const revision = notificationRevision(currentObligation, {
+      reportingRevisionId: 'rrev_retired_subscription_current',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(revision, currentLease)).inserted, true);
+
+    assert.equal(
+      (await fixture.activity.recoverOnce({ ownerToken: 'retired-subscription-scope-worker' })).projected,
+      1
+    );
+    assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
+  });
+
+  test('sends ledger_changed for rows with zero control totals', async () => {
+    const fixture = await revisionNotificationFixture('rows-zero-totals');
+    const revision = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_rows_zero_totals',
+      revisionNumber: 1,
+      rows: [{ media_buy_id: 'media-buy-rows-zero-totals', impressions: 0 }],
+      controlTotals: [{ name: 'impressions', value: '0' }],
+    });
+
+    assert.equal((await fixture.store.commitRevision(revision, fixture.lease)).inserted, true);
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'rows-zero-totals-worker' })).projected, 1);
+    assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
+  });
+
+  test('sends ledger_changed for a later empty snapshot revision', async () => {
+    const fixture = await revisionNotificationFixture('later-empty-snapshot');
+    const first = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_later_empty_snapshot_1',
+      revisionNumber: 1,
+      rows: [],
+    });
+    const later = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_later_empty_snapshot_2',
+      revisionNumber: 2,
+      supersedesReportingRevisionId: first.reporting_revision_id,
+      rows: [],
+    });
+
+    assert.equal((await fixture.store.commitRevision(first, fixture.lease)).inserted, true);
+    assert.equal((await fixture.store.commitRevision(later, fixture.lease)).inserted, true);
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'later-empty-snapshot-worker' })).projected, 1);
+    assert.equal(notificationCalls(first.reporting_revision_id).length, 0);
+    assert.equal(notificationCalls(later.reporting_revision_id).length, 1);
+  });
+
   test('transactionally emits schema-valid ledger-change and delivery-ready events', async () => {
     const isolated = isolatedActivity('all-event-types');
     const accountId = 'account-events';
@@ -3924,7 +4107,11 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(readyDelivery.body.readiness, 'available');
     assert.equal(readyDelivery.body.data_through, revision.dataThrough);
     const notificationIds = fetchCalls
-      .filter(call => ['reporting.ledger_changed', 'reporting.delivery_ready'].includes(call.body.notification_type))
+      .filter(
+        call =>
+          call.body.account_id === accountId &&
+          ['reporting.ledger_changed', 'reporting.delivery_ready'].includes(call.body.notification_type)
+      )
       .map(call => call.body.notification_id);
     assert.equal(new Set(notificationIds).size, 3, 'each event class has a distinct transport identity');
     assert.equal(
@@ -4070,6 +4257,124 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     };
   }
 
+  async function revisionNotificationFixture(suffix, options = {}) {
+    const isolated = isolatedActivity(suffix);
+    const accountId = `account-${suffix}`;
+    await installSubscription('tenant-a', `principal-${suffix}`, accountId, `https://buyer.example/${suffix}`, {
+      event_types: ['reporting.ledger_changed'],
+    });
+    const configurationMediaBuyIds = Object.hasOwn(options, 'configurationMediaBuyIds')
+      ? options.configurationMediaBuyIds
+      : options.mediaBuyIds;
+    const configuration = {
+      ...configurationFixture(suffix, accountId),
+      ...(configurationMediaBuyIds ? { mediaBuyIds: [...configurationMediaBuyIds] } : {}),
+    };
+    await isolated.store.putConfiguration(configuration);
+    const obligation = obligationFixture(suffix, configuration);
+    if (options.mediaBuyIds) {
+      obligation.mediaBuyIds = [...options.mediaBuyIds];
+      obligation.coverage.mediaBuyIds = [...options.mediaBuyIds];
+      obligation.coverage.fullyCoveredMediaBuyIds = [...options.mediaBuyIds];
+    }
+    await isolated.store.putObligation(obligation);
+    const lease = await isolated.store.claimObligation({
+      owner: `${suffix}-producer`,
+      now: new Date().toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: accountId,
+    });
+    assert.ok(lease);
+    return { ...isolated, obligation, lease };
+  }
+
+  async function putSliceSibling(suffix, slice, target, options = {}) {
+    const mediaBuyIds = options.mediaBuyIds ?? slice.mediaBuyIds;
+    const sourceTimezone = options.sourceTimezone ?? slice.period.sourceTimezone;
+    const configuration = {
+      ...configurationFixture(suffix, slice.account.account_id),
+      report_definition_id: slice.report_definition_id,
+      mediaBuyIds: [...mediaBuyIds],
+      sourceTimezone,
+      contract: structuredClone(slice.contract),
+    };
+    await target.putConfiguration(configuration);
+    const obligation = {
+      ...obligationFixture(suffix, configuration),
+      period: { ...structuredClone(slice.period), sourceTimezone },
+    };
+    await target.putObligation(obligation);
+    return obligation;
+  }
+
+  async function retireNotificationObligation(fixture, revisionId) {
+    await pool.query(
+      `UPDATE adcp_reporting_obligations
+          SET state = 'terminal', lease_expires_at = clock_timestamp() - INTERVAL '1 second'
+        WHERE obligation_id = $1`,
+      [fixture.obligation.reporting_obligation_id]
+    );
+    await pool.query(
+      `UPDATE adcp_reporting_revisions SET recorded_at = clock_timestamp() - INTERVAL '40 days'
+        WHERE obligation_id = $1`,
+      [fixture.obligation.reporting_obligation_id]
+    );
+    assert.equal(
+      (
+        await fixture.store.retireExpiredPeriods({
+          statusRetentionDays: 30,
+          account_id: fixture.obligation.account.account_id,
+        })
+      ).retired,
+      1
+    );
+    assert.equal(
+      (await pool.query('SELECT 1 FROM adcp_reporting_revisions WHERE revision_id = $1', [revisionId])).rowCount,
+      0
+    );
+  }
+
+  function notificationRevision(obligation, input) {
+    const canonicalize = require('@adcp/sdk').canonicalize;
+    const controlTotals = input.controlTotals ?? [];
+    const bytes = Buffer.from(
+      canonicalize({
+        reporting_revision_id: input.reportingRevisionId,
+        row_count: input.rows.length,
+        control_totals: controlTotals,
+        reporting_rows: input.rows,
+      })
+    );
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    return {
+      reporting_revision_id: input.reportingRevisionId,
+      reporting_obligation_id: obligation.reporting_obligation_id,
+      revisionNumber: input.revisionNumber,
+      finality: 'snapshot',
+      kind: 'snapshot',
+      ...(input.supersedesReportingRevisionId
+        ? { supersedes_reporting_revision_id: input.supersedesReportingRevisionId }
+        : {}),
+      manifest: { level: 'basic', objectRef: 'manifest', sha256: 'a'.repeat(64), byteCount: 1 },
+      sourcePublicationId: `publication-${input.reportingRevisionId}`,
+      binding: { algorithm: 'rfc8785_jcs_v1', sha256, byteCount: bytes.byteLength, rowCount: input.rows.length },
+      rows: input.rows,
+      observedAt: '2026-09-02T00:00:00.000Z',
+      dataThrough: '2026-09-01T23:59:59.000Z',
+      sourceReadCutoffAt: '2026-09-02T00:00:00.000Z',
+      createdAt: '2026-09-02T00:00:00.000Z',
+      wireRevision: {
+        reporting_revision_id: input.reportingRevisionId,
+        revision_content_sha256: sha256,
+        control_totals: controlTotals,
+      },
+    };
+  }
+
+  function notificationCalls(reportingRevisionId) {
+    return fetchCalls.filter(call => call.body.reporting_revision_id === reportingRevisionId);
+  }
+
   /** Makes a released claim immediately claimable without depending on wall-clock slack. */
   async function makeClaimEligible(intentNamespace, transitionId) {
     await pool.query(
@@ -4203,7 +4508,11 @@ function configurationFixture(suffix, accountId) {
       recoveryWindowMilliseconds: 86_400_000,
     },
     sourceSettings: {},
-    contract: { schemaUri: 'https://example.invalid/reporting.json', schemaSha256: 'a'.repeat(64) },
+    contract: {
+      reportingProfile: 'analytics-v1',
+      schemaUri: 'https://example.invalid/reporting.json',
+      schemaSha256: 'a'.repeat(64),
+    },
     installedAt: '2026-09-01T00:00:00.000Z',
     semanticFingerprint: `sha256:${suffix}`,
   };
