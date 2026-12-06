@@ -2053,6 +2053,11 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * `supported_versions` advertises nothing new: adding a list would change
    * how older buyers negotiate with it. Such a server still accepts the alias.
    *
+   * MCP `tools/list` pinned to the alias lists the target release's tools
+   * and input schemas, on both the legacy and the 2026-07-28 MCP transports.
+   * Its `_meta.adcp_version` names the release listed (the target), as it
+   * does for any pin.
+   *
    * Known limit: MCP `tasks/result` and webhook deliveries for a task created
    * under the alias carry the target release (`3.3`), not the alias.
    *
@@ -10637,6 +10642,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       ? 'media-buy'
       : 'all';
   const mediaBuyProfileTools = new Set<string>(MEDIA_BUY_MCP_TOOL_PROFILE);
+  // Discovery resolves an accepted wire-version alias to its target before
+  // selecting a release, exactly as `installWireVersionAliases` does for a
+  // tool call, so an alias-pinned caller lists the target release's tools and
+  // schemas. A refused alias (`wireVersionAliases: false`, or a target this
+  // server does not serve exactly) is left as sent, like any other prerelease.
+  const resolveDiscoveryAlias = (requestedVersion: string | undefined): string | undefined =>
+    requestedVersion === undefined ? undefined : (wireVersionAliases.get(requestedVersion) ?? requestedVersion);
   const discoveryFallback = (requestedVersion: unknown): ServedAdcpRelease | undefined => {
     if (!parseAdcpRelease(requestedVersion)?.prerelease) return undefined;
     if (!parseAdcpRelease(selectedDefault.validationVersion)?.prerelease) return selectedDefault;
@@ -10659,12 +10671,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       ? ((request as { params: Record<string, unknown> }).params ?? {})
       : {};
     const listMeta = isPlainObject(listParams._meta) ? listParams._meta : {};
-    const requestedListRelease =
+    const requestedListRelease = resolveDiscoveryAlias(
       typeof listParams.adcp_version === 'string'
         ? listParams.adcp_version
         : typeof listMeta.adcp_version === 'string'
           ? listMeta.adcp_version
-          : undefined;
+          : undefined
+    );
     const selectedListRelease = selectServedAdcpRelease(
       { adcp_version: requestedListRelease },
       capConfig,
@@ -10839,7 +10852,8 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     if (!registeredToolNames.has(toolName)) return true;
     return releaseDefinesTool(toolName, { validationVersion: release });
   });
-  setDiscoveryVersionResolver(wrapped, requestedVersion => {
+  setDiscoveryVersionResolver(wrapped, rawRequestedVersion => {
+    const requestedVersion = resolveDiscoveryAlias(rawRequestedVersion);
     const selected = selectServedAdcpRelease(
       { adcp_version: requestedVersion },
       capConfig,
