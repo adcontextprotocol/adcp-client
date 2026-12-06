@@ -223,6 +223,79 @@ server handlers are `mediaBuy.listCollections` and `mediaBuy.listProposals`,
 or optional methods on `MediaBuyLifecyclePlatform`. Their synchronous results
 use `outcome` and do not acquire a synthetic task `status` field.
 
+### Capability discovery is version-neutral (17.1)
+
+Since 17.1 the `get_adcp_capabilities` discovery call goes out without
+`adcp_version` or `adcp_major_version` for every client pin, stable or preview
+([adcp-client#3856](https://github.com/adcontextprotocol/adcp-client/issues/3856)).
+Discovery is the call that establishes the version, AdCP 3.3 tells buyers to
+send a release only after the peer lists it, and a strict 3.0 seller may refuse
+a versioned discovery call outright. 17.0 sent the GA pin on discovery, so a
+17.0 buyer failed discovery against such a seller where a preview buyer
+succeeded.
+
+The client then negotiates from the unpinned answer's
+`adcp.supported_versions`, as every later call does. When the negotiated
+release differs from the `adcp_version` the seller echoed, the client asks once
+more, pinned to the negotiated release, and keeps that answer, so cached
+capabilities are shaped to the release it will speak. For example, a 3.3
+client and a seller listing `['3.2', '4.0']` re-probe at 3.2, and a 3.1
+client and a seller listing `['3.0', '3.2', '3.3']` re-probe at 3.0. A client
+pinned below the seller's newest release may therefore make two discovery
+calls. Discovery never takes more than two calls, and if the second one fails
+(a 429, say) the unpinned answer is kept. A stable client keeps an answer that
+has no `adcp_version` echo (a 3.0-era seller) as it is.
+
+To send the versioned probe on purpose, pass an explicit envelope:
+`versionEnvelope: 'auto'` in the client config or in the
+`getAdcpCapabilities()` options. Version fields you put in the request params
+are also sent as given. Neither is retried: the seller's refusal, with its
+`supported_versions` in `adcpError.details`, is the answer.
+
+### Transient failures during MCP version negotiation (17.1)
+
+Since 17.0.0-rc.4 the MCP client connects through
+`@modelcontextprotocol/client`'s negotiated connect. A seller that answers that
+probe with 408, 425, 429, 500, 502, 503 or 504 still fails the call with the
+MCP client's `SdkHttpError` (code `ERA_NEGOTIATION_FAILED` for a 5xx probe
+answer), and since 17.1 that error is marked as a transport failure
+([adcp-client#3858](https://github.com/adcontextprotocol/adcp-client/issues/3858)):
+
+- The thrown error keeps its class, `name`, `code` and `status`, and gains
+  `transient: true`, `retryable: true` and, for a usable `Retry-After`,
+  `retryAfterMs`.
+- `isTransientMCPNegotiationFailure(error)` recognizes it by `name`, `code`,
+  `status` and those marks, never `instanceof`, so it works when a workspace
+  holds two copies of `@modelcontextprotocol/client`.
+- A failed task result carries `errorInstance: MCPNegotiationTransportError`
+  (`code: 'MCP_NEGOTIATION_TRANSPORT_FAILED'`, `retryable`, `status`,
+  `retryAfterMs`, `cause`). Match it with `isMCPNegotiationTransportError()`
+  or the `code`.
+- MCP endpoint discovery throws `MCPNegotiationTransportError` when the
+  registered `agent_uri` answered that way and no candidate path connected,
+  instead of the "None responded to MCP protocol" error that blamed the path.
+  A 429, or a 503 with `Retry-After`, still throws `AgentRateLimitedError`.
+
+```ts
+import { isTransientMCPNegotiationFailure, isMCPNegotiationTransportError } from '@adcp/sdk';
+
+try {
+  await callMCPTool(url, 'get_adcp_capabilities', {});
+} catch (error) {
+  if (isTransientMCPNegotiationFailure(error)) scheduleRetry((error as { retryAfterMs?: number }).retryAfterMs);
+  else throw error;
+}
+
+const result = await agent.getProducts(request);
+if (!result.success && isMCPNegotiationTransportError(result.errorInstance)) {
+  scheduleRetry(result.errorInstance.retryAfterMs);
+}
+```
+
+`@modelcontextprotocol/client` brands its error classes, so `instanceof
+SdkHttpError` holds even across two installed copies. Prefer the marks above,
+which don't need the MCP package at all.
+
 ### Origin-only `authorized_agents[].url` entries
 
 At AdCP 3.3, an `authorized_agents[].url` whose canonical form has the root
@@ -435,6 +508,8 @@ they share.
   TypeScript type changes from a non-empty tuple (`[T, ...T[]]`) to `T[]`; the
   minimum is still validated at runtime. Code that relied on the tuple to read
   `[0]` without a check needs one.
+  The exported types that changed are listed under
+  [Non-empty tuples that became arrays](#non-empty-tuples-that-became-arrays).
 - **`targeting_kvs` is not length-bounded in 17.0.0.** The two `maxItems`
   bounds on `targeting_kvs` in the context-match and provider context-match
   responses are deferred upstream until `@adcp/sdk` 17.0.1, whose code generator
@@ -443,6 +518,104 @@ they share.
 - **Unchanged.** The proposal-terms review table, the canonical storyboard
   fixtures and the reporting-subscription vectors are the same as rc.3; the
   fixtures and vectors are rebound to the `v3.3.0` tag.
+- **Schema bundle directories switch to release precision at GA.** Every
+  prerelease bundle shipped under its full version
+  (`dist/lib/schemas-data/3.3.0-rc.3/`), so code that built
+  `schemas-data/${ADCP_VERSION}` for its own Ajv loader found it through every
+  prerelease. The GA bundle ships under `schemas-data/3.3/`, while
+  `ADCP_VERSION` is `'3.3.0'`, so that path no longer exists. Since 17.1, ask
+  the SDK instead: `getSchemaBundleRoot(ADCP_VERSION)` returns the directory
+  the SDK itself validates against, and `resolveBundleKey(version)` returns its
+  key (`'3.3.0'` and `'3.3'` give `'3.3'`; a prerelease keeps its full
+  version). `hasSchemaBundle(version)` tests for one first. All three are on
+  `@adcp/sdk` and `@adcp/sdk/version`
+  ([adcp-client#3855](https://github.com/adcontextprotocol/adcp-client/issues/3855)).
+- **Sellers accept `3.3-rc.3` as an alias for `3.3` (17.1, until 18.0).** The
+  rc.3 to 3.3.0 schema delta only adds bounds, so a `createAdcpServer` or
+  `createAdcpServerFromPlatform` seller serving 3.3 accepts a request pinned to
+  `adcp_version: '3.3-rc.3'`. It validates and dispatches the request as 3.3:
+  handlers see `adcp_version: '3.3'` and `ctx.servedAdcpVersion` `'3.3'`. The
+  tool call's response echoes `'3.3-rc.3'`. The SDK replaces only an
+  `adcp_version` it stamped, so a response schema without a version field
+  never gains one. The rewrite wraps every tool the server registers,
+  `customTools` included.
+
+  When `capabilities.supported_versions` (or the platform's) lists `'3.3'`,
+  `get_adcp_capabilities` lists `'3.3-rc.3'` after it, because a buyer sends a
+  prerelease pin only to a seller that lists it. A server with no configured
+  list advertises exactly what it did in 17.0.1, so to let rc.3 buyers find
+  the alias, configure the list.
+
+  A seller that does not serve 3.3 keeps refusing rc.3 with
+  `VERSION_UNSUPPORTED`, since a prerelease pin never negotiates down.
+  `wireVersionAliases: false` removes only the alias.
+
+  Known limit: MCP `tasks/result` and webhook deliveries for a task created
+  under the alias carry `'3.3'`. The alias is a deprecation bridge, removed in
+  `@adcp/sdk` 18.0 ([adcp#9223](https://github.com/adcontextprotocol/adcp/issues/9223)).
+
+### Non-empty tuples that became arrays
+
+Dropping the non-empty tuple types for bounded arrays (#3472, which avoids
+TypeScript's TS2589 "type instantiation is excessively deep") changed these
+exported types between 17.0.0-rc.6 and 17.0.0. Each was `[T, ...T[]]` and is
+now `T[]` with the same `T`. The list comes from diffing the published
+`dist/lib/types/core.generated.d.ts` and `tools.generated.d.ts` of the two
+packages; the per-tool type modules re-export the same types. The minimum
+length is still validated at runtime, so only code that reads `[0]` (or
+destructures the first element) without a length check needs a change.
+
+| Type and property | Type in 17.0.0 |
+| --- | --- |
+| `AccountRequest.errors` | `Error[]` |
+| `AgentDeclarations.webhook_signing_algorithms` | `('ed25519' \| 'ecdsa-p256-sha256')[]` |
+| `CanonicalForecastPoint.impression_basis_breakdown` | `ImpressionBasisBreakdownEntry[]` (was `[T, T, ...T[]]`, at least two) |
+| `CanonicalInstallment.guest_talent` | `Talent[]` |
+| `CanonicalInstallment.topics` | `string[]` |
+| `CanonicalProjectionReference.supported_delivery_types` | `('tag_url' \| 'inline_markup' \| 'paired_redirect')[]` |
+| `CreativeStagedUpdate.change_kinds` | `CreativeChangeKind[]` |
+| `DOOHInventorySummary.venue_counts` | `DOOHVenueCount[]` |
+| `DemographicGender.values` | `('female' \| 'male' \| 'non_binary')[]` |
+| `DemographicTargetingCapability.gender.execution_modes` | `('native' \| 'signals')[]` |
+| `DemographicTargetingCapability.gender.values` | `('female' \| 'male' \| 'non_binary')[]` |
+| `DemographicTargetingResolution.execution.age.interval_ids` | `string[]` |
+| `DemographicTargetingResolution.execution.age.signal_refs` | `SignalRef[]` |
+| `DemographicTargetingResolution.execution.gender.signal_refs` | `SignalRef[]` |
+| `DisplayTagAsset.sizes` | `{ … }[]` |
+| `DoohMetrics.impression_basis_breakdown` | `ImpressionBasisBreakdownEntry[]` (was `[T, T, ...T[]]`, at least two) |
+| `EvaluatorSpec.feature_requirement` | `FeatureRequirement[]` |
+| `EvaluatorSpec.rank_by` | `{ … }[]` |
+| `ExecutionRequirementReadiness.candidates` | `{ … }[]` |
+| `FileTransferDestination.accepted_formats` | `('jsonl' \| 'csv' \| 'parquet' \| 'avro' \| 'orc')[]` |
+| `GetSignalsCompletion.signal_pricing_group_rules` | `SignalPricingGroupRule[]` |
+| `GetSignalsResponse.signal_pricing_group_rules` | `SignalPricingGroupRule[]` |
+| `HTMLAsset.sizes` | `{ … }[]` |
+| `InstallmentPublication.posts` | `PublishedPostAsset[]` |
+| `InvoiceLine.reporting_adjustment_ids` | `string[]` |
+| `InvoiceLine.reporting_revision_ids` | `string[]` |
+| `Product.audience_activation.methods` | `AudienceActivationMethod[]` |
+| `ProductExecutionReadiness.requirements` | `ExecutionRequirementReadiness[]` |
+| `ProductFilters.audience_activation_methods` | `(…)[]` (the outer list; each entry's `directions` stays a non-empty tuple) |
+| `ProductIdentity.match_keys` | `(MatchKey & {})[]` |
+| `ReportingAdjustment.control_total_deltas` | `ReportingControlTotal[]` |
+| `ReportingAdjustmentReceipt.rejection_codes` | `string[]` |
+| `ReportingCoverage.limitations[].package_ids` | `ReportingPackageID[]` |
+| `ReportingDeliveryConfiguration.scope.media_buy_ids` | `ReportingMediaBuyID[]` |
+| `ReportingDeliveryConfigurationState.issues` | `ReportingStatusIssue[]` |
+| `ReportingReceipt.rejection_codes` | `string[]` |
+| `ReportingStatusIssue.media_buy_ids` | `ReportingMediaBuyID[]` |
+| `ReportingStatusIssue.package_ids` | `ReportingPackageID[]` |
+| `ReportingSubscriptionAccountExceptions.reasons` | `('offering_unsupported' \| … \| 'action_required')[]` |
+| `ReportingVerification.physical_checksums` | `(SHA256PhysicalChecksum \| SHA512PhysicalChecksum)[]` |
+| `RightsPricingOption.uses` | `RightUse[]` |
+| `SISponsoredContext.disclosure_obligation.jurisdictions` | `{ … }[]` |
+| `SignalDefinitionEnrichment.age_determination_bases` | `AgeDeterminationBasis[]` |
+| `SignalListing.age_determination_bases` | `AgeDeterminationBasis[]` |
+| `SignalTargetingRules.signal_pricing_group_rules` | `SignalPricingGroupRule[]` |
+| `VendorMetricProvenance.mechanisms` | `CollectionMechanism[]` |
+| `ZipAsset.sizes` | `{ … }[]` |
+
+`impression_basis_breakdown` was a two-element minimum (`[T, T, ...T[]]`).
 
 ## AdCP 3.3.0-rc.3
 

@@ -426,8 +426,8 @@ function getRunSchemaRoot(options: StoryboardRunOptions): { adcpVersion: string;
 /**
  * Run-level envelope for a storyboard release. AdCP 3+ keeps the SDK default
  * (`auto` on ordinary calls) rather than setting `auto` explicitly: an explicit
- * envelope also pins capability discovery, which must go out unpinned for a
- * preview release the seller has not advertised yet.
+ * envelope also pins capability discovery, which goes out unpinned by default
+ * because it is the call that establishes the version.
  */
 function storyboardVersionEnvelopeMode(adcpVersion: string): VersionEnvelopeMode | undefined {
   const bundleKey = resolveBundleKey(adcpVersion);
