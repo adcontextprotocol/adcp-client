@@ -29,7 +29,7 @@ import {
   type ReportingSourceStagedObjectReaderV1,
 } from './source';
 
-export interface InlineReportingDeliveryRequestV1 {
+interface InlineReportingDeliveryRequestCommonV1 {
   account: { account_id: string };
   media_buy_ids: string[];
   /** Frozen manifest constituents. Use constituent_id when returning availability evidence. */
@@ -37,15 +37,18 @@ export interface InlineReportingDeliveryRequestV1 {
     | Readonly<{ constituent_id: string; media_buy_id: string; package_id?: never }>
     | Readonly<{ constituent_id: string; media_buy_id: string; package_id: string }>
   >;
-  /** Source-local date for whole-day windows; RFC 3339 instant for sub-day windows. */
-  start_date: string;
-  /** Source-local date for whole-day windows; RFC 3339 instant for sub-day windows. */
-  end_date: string;
   /** Exact source observation ceiling for snapshot reads within the requested period. */
   source_read_cutoff_at: string;
   requested_metrics: string[];
   reporting_dimensions: Record<string, Record<string, never>>;
 }
+
+/** Source-local dates for whole-day windows, or exact instants for sub-day windows. */
+export type InlineReportingDeliveryRequestV1 = InlineReportingDeliveryRequestCommonV1 &
+  (
+    | Readonly<{ start_date: string; end_date: string; start_time?: never; end_time?: never }>
+    | Readonly<{ start_date?: never; end_date?: never; start_time: string; end_time: string }>
+  );
 
 export const INLINE_REPORTING_AVAILABILITY_EVIDENCE_VERSION_V1 = '1.0' as const;
 
@@ -481,7 +484,7 @@ function createInlineExecutorWithCapacities(
           'Inline package reporting requires bound package items and package_id'
         );
       }
-      let deliveryDates: { start: string; end: string };
+      let deliveryDates: InlineDeliveryBoundsV1;
       try {
         deliveryDates = inlineDeliveryDates(request);
       } catch {
@@ -642,7 +645,7 @@ async function executeAndSeal(
   offering: ReportingSourceOfferingV1,
   format: { mediaType: 'application/json' | 'application/x-ndjson'; compression: 'none' },
   request: ReportingSourceSliceRequestV1,
-  deliveryDates: { start: string; end: string },
+  deliveryDates: InlineDeliveryBoundsV1,
   deadlineAt: string,
   signal: AbortSignal,
   storage: {
@@ -677,8 +680,9 @@ async function executeAndSeal(
               }
             : { constituent_id: constituent.constituentId, media_buy_id: constituent.mediaBuyId! }
         ),
-        start_date: deliveryDates.start,
-        end_date: deliveryDates.end,
+        ...(deliveryDates.kind === 'date'
+          ? { start_date: deliveryDates.start, end_date: deliveryDates.end }
+          : { start_time: deliveryDates.start, end_time: deliveryDates.end }),
         source_read_cutoff_at: request.period.sourceReadCutoffAt,
         requested_metrics: [...request.requestedMetrics],
         reporting_dimensions: Object.fromEntries(request.requestedDimensions.map(dimension => [dimension, {}])),
@@ -2037,7 +2041,7 @@ function projectInlineAvailabilityEvidence(
   cells: readonly z.output<typeof InlineReportingMetricEvidenceV1Schema>[],
   request: ReportingSourceSliceRequestV1,
   declaredMetrics: ReadonlyMap<string, ReportingSourceOfferingV1['metrics'][number]>,
-  deliveryDates: { start: string; end: string },
+  deliveryDates: InlineDeliveryBoundsV1,
   manifestDataThrough: string,
   rowCount: number,
   constituentIdsWithRows: ReadonlySet<string>
@@ -2648,14 +2652,16 @@ function projectSnapshotRow(
   return projected;
 }
 
-function inlineDeliveryDates(request: ReportingSourceSliceRequestV1): { start: string; end: string } {
+type InlineDeliveryBoundsV1 = { kind: 'date' | 'time'; start: string; end: string };
+
+function inlineDeliveryDates(request: ReportingSourceSliceRequestV1): InlineDeliveryBoundsV1 {
   const start = sourceLocalDayStartDate(request.period.start, request.period.sourceTimezone);
   const end = sourceLocalDayStartDate(request.period.end, request.period.sourceTimezone);
   if (start !== undefined && start !== request.period.sourceLocalDate) {
     throw new RangeError('sourceLocalDate does not match period start');
   }
-  if (start !== undefined && end !== undefined) return { start, end };
-  return { start: request.period.start, end: request.period.end };
+  if (start !== undefined && end !== undefined) return { kind: 'date', start, end };
+  return { kind: 'time', start: request.period.start, end: request.period.end };
 }
 
 /**
@@ -2915,7 +2921,7 @@ function deliveryPeriodBoundaryMatches(actual: unknown, wireDate: string, instan
 
 function normalizeDeliveryInstant(
   value: unknown,
-  deliveryDates: { start: string; end: string },
+  deliveryDates: InlineDeliveryBoundsV1,
   period: ReportingSourceSliceRequestV1['period']
 ): string {
   if (value === deliveryDates.start) return period.start;

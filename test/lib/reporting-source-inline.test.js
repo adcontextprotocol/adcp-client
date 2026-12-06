@@ -1423,7 +1423,7 @@ describe('createInlineReportingSourceExecutor', () => {
       const source = createInlineReportingSourceExecutor(input => {
         fetched = input;
         return {
-          reporting_period: { start: input.start_date, end: input.end_date },
+          reporting_period: { start: input.start_time, end: input.end_time },
           reporting_rows: [],
         };
       }, offering);
@@ -1442,8 +1442,10 @@ describe('createInlineReportingSourceExecutor', () => {
       const result = await source.execute(slice, context());
 
       assert.equal(result.ok, true, JSON.stringify(result));
-      assert.equal(fetched.start_date, slice.period.start);
-      assert.equal(fetched.end_date, slice.period.end);
+      assert.equal(fetched.start_time, slice.period.start);
+      assert.equal(fetched.end_time, slice.period.end);
+      assert.equal('start_date' in fetched, false);
+      assert.equal('end_date' in fetched, false);
     }
   });
 

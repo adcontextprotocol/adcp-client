@@ -1,5 +1,5 @@
 ---
-'@adcp/sdk': patch
+'@adcp/sdk': minor
 ---
 
-Support elapsed sub-day reliable-reporting periods, including change-only provisional re-reads and crash-safe publication replay.
+Support source-local sub-day reliable-reporting periods, including change-only provisional re-reads and crash-safe publication replay.
