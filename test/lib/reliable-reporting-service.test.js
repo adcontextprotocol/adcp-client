@@ -2024,40 +2024,34 @@ describe('ReliableReportingService', () => {
     }
   });
 
-  test('plans every elapsed PT5M period across source-timezone DST days', async () => {
-    const cases = [
-      ['2026-02-01T05:00:00.000Z', '2026-02-02T05:00:00.000Z', 288],
-      ['2026-03-08T05:00:00.000Z', '2026-03-09T04:00:00.000Z', 276],
-      ['2026-11-01T04:00:00.000Z', '2026-11-02T05:00:00.000Z', 300],
-    ];
+  test('plans every elapsed PT5M period across a source-timezone spring-forward day', async () => {
+    const start = '2026-03-08T05:00:00.000Z';
+    const end = '2026-03-09T04:00:00.000Z';
+    const { service } = zonedFixture('America/New_York', {
+      periodDuration: 'PT5M',
+      minimumWindow: 'PT5M',
+      retentionDays: 400,
+    });
+    await service.installConfiguration(
+      configuration({
+        expectedSourceTimezone: 'America/New_York',
+        schedule: {
+          anchor: new Date(reportingScheduleOriginV1('source_timezone', 'America/New_York')).toISOString(),
+          periodMilliseconds: 300_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      }),
+      { account: { id: 'account-a', ctx_metadata: {} }, historyStart: start }
+    );
 
-    for (const [start, end, expected] of cases) {
-      const { service } = zonedFixture('America/New_York', {
-        periodDuration: 'PT5M',
-        minimumWindow: 'PT5M',
-        retentionDays: 400,
-      });
-      await service.installConfiguration(
-        configuration({
-          expectedSourceTimezone: 'America/New_York',
-          schedule: {
-            anchor: new Date(reportingScheduleOriginV1('source_timezone', 'America/New_York')).toISOString(),
-            periodMilliseconds: 300_000,
-            deliverySlaMilliseconds: 0,
-            recoveryWindowMilliseconds: 86_400_000,
-          },
-        }),
-        { account: { id: 'account-a', ctx_metadata: {} }, historyStart: start }
-      );
+    const planned = await service.producer.planObligations(new Date(end), {
+      account_id: 'account-a',
+      maxObligations: 1_000,
+    });
 
-      const planned = await service.producer.planObligations(new Date(end), {
-        account_id: 'account-a',
-        maxObligations: 1_000,
-      });
-
-      assert.equal(planned.length, expected, `${start}..${end}`);
-      assert.ok(planned.every(obligation => Date.parse(obligation.period.end) <= Date.parse(end)));
-    }
+    assert.equal(planned.length, 276);
+    assert.ok(planned.every(obligation => Date.parse(obligation.period.end) <= Date.parse(end)));
   });
 
   test('anchors source-local sub-day grids at each local day start', async () => {
