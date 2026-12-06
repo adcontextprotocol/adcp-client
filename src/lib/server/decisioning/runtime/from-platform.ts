@@ -287,6 +287,7 @@ import {
   type V2Product,
 } from '../../../v2/projection/types';
 import { legacyFormatRefsForDeclaration } from '../../../v2/projection/legacy-metadata';
+import { canonicalParamDefault } from '../../../v2/projection/canonical-properties';
 import { canonicalizeAgentUrl } from '../../../discovery/resolve-agent-properties';
 import { ADCP_VERSION } from '../../../version';
 import { acceptsReportDefinition12, reportingOfferingRequiresAdcp33Error } from '../../reporting-definition-release';
@@ -1624,7 +1625,15 @@ function matchLegacyRefToDeclaration(
         ? (declaration.params as Record<string, unknown>)
         : {};
     for (const [key, expectedValue] of Object.entries(expected.params)) {
-      if (!Object.hasOwn(params, key) || !jsonValuesEqual(params[key], expectedValue)) return 'params_mismatch';
+      if (Object.hasOwn(params, key)) {
+        if (!jsonValuesEqual(params[key], expectedValue)) return 'params_mismatch';
+        continue;
+      }
+      // An omitted parameter takes the canonical's default. A display_tag
+      // option has no asset_source parameter, so it cannot restate the
+      // buyer_uploaded the display_html projection carries (adcp#9368).
+      const fallback = canonicalParamDefault(expected.format_kind, key);
+      if (!fallback || !jsonValuesEqual(fallback.value, expectedValue)) return 'params_mismatch';
     }
     return 'match';
   };

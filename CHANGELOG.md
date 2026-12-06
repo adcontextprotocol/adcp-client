@@ -1,5 +1,43 @@
 # Changelog
 
+## 17.1.0
+
+### Minor Changes
+
+- 0f88148: Export the schema-bundle directory resolver (#3855): `getSchemaBundleRoot(version)`, `resolveBundleKey(version)` and `hasSchemaBundle(version)` from `@adcp/sdk` and `@adcp/sdk/version`. GA bundles live under release precision (`schemas-data/3.3`), while prereleases used the full version, so `schemas-data/${ADCP_VERSION}` stopped resolving at 3.3.0. The migration guide now says so.
+
+  Sellers accept `3.3-rc.3` as a wire alias for `3.3` until SDK 18.0 (adcontextprotocol/adcp#9223). The rc.3 to 3.3.0 schema delta only adds `maxItems` / `maxLength` bounds, so a server that serves 3.3 validates and dispatches an rc.3-pinned request as 3.3 and echoes `3.3-rc.3` in the tool call's response. That covers every registered tool, `customTools` included. A configured `supported_versions` that lists `3.3` gains the alias in `get_adcp_capabilities`. A server with no configured list advertises exactly what it did before. The new `wireVersionAliases: false` server option refuses the alias and removes only the alias.
+
+  Known limit: MCP `tasks/result` and webhook deliveries for a task created under the alias echo `3.3`.
+
+- 4e9b40d: Capability discovery is version-neutral for every client (#3856). `get_adcp_capabilities` discovery no longer carries `adcp_version` / `adcp_major_version` for a stable pin; before, only a preview pin went unpinned. A strict AdCP 3.0 seller that refuses a versioned discovery call no longer fails discovery from a GA buyer. The client negotiates from the unpinned answer's `supported_versions`. When the negotiated release differs from the release the seller echoed, it re-probes once at the negotiated release and keeps that answer: a 3.3 client and a seller listing `['3.2', '4.0']` get the 3.2 answer, and a 3.1 client and `['3.0', '3.2', '3.3']` get the 3.0 answer. An explicit envelope (`versionEnvelope: 'auto'` in the client config or call options) still sends the versioned call, and is not retried. The internal capability probe no longer carries a webhook.
+
+  **Migration note:** every client's first discovery call is now unversioned. A client pinned below the seller's newest release may make a second, pinned discovery call. Discovery never takes more than two calls, and a failed second call (a 429, say) keeps the unpinned answer.
+
+  Transient failures during MCP version negotiation are marked (#3858). A 408, 425, 429, 500, 502, 503 or 504 answer to `@modelcontextprotocol/client`'s negotiated connect still throws the MCP client's `SdkHttpError` unchanged (`code`, `name`, `status`), now with `transient: true`, `retryable: true` and `retryAfterMs`. New exports:
+  - `isTransientMCPNegotiationFailure()`, which matches without `instanceof`;
+  - `MCPNegotiationTransportError` (`code: 'MCP_NEGOTIATION_TRANSPORT_FAILED'`), carried as a failed task result's `errorInstance`, and thrown by MCP endpoint discovery when the registered URL answered that way, instead of the "None responded to MCP protocol" error;
+  - `isMCPNegotiationTransportError()` and `MCP_NEGOTIATION_TRANSPORT_ERROR_CODE`.
+
+### Patch Changes
+
+- 3680047: Registry types: regenerated from the live AgenticAdvertising.org registry OpenAPI. Agent compliance details now carry `runner_capabilities` (whether the hosted runner attached a webhook receiver, and which test-kit contracts it configured), and each track summary carries `has_runner_gap_skip`, which marks steps the hosted runner could not exercise. Both are additive.
+
+## 17.0.2
+
+### Patch Changes
+
+- 520a336: `get_products` no longer rejects a `display_tag` format option paired with `display_html` (or a sized `display_*_html` id) through `v1_format_ref` just because the option omits `asset_source`. Before this fix the response failed with `INVALID_REQUEST`, "get_products returned a canonical declaration that does not narrow its v1_format_ref.", on `format_options[i].params`, which compliance runs report as a `canonical_creatives` finding. The reference projection of `display_html` carries `asset_source: "buyer_uploaded"`, but the canonical `display_tag` schema defines no `asset_source`, so a seller had no way to state it (adcontextprotocol/adcp#9368).
+
+  The narrowing check now compares an omitted parameter as the canonical's default. When the canonical schema declares the parameter, that is its schema `default`. When it does not, that is the default every canonical declaring the parameter agrees on: `asset_source` is `buyer_uploaded` on `image`, `video_hosted`, `audio_hosted` and `native_in_feed`, so an omitted `asset_source` on `display_tag` reads as `buyer_uploaded`. A parameter with no such default must still match exactly. As a result:
+  - A `display_tag` option that states a different `asset_source`, such as `agent_synthesized`, is still rejected.
+  - An option that omits `slots` still fails against `display_html`, because the `display_tag` default slot is `tag_url`, not the inline `html_creative` slot.
+  - An `image` option that omits `asset_source` against a generative id (projected `agent_synthesized`) is still rejected. An `image` option that omits it against an id projected `buyer_uploaded`, such as `native_standard`, now passes, since `buyer_uploaded` is the `image` schema default.
+
+  The reference projection output and the protocol's vectors are unchanged. Defaults are read from the canonical schemas bundled with the SDK.
+
+- 4c2480f: Registry types: regenerated from the live AgenticAdvertising.org registry OpenAPI. Only descriptions changed: the version examples now name 3.3 (for example `{ media-buy: ['3.3', '3.2'] }`). No type or field changes.
+
 ## 17.0.1
 
 ### Patch Changes

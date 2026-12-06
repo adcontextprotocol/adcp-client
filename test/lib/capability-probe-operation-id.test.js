@@ -188,15 +188,11 @@ for (const mutationName of ['update_media_buy', 'sync_accounts']) {
       ['get_adcp_capabilities', mutationName],
       'the mutation must reach the seller after capability discovery'
     );
-    assert.equal(harness.registrations.length, 2);
-
-    const probeRegistration = harness.registrations.find(
-      registration => registration.taskType === 'get_adcp_capabilities'
-    );
+    // Capability discovery is version-neutral and carries no webhook
+    // (adcp-client#3856), so only the mutation registers one.
+    assert.equal(harness.registrations.length, 1);
     const mutationRegistration = harness.registrations.find(registration => registration.taskType === mutationName);
-    assert.ok(probeRegistration);
     assert.ok(mutationRegistration);
-    assert.notEqual(probeRegistration.operationId, mutationRegistration.operationId);
     // A keyed mutation replaces the withTaskDeadline placeholder with an id derived from its key.
     const derivedOperationId = idempotentOperationId(
       `${mutationName}-agent`,
@@ -210,9 +206,9 @@ for (const mutationName of ['update_media_buy', 'sync_accounts']) {
       derivedOperationId,
       'the mutation takes the key-derived operation ID'
     );
-    assert.notEqual(probeRegistration.operationId, derivedOperationId, 'the probe keeps its own child operation ID');
     assert.equal(result.metadata.taskId, derivedOperationId);
-    assert.equal(harness.calls[0].args.push_notification_config.operation_id, probeRegistration.operationId);
+    assert.equal(harness.calls[0].args.push_notification_config, undefined, 'the unpinned probe carries no webhook');
+    assert.equal(harness.calls[0].args.adcp_version, undefined, 'the probe is version-neutral');
     assert.equal(harness.calls[1].args.push_notification_config.operation_id, mutationRegistration.operationId);
   });
 }
@@ -268,7 +264,8 @@ test('lazy capability discovery preserves per-call callback authorization proven
   const result = await invokeMutation(harness.agent, 'sync_accounts', { delegatedOperatorAuthorization });
 
   assert.equal(result.success, true, result.error);
-  assert.equal(harness.registrations.length, 2);
+  // The version-neutral probe registers no webhook; the mutation's carries the provenance.
+  assert.equal(harness.registrations.length, 1);
   for (const registration of harness.registrations) {
     assert.deepEqual(registration.delegatedOperatorAuthorization, delegatedOperatorAuthorization);
   }
@@ -292,7 +289,8 @@ test('creative-format preflight preserves per-call callback authorization proven
   const result = await invokeCanonicalCreativeUpdate(harness.agent, { delegatedOperatorAuthorization });
 
   assert.equal(result.success, true, result.error);
-  assert.equal(harness.registrations.length, 2);
+  // The version-neutral probe registers no webhook; the mutation's carries the provenance.
+  assert.equal(harness.registrations.length, 1);
   for (const registration of harness.registrations) {
     assert.deepEqual(registration.delegatedOperatorAuthorization, delegatedOperatorAuthorization);
   }

@@ -1027,6 +1027,188 @@ export class AgentRateLimitedError extends ADCPError {
   }
 }
 
+/** HTTP statuses that make an MCP connect failure a transient transport failure. */
+const MCP_TRANSIENT_HTTP_STATUSES: ReadonlySet<number> = new Set([408, 425, 429, 500, 502, 503, 504]);
+
+/** Stable `code` of {@link MCPNegotiationTransportError}. */
+export const MCP_NEGOTIATION_TRANSPORT_ERROR_CODE = 'MCP_NEGOTIATION_TRANSPORT_FAILED' as const;
+
+function mcpHttpStatusOf(error: unknown, depth = 0): number | undefined {
+  if (!error || typeof error !== 'object' || depth > 4) return undefined;
+  const candidate = error as { status?: unknown; code?: unknown; cause?: unknown };
+  if (typeof candidate.status === 'number') return candidate.status;
+  if (typeof candidate.code === 'number' && candidate.code >= 100 && candidate.code <= 599) return candidate.code;
+  return mcpHttpStatusOf(candidate.cause, depth + 1);
+}
+
+/**
+ * Error for a seller that answered the MCP client's connect-time version
+ * negotiation (`@modelcontextprotocol/client`'s negotiated connect: the
+ * `server/discover` probe, or the legacy `initialize` it falls back to) with a
+ * transient HTTP failure: 408, 425, 429, 500, 502, 503 or 504.
+ *
+ * That is a transport failure, not a negotiation result: the seller never said
+ * which protocol era it speaks. The MCP client throws `SdkHttpError`
+ * ("Version negotiation failed", code `ERA_NEGOTIATION_FAILED`). The SDK
+ * rethrows that error unchanged, marked with `transient: true` and
+ * `retryable: true` (see {@link isTransientMCPNegotiationFailure}), and
+ * reports this typed error where an `ADCPError` is expected: as a failed task
+ * result's `errorInstance`, and from MCP endpoint discovery, where it replaces
+ * the "None responded to MCP protocol" error that blamed `agent_uri`. The MCP
+ * client's error is `cause`.
+ *
+ * Match it without `instanceof`, which is unreliable when a workspace holds
+ * more than one copy of `@adcp/sdk` or `@modelcontextprotocol/client`: check
+ * `error.code === 'MCP_NEGOTIATION_TRANSPORT_FAILED'` (or
+ * {@link isMCPNegotiationTransportError}), then read `retryable`, `status` and
+ * `retryAfterMs`.
+ *
+ * Recovery: `transient`. Wait `retryAfterMs` when the seller sent a usable
+ * `Retry-After`, otherwise back off, and retry.
+ */
+export class MCPNegotiationTransportError extends ADCPError {
+  readonly code = MCP_NEGOTIATION_TRANSPORT_ERROR_CODE;
+  /** Always `true`: the failure is in the transport, and a later attempt may succeed. */
+  readonly transient = true as const;
+  /** Always `true`. Mirrors `transient` for callers that key retry policy on `retryable`. */
+  readonly retryable = true as const;
+  readonly recovery = 'transient' as const;
+  /** HTTP status the seller answered with. */
+  readonly status: number;
+  /** HTTP status text, when the transport reported one. */
+  readonly statusText?: string;
+  /** The MCP client's own error code (for example `ERA_NEGOTIATION_FAILED`), when it set one. */
+  readonly mcpErrorCode?: string;
+  /** The agent URL, without credentials, query or fragment. */
+  readonly agentUrl: string;
+  /** `Retry-After` as the seller sent it. Set only when it is valid delta-seconds or an HTTP-date. */
+  readonly retryAfter?: string;
+  /** Delay from `Retry-After`, in milliseconds. */
+  readonly retryAfterMs?: number;
+
+  constructor(
+    agentUrl: string,
+    status: number,
+    options: { statusText?: string; mcpErrorCode?: string; retryAfter?: string; cause?: unknown } = {}
+  ) {
+    const safeAgentUrl = sanitizeAgentUrlForError(agentUrl);
+    const retryAfterMs = parseRetryAfterMs(options.retryAfter);
+    const validRetryAfter = retryAfterMs === undefined ? undefined : options.retryAfter?.trim();
+    super(
+      `MCP version negotiation with ${safeAgentUrl} failed in transport: the seller answered HTTP ${status}. ` +
+        `This is a transient seller failure, not a protocol-version mismatch or a wrong agent_uri; ` +
+        (retryAfterMs === undefined
+          ? 'back off and retry.'
+          : `retry after ${Math.ceil(retryAfterMs / 1000)}s (Retry-After: ${validRetryAfter}).`)
+    );
+    this.name = 'MCPNegotiationTransportError';
+    this.status = status;
+    this.agentUrl = safeAgentUrl;
+    if (options.statusText) this.statusText = options.statusText;
+    if (options.mcpErrorCode) this.mcpErrorCode = options.mcpErrorCode;
+    if (retryAfterMs !== undefined) {
+      this.retryAfter = validRetryAfter;
+      this.retryAfterMs = retryAfterMs;
+    }
+    this.details = {
+      agentUrl: safeAgentUrl,
+      status,
+      retryable: true,
+      ...(this.statusText !== undefined && { statusText: this.statusText }),
+      ...(this.mcpErrorCode !== undefined && { mcpErrorCode: this.mcpErrorCode }),
+      ...(retryAfterMs !== undefined && { retryAfter: validRetryAfter, retryAfterMs }),
+    };
+    if (options.cause !== undefined) {
+      Object.defineProperty(this, 'cause', { value: options.cause, enumerable: false, configurable: true });
+    }
+  }
+
+  /** Whether `status` is one this error is raised for. */
+  static isTransientStatus(status: unknown): status is number {
+    return typeof status === 'number' && MCP_TRANSIENT_HTTP_STATUSES.has(status);
+  }
+
+  /**
+   * The typed error for a transient MCP negotiation failure, or `undefined`
+   * when `error` is not one (see {@link isTransientMCPNegotiationFailure}).
+   * An `MCPNegotiationTransportError` is returned as is.
+   */
+  static from(error: unknown, agentUrl: string): MCPNegotiationTransportError | undefined {
+    if (isMCPNegotiationTransportError(error)) return error;
+    if (!isTransientMCPNegotiationFailure(error)) return undefined;
+    const candidate = error as { code?: unknown; statusText?: unknown; retryAfter?: unknown };
+    return new MCPNegotiationTransportError(agentUrl, mcpHttpStatusOf(error)!, {
+      ...(typeof candidate.statusText === 'string' && { statusText: candidate.statusText }),
+      ...(typeof candidate.code === 'string' && { mcpErrorCode: candidate.code }),
+      ...(typeof candidate.retryAfter === 'string' && { retryAfter: candidate.retryAfter }),
+      cause: error,
+    });
+  }
+}
+
+/**
+ * Whether `error` is an {@link MCPNegotiationTransportError}, matched by its
+ * `code` and `name` rather than `instanceof`, so it holds across duplicate
+ * copies of the SDK in one process.
+ */
+export function isMCPNegotiationTransportError(error: unknown): error is MCPNegotiationTransportError {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; name?: unknown; status?: unknown };
+  return (
+    candidate.code === MCP_NEGOTIATION_TRANSPORT_ERROR_CODE &&
+    candidate.name === 'MCPNegotiationTransportError' &&
+    typeof candidate.status === 'number'
+  );
+}
+
+/**
+ * Whether `error` is a transient transport failure of MCP connect-time version
+ * negotiation: an {@link MCPNegotiationTransportError}, or an MCP `SdkError` /
+ * `SdkHttpError` with HTTP status 408, 425, 429, 500, 502, 503 or 504 that the
+ * SDK marked `transient: true` or whose code is `ERA_NEGOTIATION_FAILED`. Matching reads
+ * `name`, `code`, `status` and the marks, never `instanceof`, so it works
+ * across duplicate copies of `@modelcontextprotocol/client`.
+ *
+ * The SDK marks the MCP error it rethrows with `transient: true`,
+ * `retryable: true` and, for 429/503 with a usable `Retry-After`,
+ * `retryAfterMs`; `status` is the MCP error's own HTTP status.
+ */
+export function isTransientMCPNegotiationFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (isMCPNegotiationTransportError(error)) return true;
+  const candidate = error as { name?: unknown; code?: unknown; transient?: unknown; retryable?: unknown };
+  if (candidate.name !== 'SdkHttpError' && candidate.name !== 'SdkError') return false;
+  if (!MCPNegotiationTransportError.isTransientStatus(mcpHttpStatusOf(error))) return false;
+  return (candidate.transient === true && candidate.retryable === true) || candidate.code === 'ERA_NEGOTIATION_FAILED';
+}
+
+/**
+ * Mark a transient MCP negotiation failure in place with `transient: true`,
+ * `retryable: true` and, when known, `retryAfterMs`, and return it. Any other
+ * error is returned unchanged. The error keeps its class, `name`, `code` and
+ * `status`, so existing matching on the MCP client's error still works.
+ *
+ * @internal
+ */
+export function markTransientMCPNegotiationFailure(error: unknown): unknown {
+  if (!error || typeof error !== 'object' || isMCPNegotiationTransportError(error)) return error;
+  const candidate = error as { name?: unknown; retryAfter?: unknown };
+  if (candidate.name !== 'SdkHttpError' && candidate.name !== 'SdkError') return error;
+  if (!MCPNegotiationTransportError.isTransientStatus(mcpHttpStatusOf(error))) return error;
+  const retryAfterMs = typeof candidate.retryAfter === 'string' ? parseRetryAfterMs(candidate.retryAfter) : undefined;
+  try {
+    Object.defineProperty(error, 'transient', { value: true, enumerable: true, configurable: true });
+    Object.defineProperty(error, 'retryable', { value: true, enumerable: true, configurable: true });
+    if (retryAfterMs !== undefined) {
+      Object.defineProperty(error, 'retryAfterMs', { value: retryAfterMs, enumerable: true, configurable: true });
+    }
+  } catch {
+    // A frozen error keeps its shape; isTransientMCPNegotiationFailure still
+    // recognizes it from its name and status.
+  }
+  return error;
+}
+
 function parseRetryAfterMs(value: string | undefined): number | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;

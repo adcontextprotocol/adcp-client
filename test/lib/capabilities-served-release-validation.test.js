@@ -174,11 +174,14 @@ describe('capability discovery with a 3.0 pin against a seller serving 3.2', () 
 
     const discovery = await testCapabilityDiscovery(seller.url, { protocol: 'mcp', adcpVersion: '3.0' });
 
-    // The probe really was major-only: a 3.0 pin cannot carry adcp_version.
+    // Discovery goes out version-neutral (adcp-client#3856). The seller lists
+    // 3.0 but served 3.2, so each discovery asks once more at the pin, which a
+    // 3.0 pin can only express major-only.
     assert.ok(seller.capabilityRequests.length > 0, 'seller received get_adcp_capabilities');
+    assert.deepEqual(seller.capabilityRequests[0], {}, 'discovery starts version-neutral');
     for (const args of seller.capabilityRequests) {
-      assert.equal(args.adcp_major_version, 3);
       assert.equal(args.adcp_version, undefined);
+      assert.ok(args.adcp_major_version === undefined || args.adcp_major_version === 3, JSON.stringify(args));
     }
 
     assert.deepEqual(discovery.profile?.capabilities_schema_issues, undefined);

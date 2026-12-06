@@ -87,10 +87,8 @@ for (const mode of ['protocol', 'schema', 'version']) {
         assert.equal(result.skipped_count, 0);
       }
       if (mode === 'version') {
-        // Preflight retries a refused pin once unpinned; the authored probe still never runs.
-        assert.equal(io.versions().length, 2, 'the authored probe must not run after failed preflight');
-        assert.equal(typeof io.versions()[0], 'string', 'preflight first sends the configured pin');
-        assert.equal(io.versions()[1], undefined, 'the retry goes out unpinned');
+        // Preflight discovery goes out unpinned; the authored probe still never runs.
+        assert.deepEqual(io.versions(), [undefined], 'the authored probe must not run after failed preflight');
       } else {
         assert.equal(io.probes(), 1, 'the authored probe must not run after failed preflight');
       }
