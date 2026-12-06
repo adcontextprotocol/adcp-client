@@ -432,31 +432,12 @@ function createSubDailyLocalCalendar(spec: ReportingPeriodCalendarSpecV1, stepMs
     );
   }
   const timeZone = spec.timezone;
-  const slots = DAY_MS / stepMs;
   const dayCache = new Map<number, number[]>();
   /** Boundaries of local day `day` (days since local 1970-01-01), ascending. */
   function boundariesOfDay(day: number): number[] {
     const cached = dayCache.get(day);
     if (cached) return cached;
-    const values: number[] = [];
-    // The day start: midnight, or the first instant after a gap at midnight (adcp#8622).
-    if (instantsForWall(day * DAY_MS, timeZone).length === 0) values.push(instantForWall(day * DAY_MS, timeZone));
-    for (let slot = 0; slot < slots; slot += 1) {
-      for (const value of instantsForWall(day * DAY_MS + slot * stepMs, timeZone)) {
-        if (value < MIN_INSTANT || value > MAX_INSTANT) {
-          throw new CoverageInputError(
-            'COVERAGE_INPUT_INVALID',
-            'Reporting period boundary is outside the RFC 3339 instant range',
-            'invalid_instant'
-          );
-        }
-        values.push(value);
-      }
-    }
-    values.sort((left, right) => left - right);
-    // A day start inside the gap can coincide with a slot boundary after it; keep one.
-    for (let index = values.length - 1; index > 0; index -= 1)
-      if (values[index] === values[index - 1]) values.splice(index, 1);
+    const values = reportingSubDailyLocalBoundariesV1(timeZone, day, stepMs);
     if (dayCache.size > 512) dayCache.clear();
     dayCache.set(day, values);
     return values;
@@ -496,6 +477,36 @@ function createSubDailyLocalCalendar(spec: ReportingPeriodCalendarSpecV1, stepMs
     next,
     key: JSON.stringify([spec.period_duration, spec.alignment, timeZone, 'local-sub-daily']),
   };
+}
+
+/** @internal Exact boundaries for one local day, shared with the seller ledger scheduler. */
+export function reportingSubDailyLocalBoundariesV1(timeZone: string, day: number, stepMs: number): number[] {
+  if (!Number.isSafeInteger(day) || !(stepMs > 0) || DAY_MS % stepMs !== 0) {
+    throw new CoverageInputError(
+      'COVERAGE_INPUT_INVALID',
+      'Sub-daily local boundaries require a civil day and a duration that divides 24 hours',
+      'invalid_period_duration'
+    );
+  }
+  const values: number[] = [];
+  if (instantsForWall(day * DAY_MS, timeZone).length === 0) values.push(instantForWall(day * DAY_MS, timeZone));
+  for (let slot = 0; slot < DAY_MS / stepMs; slot += 1) {
+    for (const value of instantsForWall(day * DAY_MS + slot * stepMs, timeZone)) {
+      if (value < MIN_INSTANT || value > MAX_INSTANT) {
+        throw new CoverageInputError(
+          'COVERAGE_INPUT_INVALID',
+          'Reporting period boundary is outside the RFC 3339 instant range',
+          'invalid_instant'
+        );
+      }
+      values.push(value);
+    }
+  }
+  values.sort((left, right) => left - right);
+  for (let index = values.length - 1; index > 0; index -= 1) {
+    if (values[index] === values[index - 1]) values.splice(index, 1);
+  }
+  return values;
 }
 
 /**

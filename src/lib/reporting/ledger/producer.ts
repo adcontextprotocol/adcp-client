@@ -28,9 +28,12 @@ import {
 import {
   assertReportingCalendarDayPeriod,
   assertReportingCalendarDaySource,
+  assertReportingLocalSubdaySchedule,
+  assertReportingUtcAlignedSourceTimezone,
   frozenCalendarObligationsCoverOwnership,
   isFrozenCalendarRulesMismatch,
   isReportingCalendarDay,
+  isReportingLocalSubday,
   reportingCalendarDayFingerprint,
   reportingCalendarDayRules,
   reportingCalendarDaySchedule,
@@ -146,11 +149,16 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       }
       // Only a genuinely new generation is held to current rules, and only a
       // new generation needs a live offering.
-      validateConfigurationAgainstOffering(normalizedInput, requiredOffering(offeringById, normalizedInput.offeringId));
+      const installedAt = new Date().toISOString();
+      validateConfigurationAgainstOffering(
+        normalizedInput,
+        requiredOffering(offeringById, normalizedInput.offeringId),
+        'grid',
+        Date.parse(installedAt)
+      );
       if (existing.some(value => value.delivery_config_version > normalizedInput.delivery_config_version)) {
         throw new Error('Reporting configuration version cannot regress');
       }
-      const installedAt = new Date().toISOString();
       let calendarRules: ReportingLedgerConfigurationV1['calendarRules'];
       if (isReportingCalendarDay(normalizedInput.schedule, normalizedInput.sourceTimezone)) {
         const schedule = reportingCalendarDaySchedule(normalizedInput.schedule, normalizedInput.sourceTimezone);
@@ -420,7 +428,8 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         validateConfigurationAgainstOffering(
           configuration,
           requiredOffering(offeringById, configuration.offeringId),
-          'owed_set'
+          'owed_set',
+          Date.parse(nowIso)
         );
         const written = (await store.putConfiguration(configuration)).value;
         if (
@@ -657,8 +666,12 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           const previous = await listRevisionMetadataFromStore(options.store, obligation.reporting_obligation_id);
           const adjustments = await listAdjustmentMetadataFromStore(options.store, obligation.reporting_obligation_id);
           const publicationCount = previous.length + adjustments.length;
+          const completedPublicationReads = Math.max(
+            obligation.publicationReadCount ?? publicationCount,
+            publicationCount
+          );
           if (publicationCount > 0) {
-            const scheduledAt = nextPublicationAt(obligation, publicationCount);
+            const scheduledAt = nextPublicationAt(obligation, completedPublicationReads);
             if (scheduledAt) {
               const recoveryWindow =
                 instant(obligation.recoveryDeadlineAt, 'recoveryDeadlineAt') -
@@ -672,7 +685,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             }
           }
           if (publicationCount > 0) {
-            const nextExisting = nextPublicationAt(obligation, publicationCount);
+            const nextExisting = nextPublicationAt(obligation, completedPublicationReads);
             if (!nextExisting || instant(nextExisting, 'nextPublicationAt') > nowValue.getTime()) {
               obligation.state = nextExisting ? 'pending' : 'terminal';
               obligation.nextAttemptAt = nextExisting ?? nowValue.toISOString();
@@ -681,7 +694,14 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               continue;
             }
           }
-          const request = sourceRequest(obligation, offering, previous, adjustments, nowValue);
+          const request = sourceRequest(
+            obligation,
+            offering,
+            previous,
+            adjustments,
+            completedPublicationReads,
+            nowValue
+          );
           const executionController = new AbortController();
           executionDeadlineTimer = setTimeout(
             () => executionController.abort(new Error('Reporting source execution deadline elapsed')),
@@ -733,33 +753,61 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             },
             signal: executionSignal,
           });
-          assertPublicationProgress(adjustments.at(-1) ?? previous.at(-1), manifest);
+          const latestPublication = adjustments.at(-1) ?? previous.at(-1);
+          const latestSuccessfulRead = latestSourceRead(
+            obligation.lastSourceRead,
+            latestPublication,
+            publicationCount > (obligation.publicationReadCount ?? publicationCount)
+          );
+          const replaysCommittedPublication = sameSourcePublication(latestPublication, manifest);
+          const repeatsSuccessfulRead = sameSourcePublication(latestSuccessfulRead, manifest);
+          if (!replaysCommittedPublication && !repeatsSuccessfulRead) {
+            assertPublicationProgress(latestSuccessfulRead, manifest);
+          }
           const rows = withSubscriptionAccountId(
             obligation,
             await readManifestRows(options.source, obligation, manifest, executionSignal, settlementGrace)
           );
           assertRowsWithinFrozenPackageCoverage(obligation, rows);
           validateManifestFinalityForObligation(obligation, manifest);
-          if (previous.some(value => value.finality === 'official')) {
-            const official = previous.find(value => value.finality === 'official')!;
-            const adjustment = buildAdjustment(
-              obligation,
-              official,
-              result.response.manifest,
-              manifest,
-              rows,
-              adjustments
-            );
-            const committed = await options.store.commitAdjustment(adjustment, lease);
-            if (committed.inserted) counts.revisionsCommitted += 1;
-          } else {
-            const revision = buildRevision(obligation, result.response.manifest, manifest, rows, previous);
-            const committed = await options.store.commitRevision(revision, lease);
-            if (committed.inserted) counts.revisionsCommitted += 1;
+          const unchangedProvisionalSnapshot =
+            !replaysCommittedPublication &&
+            offering.publicationClass === 'PROVISIONAL_SNAPSHOT' &&
+            latestSuccessfulRead?.sourceContentFingerprint !== undefined &&
+            latestSuccessfulRead.sourceContentFingerprint === manifest.publication.contentFingerprint;
+          if (!replaysCommittedPublication && !unchangedProvisionalSnapshot) {
+            if (previous.some(value => value.finality === 'official')) {
+              const official = previous.find(value => value.finality === 'official')!;
+              const adjustment = buildAdjustment(
+                obligation,
+                official,
+                result.response.manifest,
+                manifest,
+                rows,
+                adjustments
+              );
+              const committed = await options.store.commitAdjustment(adjustment, lease);
+              if (committed.inserted) counts.revisionsCommitted += 1;
+            } else {
+              const revision = buildRevision(obligation, result.response.manifest, manifest, rows, previous);
+              const committed = await options.store.commitRevision(revision, lease);
+              if (committed.inserted) counts.revisionsCommitted += 1;
+            }
           }
-          const nextAt = nextPublicationAt(obligation, publicationCount + 1);
+          const completedAfterRead = completedPublicationReads + 1;
+          const nextAt = nextPublicationAt(obligation, completedAfterRead);
           obligation.state = nextAt ? 'pending' : 'terminal';
           obligation.nextAttemptAt = nextAt ?? nowValue.toISOString();
+          if (obligation.publicationOffsets.length > 0) {
+            obligation.publicationReadCount = completedAfterRead;
+            obligation.lastSourceRead = {
+              sourcePublicationId: manifest.publication.publicationId,
+              sourceContentFingerprint: manifest.publication.contentFingerprint,
+              observedAt: manifest.period.observedAt,
+              dataThrough: manifest.period.dataThrough,
+              sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
+            };
+          }
           obligation.attemptCount += 1;
           await options.store.updateObligation(obligation, lease);
           await options.store.resolveIssue(sourceExecutionIssueId(obligation), nowValue.toISOString());
@@ -916,7 +964,11 @@ function normalizeConfigurationHistory(
     // matching offsets at the two endpoints do not rule out an interior DST change.
     const previousFirst = configuration.historyStartOrdinal ?? Math.max(0, schedule.ceil(previousStart));
     for (let selected = ordinal; selected < previousFirst; selected += 1) schedule.period(selected);
-  } else if (configuration.schedule.alignment && configuration.schedule.alignment !== 'billing_cycle') {
+  } else if (
+    configuration.schedule.alignment &&
+    configuration.schedule.alignment !== 'billing_cycle' &&
+    !isElapsedSubdaySchedule(configuration.schedule)
+  ) {
     // A fixed-width generation may have passed today's offset check but differ in the newly owned past.
     if (reportingUtcOffsetChangesV1(configuration.sourceTimezone, start, Math.max(now, start))) {
       throw new Error('Reporting history crosses a timezone offset change; install a calendar-day generation');
@@ -1290,9 +1342,13 @@ function sourceRequest(
   offering: ReportingSourceOfferingV1,
   previous: readonly ReportingLedgerRevisionMetadataV1[],
   adjustments: readonly ReportingLedgerAdjustmentMetadataV1[],
+  completedPublicationReads: number,
   now: Date
 ): ReportingSourceSliceRequestV1 {
   const latest = adjustments.at(-1) ?? previous.at(-1);
+  const scheduledReadAt =
+    completedPublicationReads === 0 ? obligation.expectedAt : nextPublicationAt(obligation, completedPublicationReads);
+  const retriesPublicationRead = scheduledReadAt !== undefined && obligation.nextAttemptAt !== scheduledReadAt;
   const revisionKind =
     offering.publicationClass === 'AUTHORITATIVE' ? (latest ? 'correction' : 'authoritative') : 'snapshot';
   const periodEnd = instant(obligation.period.end, 'period.end');
@@ -1304,7 +1360,7 @@ function sourceRequest(
   return {
     contractVersion: REPORTING_SOURCE_CONTRACT_VERSION_V1,
     identity: {
-      sourceExecutionKey: `execute:${obligation.reporting_obligation_id}:${previous.length + adjustments.length + 1}`,
+      sourceExecutionKey: `execute:${obligation.reporting_obligation_id}:${completedPublicationReads + 1}`,
       logicalSliceFingerprint: obligation.semanticFingerprint,
     },
     sourceScope: structuredClone(obligation.sourceScope),
@@ -1333,7 +1389,7 @@ function sourceRequest(
         ? { revisionKind, supersedesPublicationId: latest!.sourcePublicationId }
         : { revisionKind },
     trigger: {
-      kind: obligation.attemptCount ? 'retry' : obligation.history ? 'backfill' : 'scheduled_poll',
+      kind: retriesPublicationRead ? 'retry' : obligation.history ? 'backfill' : 'scheduled_poll',
       id: `trigger-${obligation.attemptCount}`,
     },
     sourceRequest: { groupIds: [] },
@@ -1534,6 +1590,7 @@ function buildRevision(
     ...(previous.at(-1) ? { supersedes_reporting_revision_id: previous.at(-1)!.reporting_revision_id } : {}),
     manifest: structuredClone(manifestReference),
     sourcePublicationId: manifest.publication.publicationId,
+    sourceContentFingerprint: manifest.publication.contentFingerprint,
     binding: {
       algorithm: 'rfc8785_jcs_v1',
       sha256,
@@ -1685,6 +1742,7 @@ function buildAdjustment(
     adjustmentNumber,
     manifest: structuredClone(manifestReference),
     sourcePublicationId: manifest.publication.publicationId,
+    sourceContentFingerprint: manifest.publication.contentFingerprint,
     binding: { algorithm: 'rfc8785_jcs_v1', sha256, byteCount: bytes.byteLength, rowCount: rows.length },
     rows: structuredClone(rows),
     observedAt: manifest.period.observedAt,
@@ -1833,7 +1891,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function assertPublicationProgress(
-  previous: ReportingLedgerRevisionMetadataV1 | ReportingLedgerAdjustmentMetadataV1 | undefined,
+  previous:
+    | Pick<
+        ReportingLedgerRevisionMetadataV1,
+        'sourcePublicationId' | 'observedAt' | 'dataThrough' | 'sourceReadCutoffAt'
+      >
+    | undefined,
   manifest: ReportingSourceManifestV1
 ): void {
   if (!previous) return;
@@ -1852,6 +1915,41 @@ function assertPublicationProgress(
   if (Date.parse(manifest.period.sourceReadCutoffAt) < Date.parse(previous.sourceReadCutoffAt)) {
     throw new Error('Reporting source read cutoff cannot regress');
   }
+}
+
+function sameSourcePublication(
+  previous: Pick<ReportingLedgerRevisionMetadataV1, 'sourcePublicationId' | 'sourceContentFingerprint'> | undefined,
+  manifest: ReportingSourceManifestV1
+): boolean {
+  if (previous?.sourcePublicationId !== manifest.publication.publicationId) return false;
+  if (
+    previous.sourceContentFingerprint !== undefined &&
+    previous.sourceContentFingerprint !== manifest.publication.contentFingerprint
+  ) {
+    throw new Error('Reporting source publication identity changed content');
+  }
+  return true;
+}
+
+function latestSourceRead(
+  recorded: ReportingLedgerObligationV1['lastSourceRead'],
+  committed: ReportingLedgerRevisionMetadataV1 | ReportingLedgerAdjustmentMetadataV1 | undefined,
+  recoveredCommittedRead: boolean
+):
+  | ReportingLedgerObligationV1['lastSourceRead']
+  | ReportingLedgerRevisionMetadataV1
+  | ReportingLedgerAdjustmentMetadataV1
+  | undefined {
+  if (!recorded) return committed;
+  if (!committed) return recorded;
+  if (recoveredCommittedRead) return committed;
+  const observedDifference =
+    instant(committed.observedAt, 'committed.observedAt') - instant(recorded.observedAt, 'recorded.observedAt');
+  if (observedDifference !== 0) return observedDifference > 0 ? committed : recorded;
+  return instant(committed.sourceReadCutoffAt, 'committed.sourceReadCutoffAt') >
+    instant(recorded.sourceReadCutoffAt, 'recorded.sourceReadCutoffAt')
+    ? committed
+    : recorded;
 }
 
 function nextPublicationAt(obligation: ReportingLedgerObligationV1, completed: number): string | undefined {
@@ -1972,9 +2070,10 @@ function boundedDiagnostic(value: unknown): string {
 }
 
 /** Periods the planner will generate before a configuration is revisited. */
-const OFFSET_HORIZON_MILLISECONDS = 400 * 86_400_000;
+const DAY_MILLISECONDS = 86_400_000;
+const OFFSET_HORIZON_MILLISECONDS = 400 * DAY_MILLISECONDS;
 /** Bounds the probe; a century of 10-day samples is a few milliseconds. */
-const MAX_OFFSET_SCAN_MILLISECONDS = 100 * 365 * 86_400_000;
+const MAX_OFFSET_SCAN_MILLISECONDS = 100 * 365 * DAY_MILLISECONDS;
 
 /** Unparseable is simply "does not describe": a calendar duration such as P1M
  * has no fixed millisecond width, so it can never match these boundaries. */
@@ -1994,7 +2093,8 @@ function identityDurationMilliseconds(value: string): number | undefined {
  */
 function assertScheduleIdentityMatchesBoundaries(
   schedule: ReportingLedgerConfigurationV1['schedule'],
-  sourceTimezone: string
+  sourceTimezone: string,
+  now: number
 ): void {
   if (schedule.periodDuration !== undefined) {
     if (identityDurationMilliseconds(schedule.periodDuration) !== schedule.periodMilliseconds) {
@@ -2039,6 +2139,11 @@ function assertScheduleIdentityMatchesBoundaries(
     return;
   }
   const anchorMs = instant(schedule.anchor, 'schedule.anchor');
+  if (isReportingLocalSubday(schedule, sourceTimezone)) {
+    assertReportingLocalSubdaySchedule(schedule, sourceTimezone);
+    return;
+  }
+  if (schedule.alignment === 'utc') assertReportingUtcAlignedSourceTimezone(sourceTimezone, now);
   const originMs = reportingScheduleOriginV1(schedule.alignment, sourceTimezone);
   const offset = anchorMs - originMs;
   const phase = ((offset % schedule.periodMilliseconds) + schedule.periodMilliseconds) % schedule.periodMilliseconds;
@@ -2047,6 +2152,7 @@ function assertScheduleIdentityMatchesBoundaries(
       `Reporting ${schedule.alignment} anchor is not on a period boundary derived from its protocol origin`
     );
   }
+  if (isElapsedSubdaySchedule(schedule)) return;
   // Boundaries here advance by fixed milliseconds, while the spec advances
   // calendar durations through local civil time. They agree only while the
   // zone holds one offset: a P1D America/New_York generation anchored at
@@ -2063,7 +2169,6 @@ function assertScheduleIdentityMatchesBoundaries(
   // identical schedule at a recent anchor was accepted. Scan the operational
   // window instead, anchored forward for a future-dated generation so it is
   // still probed.
-  const now = Date.now();
   const scanStartMs = Math.max(Math.min(anchorMs, now), now - OFFSET_HORIZON_MILLISECONDS);
   const scanEndMs = Math.max(anchorMs, now) + OFFSET_HORIZON_MILLISECONDS;
   if (scanEndMs - scanStartMs > MAX_OFFSET_SCAN_MILLISECONDS) {
@@ -2074,10 +2179,18 @@ function assertScheduleIdentityMatchesBoundaries(
   }
 }
 
+function isElapsedSubdaySchedule(schedule: ReportingLedgerConfigurationV1['schedule']): boolean {
+  return (
+    schedule.periodMilliseconds < DAY_MILLISECONDS &&
+    (schedule.periodDuration === undefined || /^PT/.test(schedule.periodDuration))
+  );
+}
+
 function validateConfigurationAgainstOffering(
   configuration: Omit<ReportingLedgerConfigurationV1, 'configurationId' | 'installedAt' | 'semanticFingerprint'>,
   offering: ReportingSourceOfferingV1,
-  ownership: 'grid' | 'owed_set' = 'grid'
+  ownership: 'grid' | 'owed_set' = 'grid',
+  now = Date.now()
 ): void {
   // Refuse the reserved capability before any other validation so the buyer
   // gets UNSUPPORTED_FEATURE rather than an incidental complaint about a
@@ -2150,9 +2263,9 @@ function validateConfigurationAgainstOffering(
     }
     instant(configuration.schedule.anchor, 'schedule.anchor');
   } else {
-    assertScheduleIdentityMatchesBoundaries(configuration.schedule, configuration.sourceTimezone);
+    assertScheduleIdentityMatchesBoundaries(configuration.schedule, configuration.sourceTimezone, now);
     if (isReportingCalendarDay(configuration.schedule, configuration.sourceTimezone)) {
-      assertReportingCalendarDaySource(configuration.schedule, configuration.sourceTimezone, offering, Date.now());
+      assertReportingCalendarDaySource(configuration.schedule, configuration.sourceTimezone, offering, now);
     }
     const anchor = instant(configuration.schedule.anchor, 'schedule.anchor');
     if (configuration.supersededAt && instant(configuration.supersededAt, 'supersededAt') <= anchor) {

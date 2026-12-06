@@ -16,7 +16,6 @@ import {
 } from './manifest';
 import {
   completedReportingSourceResponseV1,
-  reportingIsoDurationMillisecondsV1,
   ReportingMetricOrDimensionNameV1Schema,
   reportingSourceCapabilitiesV1,
   ReportingSourceErrorV1Schema,
@@ -30,7 +29,7 @@ import {
   type ReportingSourceStagedObjectReaderV1,
 } from './source';
 
-export interface InlineReportingDeliveryRequestV1 {
+interface InlineReportingDeliveryRequestCommonV1 {
   account: { account_id: string };
   media_buy_ids: string[];
   /** Frozen manifest constituents. Use constituent_id when returning availability evidence. */
@@ -38,13 +37,18 @@ export interface InlineReportingDeliveryRequestV1 {
     | Readonly<{ constituent_id: string; media_buy_id: string; package_id?: never }>
     | Readonly<{ constituent_id: string; media_buy_id: string; package_id: string }>
   >;
-  start_date: string;
-  end_date: string;
   /** Exact source observation ceiling for snapshot reads within the requested period. */
   source_read_cutoff_at: string;
   requested_metrics: string[];
   reporting_dimensions: Record<string, Record<string, never>>;
 }
+
+/** Source-local dates for whole-day windows, or exact instants for sub-day windows. */
+export type InlineReportingDeliveryRequestV1 = InlineReportingDeliveryRequestCommonV1 &
+  (
+    | Readonly<{ start_date: string; end_date: string; start_time?: never; end_time?: never }>
+    | Readonly<{ start_date?: never; end_date?: never; start_time: string; end_time: string }>
+  );
 
 export const INLINE_REPORTING_AVAILABILITY_EVIDENCE_VERSION_V1 = '1.0' as const;
 
@@ -406,13 +410,8 @@ function createInlineExecutorWithCapacities(
   if (!parsedOffering.applicability.constituentKinds.includes('media_buy')) {
     throw new TypeError('Inline reporting requires media_buy constituent applicability');
   }
-  if (
-    parsedOffering.grain !== 'source_day' ||
-    parsedOffering.windowing.kind !== 'fixed_closed_window' ||
-    reportingIsoDurationMillisecondsV1(parsedOffering.windowing.minimumWindow) % 86_400_000 !== 0 ||
-    reportingIsoDurationMillisecondsV1(parsedOffering.windowing.maximumWindow) % 86_400_000 !== 0
-  ) {
-    throw new TypeError('Inline reporting requires whole source-day fixed windows');
+  if (parsedOffering.windowing.kind !== 'fixed_closed_window') {
+    throw new TypeError('Inline reporting requires fixed closed windows');
   }
   const format = parsedOffering.formats.find(
     candidate =>
@@ -485,14 +484,14 @@ function createInlineExecutorWithCapacities(
           'Inline package reporting requires bound package items and package_id'
         );
       }
-      let deliveryDates: { start: string; end: string };
+      let deliveryDates: InlineDeliveryBoundsV1;
       try {
         deliveryDates = inlineDeliveryDates(request);
       } catch {
         return failure(
           'UNSUPPORTED_OFFERING',
           'terminal',
-          'Inline reporting requires delivery windows of whole source-local days'
+          'Inline reporting requires delivery bounds that match the requested period'
         );
       }
       if (
@@ -646,7 +645,7 @@ async function executeAndSeal(
   offering: ReportingSourceOfferingV1,
   format: { mediaType: 'application/json' | 'application/x-ndjson'; compression: 'none' },
   request: ReportingSourceSliceRequestV1,
-  deliveryDates: { start: string; end: string },
+  deliveryDates: InlineDeliveryBoundsV1,
   deadlineAt: string,
   signal: AbortSignal,
   storage: {
@@ -681,8 +680,9 @@ async function executeAndSeal(
               }
             : { constituent_id: constituent.constituentId, media_buy_id: constituent.mediaBuyId! }
         ),
-        start_date: deliveryDates.start,
-        end_date: deliveryDates.end,
+        ...(deliveryDates.kind === 'date'
+          ? { start_date: deliveryDates.start, end_date: deliveryDates.end }
+          : { start_time: deliveryDates.start, end_time: deliveryDates.end }),
         source_read_cutoff_at: request.period.sourceReadCutoffAt,
         requested_metrics: [...request.requestedMetrics],
         reporting_dimensions: Object.fromEntries(request.requestedDimensions.map(dimension => [dimension, {}])),
@@ -2041,7 +2041,7 @@ function projectInlineAvailabilityEvidence(
   cells: readonly z.output<typeof InlineReportingMetricEvidenceV1Schema>[],
   request: ReportingSourceSliceRequestV1,
   declaredMetrics: ReadonlyMap<string, ReportingSourceOfferingV1['metrics'][number]>,
-  deliveryDates: { start: string; end: string },
+  deliveryDates: InlineDeliveryBoundsV1,
   manifestDataThrough: string,
   rowCount: number,
   constituentIdsWithRows: ReadonlySet<string>
@@ -2652,11 +2652,16 @@ function projectSnapshotRow(
   return projected;
 }
 
-function inlineDeliveryDates(request: ReportingSourceSliceRequestV1): { start: string; end: string } {
+type InlineDeliveryBoundsV1 = { kind: 'date' | 'time'; start: string; end: string };
+
+function inlineDeliveryDates(request: ReportingSourceSliceRequestV1): InlineDeliveryBoundsV1 {
   const start = sourceLocalDayStartDate(request.period.start, request.period.sourceTimezone);
   const end = sourceLocalDayStartDate(request.period.end, request.period.sourceTimezone);
-  if (start !== request.period.sourceLocalDate) throw new RangeError('sourceLocalDate does not match period start');
-  return { start, end };
+  if (start !== undefined && start !== request.period.sourceLocalDate) {
+    throw new RangeError('sourceLocalDate does not match period start');
+  }
+  if (start !== undefined && end !== undefined) return { kind: 'date', start, end };
+  return { kind: 'time', start: request.period.start, end: request.period.end };
 }
 
 /**
@@ -2905,10 +2910,8 @@ function createAdmissionReclaimer(
  * to under `reporting-schedule.json` `period_generation`, so a 23- or 25-hour local day is still one
  * whole date the upstream can be asked for.
  */
-function sourceLocalDayStartDate(instant: string, timeZone: string): string {
-  const date = reportingLocalDayStartDateV1(Date.parse(instant), timeZone);
-  if (date === undefined) throw new RangeError('Reporting boundary does not start a source-local day');
-  return date;
+function sourceLocalDayStartDate(instant: string, timeZone: string): string | undefined {
+  return reportingLocalDayStartDateV1(Date.parse(instant), timeZone);
 }
 
 function deliveryPeriodBoundaryMatches(actual: unknown, wireDate: string, instant: string): boolean {
@@ -2918,7 +2921,7 @@ function deliveryPeriodBoundaryMatches(actual: unknown, wireDate: string, instan
 
 function normalizeDeliveryInstant(
   value: unknown,
-  deliveryDates: { start: string; end: string },
+  deliveryDates: InlineDeliveryBoundsV1,
   period: ReportingSourceSliceRequestV1['period']
 ): string {
   if (value === deliveryDates.start) return period.start;
