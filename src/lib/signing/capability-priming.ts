@@ -26,11 +26,12 @@ type FetchRaw = (args: Record<string, unknown>) => Promise<unknown>;
 function extractCapability(response: unknown): {
   requestSigning: VerifierCapability | undefined;
   adcpVersion: number | undefined;
+  servedVersion: string | undefined;
   advertised: boolean;
 } {
   const payload = unwrapProtocolResponse(response);
   if (!payload || typeof payload !== 'object')
-    return { requestSigning: undefined, adcpVersion: undefined, advertised: false };
+    return { requestSigning: undefined, adcpVersion: undefined, servedVersion: undefined, advertised: false };
 
   const body = payload as Record<string, unknown>;
   const requestSigning = body.request_signing as VerifierCapability | undefined;
@@ -38,12 +39,13 @@ function extractCapability(response: unknown): {
   const versions = Array.isArray(adcp?.major_versions) ? (adcp!.major_versions as unknown[]) : undefined;
   const adcpVersion =
     versions && versions.length > 0 && typeof versions[0] === 'number' ? (versions[0] as number) : undefined;
+  const servedVersion = typeof body.adcp_version === 'string' ? body.adcp_version : undefined;
 
   // `adcp` is required on every capabilities document. Without it this is an
   // error payload or an envelope we couldn't unwrap, not an advertisement, so
   // it can't establish that the seller lacks request signing.
   const advertised = !!adcp && typeof adcp === 'object';
-  return { requestSigning, adcpVersion, advertised };
+  return { requestSigning, adcpVersion, servedVersion, advertised };
 }
 
 function isMcpToolError(response: unknown): boolean {
@@ -104,10 +106,11 @@ export async function ensureCapabilityLoaded(
     .then(raw => {
       // An MCP tool error resolves rather than rejects; it is a failed discovery.
       if (isMcpToolError(raw)) return writeNegativeEntry();
-      const { requestSigning, adcpVersion, advertised } = extractCapability(raw);
+      const { requestSigning, adcpVersion, servedVersion, advertised } = extractCapability(raw);
       const entry: CachedCapability = {
         requestSigning,
         adcpVersion,
+        ...(servedVersion !== undefined && { servedVersion }),
         fetchedAt: Math.floor(Date.now() / 1000),
         ...(advertised ? {} : { discoveryFailed: true as const }),
       };
