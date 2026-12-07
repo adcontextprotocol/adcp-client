@@ -8822,7 +8822,26 @@ async function executeStep(
   // Webhook-assertion pseudo-tasks observe the shared receiver instead of
   // driving the agent. They never reach the MCP/A2A transport.
   if (WEBHOOK_ASSERTION_TASKS.has(step.task)) {
-    return executeWebhookAssertionStep(step, phaseId, context, allSteps, options, runState);
+    const result = await executeWebhookAssertionStep(step, phaseId, context, allSteps, options, runState);
+    if (
+      step.task === 'expect_webhook_signature_valid' &&
+      result.skipped &&
+      (result.skip?.requirement === 'webhook_signing' || result.skip?.requirement === 'webhook_receiver') &&
+      resolveCapabilityPath(
+        (runState.agentProfile ?? options._profile)?.raw_capabilities,
+        'webhook_signing.supported'
+      ) === true
+    ) {
+      result.notices ??= [];
+      result.notices.push({
+        severity: 'info',
+        code: 'webhook_signature_grading_inactive',
+        message: `The agent advertises webhook signing support. Signature grading was skipped. ${result.skip.detail}`,
+        capability_path: 'webhook_signing.supported',
+        storyboard_ids: [storyboardId],
+      });
+    }
+    return result;
   }
 
   // Inbound webhook receiver conformance posts canonical vectors to a

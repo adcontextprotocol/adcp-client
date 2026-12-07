@@ -69,6 +69,11 @@ const { isAdcpVersionSupported } = require('../dist/lib/utils/adcp-version-confi
 const { appendBuiltInVersionUnsupportedHint } = require('./adcp-version-unsupported-hint.js');
 const { sandboxRunOptions } = require('./adcp-storyboard-sandbox.js');
 const {
+  extractWebhookSigningOptions,
+  readFlagValue,
+  webhookSigningValueIndices,
+} = require('./adcp-storyboard-options.js');
+const {
   createCLIOAuthProvider,
   hasValidOAuthTokens,
   clearOAuthTokens,
@@ -329,15 +334,6 @@ function parseAuthSchemeFlag(args) {
     process.exit(2);
   }
   return value;
-}
-
-function readFlagValue(args, flag) {
-  const idx = args.indexOf(flag);
-  if (idx !== -1 && idx + 1 < args.length && !args[idx + 1].startsWith('--')) {
-    return args[idx + 1];
-  }
-  const eqArg = args.find(a => a.startsWith(`${flag}=`));
-  return eqArg ? eqArg.slice(flag.length + 1) : null;
 }
 
 function parseComplianceSelection(args) {
@@ -1271,8 +1267,9 @@ function parseAgentOptions(args) {
   ].filter(v => v !== null && v !== undefined);
   // `-H` short form does NOT start with `--`, so we filter it (and its KEY=VALUE
   // payload) out of positionals via the explicit `headerTokens` set.
+  const signingValues = webhookSigningValueIndices(args);
   const positionalArgs = args.filter(
-    arg => !arg.startsWith('--') && !flagValues.includes(arg) && !headerTokens.has(arg)
+    (arg, i) => !arg.startsWith('--') && !flagValues.includes(arg) && !headerTokens.has(arg) && !signingValues.has(i)
   );
 
   return {
@@ -2188,6 +2185,13 @@ WEBHOOK OPTIONS:
                                   \`sh -c\` wrapper — cleanup signals the
                                   direct child only).
                                   HTTP-on-the-wire — spec-compliant.
+  --webhook-signing-agent-type TYPE
+                                  Agent type for automatic key discovery
+                                  with a single-agent receiver (default: sales).
+  --webhook-signing-jwks-url URL   Use a public HTTPS JWKS for signature grading.
+  --webhook-signing-jwks-file FILE Use local JWKS JSON for signature grading.
+                                  The file takes precedence over the URL and
+                                  automatic key discovery.
 
 REQUEST-SIGNING VECTOR OPTIONS (signed_requests storyboard):
   --signing-transport raw|mcp|a2a How the RFC 9421 conformance vectors are
@@ -3002,6 +3006,22 @@ async function handleStoryboardRun(args) {
   const parallelDispatchOpts = extractParallelDispatchOptions(args);
   const requestSigningOpts = extractRequestSigningOptions(args);
   validateAutoTunnelArgs(args, webhookReceiverBase);
+  const connection = {
+    protocol,
+    ...buildResolvedAuthOption({
+      resolvedAuth,
+      resolvedAuthScheme,
+      resolvedOauthTokens,
+      resolvedOauthClient,
+      resolvedOauthClientCredentials,
+    }),
+    ...(mergedRunHeaders && { headers: mergedRunHeaders }),
+  };
+  const webhookSigningOpts = webhookSigningOptionsOrExit(args, agentUrl, {
+    protocol,
+    connection,
+    receiverActive: !!webhookReceiverBase || webhookAutoTunnel,
+  });
 
   // Load invariants before the dry-run gate so `--dry-run --invariants` fails
   // fast on bad module specifiers. Modules are pure registration side-effects
@@ -3049,18 +3069,11 @@ async function handleStoryboardRun(args) {
   }
 
   const webhookReceiverOpts = webhookAutoTunnel
-    ? await resolveWebhookReceiverOptions(args, { jsonOutput })
+    ? await resolveWebhookReceiverOptions(args, { jsonOutput, base: webhookReceiverBase })
     : webhookReceiverBase;
 
   const options = {
-    protocol,
-    ...buildResolvedAuthOption({
-      resolvedAuth,
-      resolvedAuthScheme,
-      resolvedOauthTokens,
-      resolvedOauthClient,
-      resolvedOauthClientCredentials,
-    }),
+    ...connection,
     ...(webhookReceiverOpts ?? {}),
     ...mergeStoryboardContracts(webhookReceiverOpts, parallelDispatchOpts),
     ...(fileComplianceOptions.complianceDir && { complianceDir: fileComplianceOptions.complianceDir }),
@@ -3073,9 +3086,9 @@ async function handleStoryboardRun(args) {
     ...(opts.mediaBuyLifecycleCompatibility && {
       mediaBuyLifecycleCompatibility: opts.mediaBuyLifecycleCompatibility,
     }),
-    ...(mergedRunHeaders && { headers: mergedRunHeaders }),
     ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
     ...(requestSigningOpts ?? {}),
+    ...webhookSigningOpts,
   };
 
   const restoreLogs = jsonOutput ? captureStdoutLogs() : null;
@@ -3382,6 +3395,15 @@ function extractRequestSigningOptions(args) {
     process.exit(2);
   }
   return parsed.options;
+}
+
+function webhookSigningOptionsOrExit(args, agentUrl, context) {
+  try {
+    return extractWebhookSigningOptions(args, agentUrl, context);
+  } catch (error) {
+    console.error(`ERROR: ${error.message}`);
+    process.exit(2);
+  }
 }
 
 /**
@@ -3808,8 +3830,7 @@ function validateAutoTunnelArgs(args, base) {
   }
 }
 
-async function resolveWebhookReceiverOptions(args, { jsonOutput } = {}) {
-  const base = extractWebhookReceiverOptions(args);
+async function resolveWebhookReceiverOptions(args, { jsonOutput, base = extractWebhookReceiverOptions(args) } = {}) {
   validateAutoTunnelArgs(args, base);
   if (!args.includes('--webhook-receiver-auto-tunnel')) return base;
 
@@ -4051,6 +4072,7 @@ function validateAgentEntryUrl(raw, allowHttp, label) {
 async function handleLocalAgentStoryboardRun(modulePath, args, opts) {
   const { positionalArgs, jsonOutput, format, dryRun, debug } = opts;
   const storyboardId = positionalArgs[0];
+  const webhookSigningOpts = webhookSigningOptionsOrExit(args);
 
   if (dryRun) {
     console.error('ERROR: --dry-run is not supported with --local-agent (nothing to preview). Drop --dry-run.');
@@ -4111,6 +4133,7 @@ async function handleLocalAgentStoryboardRun(modulePath, args, opts) {
         ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
         ...mergeStoryboardContracts(parallelDispatchOpts),
         ...(requestSigningOpts ?? {}),
+        ...webhookSigningOpts,
       },
       onStoryboardComplete:
         jsonOutput || format === 'junit'
@@ -4309,6 +4332,7 @@ function aggregateStrictSummaries(summaries) {
 
 async function handleMultiInstanceStoryboardRun(args, opts, urls) {
   const { authToken, authScheme, protocolFlag, jsonOutput, dryRun, positionalArgs, file: filePath } = opts;
+  const webhookSigningOpts = webhookSigningOptionsOrExit(args);
   const { resolveOptions } = parseComplianceSelection(args);
 
   if (urls.length < 2) {
@@ -4551,6 +4575,7 @@ async function handleMultiInstanceStoryboardRun(args, opts, urls) {
     }),
     ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
     ...(requestSigningOpts ?? {}),
+    ...webhookSigningOpts,
   };
 
   const restoreLogs = jsonOutput ? captureStdoutLogs() : null;
@@ -5122,19 +5147,33 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
   // may spawn a tunnel child process: a bad flag value should exit 2 without
   // standing infrastructure up first.
   const requestSigningOpts = extractRequestSigningOptions(rawArgs);
-  const webhookReceiverOpts = await resolveWebhookReceiverOptions(rawArgs, { jsonOutput: opts.jsonOutput });
+  const webhookReceiverBase = extractWebhookReceiverOptions(rawArgs);
+  validateAutoTunnelArgs(rawArgs, webhookReceiverBase);
+  const connection = {
+    protocol,
+    ...(authOption && { auth: authOption }),
+    ...(mergedAssessmentHeaders && { headers: mergedAssessmentHeaders }),
+  };
+  const webhookSigningOpts = webhookSigningOptionsOrExit(rawArgs, agentUrl, {
+    protocol,
+    connection,
+    receiverActive: !!webhookReceiverBase || rawArgs.includes('--webhook-receiver-auto-tunnel'),
+  });
+  const webhookReceiverOpts = await resolveWebhookReceiverOptions(rawArgs, {
+    jsonOutput: opts.jsonOutput,
+    base: webhookReceiverBase,
+  });
   const parallelDispatchOpts = extractParallelDispatchOptions(rawArgs);
 
   await loadInvariantModules(rawArgs);
 
   const testOptions = {
-    protocol,
+    ...connection,
     brief: opts.brief,
     tracks,
     storyboards,
     timeout_ms: timeoutMs,
     agent_alias: agentArg !== agentUrl ? agentArg : undefined,
-    ...(authOption && { auth: authOption }),
     ...(opts.allowHttp && { allow_http: true }),
     ...(webhookReceiverOpts ?? {}),
     ...mergeStoryboardContracts(webhookReceiverOpts, parallelDispatchOpts),
@@ -5143,7 +5182,6 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     ...(opts.mediaBuyLifecycleCompatibility && {
       mediaBuyLifecycleCompatibility: opts.mediaBuyLifecycleCompatibility,
     }),
-    ...(mergedAssessmentHeaders && { headers: mergedAssessmentHeaders }),
     ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
     ...(opts.testKitPath && { testKitPath: path.resolve(opts.testKitPath) }),
     ...(opts.complianceVersion && { version: opts.complianceVersion }),
@@ -5152,6 +5190,7 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     ...(!opts.strictResponseSchemaValidation && { strictResponseSchemaValidation: false }),
     ...(opts.hostedStableLineAlias && { hostedStableLineAlias: opts.hostedStableLineAlias }),
     ...(requestSigningOpts ?? {}),
+    ...webhookSigningOpts,
   };
 
   if (!opts.jsonOutput) {
@@ -5366,6 +5405,7 @@ async function handleStoryboardStepCmd(args) {
   // Same usage gate as `storyboard run`: fail a bad signing flag before the
   // OAuth browser flow and agent resolution.
   extractRequestSigningOptions(args);
+  const webhookSigningOpts = webhookSigningOptionsOrExit(args);
 
   await maybeRunInlineOAuth(agentArg, args, { jsonOutput });
 
@@ -5396,12 +5436,15 @@ async function handleStoryboardStepCmd(args) {
     request = parseJsonFlag('--request', args[requestIndex + 1]);
   }
 
+  const webhookReceiverOpts = await resolveWebhookReceiverOptions(args, { jsonOutput });
   const options = {
     protocol,
     context,
     ...(contributions && { contributions }),
     request,
     ...sandboxRunOptions(opts),
+    ...(opts.allowHttp && { allow_http: true }),
+    ...webhookReceiverOpts,
     ...(complianceVersion && { adcpVersion: complianceVersion }),
     ...(opts.complianceDir && { complianceDir: opts.complianceDir }),
     ...(schemaRoot && { schemaRoot }),
@@ -5418,6 +5461,7 @@ async function handleStoryboardStepCmd(args) {
       resolvedOauthClientCredentials,
     }),
     ...(extractRequestSigningOptions(args) ?? {}),
+    ...webhookSigningOpts,
   };
 
   const restoreLogs = jsonOutput ? captureStdoutLogs() : null;
