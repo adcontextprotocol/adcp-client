@@ -647,7 +647,8 @@ function assertFreshness(left: ReportingSourceManifestV1, right: ReportingSource
     Date.parse(right.period.observedAt) < Date.parse(left.period.observedAt) ||
     Date.parse(right.acquiredAt) < Date.parse(left.acquiredAt) ||
     Date.parse(right.period.sourceReadCutoffAt) < Date.parse(left.period.sourceReadCutoffAt) ||
-    Date.parse(right.period.dataThrough) < Date.parse(left.period.dataThrough)
+    (left.period.dataThrough !== null &&
+      (right.period.dataThrough === null || Date.parse(right.period.dataThrough) < Date.parse(left.period.dataThrough)))
   )
     throw new ReportingSourceConformanceError('REVISION_SEQUENCE_INVALID', 'Revision freshness must not regress');
 }
@@ -741,7 +742,7 @@ function available(status: string) {
   return status === 'present' || status === 'explicit_zero';
 }
 function samePeriod(left: any, right: any) {
-  const { observedAt: _observed, dataThrough: _through, ...identity } = left;
+  const { observedAt: _observed, dataThrough: _through, dataThroughPrecision: _precision, ...identity } = left;
   return sameJson(identity, right);
 }
 function sameJson(left: unknown, right: unknown) {

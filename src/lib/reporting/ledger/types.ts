@@ -18,6 +18,7 @@ import type {
   ReportingSourceOfferingV1,
   ReportingSourceSliceRequestV1,
   ReportingSourceStagedObjectReaderV1,
+  ReportingDataThroughPrecisionV1,
   SourceBatchManifestReferenceV1,
 } from '../source';
 
@@ -323,6 +324,7 @@ export interface ReportingLedgerRevisionV1 {
   rows: Record<string, unknown>[];
   observedAt: string;
   dataThrough: string | null;
+  dataThroughPrecision?: ReportingDataThroughPrecisionV1;
   sourceReadCutoffAt: string;
   createdAt: string;
   wireRevision: ReportingRevision;

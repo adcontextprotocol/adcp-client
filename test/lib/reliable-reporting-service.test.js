@@ -578,6 +578,54 @@ describe('ReliableReportingService', () => {
     assert.equal(wireExact.structuredContent.reporting_revision.reporting_revision_id, revision.reporting_revision_id);
   });
 
+  test('preserves source data-through precision through the ledger and reporting reads', async () => {
+    for (const precision of [undefined, 'exact', 'lower_bound', 'unknown']) {
+      const reportingAdapter = adapter();
+      reportingAdapter.fetchSlice = (request, context) => ({
+        reporting_period: { start: request.start_date, end: request.end_date },
+        currency: context.sourceSettings.currency,
+        reporting_rows: [],
+        observed_at: request.end_date,
+        data_through: precision === 'unknown' ? null : request.end_date,
+        ...(precision === undefined ? {} : { data_through_precision: precision }),
+      });
+      const { service, store } = serviceFixture({ adapters: { fixture: reportingAdapter } });
+      const now = new Date();
+      const boundary = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+      const anchor = new Date(boundary - 86_400_000).toISOString();
+      const input = configuration();
+      input.schedule.anchor = anchor;
+      const installed = await service.installConfiguration(input, {
+        account: { id: 'account-a', ctx_metadata: {} },
+      });
+      store.configurations.get(installed.configurationId).installedAt = anchor;
+      const cycle = await service.runCycle({ accountId: 'account-a', maxObligations: 1, maxWorkerIterations: 1 });
+      assert.equal(cycle.revisionsCommitted, 1);
+
+      const [obligation] = await store.listObligations('account-a');
+      const [stored] = await store.listRevisions(obligation.reporting_obligation_id);
+      const expectedPrecision = precision ?? 'exact';
+      const expectedDataThrough = precision === 'unknown' ? null : obligation.period.end;
+      assert.equal(stored.dataThroughPrecision, precision);
+      assert.equal(stored.wireRevision.data_through_precision, expectedPrecision);
+      assert.equal(stored.wireRevision.data_through, expectedDataThrough);
+
+      const status = await service.platform.getReportingStatus(
+        { account: { account_id: 'account-a' }, view: 'periods' },
+        { account: { id: 'account-a' }, agent: { agent_url: 'https://buyer.example' } }
+      );
+      assert.equal(status.revisions[0].data_through_precision, expectedPrecision);
+      assert.equal(status.revisions[0].data_through, expectedDataThrough);
+
+      const delivery = await service.platform.getMediaBuyDelivery(
+        { reporting_revision_id: stored.reporting_revision_id },
+        { account: { id: 'account-a' } }
+      );
+      assert.equal(delivery.reporting_revision.data_through_precision, expectedPrecision);
+      assert.equal(delivery.reporting_revision.data_through, expectedDataThrough);
+    }
+  });
+
   test('builds 3.3 registration capabilities without changing the default shape', async () => {
     const { service } = serviceFixture();
     assert.deepEqual(reportingConfigurationCapabilitiesV1(), { configuration_task: 'sync_accounts' });
