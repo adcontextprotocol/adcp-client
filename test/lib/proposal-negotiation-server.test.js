@@ -179,8 +179,11 @@ describe('refine_proposals server integration', () => {
       adcp_major_version: 3,
     });
     assert.equal(legacy.structuredContent.adcp_version, '3.1');
-    assert.equal(legacy.structuredContent.media_buy.proposal_refinement, undefined);
-    assert.equal(legacy.structuredContent.media_buy.lifecycle_tools, undefined);
+    // refine_proposals is this seller's only media-buy tool and 3.1 does not
+    // define it (#3599), so a 3.1 caller sees no media-buy surface at all.
+    assert.equal(legacy.structuredContent.media_buy?.proposal_refinement, undefined);
+    assert.equal(legacy.structuredContent.media_buy?.lifecycle_tools, undefined);
+    assert.ok(!legacy.structuredContent.supported_protocols.includes('media_buy'));
 
     const modern = await call(server, 'get_adcp_capabilities', {
       adcp_version: '3.2',
