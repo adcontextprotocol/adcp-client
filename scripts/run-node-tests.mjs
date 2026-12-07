@@ -64,6 +64,9 @@ export const SLOW_NODE_TESTS = new Set([
   // heavy file, while remaining stable in the single-concurrency slow lane.
   'test/lib/handler-controlled-flow.test.js',
   'test/lib/media-buy-lifecycle-release-gate.test.js',
+  // Full-day PT5M seller coverage and 300-period pagination exceed the fast
+  // lane's 60s file limit when run alongside other schema-heavy tests.
+  'test/lib/reliable-reporting-service.test.js',
   'test/lib/storyboard-notices.test.js',
   'test/lib/storyboard-requires-gate.test.js',
   // Sixty full/standalone cases load two real schema authorities. A cold
