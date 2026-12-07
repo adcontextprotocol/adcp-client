@@ -1,5 +1,19 @@
 # Changelog
 
+## 17.2.0
+
+### Minor Changes
+
+- 98c8dca: Export `canonicalParamDefault(kind, key)` from `@adcp/sdk/v2/projection`. It returns the value an omitted canonical-format parameter compares as: the parameter's schema `default`, or the default every canonical that declares the parameter agrees on (so `asset_source` on `display_tag` resolves to `buyer_uploaded`). It returns `{ value }`, or `undefined` when no agreed default exists. This is the rule the SDK's own `v1_format_ref` narrowing check uses (#3863), so a downstream readiness check can stop flagging a seller whose format option omits a defaulted parameter. Each call now returns a fresh copy, so a caller cannot mutate the memoized default.
+
+### Patch Changes
+
+- edd968e: `createAdcpServer` no longer dispatches `refine_proposals` to a caller pinned to AdCP 3.0 or 3.1. Those releases do not define the tool, so the call is now refused with `VERSION_UNSUPPORTED` before the handler runs, as `request_proposals` and the other 3.2 lifecycle tools already were. `tools/list` on the legacy and the 2026-07-28 MCP transports no longer lists `refine_proposals` at those pins, and `get_adcp_capabilities` at 3.0 or 3.1 no longer counts it as a served media-buy tool. Callers at 3.2 and later are unaffected.
+- 27e2c3f: Compare Reliable Reporting period boundaries and scope cutoffs as RFC 3339 instants during buyer reconciliation. Equivalent timestamp spellings such as `Z`, `.000Z`, and `+00:00` now match, while invalid timestamps and different instants remain mismatches.
+- 8e7f3b1: MCP `tools/list` under the `all` tool profile no longer advertises request fields added after the listing's release. With `exposeToolSchemas`, each tool's input hints came from the SDK's newest release whatever release the list was served at, so a seller serving 3.2 listed `include_collections` (added in 3.3) on `list_products`, `request_proposals` and `refine_proposals`, a field the 3.2 request schema rejects. The legacy transport's listing now keeps only the top-level fields the listing release's own request schema defines, as the `media-buy` profile and the 2026-07-28 transport already did. A listing at a release the SDK has no schema data for keeps its previous behavior. Without `exposeToolSchemas` the listing is unchanged.
+- 8182c39: MCP `tools/list` now resolves a wire-version alias the way a tool call does. A buyer pinned to `3.3-rc.3` already got 3.3-shaped tool calls, but `tools/list` treated the alias as an unknown prerelease and listed the server's default release (often 3.2) instead. Discovery on both the legacy and the 2026-07-28 MCP transports now lists the target release's tools and input schemas for an accepted alias. With `wireVersionAliases: false`, discovery leaves the alias as sent, like any unaccepted prerelease, while tool calls keep refusing it. The A2A agent card is not per-caller, so it is unchanged.
+- 6807b15: A buyer configured with `signing.profile: 'web-bot-auth'` but negotiated below AdCP 3.3 now fails signed calls with "Web Bot Auth request signing requires AdCP 3.3; this agent was negotiated at 3.2" (naming the actual release) instead of "Seller did not advertise the Web Bot Auth request signing profile". A seller projects `get_adcp_capabilities` to the release it serves, so below 3.3 it omits `request_signing.profiles` whatever it supports. The signing fetch checks the release before the advertisement, on both the operation path and the webhook-authentication path. The release is the one the seller served capabilities at (now recorded as `servedVersion` on the cached capability entry), or the endpoint's pinned version, whichever is below 3.3. The "did not advertise" error is kept for a 3.3 seller that really omits the profile. Default RFC 9421 signing is unaffected.
+
 ## 17.1.0
 
 ### Minor Changes
