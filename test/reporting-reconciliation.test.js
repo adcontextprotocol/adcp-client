@@ -1866,6 +1866,55 @@ test('rejects a response denominator whose period differs from the request', asy
   );
 });
 
+for (const [label, start, end] of [
+  ['zero fractional seconds', '2026-08-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z'],
+  ['UTC offset', '2026-08-01T00:00:00+00:00', '2026-09-01T00:00:00+00:00'],
+]) {
+  test(`accepts a response scope with equivalent ${label}`, async () => {
+    const raw = response([]);
+    raw.scope.period_start = start;
+    raw.scope.period_end = end;
+    const ledger = await loadReportingLedger(
+      {
+        async getReportingStatus() {
+          return raw;
+        },
+      },
+      { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } }
+    );
+    assert.equal(ledger.scope.period_start, start);
+    assert.equal(ledger.scope.period_end, end);
+  });
+}
+
+test('rejects an invalid response scope timestamp', async () => {
+  const raw = response([]);
+  raw.scope.period_start = 'not-a-timestamp';
+  await assert.rejects(
+    loadReportingLedger(
+      {
+        async getReportingStatus() {
+          return raw;
+        },
+      },
+      { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } }
+    ),
+    error => error.code === 'REQUEST_SCOPE_MISMATCH'
+  );
+});
+
+test('matches an expected obligation with equivalent period timestamps', () => {
+  const raw = response([]);
+  raw.periods[0].period = { ...period, start: '2026-08-01T00:00:00.000Z', end: '2026-09-01T00:00:00+00:00' };
+  raw.revisions[0].period = structuredClone(period);
+  const result = evaluateReportingLedger(asLedger(raw), [expectedPeriod()], new Date('2026-09-03T00:00:00Z'));
+  assert.deepEqual(result.missingExpectedPeriods, []);
+  assert.ok(!result.obligations[0].reasons.includes('EXPECTED_CONTRACT_MISSING'));
+  assert.ok(!result.obligations[0].reasons.includes('SCOPE_CUTOFF_MISMATCH'));
+  assert.ok(!result.obligations[0].reasons.includes('REVISION_SCOPE_MISMATCH'));
+  assert.ok(!result.obligations[0].reasons.includes('REVISION_CHAIN_SCOPE_MISMATCH'));
+});
+
 test('does not accept partial coverage for a full-coverage configuration', async () => {
   const raw = response([]);
   const partial = {

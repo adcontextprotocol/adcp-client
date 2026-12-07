@@ -646,9 +646,11 @@ export function seedTestClientSigningCapability(client: TestClient, profile: Age
     connectionPartition: meta?.connectionPartition,
   });
   if (!signingContext) return;
+  const servedVersion = (raw as { adcp_version?: unknown }).adcp_version;
   signingContext.cache.set(signingContext.capabilityCacheKey, {
     requestSigning: (raw as { request_signing?: VerifierCapability }).request_signing,
     adcpVersion: profile.adcp_major_versions?.[0],
+    ...(typeof servedVersion === 'string' && { servedVersion }),
     fetchedAt: Math.floor(Date.now() / 1000),
   });
 }
