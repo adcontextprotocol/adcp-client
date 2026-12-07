@@ -2705,6 +2705,99 @@ export function getMcpProfileInputSchema(
   return getMcpToolSchema(toolName, 'input', { profile }, version);
 }
 
+const requestTopLevelFieldsCache = new Map<string, ReadonlySet<string> | null>();
+
+/**
+ * @internal The top-level request fields the version's schema for the tool
+ * declares: the root's `properties` plus those of every `allOf`, `anyOf`,
+ * `oneOf` and `if`/`then`/`else` branch, following `$ref`s within the
+ * document and to other documents of the same bundle. Nested property
+ * schemas are not walked.
+ *
+ * Reads the self-contained MCP input projection where the bundle publishes
+ * one, else the tool's request schema. Returns `undefined` when the version
+ * has no schema data or no request schema for the tool, or when a `$ref`
+ * does not resolve, so a caller can keep its own behavior rather than drop
+ * a field it cannot see.
+ */
+export function getToolRequestTopLevelFields(
+  toolName: string,
+  version: string = ADCP_VERSION
+): ReadonlySet<string> | undefined {
+  let root: string;
+  try {
+    root = resolveSchemaRoot(version);
+  } catch {
+    return undefined;
+  }
+  const cacheKey = `${root}\u001f${toolName}`;
+  const cached = requestTopLevelFieldsCache.get(cacheKey);
+  if (cached !== undefined) return cached ?? undefined;
+
+  let fields: ReadonlySet<string> | undefined;
+  try {
+    const projection = getMcpToolSchema(toolName, 'input', { protocolVersion: '2026-07-28' }, version);
+    const document = projection ?? getToolSchemaDocument(toolName, 'request', version)?.schema;
+    if (document) {
+      let dependencies: Map<string, Readonly<Record<string, unknown>>> | undefined;
+      const resolveDocument = (id: string): Readonly<Record<string, unknown>> | undefined => {
+        dependencies ??= new Map(
+          getSchemaDependencyDocuments(version).documents.map(dependency => [String(dependency.$id), dependency])
+        );
+        return dependencies.get(id);
+      };
+      fields = collectTopLevelFields(document, resolveDocument);
+    }
+  } catch {
+    fields = undefined;
+  }
+  requestTopLevelFieldsCache.set(cacheKey, fields ?? null);
+  return fields;
+}
+
+function collectTopLevelFields(
+  document: Readonly<Record<string, unknown>>,
+  resolveDocument: (id: string) => Readonly<Record<string, unknown>> | undefined
+): ReadonlySet<string> | undefined {
+  const fields = new Set<string>();
+  const visited = new Set<unknown>();
+  const pointer = (base: unknown, fragment: string): unknown => {
+    if (fragment === '' || fragment === '/') return base;
+    if (!fragment.startsWith('/')) return undefined;
+    let node = base;
+    for (const segment of fragment.slice(1).split('/')) {
+      const key = decodeURIComponent(segment).replace(/~1/g, '/').replace(/~0/g, '~');
+      node = node !== null && typeof node === 'object' ? (node as Record<string, unknown>)[key] : undefined;
+    }
+    return node;
+  };
+  const visit = (node: unknown, owner: Readonly<Record<string, unknown>>): boolean => {
+    if (node === null || typeof node !== 'object' || Array.isArray(node)) return true;
+    if (visited.has(node)) return true;
+    visited.add(node);
+    const schema = node as Record<string, unknown>;
+    if (typeof schema.$ref === 'string') {
+      const [target = '', fragment = ''] = schema.$ref.split('#');
+      const targetDocument = target === '' ? owner : resolveDocument(target);
+      if (!targetDocument) return false;
+      const resolved = pointer(targetDocument, fragment);
+      if (resolved === undefined || !visit(resolved, targetDocument)) return false;
+    }
+    if (schema.properties !== null && typeof schema.properties === 'object') {
+      for (const field of Object.keys(schema.properties)) fields.add(field);
+    }
+    for (const keyword of ['allOf', 'anyOf', 'oneOf']) {
+      const branches = schema[keyword];
+      if (Array.isArray(branches) && !branches.every(branch => visit(branch, owner))) return false;
+    }
+    for (const keyword of ['if', 'then', 'else']) {
+      if (!visit(schema[keyword], owner)) return false;
+    }
+    return true;
+  };
+  return visit(document, document) ? fields : undefined;
+}
+
 /**
  * Test hook: reset cached state. With no argument, clears every version's
  * loader state; with a version, clears only the bundle that version
@@ -2714,6 +2807,7 @@ export function getMcpProfileInputSchema(
 export function _resetValidationLoader(version?: string): void {
   mcpToolSchemaCache.clear();
   mcpToolSummaryCache.clear();
+  requestTopLevelFieldsCache.clear();
   if (version === undefined) {
     states.clear();
     schemaRefValidators.clear();

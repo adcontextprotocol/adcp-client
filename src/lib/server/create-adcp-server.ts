@@ -115,6 +115,7 @@ import {
   hasSchemaBundle,
   resolveBundleKey,
   getMcpProfileInputSchema,
+  getToolRequestTopLevelFields,
 } from '../validation/schema-loader';
 import { TOOL_INPUT_SHAPES } from '../schemas';
 import { TaskTypeValues } from '../types/enums.generated';
@@ -3418,6 +3419,32 @@ const REFINE_PROPOSALS_INPUT_SHAPE = {
 function getToolInputShapes(): ToolInputShapeMap {
   cachedToolInputShapes ??= TOOL_INPUT_SHAPES as unknown as ToolInputShapeMap;
   return cachedToolInputShapes;
+}
+
+/**
+ * The `all`-profile `tools/list` input schema of a framework tool, limited to
+ * the request fields the listing's release defines (#3598). Input hints come
+ * from the SDK's newest release, so without this a listing served at 3.2
+ * would advertise 3.3 fields that the 3.2 request schema rejects. Returns
+ * `undefined`, leaving the listed schema as it is, when the schema has no
+ * properties to project or the release's request fields cannot be resolved
+ * (for example a release the SDK does not bundle).
+ */
+function releaseProjectedInputHints(
+  toolName: string,
+  inputSchema: unknown,
+  release: string
+): Record<string, unknown> | undefined {
+  if (!isPlainObject(inputSchema) || !isPlainObject(inputSchema.properties)) return undefined;
+  const fields = getToolRequestTopLevelFields(toolName, release);
+  if (fields === undefined) return undefined;
+  const listed = Object.keys(inputSchema.properties);
+  if (listed.every(field => fields.has(field))) return undefined;
+  const properties = Object.fromEntries(Object.entries(inputSchema.properties).filter(([field]) => fields.has(field)));
+  const required = Array.isArray(inputSchema.required)
+    ? inputSchema.required.filter(field => typeof field === 'string' && fields.has(field))
+    : undefined;
+  return { ...inputSchema, properties, ...(required !== undefined && { required }) };
 }
 
 function shallowToolInputHintSchema(toolName: string): AnySchema | undefined {
@@ -10722,7 +10749,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       const inputSchema =
         listMcpToolProfile === 'media-buy'
           ? getMcpProfileInputSchema(toolName, 'media-buy', listRelease.validationVersion)
-          : undefined;
+          : frameworkAdcpTool
+            ? releaseProjectedInputHints(toolName, toolRecord.inputSchema, listRelease.validationVersion)
+            : undefined;
       return {
         ...toolRecord,
         ...(frameworkAdcpTool && {
