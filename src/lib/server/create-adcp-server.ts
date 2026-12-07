@@ -6583,9 +6583,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   };
 
   // A release defines a tool when its request schema for the tool compiles.
-  // A release whose schema data cannot be resolved defines no tool.
+  // A release whose schema data cannot be resolved defines no tool. This holds
+  // for `refine_proposals` too: it registers a shallow MCP input shape, but its
+  // request schema exists only from 3.2, so 3.0 and 3.1 refuse it (#3599).
   const releaseDefinesTool = (toolName: string, release: ServedAdcpRelease): boolean => {
-    if (toolName === 'refine_proposals') return true;
     try {
       return definesToolRequest(toolName, release.validationVersion);
     } catch {
