@@ -6,6 +6,13 @@ export interface CachedCapability {
   requestSigning: VerifierCapability | undefined;
   /** AdCP major version associated with the capability response, when known. */
   adcpVersion: number | undefined;
+  /**
+   * The release the capability response was served at (its `adcp_version`),
+   * when it echoed one. A seller projects its capabilities to this release,
+   * so 3.3-only fields such as `request_signing.profiles` are absent below
+   * 3.3 whatever the seller supports.
+   */
+  servedVersion?: string;
   /** Epoch seconds when this entry was written. */
   fetchedAt: number;
   /**

@@ -187,6 +187,31 @@ function hasProtocolSigningPolicy(
   ].some(list => Array.isArray(list) && list.some(isSigningProtocolMethod));
 }
 
+/**
+ * Whether a release identifier names an AdCP release before 3.3, compared at
+ * release precision so 3.3 prereleases count as 3.3. Unparseable identifiers
+ * are not treated as older.
+ */
+function isReleaseBefore33(version: string): boolean {
+  const match = /^v?(\d+)\.(\d+)(?:[.-]|$)/.exec(version.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major < 3 || (major === 3 && minor < 3);
+}
+
+/**
+ * The release a Web Bot Auth signer is negotiated at, when that release
+ * predates 3.3 and so does not define the profile. The capability response's
+ * served release wins over the endpoint pin: a seller projects its
+ * capabilities to the release it serves, so below 3.3 it omits
+ * `request_signing.profiles` whatever it supports (#3661).
+ */
+function webBotAuthUndefinedRelease(entry: CachedCapability | undefined, pin: string): string | undefined {
+  const served = entry !== undefined && !entry.discoveryFailed ? entry.servedVersion : undefined;
+  return [served, pin].find((release): release is string => typeof release === 'string' && isReleaseBefore33(release));
+}
+
 function jsonRpcMethodsForSigning(body: unknown): string[] {
   const text = bodyToUtf8(body);
   if (!text) return [];
@@ -292,6 +317,19 @@ export function buildAgentSigningFetch(options: BuildAgentSigningFetchOptions): 
   // factory-call time.
   const explicitUpstream = options.upstream;
   const upstream: FetchLike = explicitUpstream ?? ((input, init) => defaultUpstream()(input, init));
+  const pinnedVersion = options.adcpVersion ?? ADCP_VERSION;
+
+  // A Web Bot Auth signature is about to be required. Below 3.3 the profile
+  // does not exist, so name the negotiated release before blaming the
+  // seller's advertisement.
+  const assertWebBotAuthUsable = (entry: CachedCapability | undefined): void => {
+    const release = webBotAuthUndefinedRelease(entry, pinnedVersion);
+    if (release !== undefined) {
+      throw new TypeError(`Web Bot Auth request signing requires AdCP 3.3; this agent was negotiated at ${release}`);
+    }
+    if (!signingListIncludes(entry?.requestSigning?.profiles, 'web-bot-auth'))
+      throw new TypeError('Seller did not advertise the Web Bot Auth request signing profile');
+  };
 
   const shouldSign = (_url: string, init: RequestInit | undefined): boolean => {
     const entry = getCapability();
@@ -307,8 +345,7 @@ export function buildAgentSigningFetch(options: BuildAgentSigningFetchOptions): 
     const sellerCannotVerify =
       entry !== undefined && !entry.discoveryFailed && !isCapabilityStale(entry) && capability?.supported !== true;
     if (!sellerCannotVerify && carriesWebhookAuthentication(init?.body)) {
-      if (signing.profile === 'web-bot-auth' && !signingListIncludes(capability?.profiles, 'web-bot-auth'))
-        throw new TypeError('Seller did not advertise the Web Bot Auth request signing profile');
+      if (signing.profile === 'web-bot-auth') assertWebBotAuthUsable(entry);
       return true;
     }
     const operation = extractAdcpOperation(init?.body);
@@ -334,12 +371,11 @@ export function buildAgentSigningFetch(options: BuildAgentSigningFetchOptions): 
       shouldSignOperation(operation, capability, signing) ||
       methods.some(method => shouldSignProtocolMethod(method, capability, signing)) ||
       signedPoll;
-    if (sign && signing.profile === 'web-bot-auth' && !signingListIncludes(capability?.profiles, 'web-bot-auth'))
-      throw new TypeError('Seller did not advertise the Web Bot Auth request signing profile');
+    if (sign && signing.profile === 'web-bot-auth') assertWebBotAuthUsable(entry);
     return sign;
   };
 
-  const binaryEncoding = requestSigningEncodingForVersion(options.adcpVersion ?? ADCP_VERSION);
+  const binaryEncoding = requestSigningEncodingForVersion(pinnedVersion);
   if (signing.profile === 'web-bot-auth') {
     const { createWebBotAuthFetch, jwkThumbprint } = require('./web-bot-auth') as typeof import('./web-bot-auth');
     if (isProviderSigningConfig(signing)) {

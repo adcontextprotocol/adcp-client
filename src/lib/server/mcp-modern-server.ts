@@ -347,7 +347,6 @@ export function createModernMcpServerAdapter(agentServer: AdcpServer): ModernMcp
                 const frameworkAdcpTool = tool._meta?.adcp_version === adcpVersion;
                 return (
                   !frameworkAdcpTool ||
-                  tool.name === 'refine_proposals' ||
                   officialAdcpInputSchema(tool.name, discoveryVersion, discoveryProfile) !== undefined
                 );
               })

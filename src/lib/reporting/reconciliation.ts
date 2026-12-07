@@ -549,8 +549,13 @@ function assertExpectedMemberships(expectedPeriods: readonly ExpectedReportingPe
 
 /** Two RFC 3339 instants that name the same moment, whatever their formatting. */
 function sameInstant(left: unknown, right: unknown): boolean {
-  const normalized = normalizedInstant(left);
-  if (normalized === undefined || normalized !== normalizedInstant(right)) return false;
+  const identity = instantIdentityKey(left);
+  return identity !== undefined && identity === instantIdentityKey(right);
+}
+
+function instantIdentityKey(value: unknown): string | undefined {
+  const normalized = normalizedInstant(value);
+  if (normalized === undefined) return undefined;
   const fraction = (value: unknown): string => {
     if (typeof value !== 'string') return '';
     const separator = value.indexOf('.');
@@ -562,7 +567,7 @@ function sameInstant(left: unknown, right: unknown): boolean {
   };
   const leapSecond = (value: unknown): boolean =>
     typeof value === 'string' && RFC3339_INSTANT.exec(value)?.[6] === '60';
-  return fraction(left) === fraction(right) && leapSecond(left) === leapSecond(right);
+  return `${normalized}|${fraction(value)}|${leapSecond(value)}`;
 }
 
 function membershipIssues(
@@ -1344,7 +1349,10 @@ function scopeMatchesRequest(
   scope: ReportingLedger['scope'],
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>
 ): boolean {
-  if (request.period && (scope.period_start !== request.period.start || scope.period_end !== request.period.end)) {
+  if (
+    request.period &&
+    (!sameInstant(scope.period_start, request.period.start) || !sameInstant(scope.period_end, request.period.end))
+  ) {
     return false;
   }
   if (request.media_buy_ids) {
@@ -1911,6 +1919,18 @@ type ReportingSliceFields = Pick<
   'account_id' | 'report_definition_id' | 'reporting_profile'
 > & { media_buy_ids: unknown; period: unknown };
 
+function sameReportingPeriod(left: unknown, right: unknown): boolean {
+  if (!isReportingPeriodShape(left) || !isReportingPeriodShape(right)) return false;
+  if (!sameInstant(left.start, right.start) || !sameInstant(left.end, right.end)) return false;
+  const leftDimensions: Record<string, unknown> = { ...left };
+  const rightDimensions: Record<string, unknown> = { ...right };
+  delete leftDimensions.start;
+  delete leftDimensions.end;
+  delete rightDimensions.start;
+  delete rightDimensions.end;
+  return same(leftDimensions, rightDimensions);
+}
+
 function sameReportingSlice(left: ReportingSliceFields, right: ReportingSliceFields): boolean {
   return (
     left.account_id === right.account_id &&
@@ -1919,7 +1939,7 @@ function sameReportingSlice(left: ReportingSliceFields, right: ReportingSliceFie
     Array.isArray(left.media_buy_ids) &&
     Array.isArray(right.media_buy_ids) &&
     sameStringSet(left.media_buy_ids, right.media_buy_ids) &&
-    same(left.period, right.period)
+    sameReportingPeriod(left.period, right.period)
   );
 }
 
@@ -2088,7 +2108,7 @@ function selectCurrent(
         !Array.isArray(item.media_buy_ids) ||
         !Array.isArray(obligation.media_buy_ids) ||
         !same([...item.media_buy_ids].sort(), [...obligation.media_buy_ids].sort()) ||
-        !same(item.period, obligation.period)
+        !sameReportingPeriod(item.period, obligation.period)
     )
   ) {
     reasons.push('REVISION_CHAIN_SCOPE_MISMATCH');
@@ -2124,21 +2144,16 @@ function selectCurrent(
     !Array.isArray(revision.media_buy_ids) ||
     !Array.isArray(obligation.media_buy_ids) ||
     !same([...revision.media_buy_ids].sort(), [...obligation.media_buy_ids].sort()) ||
-    !same(revision.period, obligation.period)
+    !sameReportingPeriod(revision.period, obligation.period)
   ) {
     reasons.push('REVISION_SCOPE_MISMATCH');
   }
-  // Seller-frozen membership is evaluated at the period boundary, so its
-  // cutoff is compared by instant rather than by timestamp spelling.
-  const sellerFrozenMembership =
-    expected?.membership?.kind === 'all_media_buys' ||
-    (expected?.membership?.kind === 'media_buy_ids' && expected.membership.packageCoverage === 'seller_frozen');
-  const sameCutoff = (left: unknown, right: unknown) =>
-    sellerFrozenMembership ? sameInstant(left, right) : left === right;
-  if (!sameCutoff(obligation.scope_resolved_at, obligation.period?.end)) reasons.push('SCOPE_CUTOFF_MISMATCH');
+  // Membership and coverage cutoffs name instants; their text formatting does
+  // not change which period boundary they represent.
+  if (!sameInstant(obligation.scope_resolved_at, obligation.period?.end)) reasons.push('SCOPE_CUTOFF_MISMATCH');
   if (
     !isReportingCoverageEvidence(obligation.coverage) ||
-    !sameCutoff(obligation.coverage.evaluated_at, obligation.scope_resolved_at) ||
+    !sameInstant(obligation.coverage.evaluated_at, obligation.scope_resolved_at) ||
     !sameStringSet(obligation.coverage.media_buy_ids, obligation.media_buy_ids ?? []) ||
     !isReportingCoverageEvidence(revision.coverage) ||
     !same(revision.coverage, obligation.coverage)
@@ -3438,8 +3453,8 @@ function expectedPeriodMatches(
     obligation.required_finality !== expected.requiredFinality ||
     obligation.reconciliation_mode !== expected.reconciliationMode ||
     (pinned && expected.coverageRequirement === 'full' && obligation.coverage?.status !== 'full') ||
-    obligation.period.start !== expected.periodStart ||
-    obligation.period.end !== expected.periodEnd ||
+    !sameInstant(obligation.period.start, expected.periodStart) ||
+    !sameInstant(obligation.period.end, expected.periodEnd) ||
     (pinned && !coverageMatchesExpected(obligation.coverage, pinned.coverage, pinned.packageCoverage))
   ) {
     return false;
@@ -3465,8 +3480,8 @@ function expectedIdentityKey(value: ExpectedReportingPeriod | ManagedReportingOb
       value.feedPurpose,
       value.reportingProfile,
       value.destinationRef,
-      value.periodStart,
-      value.periodEnd,
+      instantIdentityKey(value.periodStart) ?? value.periodStart,
+      instantIdentityKey(value.periodEnd) ?? value.periodEnd,
     ]);
   }
   return canonical([
@@ -3476,8 +3491,8 @@ function expectedIdentityKey(value: ExpectedReportingPeriod | ManagedReportingOb
     value.feed_purpose,
     value.reporting_profile,
     value.destination_ref,
-    value.period?.start,
-    value.period?.end,
+    instantIdentityKey(value.period?.start) ?? value.period?.start,
+    instantIdentityKey(value.period?.end) ?? value.period?.end,
   ]);
 }
 
@@ -4538,8 +4553,8 @@ async function attestConsumerStatusPlan(
       candidate.deliveryConfigId === plan.deliveryConfigId &&
       candidate.deliveryConfigVersion === plan.deliveryConfigVersion &&
       candidate.reportDefinitionId === plan.reportDefinitionId &&
-      candidate.periodStart === plan.period.start &&
-      candidate.periodEnd === plan.period.end
+      sameInstant(candidate.periodStart, plan.period.start) &&
+      sameInstant(candidate.periodEnd, plan.period.end)
   );
   const obligation = ledger.obligations.find(
     candidate => candidate.reporting_obligation_id === plan.reportingObligationId

@@ -115,6 +115,7 @@ import {
   hasSchemaBundle,
   resolveBundleKey,
   getMcpProfileInputSchema,
+  getToolRequestTopLevelFields,
 } from '../validation/schema-loader';
 import { TOOL_INPUT_SHAPES } from '../schemas';
 import { TaskTypeValues } from '../types/enums.generated';
@@ -3420,6 +3421,32 @@ function getToolInputShapes(): ToolInputShapeMap {
   return cachedToolInputShapes;
 }
 
+/**
+ * The `all`-profile `tools/list` input schema of a framework tool, limited to
+ * the request fields the listing's release defines (#3598). Input hints come
+ * from the SDK's newest release, so without this a listing served at 3.2
+ * would advertise 3.3 fields that the 3.2 request schema rejects. Returns
+ * `undefined`, leaving the listed schema as it is, when the schema has no
+ * properties to project or the release's request fields cannot be resolved
+ * (for example a release the SDK does not bundle).
+ */
+function releaseProjectedInputHints(
+  toolName: string,
+  inputSchema: unknown,
+  release: string
+): Record<string, unknown> | undefined {
+  if (!isPlainObject(inputSchema) || !isPlainObject(inputSchema.properties)) return undefined;
+  const fields = getToolRequestTopLevelFields(toolName, release);
+  if (fields === undefined) return undefined;
+  const listed = Object.keys(inputSchema.properties);
+  if (listed.every(field => fields.has(field))) return undefined;
+  const properties = Object.fromEntries(Object.entries(inputSchema.properties).filter(([field]) => fields.has(field)));
+  const required = Array.isArray(inputSchema.required)
+    ? inputSchema.required.filter(field => typeof field === 'string' && fields.has(field))
+    : undefined;
+  return { ...inputSchema, properties, ...(required !== undefined && { required }) };
+}
+
 function shallowToolInputHintSchema(toolName: string): AnySchema | undefined {
   const inputShape = toolName === 'refine_proposals' ? REFINE_PROPOSALS_INPUT_SHAPE : getToolInputShapes()[toolName];
   if (inputShape === undefined) return undefined;
@@ -6583,9 +6610,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   };
 
   // A release defines a tool when its request schema for the tool compiles.
-  // A release whose schema data cannot be resolved defines no tool.
+  // A release whose schema data cannot be resolved defines no tool. This holds
+  // for `refine_proposals` too: it registers a shallow MCP input shape, but its
+  // request schema exists only from 3.2, so 3.0 and 3.1 refuse it (#3599).
   const releaseDefinesTool = (toolName: string, release: ServedAdcpRelease): boolean => {
-    if (toolName === 'refine_proposals') return true;
     try {
       return definesToolRequest(toolName, release.validationVersion);
     } catch {
@@ -10721,7 +10749,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       const inputSchema =
         listMcpToolProfile === 'media-buy'
           ? getMcpProfileInputSchema(toolName, 'media-buy', listRelease.validationVersion)
-          : undefined;
+          : frameworkAdcpTool
+            ? releaseProjectedInputHints(toolName, toolRecord.inputSchema, listRelease.validationVersion)
+            : undefined;
       return {
         ...toolRecord,
         ...(frameworkAdcpTool && {
