@@ -163,21 +163,56 @@ function declaredParam(schema: CanonicalParamSchema | null | undefined, key: str
 
 /**
  * The value an omitted canonical format parameter takes, for comparing a
- * format option against a projected declaration. Returns `undefined` when no
- * default is known, so callers keep treating the omission as a mismatch.
+ * format option against another declaration (for example, a seller's
+ * `format_options[]` entry against the declaration its `v1_format_ref`
+ * projects to).
+ *
+ * Compare omitted parameters through this function rather than literally: an
+ * option that leaves out a parameter means "the format's default", not "no
+ * value". The SDK's own `v1_format_ref` narrowing check uses the same rule.
+ *
+ * Resolution:
  *
  * - The canonical (or `_base.json`) declares the parameter: its schema
- *   `default`, or none when it declares no default.
+ *   `default`, or no default when the schema declares none.
  * - The canonical does not declare the parameter (its params are open): the
  *   default every other canonical declaring that parameter agrees on. This is
  *   how a shared parameter such as `asset_source` resolves to
  *   `buyer_uploaded` on `display_tag`, whose schema has no `asset_source`.
  *   No agreement, or no canonical declaring it, means no default.
+ * - An unknown `kind` has no defaults.
+ *
+ * Reads the canonical format schemas bundled with the SDK. The result is
+ * memoized per `(kind, key)`; each call returns a fresh copy, so mutating it
+ * does not affect later calls.
+ *
+ * @param kind - Canonical `format_kind`, e.g. `'display_tag'` or `'image'`.
+ *   Any string is accepted; unknown kinds return `undefined`.
+ * @param key - Parameter name under the declaration's `params`, e.g.
+ *   `'asset_source'`.
+ * @returns `{ value }` holding the default (which may itself be `null`,
+ *   `false` or an object), or `undefined` when no default is declared or the
+ *   declaring canonicals do not agree on one. Treat `undefined` as "an
+ *   omission matches nothing": compare strictly.
+ *
+ * @example
+ * ```ts
+ * import { canonicalParamDefault } from '@adcp/sdk/v2/projection';
+ *
+ * canonicalParamDefault('display_tag', 'asset_source'); // { value: 'buyer_uploaded' }
+ * canonicalParamDefault('display_tag', 'width'); // undefined (declared, no default)
+ *
+ * // Does an option's params satisfy an expected declaration's params?
+ * function paramMatches(kind: string, key: string, actual: unknown, expected: unknown): boolean {
+ *   const effective = actual === undefined ? canonicalParamDefault(kind, key)?.value : actual;
+ *   return JSON.stringify(effective) === JSON.stringify(expected);
+ * }
+ * ```
  */
 export function canonicalParamDefault(kind: string, key: string): { value: unknown } | undefined {
   const cacheKey = JSON.stringify([kind, key]);
-  if (paramDefaults?.has(cacheKey)) return paramDefaults.get(cacheKey) ?? undefined;
   if (paramDefaults === null) paramDefaults = new Map();
+  if (paramDefaults.has(cacheKey)) return copyParamDefault(paramDefaults.get(cacheKey));
   const schemas = canonicalParamSchemas();
   const resolve = (): { value: unknown } | undefined => {
     if (!schemas.has(kind)) return undefined;
@@ -196,7 +231,11 @@ export function canonicalParamDefault(kind: string, key: string): { value: unkno
   };
   const result = resolve();
   paramDefaults.set(cacheKey, result ?? null);
-  return result;
+  return copyParamDefault(result);
+}
+
+function copyParamDefault(cached: { value: unknown } | null | undefined): { value: unknown } | undefined {
+  return cached ? { value: structuredClone(cached.value) } : undefined;
 }
 
 /** Test hook: reset the memoized canonical properties cache. */
