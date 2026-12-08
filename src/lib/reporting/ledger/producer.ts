@@ -258,6 +258,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       // Complete the live pass across all configurations before filling history budgets.
       for (const historyPass of [false, true]) {
         for (const configuration of configurations) {
+          if (planOptions.configurationId && configuration.configurationId !== planOptions.configurationId) continue;
           const successor = reportingLedgerSuccessor(configuration, configurations);
           const anchor = instant(configuration.schedule.anchor, 'schedule.anchor');
           const effectiveFrom = configuration.historyStart
@@ -343,7 +344,15 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             if (historyPass)
               historyBySource.set(configuration.offeringId, (historyBySource.get(configuration.offeringId) ?? 0) + 1);
             const obligation = planObligation(configuration, ordinal, now);
-            const written = await options.store.putObligation(obligation);
+            let written: Awaited<ReturnType<ReportingLedgerStore['putObligation']>>;
+            try {
+              written = await options.store.putObligation(obligation);
+            } catch (error) {
+              if (isProducerLockContention(error)) {
+                (error as Error & { configurationId: string }).configurationId = configuration.configurationId;
+              }
+              throw error;
+            }
             if (written.inserted) {
               created.push(written.value);
               await reconcileReportingStatusLifecycleV1({
@@ -555,6 +564,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       ]);
       const owner = `reporting-worker-${randomUUID()}`;
       const counts = { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0, reconcilesDeferred: 0 };
+      const lockContendedConfigurationIds = new Set<string>();
       // Publishing a projection is downstream of the durable write, and it
       // must not take the sweep down with it. An obligation whose projection
       // cannot be computed — one that has outgrown a projection bound, a
@@ -582,22 +592,24 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       // what lands in each obligation's watermark — a worker host running
       // fast would otherwise permanently bury database-timestamped work
       // committed inside the skew.
-      await retryReportingStatusNotificationsV1({
-        store: options.store,
-        // A fallback, not a pin: a database-backed store uses its own clock,
-        // while a simulated-time driver still gets the instant it is advancing.
-        fallbackLedgerAsOf: now().toISOString(),
-        ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
-        subscribers: options.subscribers,
-      });
-      await reconcileReportingStatusDeadlinesV1({
-        store: options.store,
-        // A fallback, not a pin: a database-backed store uses its own clock,
-        // while a simulated-time driver still gets the instant it is advancing.
-        fallbackLedgerAsOf: now().toISOString(),
-        ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
-        subscribers: options.subscribers,
-      });
+      if (!workerOptions.retryConfigurationId) {
+        await retryReportingStatusNotificationsV1({
+          store: options.store,
+          // A fallback, not a pin: a database-backed store uses its own clock,
+          // while a simulated-time driver still gets the instant it is advancing.
+          fallbackLedgerAsOf: now().toISOString(),
+          ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
+          subscribers: options.subscribers,
+        });
+        await reconcileReportingStatusDeadlinesV1({
+          store: options.store,
+          // A fallback, not a pin: a database-backed store uses its own clock,
+          // while a simulated-time driver still gets the instant it is advancing.
+          fallbackLedgerAsOf: now().toISOString(),
+          ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
+          subscribers: options.subscribers,
+        });
+      }
       for (let iteration = 0; iteration < maxIterations; iteration += 1) {
         workerOptions.signal?.throwIfAborted();
         const nowValue = now();
@@ -608,6 +620,8 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           excludeHistoryOfferingIds: [...new Set([...historyOfferingIds, ...historyBySource.keys()])].filter(
             id => (historyBySource.get(id) ?? 0) >= maxHistory
           ),
+          excludeConfigurationIds: [...lockContendedConfigurationIds],
+          ...(workerOptions.retryConfigurationId ? { configurationId: workerOptions.retryConfigurationId } : {}),
           ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
         });
         if (!lease) break;
@@ -767,6 +781,10 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         } catch (error) {
           if (workerOptions.signal?.aborted) workerOptions.signal.throwIfAborted();
           if (isLeaseLost(error)) continue;
+          if (isProducerLockContention(error)) {
+            lockContendedConfigurationIds.add(lease.obligation.configurationId);
+            continue;
+          }
           counts.failed += 1;
           const obligation = lease.obligation;
           const retryable = nowValue.getTime() < instant(activeRecoveryDeadlineAt, 'activeRecoveryDeadlineAt');
@@ -787,6 +805,10 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             );
             await reconcileQuietly(obligation.reporting_obligation_id, nowValue);
           } catch (recoveryError) {
+            if (isProducerLockContention(recoveryError)) {
+              lockContendedConfigurationIds.add(lease.obligation.configurationId);
+              continue;
+            }
             if (!isLeaseLost(recoveryError)) throw recoveryError;
           }
         } finally {
@@ -794,23 +816,30 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           await options.store.releaseObligationLease(lease);
         }
       }
-      await retryReportingStatusNotificationsV1({
-        store: options.store,
-        // A fallback, not a pin: a database-backed store uses its own clock,
-        // while a simulated-time driver still gets the instant it is advancing.
-        fallbackLedgerAsOf: now().toISOString(),
-        ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
-        subscribers: options.subscribers,
-      });
-      await reconcileReportingStatusDeadlinesV1({
-        store: options.store,
-        // A fallback, not a pin: a database-backed store uses its own clock,
-        // while a simulated-time driver still gets the instant it is advancing.
-        fallbackLedgerAsOf: now().toISOString(),
-        ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
-        subscribers: options.subscribers,
-      });
-      return counts;
+      if (!workerOptions.retryConfigurationId) {
+        await retryReportingStatusNotificationsV1({
+          store: options.store,
+          // A fallback, not a pin: a database-backed store uses its own clock,
+          // while a simulated-time driver still gets the instant it is advancing.
+          fallbackLedgerAsOf: now().toISOString(),
+          ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
+          subscribers: options.subscribers,
+        });
+        await reconcileReportingStatusDeadlinesV1({
+          store: options.store,
+          // A fallback, not a pin: a database-backed store uses its own clock,
+          // while a simulated-time driver still gets the instant it is advancing.
+          fallbackLedgerAsOf: now().toISOString(),
+          ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
+          subscribers: options.subscribers,
+        });
+      }
+      return {
+        ...counts,
+        ...(lockContendedConfigurationIds.size
+          ? { lockContendedConfigurationIds: [...lockContendedConfigurationIds] }
+          : {}),
+      };
     },
   };
 }
@@ -2323,4 +2352,8 @@ function nonnegativeInteger(value: number, name: string): void {
 
 function isLeaseLost(value: unknown): boolean {
   return value instanceof Error && value.name === 'ReportingLedgerLeaseLostError';
+}
+
+function isProducerLockContention(value: unknown): boolean {
+  return value instanceof Error && value.name === 'ReportingProducerLockContentionError';
 }

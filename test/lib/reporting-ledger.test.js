@@ -2844,3 +2844,94 @@ describe('seller reporting ledger', () => {
     assert.equal(adjustment.wireAdjustment.control_total_deltas.find(total => total.name === 'spend').unit, 'EUR');
   });
 });
+test('obligation claims can isolate and exclude a contended configuration generation', async () => {
+  const store = new MemoryLedgerStore();
+  const now = '2026-12-08T00:00:00.000Z';
+  for (const configurationId of ['contended-generation', 'ready-generation']) {
+    await store.putObligation({
+      reporting_obligation_id: `obligation-${configurationId}`,
+      configurationId,
+      account: { account_id: 'one-account' },
+      periodOrdinal: 0,
+      offeringId: 'one-offering',
+      state: 'pending',
+      nextAttemptAt: now,
+      semanticFingerprint: configurationId,
+    });
+  }
+  const ready = await store.claimObligation({
+    owner: 'worker',
+    now,
+    leaseMilliseconds: 60_000,
+    account_id: 'one-account',
+    excludeConfigurationIds: ['contended-generation'],
+  });
+  assert.equal(ready.obligation.configurationId, 'ready-generation');
+  await store.releaseObligationLease(ready);
+  const isolated = await store.claimObligation({
+    owner: 'retry',
+    now,
+    leaseMilliseconds: 60_000,
+    account_id: 'one-account',
+    configurationId: 'contended-generation',
+  });
+  assert.equal(isolated.obligation.configurationId, 'contended-generation');
+});
+
+test('lock contention defers only its generation while another generation publishes', async () => {
+  const store = new MemoryLedgerStore();
+  const request = redactedReportingSourceRequestV1();
+  const offering = redactedReportingSourceOfferingV1;
+  const producer = createReportingProducer({
+    store,
+    source: createInlineReportingSourceExecutor(() => [], offering),
+    offerings: [offering],
+    contact: { name: 'Reporting operations' },
+  });
+  const anchor = Date.parse(request.period.start);
+  const input = {
+    account: request.account,
+    sourceScope: request.sourceScope,
+    delivery_config_id: request.delivery_config_id,
+    delivery_config_version: request.delivery_config_version,
+    offeringId: request.offeringId,
+    report_definition_id: request.report_definition_id,
+    feedPurpose: 'analytics',
+    requiredFinality: 'snapshot',
+    requestedMetrics: request.requestedMetrics,
+    requestedDimensions: request.requestedDimensions,
+    constituents: request.coverage.constituents,
+    mediaBuyIds: request.coverage.mediaBuyIds,
+    sourceTimezone: 'UTC',
+    schedule: {
+      anchor: request.period.start,
+      periodMilliseconds: 86_400_000,
+      deliverySlaMilliseconds: 0,
+      recoveryWindowMilliseconds: 86_400_000,
+    },
+    sourceSettings: request.sourceSettings,
+    contract: request.contract,
+  };
+  const contended = await producer.installConfiguration(input);
+  const ready = await producer.installConfiguration({
+    ...input,
+    delivery_config_id: `${input.delivery_config_id}-ready`,
+  });
+  store.configurations.get(contended.configurationId).installedAt = new Date(anchor).toISOString();
+  store.configurations.get(ready.configurationId).installedAt = new Date(anchor).toISOString();
+  await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
+  const commitRevision = store.commitRevision.bind(store);
+  store.commitRevision = async (revision, lease) => {
+    if (lease.obligation.configurationId === contended.configurationId) {
+      throw Object.assign(new Error('account lock timed out'), { name: 'ReportingProducerLockContentionError' });
+    }
+    return commitRevision(revision, lease);
+  };
+  const result = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+  assert.equal(result.failed, 0);
+  assert.deepEqual(result.lockContendedConfigurationIds, [contended.configurationId]);
+  const readyObligation = (await store.listObligations()).find(
+    value => value.configurationId === ready.configurationId
+  );
+  assert.equal((await store.listRevisions(readyObligation.reporting_obligation_id)).length, 1);
+});

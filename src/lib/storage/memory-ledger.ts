@@ -246,12 +246,16 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     now,
     leaseMilliseconds,
     account_id,
+    configurationId,
+    excludeConfigurationIds = [],
     excludeHistoryOfferingIds = [],
   }: {
     owner: string;
     now: string;
     leaseMilliseconds: number;
     account_id?: string;
+    configurationId?: string;
+    excludeConfigurationIds?: string[];
     excludeHistoryOfferingIds?: string[];
   }): Promise<Row | null> {
     const value = [...this.obligations.values()]
@@ -260,6 +264,8 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
         item =>
           (!item.history || !excludeHistoryOfferingIds.includes(item.offeringId)) &&
           (!account_id || item.account.account_id === account_id) &&
+          (!configurationId || item.configurationId === configurationId) &&
+          !excludeConfigurationIds.includes(item.configurationId) &&
           item.state === 'pending' &&
           Date.parse(item.nextAttemptAt) <= Date.parse(now) &&
           (!this.leases.has(item.reporting_obligation_id) ||

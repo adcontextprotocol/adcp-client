@@ -1170,6 +1170,8 @@ export interface ReportingLedgerStore {
     now: string;
     leaseMilliseconds: number;
     account_id?: string;
+    configurationId?: string;
+    excludeConfigurationIds?: string[];
     /** Claim live work first; omit history for these source offering IDs once their cycle budget is spent. */
     excludeHistoryOfferingIds?: string[];
   }): Promise<ReportingLedgerLeaseV1 | null>;
@@ -1490,7 +1492,12 @@ export interface ReportingProducerV1 {
   }): Promise<ReportingLedgerConfigurationV1>;
   planObligations(
     now?: string,
-    options?: { account_id?: string; maxObligations?: number; maxHistoryObligationsPerSource?: number }
+    options?: {
+      account_id?: string;
+      configurationId?: string;
+      maxObligations?: number;
+      maxHistoryObligationsPerSource?: number;
+    }
   ): Promise<ReportingLedgerObligationV1[]>;
   /**
    * Write one subscription's frozen owed set into the ledger (experimental, AdCP 3.3).
@@ -1515,6 +1522,8 @@ export interface ReportingProducerV1 {
     executionDeadlineMilliseconds?: number;
     settlementGraceMilliseconds?: number;
     account_id?: string;
+    /** Restrict a scheduled lock-contention retry to one configuration generation. */
+    retryConfigurationId?: string;
   }): Promise<{
     claimed: number;
     revisionsCommitted: number;
@@ -1527,6 +1536,8 @@ export interface ReportingProducerV1 {
      * clear is an operational signal, not a lost write.
      */
     reconcilesDeferred: number;
+    /** Generations whose producer account-lock wait expired without changing their obligations. */
+    lockContendedConfigurationIds?: string[];
   }>;
 }
 

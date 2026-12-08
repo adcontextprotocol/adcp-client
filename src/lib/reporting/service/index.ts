@@ -604,6 +604,7 @@ export interface ReliableReportingServiceV1<TCtxMeta = Record<string, unknown>> 
     revisionsCommitted: number;
     notReady: number;
     failed: number;
+    lockContendedConfigurationIds?: string[];
     /**
      * With the managed `subscriptions` block: the reconcile and planning failures of this cycle,
      * one per principal or subscription. A failure never rejects the cycle.
@@ -1649,6 +1650,69 @@ async function schedulerLoop<TCtxMeta>(
   // tenants behind it never produce.
   let rotation = 0;
   let lastMaintenanceAt: number | undefined;
+  const generationRetries = new Map<string, Promise<void>>();
+  let activeGenerationRetries = 0;
+  const scheduleGenerationRetry = (accountId: string, configurationId: string) => {
+    const key = `${accountId}\u0000${configurationId}`;
+    if (signal.aborted || generationRetries.has(key)) return;
+    const task = (async () => {
+      let delay = 1_000;
+      while (!signal.aborted) {
+        await reportingSchedulerDelay(delay * (0.8 + Math.random() * 0.4), signal);
+        if (signal.aborted) return;
+        while (activeGenerationRetries >= 4 && !signal.aborted) {
+          await reportingSchedulerDelay(50, signal);
+        }
+        if (signal.aborted) return;
+        activeGenerationRetries += 1;
+        try {
+          await service.producer.planObligations(new Date().toISOString(), {
+            account_id: accountId,
+            configurationId,
+            ...(options.maxObligationsPerAccount !== undefined
+              ? { maxObligations: options.maxObligationsPerAccount }
+              : {}),
+            ...(options.maxHistoryObligationsPerSource !== undefined
+              ? { maxHistoryObligationsPerSource: options.maxHistoryObligationsPerSource }
+              : {}),
+          });
+          const outcome = await service.producer.runWorker({
+            account_id: accountId,
+            retryConfigurationId: configurationId,
+            signal,
+            ...(options.maxWorkerIterationsPerAccount !== undefined
+              ? { maxIterations: options.maxWorkerIterationsPerAccount }
+              : {}),
+            ...(options.maxHistorySlicesPerSource !== undefined
+              ? { maxHistorySlicesPerSource: options.maxHistorySlicesPerSource }
+              : {}),
+            ...(options.retryDelayMilliseconds !== undefined
+              ? { retryDelayMilliseconds: options.retryDelayMilliseconds }
+              : {}),
+            ...(options.executionDeadlineMilliseconds !== undefined
+              ? { executionDeadlineMilliseconds: options.executionDeadlineMilliseconds }
+              : {}),
+            ...(options.settlementGraceMilliseconds !== undefined
+              ? { settlementGraceMilliseconds: options.settlementGraceMilliseconds }
+              : {}),
+          });
+          if (!outcome.lockContendedConfigurationIds?.includes(configurationId)) return;
+        } catch (error) {
+          if (signal.aborted) return;
+          if (isReportingProducerLockContention(error)) {
+            delay = Math.min(delay * 2, 30_000);
+            continue;
+          }
+          await reportReportingSchedulerError(options, signal, error, { phase: 'cycle', accountId });
+          return;
+        } finally {
+          activeGenerationRetries -= 1;
+        }
+        delay = Math.min(delay * 2, 30_000);
+      }
+    })().finally(() => generationRetries.delete(key));
+    generationRetries.set(key, task);
+  };
   while (!signal.aborted) {
     let accountIds: Array<string | undefined> = [];
     try {
@@ -1697,11 +1761,23 @@ async function schedulerLoop<TCtxMeta>(
             ? { settlementGraceMilliseconds: options.settlementGraceMilliseconds }
             : {}),
         });
+        if (accountId !== undefined) {
+          for (const configurationId of cycle.lockContendedConfigurationIds ?? []) {
+            scheduleGenerationRetry(accountId, configurationId);
+          }
+        }
         // The issue observer's failures never fail the cycle; each still reaches onError.
         for (const error of cycle.issueEvents?.errors ?? []) {
           await reportReportingSchedulerError(options, signal, error, { phase: 'issue_observer', accountId });
         }
       } catch (error) {
+        if (accountId !== undefined && isReportingProducerLockContention(error)) {
+          const configurationId = (error as Error & { configurationId?: unknown }).configurationId;
+          if (typeof configurationId === 'string') {
+            scheduleGenerationRetry(accountId, configurationId);
+            continue;
+          }
+        }
         // One tenant's cycle failure must not starve the tenants queued behind
         // it: a persistently failing account would otherwise skip every later
         // account on every interval, indefinitely.
@@ -1726,6 +1802,7 @@ async function schedulerLoop<TCtxMeta>(
     }
     if (!signal.aborted) await reportingSchedulerDelay(options.intervalMilliseconds, signal);
   }
+  await Promise.allSettled([...generationRetries.values()]);
 }
 
 function validateAccountIds(values: readonly string[]): Array<string | undefined> {
@@ -1740,6 +1817,10 @@ function validateAccountIds(values: readonly string[]): Array<string | undefined
     unique.add(value);
   }
   return [...unique];
+}
+
+function isReportingProducerLockContention(value: unknown): value is Error {
+  return value instanceof Error && value.name === 'ReportingProducerLockContentionError';
 }
 
 /**

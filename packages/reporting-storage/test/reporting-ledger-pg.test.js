@@ -48,6 +48,172 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     }
   });
 
+  test('summary status reads complete while an account writer holds the publication lock', async () => {
+    const accountId = 'summary-lock-independence';
+    const holder = await pool.connect();
+    await holder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [`adcp-reporting-account:${accountId}`]);
+    try {
+      const snapshot = await store.createSnapshot({ account_id: accountId, view: 'summary' });
+      assert.equal(snapshot.query.view, 'summary');
+      assert.equal(snapshot.query.account_id, accountId);
+    } finally {
+      await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [`adcp-reporting-account:${accountId}`]);
+      holder.release();
+    }
+  });
+
+  test('period snapshot projection releases the publication lock before reading account rows', async () => {
+    const accountId = 'period-projection-lock-independence';
+    const ledger = require('./helpers/ledger.js');
+    const source = require('@adcp/sdk/reporting/source');
+    const request = source.redactedReportingSourceRequestV1();
+    let beginRead;
+    const reading = new Promise(resolve => {
+      beginRead = resolve;
+    });
+    let finishRead;
+    const readGate = new Promise(resolve => {
+      finishRead = resolve;
+    });
+    let gated = false;
+    const delayedPool = {
+      query: (...args) => pool.query(...args),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: async (sql, values) => {
+            if (!gated && sql.includes('FROM adcp_reporting_configurations')) {
+              gated = true;
+              beginRead();
+              await readGate;
+            }
+            return client.query(sql, values);
+          },
+          release: error => client.release(error),
+        };
+      },
+    };
+    const delayedStore = newReportingLedgerStoreForTest(ledger, delayedPool, {
+      acknowledgeIsolatedDatabase: true,
+    });
+    const snapshot = delayedStore.createSnapshot({ account_id: accountId, view: 'periods' });
+    try {
+      await reading;
+      const now = new Date().toISOString();
+      const write = store.putConfiguration({
+        configurationId: 'rcfg_period_projection_lock',
+        account: { ...request.account, account_id: accountId },
+        sourceScope: request.sourceScope,
+        delivery_config_id: accountId,
+        delivery_config_version: 1,
+        offeringId: request.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'analytics',
+        requiredFinality: 'snapshot',
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: { anchor: now, periodMilliseconds: 3_600_000, deliverySlaMilliseconds: 0 },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+        installedAt: now,
+        semanticFingerprint: 'sha256:period-projection-lock',
+      });
+      const completed = await Promise.race([
+        write.then(() => true),
+        new Promise(resolve => setTimeout(() => resolve(false), 2_000)),
+      ]);
+      assert.equal(completed, true, 'publication must not wait for snapshot projection');
+    } finally {
+      finishRead();
+      await snapshot;
+    }
+  });
+
+  test('producer keeps its account lock queue position beyond the connection statement timeout', async t => {
+    const { Pool } = require('pg');
+    const ledger = require('./helpers/ledger.js');
+    const source = require('@adcp/sdk/reporting/source');
+    const request = source.redactedReportingSourceRequestV1();
+    const accountId = 'producer-lock-queue';
+    const timedPool = new Pool({
+      connectionString: DATABASE_URL,
+      max: 1,
+      options: `-c search_path="${schema}" -c statement_timeout=500ms -c lock_timeout=25ms`,
+    });
+    t.after(() => timedPool.end());
+    const timedStore = newReportingLedgerStoreForTest(ledger, timedPool, { acknowledgeIsolatedDatabase: true });
+    const holder = await pool.connect();
+    await holder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [`adcp-reporting-account:${accountId}`]);
+    try {
+      const now = new Date().toISOString();
+      const configuration = {
+        configurationId: 'rcfg_producer_lock_queue',
+        account: { ...request.account, account_id: accountId },
+        sourceScope: request.sourceScope,
+        delivery_config_id: 'producer-lock-queue',
+        delivery_config_version: 1,
+        offeringId: request.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'analytics',
+        requiredFinality: 'snapshot',
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: { anchor: now, periodMilliseconds: 3_600_000, deliverySlaMilliseconds: 0 },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+        installedAt: now,
+        semanticFingerprint: 'sha256:producer-lock-queue',
+      };
+      const pending = timedStore.putConfiguration(configuration).then(
+        value => ({ value }),
+        error => ({ error })
+      );
+      await new Promise(resolve => setTimeout(resolve, 750));
+      await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [`adcp-reporting-account:${accountId}`]);
+      const result = await pending;
+      if ('error' in result) throw result.error;
+      assert.equal(result.value.value.configurationId, configuration.configurationId);
+      assert.equal((await timedPool.query('SHOW statement_timeout')).rows[0].statement_timeout, '500ms');
+      assert.equal((await timedPool.query('SHOW lock_timeout')).rows[0].lock_timeout, '25ms');
+
+      const shortStore = newReportingLedgerStoreForTest(ledger, timedPool, {
+        acknowledgeIsolatedDatabase: true,
+        producerLockTimeoutMilliseconds: 50,
+      });
+      const shortAccountId = `${accountId}-bounded`;
+      await holder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${shortAccountId}`,
+      ]);
+      try {
+        await assert.rejects(
+          () =>
+            shortStore.putConfiguration({
+              ...configuration,
+              configurationId: `${configuration.configurationId}-bounded`,
+              account: { ...configuration.account, account_id: shortAccountId },
+              delivery_config_id: shortAccountId,
+            }),
+          error => error.name === 'ReportingProducerLockContentionError'
+        );
+      } finally {
+        await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [
+          `adcp-reporting-account:${shortAccountId}`,
+        ]);
+      }
+      assert.equal((await timedPool.query('SHOW statement_timeout')).rows[0].statement_timeout, '500ms');
+      assert.equal((await timedPool.query('SHOW lock_timeout')).rows[0].lock_timeout, '25ms');
+    } finally {
+      await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [`adcp-reporting-account:${accountId}`]);
+      holder.release();
+    }
+  });
+
   test('unreadable issues participate in PostgreSQL health-filtered snapshots', async t => {
     const ledger = require('./helpers/ledger.js');
     const source = require('@adcp/sdk/reporting/source');
