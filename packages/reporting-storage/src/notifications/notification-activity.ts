@@ -1048,11 +1048,13 @@ export function createPostgresReportingNotificationActivityRuntime(
       if (input.transition.reporting_obligation_id !== input.obligation.reporting_obligation_id) {
         throw new Error('Reporting transition and authoritative obligation identities disagree');
       }
+      const notificationRequired =
+        input.transition.previousHealth !== input.transition.health &&
+        !(await isEmptyFirstSnapshotCompletion(transaction, input.transition, input.obligation));
       const activity = withOwner(
-        buildActivity(namespace, tenantId, input.transition, input.obligation),
+        buildActivity(namespace, tenantId, input.transition, input.obligation, notificationRequired),
         input.obligation
       );
-      const notificationRequired = input.transition.previousHealth !== input.transition.health;
       await persistActivity(transaction, {
         eventId: input.transition.transitionId,
         obligation: input.obligation,
@@ -1401,11 +1403,103 @@ interface ClaimedActivity {
   attemptCount: number;
 }
 
+async function isEmptyFirstSnapshotCompletion(
+  transaction: ReportingLedgerTransactionV1,
+  transition: Readonly<ReportingLedgerStatusTransitionV1>,
+  obligation: Readonly<ReportingLedgerObligationV1>
+): Promise<boolean> {
+  if (
+    transition.previousHealth !== 'waiting' ||
+    (transition.health !== 'healthy' && transition.health !== 'complete') ||
+    transition.previousFinality !== 'none' ||
+    transition.finality !== 'snapshot'
+  ) {
+    return false;
+  }
+  const managedTable = await transaction.query<{ relation: string | null }>(
+    "SELECT to_regclass('adcp_reporting_managed_bindings')::text AS relation"
+  );
+  if (managedTable.rows[0]?.relation) {
+    const binding = await transaction.query(
+      'SELECT 1 FROM adcp_reporting_managed_bindings WHERE configuration_id = $1 LIMIT 1',
+      [obligation.configurationId]
+    );
+    if (binding.rows.length > 0) return false;
+  }
+  const prior = await transaction.query<{ issue_ids: string[] | null }>(
+    `SELECT data->'issueIds' AS issue_ids FROM adcp_reporting_transitions
+      WHERE obligation_id = $1 AND transition_id <> $2
+      ORDER BY transition_sequence DESC LIMIT 1`,
+    [obligation.reporting_obligation_id, transition.transitionId]
+  );
+  const previousIssueIds = prior.rows[0]?.issue_ids ?? [];
+  if (
+    previousIssueIds.length !== transition.issueIds.length ||
+    previousIssueIds.some(issueId => !transition.issueIds.includes(issueId))
+  ) {
+    return false;
+  }
+  const revisions = await transaction.query<{ finality: string; row_count: string }>(
+    `SELECT data->>'finality' AS finality, data#>>'{binding,rowCount}' AS row_count
+       FROM adcp_reporting_revisions WHERE obligation_id = $1
+       ORDER BY revision_number DESC LIMIT 2`,
+    [obligation.reporting_obligation_id]
+  );
+  if (
+    revisions.rows.length !== 1 ||
+    revisions.rows[0]?.finality !== 'snapshot' ||
+    revisions.rows[0].row_count !== '0'
+  ) {
+    return false;
+  }
+  const history = await transaction.query<{ revision_count: string | null; ambiguous_history: boolean }>(
+    `WITH media_buy_ids AS (
+       SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
+         FROM unnest($4::text[]) member(value)
+     ), identity AS (
+       SELECT jsonb_build_object(
+                'account_id', $1::text,
+                'report_definition_id', $2::text,
+                'reporting_profile', $3::text,
+                'media_buy_ids', to_jsonb(media_buy_ids.value),
+                'period', jsonb_build_object(
+                  'start', to_char($5::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                  'end', to_char($6::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                  'source_timezone', $7::text
+                )
+              ) AS value FROM media_buy_ids
+     )
+     SELECT committed.revision_count::text,
+            EXISTS (
+              SELECT 1 FROM adcp_reporting_revision_slice_history prior
+               WHERE prior.slice_key =
+                 md5(jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text) ||
+                 md5('adcp.reporting.slice:' || jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text)
+                 AND prior.slice_identity = jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)
+            ) AS ambiguous_history
+       FROM identity
+       LEFT JOIN adcp_reporting_revision_slice_history committed
+         ON committed.slice_key = md5(identity.value::text) || md5('adcp.reporting.slice:' || identity.value::text)
+        AND committed.slice_identity = identity.value`,
+    [
+      obligation.account.account_id,
+      obligation.report_definition_id,
+      obligation.contract.reportingProfile,
+      obligation.mediaBuyIds,
+      obligation.period.start,
+      obligation.period.end,
+      obligation.period.sourceTimezone,
+    ]
+  );
+  return history.rows[0]?.revision_count === '1' && history.rows[0].ambiguous_history === false;
+}
+
 function buildActivity(
   namespace: string,
   tenantId: string,
   transition: Readonly<ReportingLedgerStatusTransitionV1>,
-  obligation: Readonly<ReportingLedgerObligationV1>
+  obligation: Readonly<ReportingLedgerObligationV1>,
+  notificationRequired: boolean
 ): ReportingAccountActivityV1 {
   const identity = canonicalJsonSha256({
     namespace,
@@ -1417,9 +1511,7 @@ function buildActivity(
     activityId: `ract_${identity.slice(0, 32)}`,
     transitionId: transition.transitionId,
     activityType: 'reporting.lifecycle_changed',
-    ...(transition.previousHealth === transition.health
-      ? {}
-      : { notificationType: 'reporting.status_changed' as const }),
+    ...(notificationRequired ? { notificationType: 'reporting.status_changed' as const } : {}),
     tenantId,
     accountId: obligation.account.account_id,
     reporting_obligation_id: obligation.reporting_obligation_id,

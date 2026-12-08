@@ -3824,6 +3824,155 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(notificationCalls(revision.reporting_revision_id).length, 0);
   });
 
+  for (const [index, scenario] of [
+    { name: 'empty first snapshot', rows: [], finality: 'snapshot', expected: 0 },
+    {
+      name: 'empty first snapshot with an issue raised',
+      rows: [],
+      finality: 'snapshot',
+      issueIds: ['issue-raised'],
+      expected: 1,
+    },
+    {
+      name: 'empty first snapshot with an issue cleared',
+      rows: [],
+      finality: 'snapshot',
+      priorIssueIds: ['issue-cleared'],
+      expected: 1,
+    },
+    {
+      name: 'empty first snapshot with incomplete coverage',
+      rows: [],
+      finality: 'snapshot',
+      health: 'action_required',
+      issueIds: ['coverage-incomplete'],
+      expected: 1,
+    },
+    {
+      name: 'empty first snapshot recovering from overdue',
+      rows: [],
+      finality: 'snapshot',
+      previousHealth: 'delayed',
+      expected: 1,
+    },
+    {
+      name: 'non-empty first snapshot',
+      rows: [{ media_buy_id: 'media-buy-status', impressions: 1 }],
+      finality: 'snapshot',
+      expected: 1,
+    },
+    { name: 'empty later snapshot', rows: [], finality: 'snapshot', earlier: true, expected: 1 },
+    { name: 'empty first official revision', rows: [], finality: 'official', expected: 1 },
+    { name: 'empty first snapshot after replay', rows: [], finality: 'snapshot', replay: true, expected: 0 },
+  ].entries()) {
+    test(`status_changed for ${scenario.name}: ${scenario.expected ? 'sends' : 'suppresses'}`, async () => {
+      const suffix = `status-${index}`;
+      const fixture = await revisionNotificationFixture(suffix, { eventTypes: ['reporting.status_changed'] });
+      if (scenario.earlier) {
+        const earlier = notificationRevision(fixture.obligation, {
+          reportingRevisionId: `rrev_${suffix}_earlier`,
+          revisionNumber: 1,
+          rows: [],
+        });
+        assert.equal((await fixture.store.commitRevision(earlier, fixture.lease)).inserted, true);
+      }
+      const revision = notificationRevision(fixture.obligation, {
+        reportingRevisionId: `rrev_${suffix}`,
+        revisionNumber: scenario.earlier ? 2 : 1,
+        rows: scenario.rows,
+        finality: scenario.finality,
+        ...(scenario.earlier ? { supersedesReportingRevisionId: `rrev_${suffix}_earlier` } : {}),
+      });
+      assert.equal((await fixture.store.commitRevision(revision, fixture.lease)).inserted, true);
+      if (scenario.replay) {
+        assert.equal((await fixture.store.commitRevision(revision, fixture.lease)).inserted, false);
+      }
+      if (scenario.priorIssueIds || scenario.previousHealth === 'delayed') {
+        assert.deepEqual(
+          await fixture.store.appendTransition({
+            transitionId: `rst_${suffix}_prior`,
+            reporting_obligation_id: fixture.obligation.reporting_obligation_id,
+            previousHealth: 'waiting',
+            health: scenario.previousHealth ?? 'waiting',
+            previousFinality: 'none',
+            finality: 'none',
+            issueIds: scenario.priorIssueIds ?? ['overdue'],
+            occurredAt: '2026-09-02T01:00:00.000Z',
+          }),
+          { inserted: true }
+        );
+      }
+      const transition = {
+        transitionId: `rst_${suffix}`,
+        reporting_obligation_id: fixture.obligation.reporting_obligation_id,
+        previousHealth: scenario.previousHealth ?? 'waiting',
+        health: scenario.health ?? 'complete',
+        previousFinality: 'none',
+        finality: scenario.finality,
+        issueIds: scenario.issueIds ?? [],
+        occurredAt: '2026-09-02T02:00:00.000Z',
+      };
+      assert.deepEqual(await fixture.store.appendTransition(transition), { inserted: true });
+      const page = await fixture.activity.listActivity({
+        tenantId: 'tenant-a',
+        accountId: fixture.obligation.account.account_id,
+      });
+      const activity = page.activities.find(item => item.transitionId === transition.transitionId);
+      assert.ok(activity);
+      assert.equal(activity.notificationType === 'reporting.status_changed', scenario.expected === 1);
+      await fixture.activity.recoverOnce({ ownerToken: `${suffix}-worker` });
+      assert.equal(
+        fetchCalls.filter(
+          call =>
+            call.body.notification_type === 'reporting.status_changed' &&
+            call.body.notification_id === transition.transitionId
+        ).length,
+        scenario.expected
+      );
+    });
+  }
+
+  test('sends status_changed for an empty later snapshot after predecessor retention', async () => {
+    const fixture = await revisionNotificationFixture('status-retained', { eventTypes: ['reporting.status_changed'] });
+    const predecessor = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_status_retained_predecessor',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
+    await retireNotificationObligation(fixture, predecessor.reporting_revision_id);
+    const current = await putSliceSibling('status-retained-current', fixture.obligation, fixture.store);
+    const lease = await fixture.store.claimObligation({
+      owner: 'status-retained-current-producer',
+      now: new Date().toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: current.account.account_id,
+    });
+    assert.ok(lease);
+    const revision = notificationRevision(current, {
+      reportingRevisionId: 'rrev_status_retained_current',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(revision, lease)).inserted, true);
+    const transition = {
+      transitionId: 'rst_status_retained_current',
+      reporting_obligation_id: current.reporting_obligation_id,
+      previousHealth: 'waiting',
+      health: 'complete',
+      previousFinality: 'none',
+      finality: 'snapshot',
+      issueIds: [],
+      occurredAt: '2026-09-02T02:00:00.000Z',
+    };
+    assert.deepEqual(await fixture.store.appendTransition(transition), { inserted: true });
+    const page = await fixture.activity.listActivity({ tenantId: 'tenant-a', accountId: current.account.account_id });
+    assert.equal(
+      page.activities.find(item => item.transitionId === transition.transitionId)?.notificationType,
+      'reporting.status_changed'
+    );
+  });
+
   test('sends ledger_changed for a non-empty first snapshot revision', async () => {
     const fixture = await revisionNotificationFixture('non-empty-first-snapshot');
     const revision = notificationRevision(fixture.obligation, {
@@ -4164,6 +4313,54 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.deepEqual([projectedA, projectedB], [1, 1]);
   });
 
+  test('sends status_changed when managed delivery can contribute to the health change', async () => {
+    const fixture = await revisionNotificationFixture('status-managed', { eventTypes: ['reporting.status_changed'] });
+    await pool.query(ledger.REPORTING_MANAGED_DELIVERY_MIGRATION);
+    await pool.query(
+      `INSERT INTO adcp_reporting_destination_authorizations
+         (account_id, destination_ref, generation, authorized_at, data)
+       VALUES ($1, 'destination-managed', 1, clock_timestamp(), '{}'::jsonb)`,
+      [fixture.obligation.account.account_id]
+    );
+    await pool.query(
+      `INSERT INTO adcp_reporting_managed_bindings
+         (configuration_id, account_id, delivery_config_id, delivery_config_version,
+          destination_ref, authorization_generation, semantic_fingerprint, data, created_at)
+       VALUES ($1, $2, $3, $4, 'destination-managed', 1, 'managed-binding', '{}'::jsonb, clock_timestamp())`,
+      [
+        fixture.obligation.configurationId,
+        fixture.obligation.account.account_id,
+        fixture.obligation.delivery_config_id,
+        fixture.obligation.delivery_config_version,
+      ]
+    );
+    const revision = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_status_managed',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(revision, fixture.lease)).inserted, true);
+    const transition = {
+      transitionId: 'rst_status_managed',
+      reporting_obligation_id: fixture.obligation.reporting_obligation_id,
+      previousHealth: 'waiting',
+      health: 'healthy',
+      previousFinality: 'none',
+      finality: 'snapshot',
+      issueIds: [],
+      occurredAt: '2026-09-02T02:00:00.000Z',
+    };
+    assert.deepEqual(await fixture.store.appendTransition(transition), { inserted: true });
+    const page = await fixture.activity.listActivity({
+      tenantId: 'tenant-a',
+      accountId: fixture.obligation.account.account_id,
+    });
+    assert.equal(
+      page.activities.find(item => item.transitionId === transition.transitionId)?.notificationType,
+      'reporting.status_changed'
+    );
+  });
+
   async function installSubscription(tenantId, principalId, accountId, url, extra = {}) {
     const result = await notifications.replace({ kind: 'account', tenantId, principalId, accountId }, [
       { subscriber_id: `${accountId}-subscriber`, url, event_types: ['reporting.status_changed'], ...extra },
@@ -4261,7 +4458,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     const isolated = isolatedActivity(suffix);
     const accountId = `account-${suffix}`;
     await installSubscription('tenant-a', `principal-${suffix}`, accountId, `https://buyer.example/${suffix}`, {
-      event_types: ['reporting.ledger_changed'],
+      event_types: options.eventTypes ?? ['reporting.ledger_changed'],
     });
     const configurationMediaBuyIds = Object.hasOwn(options, 'configurationMediaBuyIds')
       ? options.configurationMediaBuyIds
@@ -4346,12 +4543,13 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
       })
     );
     const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const finality = input.finality ?? 'snapshot';
     return {
       reporting_revision_id: input.reportingRevisionId,
       reporting_obligation_id: obligation.reporting_obligation_id,
       revisionNumber: input.revisionNumber,
-      finality: 'snapshot',
-      kind: 'snapshot',
+      finality,
+      kind: finality,
       ...(input.supersedesReportingRevisionId
         ? { supersedes_reporting_revision_id: input.supersedesReportingRevisionId }
         : {}),
