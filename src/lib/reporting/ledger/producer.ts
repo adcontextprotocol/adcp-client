@@ -681,6 +681,20 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               continue;
             }
           }
+          if (
+            obligation.requiredFinality === 'official' &&
+            obligation.mediaBuyIds.length === 0 &&
+            obligation.constituents.length === 0 &&
+            obligation.coverage.status === 'full' &&
+            obligation.coverage.mediaBuyIds.length === 0
+          ) {
+            obligation.state = 'terminal';
+            obligation.nextAttemptAt = nowValue.toISOString();
+            await options.store.updateObligation(obligation, lease);
+            await options.store.resolveIssue(sourceExecutionIssueId(obligation), nowValue.toISOString());
+            await reconcileQuietly(obligation.reporting_obligation_id, nowValue);
+            continue;
+          }
           const request = sourceRequest(obligation, offering, previous, adjustments, nowValue);
           const executionController = new AbortController();
           executionDeadlineTimer = setTimeout(
