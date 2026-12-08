@@ -659,6 +659,8 @@ type StoredConsumerStatusBatchResult = {
 export interface PostgresReportingLedgerStoreOptions {
   /** Assert that the supplied PostgreSQL database/schema is isolated to this deployment. */
   acknowledgeIsolatedDatabase?: boolean;
+  /** Maximum time a standalone producer waits in the account publication queue. Defaults to 120 seconds. */
+  producerLockTimeoutMilliseconds?: number;
   /**
    * Same advertised escalation commitment passed to
    * `createReportingStatusHandler`. The store needs it because the `health`
@@ -713,6 +715,11 @@ export interface PostgresReportingLedgerStoreOptions {
    * the same transaction as each record. Required for `changesAfter`.
    */
   changeFeed?: boolean;
+}
+
+/** Account publication could not enter its transaction within the configured producer wait. */
+export class ReportingProducerLockContentionError extends Error {
+  override readonly name = 'ReportingProducerLockContentionError';
 }
 
 /** Attempts after which a still-failing retirement or sweep is reported as persistent. */
@@ -801,11 +808,21 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly rowStorage: ReportingRowStorageV1;
   private readonly rowStorageWrites: boolean;
   private readonly changeFeed: boolean;
+  private readonly producerLockTimeoutMilliseconds: number;
 
   constructor(
     private readonly pool: ReportingPgPool,
     options: PostgresReportingLedgerStoreOptions = {}
   ) {
+    const producerLockTimeoutMilliseconds = options.producerLockTimeoutMilliseconds ?? 120_000;
+    if (
+      !Number.isSafeInteger(producerLockTimeoutMilliseconds) ||
+      producerLockTimeoutMilliseconds < 1 ||
+      producerLockTimeoutMilliseconds > 2_147_483_647
+    ) {
+      throw new RangeError('producerLockTimeoutMilliseconds must be a positive PostgreSQL millisecond timeout');
+    }
+    this.producerLockTimeoutMilliseconds = producerLockTimeoutMilliseconds;
     this.managedDelivery = options.managedDelivery === true;
     this.obligatedConsumers = options.obligatedConsumers;
     this[REPORTING_LEDGER_AUTHORITY] = { substrate: pool, managedDelivery: this.managedDelivery };
@@ -1062,7 +1079,10 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
         }
         return { inserted: inserted.rowCount === 1, value: clone(value) };
       },
-      { preBeginAdvisoryLock: accountLock(configuration.account.account_id) }
+      {
+        preBeginAdvisoryLock: accountLock(configuration.account.account_id),
+        lockWaitMilliseconds: this.producerLockTimeoutMilliseconds,
+      }
     );
   }
 
@@ -1115,7 +1135,10 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
         );
         return clone(value);
       },
-      { preBeginAdvisoryLock: accountLock(target.account.account_id) }
+      {
+        preBeginAdvisoryLock: accountLock(target.account.account_id),
+        lockWaitMilliseconds: this.producerLockTimeoutMilliseconds,
+      }
     );
   }
 
@@ -1144,7 +1167,10 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
         );
         return clone(value);
       },
-      { preBeginAdvisoryLock: accountLock(account_id) }
+      {
+        preBeginAdvisoryLock: accountLock(account_id),
+        lockWaitMilliseconds: this.producerLockTimeoutMilliseconds,
+      }
     );
   }
 
@@ -1215,7 +1241,8 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
               obligation.reporting_obligation_id,
               obligation.reporting_obligation_id
             )
-        : undefined
+        : undefined,
+      true
     );
   }
 
@@ -1371,7 +1398,10 @@ ${managedDueArm}       )
           await this.settleUnreadableMarkOn(client, issue);
         }
       },
-      { preBeginAdvisoryLock: accountLock(obligation.account.account_id) }
+      {
+        preBeginAdvisoryLock: accountLock(obligation.account.account_id),
+        lockWaitMilliseconds: this.producerLockTimeoutMilliseconds,
+      }
     );
   }
 
@@ -1380,6 +1410,8 @@ ${managedDueArm}       )
     now: string;
     leaseMilliseconds: number;
     account_id?: string;
+    configurationId?: string;
+    excludeConfigurationIds?: string[];
     excludeHistoryOfferingIds?: string[];
   }): Promise<ReportingLedgerLeaseV1 | null> {
     positiveInteger(input.leaseMilliseconds, 'leaseMilliseconds');
@@ -1391,6 +1423,8 @@ ${managedDueArm}       )
          SELECT obligation_id FROM adcp_reporting_obligations
           WHERE state = 'pending' AND next_attempt_at <= $2
             AND ($4::text IS NULL OR account_id = $4)
+            AND ($6::text IS NULL OR configuration_id = $6)
+            AND NOT (configuration_id = ANY($7::text[]))
             AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
             AND (COALESCE(data->>'history', 'false') <> 'true'
               OR NOT (data->>'offeringId' = ANY($5::text[])))
@@ -1402,7 +1436,15 @@ ${managedDueArm}       )
               lease_expires_at = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond')
          FROM candidate WHERE obligation.obligation_id = candidate.obligation_id
        RETURNING obligation.data, obligation.lease_generation::text, obligation.lease_expires_at`,
-      [input.owner, input.now, input.leaseMilliseconds, input.account_id ?? null, input.excludeHistoryOfferingIds ?? []]
+      [
+        input.owner,
+        input.now,
+        input.leaseMilliseconds,
+        input.account_id ?? null,
+        input.excludeHistoryOfferingIds ?? [],
+        input.configurationId ?? null,
+        input.excludeConfigurationIds ?? [],
+      ]
     );
     const row = result.rows[0];
     return row
@@ -1520,7 +1562,8 @@ ${managedDueArm}       )
         if (await this.issueEventsOn(client)) {
           await settleIssueObligationOn(client, revision.reporting_obligation_id, await databaseInstantOn(client));
         }
-      }
+      },
+      true
     );
     return { inserted: result.inserted, value: withRows(result.value, revision.rows) };
   }
@@ -1755,7 +1798,8 @@ ${managedDueArm}       )
               client
             );
           }
-        : undefined
+        : undefined,
+      true
     );
     return { inserted: result.inserted, value: withRows(result.value, adjustment.rows) };
   }
@@ -4713,31 +4757,27 @@ ${managedDueArm}       )
   }
 
   async createSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1> {
-    return this.transaction(
+    // Period checkpoints must start after every writer that could have recorded
+    // evidence at or before their cutoff. The short barrier establishes that
+    // cutoff; projection then runs without holding the publication lock.
+    const checkpointCutoff =
+      query.view === 'periods'
+        ? await this.transaction(
+            async client => {
+              const clock = await client.query<QueryResultRow & { ledger_as_of: Date }>(
+                'SELECT statement_timestamp() AS ledger_as_of'
+              );
+              return clock.rows[0]!.ledger_as_of.toISOString();
+            },
+            { preBeginAdvisoryLock: accountLock(query.account_id) }
+          )
+        : undefined;
+    const snapshot = await this.transaction(
       async client => {
-        const clock = await client.query<QueryResultRow & { ledger_as_of: Date }>(
-          'SELECT statement_timestamp() AS ledger_as_of'
-        );
-        const ledgerAsOf = clock.rows[0]!.ledger_as_of.toISOString();
-        await client.query(
-          'DELETE FROM adcp_reporting_snapshots WHERE account_id = $1 AND expires_at <= clock_timestamp()',
-          [query.account_id]
-        );
-        if (query.view === 'periods') {
-          await client.query(
-            'DELETE FROM adcp_reporting_checkpoints WHERE account_id = $1 AND expires_at <= clock_timestamp()',
-            [query.account_id]
-          );
-        }
-        const active = await client.query<QueryResultRow & { count: string; bytes: string }>(
-          `SELECT COUNT(*)::text AS count, COALESCE(SUM(byte_count), 0)::text AS bytes
-             FROM adcp_reporting_snapshots WHERE account_id = $1`,
-          [query.account_id]
-        );
-        if (Number(active.rows[0]?.count ?? 0) >= MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT) {
-          throw new Error('Reporting ledger snapshot capacity is exhausted');
-        }
-        const activeSnapshotBytes = Number(active.rows[0]?.bytes ?? 0);
+        const clock = checkpointCutoff
+          ? undefined
+          : await client.query<QueryResultRow & { ledger_as_of: Date }>('SELECT statement_timestamp() AS ledger_as_of');
+        const ledgerAsOf = checkpointCutoff ?? clock!.rows[0]!.ledger_as_of.toISOString();
         const changesAfter = query.changes_after
           ? await this.resolveChangesCheckpoint(client, query, query.changes_after)
           : undefined;
@@ -5070,6 +5110,34 @@ ${managedDueArm}       )
         if (snapshotBytes > MAX_SNAPSHOT_BYTES) {
           throw new Error('Reporting ledger snapshot exceeds the byte limit');
         }
+        return clone(snapshot);
+      },
+      { isolation: 'REPEATABLE READ', readOnly: true }
+    );
+    if (query.view === 'summary') return snapshot;
+    const snapshotJson = JSON.stringify(snapshot);
+    const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
+    return this.transaction(
+      async client => {
+        await client.query(
+          'DELETE FROM adcp_reporting_snapshots WHERE account_id = $1 AND expires_at <= clock_timestamp()',
+          [query.account_id]
+        );
+        if (query.view === 'periods') {
+          await client.query(
+            'DELETE FROM adcp_reporting_checkpoints WHERE account_id = $1 AND expires_at <= clock_timestamp()',
+            [query.account_id]
+          );
+        }
+        const active = await client.query<QueryResultRow & { count: string; bytes: string }>(
+          `SELECT COUNT(*)::text AS count, COALESCE(SUM(byte_count), 0)::text AS bytes
+             FROM adcp_reporting_snapshots WHERE account_id = $1`,
+          [query.account_id]
+        );
+        if (Number(active.rows[0]?.count ?? 0) >= MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT) {
+          throw new Error('Reporting ledger snapshot capacity is exhausted');
+        }
+        const activeSnapshotBytes = Number(active.rows[0]?.bytes ?? 0);
         if (activeSnapshotBytes + snapshotBytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
           throw new Error('Reporting ledger snapshot byte capacity is exhausted');
         }
@@ -5084,7 +5152,7 @@ ${managedDueArm}       )
             snapshot.queryFingerprint,
             snapshotJson,
             snapshotBytes,
-            ledgerAsOf,
+            snapshot.ledgerAsOf,
             SNAPSHOT_RETENTION_MS,
           ]
         );
@@ -5095,20 +5163,17 @@ ${managedDueArm}       )
          VALUES ($1, $2, $3, $4,
                  $4::timestamptz + ($5::bigint * INTERVAL '1 millisecond'))`,
             [
-              changesCheckpoint,
+              snapshot.changesCheckpoint,
               query.account_id,
               checkpointScopeFingerprint(query),
-              ledgerAsOf,
+              snapshot.ledgerAsOf,
               CHECKPOINT_RETENTION_MS,
             ]
           );
         }
         return clone(snapshot);
       },
-      {
-        isolation: 'REPEATABLE READ',
-        preBeginAdvisoryLock: `adcp-reporting-account:${query.account_id}`,
-      }
+      { preBeginAdvisoryLock: `adcp-reporting-snapshot:${query.account_id}` }
     );
   }
 
@@ -6237,7 +6302,8 @@ ${managedDueArm}       )
      * value returned, so a tolerated replay never rewrites history.
      */
     legacyReplayEquivalent?: (stored: T, proposed: T) => boolean,
-    onInserted?: (transaction: ReportingLedgerTransactionV1, value: T) => Promise<void>
+    onInserted?: (transaction: ReportingLedgerTransactionV1, value: T) => Promise<void>,
+    producerLockWait = false
   ): Promise<{ inserted: boolean; value: T }> {
     return this.transaction(
       async client => {
@@ -6262,7 +6328,10 @@ ${managedDueArm}       )
         if (inserted.rowCount === 1) await onInserted?.(client, clone(value));
         return { inserted: inserted.rowCount === 1, value: clone(value) };
       },
-      { preBeginAdvisoryLock: advisoryLock }
+      {
+        preBeginAdvisoryLock: advisoryLock,
+        ...(producerLockWait ? { lockWaitMilliseconds: this.producerLockTimeoutMilliseconds } : {}),
+      }
     );
   }
 
@@ -6294,7 +6363,12 @@ ${managedDueArm}       )
 
   private async transaction<T>(
     work: (client: ReportingPgClient) => Promise<T>,
-    options: { isolation?: 'READ COMMITTED' | 'REPEATABLE READ'; preBeginAdvisoryLock?: string } = {}
+    options: {
+      isolation?: 'READ COMMITTED' | 'REPEATABLE READ';
+      readOnly?: boolean;
+      preBeginAdvisoryLock?: string;
+      lockWaitMilliseconds?: number;
+    } = {}
   ): Promise<T> {
     let client: ReportingPgClient;
     try {
@@ -6306,16 +6380,37 @@ ${managedDueArm}       )
     let transactionStarted = false;
     let advisoryLockAcquired = false;
     let lockTimeoutSet = false;
+    let previousTimeouts: { lock_timeout: string; statement_timeout: string } | undefined;
     try {
       if (options.preBeginAdvisoryLock) {
-        await client.query("SET lock_timeout = '5s'");
+        if (options.lockWaitMilliseconds !== undefined) {
+          const settings = await client.query<QueryResultRow & { lock_timeout: string; statement_timeout: string }>(
+            "SELECT current_setting('lock_timeout') AS lock_timeout, current_setting('statement_timeout') AS statement_timeout"
+          );
+          previousTimeouts = settings.rows[0]!;
+          await client.query(
+            "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', '0', false)",
+            [`${options.lockWaitMilliseconds}ms`]
+          );
+        } else {
+          await client.query("SET lock_timeout = '5s'");
+        }
         lockTimeoutSet = true;
         await client.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [options.preBeginAdvisoryLock]);
         advisoryLockAcquired = true;
-        await client.query('RESET lock_timeout');
+        if (previousTimeouts) {
+          await client.query(
+            "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+            [previousTimeouts.lock_timeout, previousTimeouts.statement_timeout]
+          );
+        } else {
+          await client.query('RESET lock_timeout');
+        }
         lockTimeoutSet = false;
       }
-      await client.query(`BEGIN ISOLATION LEVEL ${options.isolation ?? 'READ COMMITTED'}`);
+      await client.query(
+        `BEGIN ISOLATION LEVEL ${options.isolation ?? 'READ COMMITTED'}${options.readOnly ? ' READ ONLY' : ''}`
+      );
       transactionStarted = true;
       const result = await work(client);
       await client.query('COMMIT');
@@ -6342,11 +6437,30 @@ ${managedDueArm}       )
       ) {
         throw error;
       }
+      if (
+        options.lockWaitMilliseconds !== undefined &&
+        !advisoryLockAcquired &&
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === '55P03'
+      ) {
+        throw new ReportingProducerLockContentionError('Reporting account publication lock is contended', {
+          cause: error,
+        });
+      }
       throw new Error('PostgresReportingLedgerStore transaction failed', { cause: error });
     } finally {
       if (lockTimeoutSet) {
         try {
-          await client.query('RESET lock_timeout');
+          if (previousTimeouts) {
+            await client.query(
+              "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+              [previousTimeouts.lock_timeout, previousTimeouts.statement_timeout]
+            );
+          } else {
+            await client.query('RESET lock_timeout');
+          }
         } catch (resetCause) {
           releaseError =
             resetCause instanceof Error ? resetCause : new Error('Reporting ledger lock timeout reset failed');

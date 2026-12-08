@@ -4873,6 +4873,63 @@ describe('ReliableReportingService', () => {
     await service.stop();
     assert.match(String(errors[0]), /must return an array/);
   });
+
+  test('scheduled lock retries target the contended generation', async t => {
+    const { service } = serviceFixture();
+    const attempts = [];
+    service.producer.planObligations = async () => [];
+    service.producer.runWorker = async options => {
+      attempts.push(options);
+      return {
+        claimed: 0,
+        revisionsCommitted: 0,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+        ...(options.retryConfigurationId ? {} : { lockContendedConfigurationIds: ['generation-a'] }),
+      };
+    };
+    t.after(() => service.stop());
+    service.start({ intervalMilliseconds: 60_000, accountIds: ['account-a'] });
+    const deadline = Date.now() + 5_000;
+    while (!attempts.some(value => value.retryConfigurationId === 'generation-a') && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    await service.stop();
+    assert.ok(
+      attempts.some(value => value.account_id === 'account-a' && value.retryConfigurationId === 'generation-a')
+    );
+  });
+
+  test('planning contention retries its generation without delaying another account', async t => {
+    const { service } = serviceFixture();
+    const planned = [];
+    const worked = [];
+    service.producer.planObligations = async (_now, options) => {
+      planned.push(options);
+      if (options.account_id === 'account-a' && !options.configurationId) {
+        throw Object.assign(new Error('account publication lock timed out'), {
+          name: 'ReportingProducerLockContentionError',
+          configurationId: 'generation-a',
+        });
+      }
+      return [];
+    };
+    service.producer.runWorker = async options => {
+      worked.push(options);
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0, reconcilesDeferred: 0 };
+    };
+    t.after(() => service.stop());
+    service.start({ intervalMilliseconds: 60_000, accountIds: ['account-a', 'account-b'] });
+    const deadline = Date.now() + 5_000;
+    while (!worked.some(value => value.retryConfigurationId === 'generation-a') && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    await service.stop();
+    assert.ok(worked.some(value => value.account_id === 'account-b'));
+    assert.ok(planned.some(value => value.account_id === 'account-a' && value.configurationId === 'generation-a'));
+    assert.ok(worked.some(value => value.account_id === 'account-a' && value.retryConfigurationId === 'generation-a'));
+  });
 });
 
 describe('ReliableReportingService maintenance hook', () => {
