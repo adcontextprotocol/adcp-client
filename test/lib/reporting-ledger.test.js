@@ -2737,6 +2737,113 @@ describe('seller reporting ledger', () => {
     assert.equal(validateResponse('get_reporting_status', exact, '3.2.1').valid, true);
   });
 
+  test('a zero-buy official obligation is source-free while a later obligation publishes', async () => {
+    const store = new MemoryLedgerStore();
+    const request = redactedReportingSourceRequestV1();
+    const { cadence, ...offeringBase } = redactedReportingSourceOfferingV1;
+    const offering = {
+      ...offeringBase,
+      publicationClass: 'AUTHORITATIVE',
+      revisionSemantics: 'official_with_declared_correction_policy',
+      finalization: {
+        schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
+        expectedAvailabilityLag: 'PT0S',
+        worstCaseAvailabilityLag: 'P1D',
+        triggerSupport: cadence.triggerSupport,
+        correctionWindow: 'P3D',
+        correctionPolicy: 'immutable_correction',
+      },
+    };
+    const source = createInlineReportingSourceExecutor(
+      input => ({
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        media_buy_deliveries: [
+          { media_buy_id: request.coverage.mediaBuyIds[0], totals: { impressions: 10, spend: '1.00' } },
+        ],
+        data_through: input.end_date,
+        observed_at: input.end_date,
+        is_final: true,
+        notification_type: 'final',
+      }),
+      offering
+    );
+    const execute = source.execute.bind(source);
+    let emptyAcquisitions = 0;
+    source.execute = async (slice, executionOptions) => {
+      if (slice.coverage.mediaBuyIds.length === 0) {
+        emptyAcquisitions += 1;
+        throw new Error('A zero-buy period has no source denominator');
+      }
+      return execute(slice, executionOptions);
+    };
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const anchor = Date.parse(request.period.start);
+    const configuration = {
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: offering.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'official',
+      finalityPolicy: {
+        policyId: 'fixture-source-final-v1',
+        basis: 'source_final',
+        sourceSignal: 'get_media_buy_delivery.is_final',
+      },
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+        officialAfterMilliseconds: 0,
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    };
+    await producer.installConfiguration({
+      ...configuration,
+      delivery_config_id: 'zero-buy-official',
+      constituents: [],
+      mediaBuyIds: [],
+    });
+    await producer.installConfiguration({
+      ...configuration,
+      delivery_config_id: 'nonzero-buy-official',
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+    });
+    for (const stored of store.configurations.values()) stored.installedAt = new Date(anchor).toISOString();
+    const obligations = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
+    assert.equal(obligations.length, 2);
+    const empty = obligations.find(value => value.mediaBuyIds.length === 0);
+    const active = obligations.find(value => value.mediaBuyIds.length > 0);
+    assert.ok(empty && active);
+
+    const outcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+    assert.equal(outcome.claimed, 2);
+    assert.equal(outcome.failed, 0);
+    assert.equal(outcome.revisionsCommitted, 1);
+    assert.equal(emptyAcquisitions, 0);
+    assert.deepEqual(await store.listRevisions(empty.reporting_obligation_id), []);
+    const [revision] = await store.listRevisions(active.reporting_obligation_id);
+    assert.equal(revision.finality, 'official');
+    assert.equal(
+      (await store.listObligations()).find(value => value.reporting_obligation_id === empty.reporting_obligation_id)
+        .state,
+      'terminal'
+    );
+  });
+
   test('correction deltas retain the unit of an immutable earlier official revision', async () => {
     const store = new MemoryLedgerStore();
     const request = redactedReportingSourceRequestV1();
