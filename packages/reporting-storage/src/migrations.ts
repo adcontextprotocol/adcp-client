@@ -24,6 +24,7 @@ import { REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION, REPORTING_OBJECT_WRITE_MIGR
 import {
   REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
   type ReportingPgPool,
 } from './postgres';
 import {
@@ -152,6 +153,13 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
     'reporting_issue_events',
     'The issue-lifecycle event outbox the issue observer reads: one new table and its indexes. Additive; earlier-release workers run beside it and record no events. Until applied, writes record none and an issueObserver refuses to start.',
     [REPORTING_ISSUE_EVENTS_MIGRATION]
+  ),
+  migration(
+    '0013',
+    'reporting_revision_slice_history',
+    'Durable logical-slice commit history for revision notification policy. Stop older reporting workers before applying.',
+    [REPORTING_REVISION_SLICE_HISTORY_MIGRATION],
+    true
   ),
 ]);
 
