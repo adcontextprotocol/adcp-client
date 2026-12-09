@@ -1,5 +1,45 @@
 # Changelog
 
+## 17.3.0
+
+### Minor Changes
+
+- c8dc805: Skip `reporting.ledger_changed` delivery for empty first snapshot revisions while preserving notifications for later or non-empty revisions, backed by durable logical-slice commit history. Publish the SDK port input for authoritative slice firstness and the storage migration that retains it.
+
+### Patch Changes
+
+- db25737: Extend the existing dev-only node-tar audit exception to GHSA-5qxq-cgm8-6j7r and GHSA-343g-5v7x-x325. This does not patch tar: both advisories require tar 8, which needs Node 22 while the SDK still supports Node 20. The exception remains limited to tar outside the production dependency tree and is removed when Node 20 support is dropped.
+- f9b1e10: Skip source acquisition for complete zero-buy Official reporting obligations so they do not record a spurious source failure or fabricate finality evidence.
+- e1a0925: Preserve explicit reporting data-through precision through inline source manifests, ledger revisions, and reporting reads.
+- 8e4b352: Keep serving an installed Reliable Reporting generation under its declared frozen source contract when the currently advertised offering has a different contract. Installed contracts remain excluded from new configuration installs and advertised capabilities.
+- e0da083: The schema loader now reads and parses each schema document once per bundle, instead of once per reader. The first validation against a release read the whole bundle up to five times: the compile-outcome cache's content digest, core registration, the canonical validators, and each schema-ref validator (`getSchemaValidatorByRef`, which `sync_accounts` and proposal checks call). `getToolSchemaDocument` also parsed the bundle's `index.json` on every call.
+
+  Every reader of a bundle now shares one parsed copy of each document, whichever version string selected the bundle. The copies live as long as the bundle's loader state, so `_resetValidationLoader()` and re-entering a changed external root read the files again. The compile-outcome digest hashes the same read the compile uses, so a recorded outcome matches the documents that compiled. Building the validators for four releases in one process takes about 3.0 CPU-s instead of 4.1, with no more retained memory.
+
+  The shared documents are deep-frozen, so one caller can't change what another reads. `getToolSchemaDocument`, `getToolInputSchema` and `getToolResponseSchema` now return the same frozen document on each call, as `getSchemaDocumentByRef` already did; copy the schema before modifying it.
+
+- e0da083: Schema-ref validators (`getSchemaValidatorByRef`, which `sync_accounts`, account identity projection, notification and proposal checks call) now share one Ajv registry per schema bundle and option set. Before, each ref built its own Ajv and registered and meta-validated every document of the bundle (about 1,100) again, so a server that validated a few refs against four releases registered the bundle dozens of times. Each validator is still its own function, so calling one never changes another's `errors`, and each validator gives the same verdicts and errors as before. Refs with custom keywords, the delivery-envelope projection and documents outside the bundle's runtime tree (`bundled/`, `mcp/`) keep their own Ajv, as before.
+
+  Core, canonical and schema-ref registration also meta-validate each shared schema document once per process instead of once per registry. A document that fails meta-validation still fails wherever it is added.
+
+  Building the validators for four releases (three tools, six schema refs) in one process registers 16,409 documents instead of 30,014 and meta-validates 3,302 instead of 29,826.
+
+- fa0b894: Keep reporting publication queued for a bounded account-lock wait, project status snapshots without holding the publication lock, and retry contended configuration generations independently.
+- e0da083: With `ADCP_VALIDATOR_CACHE_DIR` set, the validator cache also keeps V8's code cache for each stored validator module, in a `.v8` file beside the entry. The first process that loads an entry writes it; later processes hand it to V8 and evaluate the module without parsing it again. Loading six stored validators (19 MB of module code) takes 0.03 CPU-s instead of 0.13. The code cache adds about a third of each entry's size to the directory and counts toward `ADCP_VALIDATOR_CACHE_MAX_MB`.
+
+  A code cache file is used only when its header names the digest of the entry's verified body, the Node.js version, architecture and V8 version of the current process, and its data matches the SHA-256 in its header. Otherwise the module compiles from source as before and the file is replaced. Validation results are the same with the cache off, cold and warm.
+
+- e0da083: With `ADCP_VALIDATOR_CACHE_DIR` set, a release whose modular validators all come from the cache no longer registers its documents (about 1,100) in the modular Ajv. The loader selects the documents registration would add, in the same order and as the same objects, and serves cache hits from that selection. The first validator that is not a hit, or the first read of a hit's `schemaEnv`, registers exactly those objects. `getRegisteredSchemaIds` reports the same ids in the same order before and after registration. A selection that fails leaves registration to run as before, so the same error is thrown.
+- e0da083: With `ADCP_VALIDATOR_CACHE_DIR` set, the validator cache now also keeps the schema-ref validators of the shared schema-ref registry (`getSchemaValidatorByRef`, which `sync_accounts`, account identity projection, notification and proposal checks call). A later process loads them without building the registry, which registers about 1,100 documents of the release, and without an Ajv compile. A hit still runs the registry's document scan, so a release whose documents share an `$id` with different content throws as before. Validators with custom keywords, the delivery-envelope projection and documents outside the runtime tree keep their own Ajv and are not cached.
+
+  The canonical and schema-ref caches no longer store or load the functions Ajv compiles beside a validator while it resolves references. Those compiles matter only through diagnostic origins, which these registries don't record, so each validator loads fewer entries. Validation results and errors are the same with the cache off, cold and warm.
+
+- e0da083: With `ADCP_VALIDATOR_CACHE_DIR` set, the validator cache now also keeps the modular tool validators (what `getValidator` returns for a schema that refers to other documents of its release, which includes every request schema) and the canonical tool validators (`getCanonicalToolValidator`). Until now the cache held only bundled response validators, so each process compiled the others again. A later process now loads them without an Ajv compile. The diagnostics of a failing payload no longer compile anything either, for cached bundled validators too. Building every request, response and canonical validator of four releases and validating one failing payload with each takes 5.7 CPU-s warm, against 14.1 CPU-s with the cache off.
+
+  The cache stores one entry per compiled function, so a function that many validators share is stored and loaded once, as Ajv compiles it once. A validator loaded from the cache brings along everything its compile would have compiled, including the document roots Ajv compiles while it resolves references, so the diagnostics of a failing payload are the same. Entries are keyed by the release's content, the order its files are listed in, the envelope fields that responses are widened with, the SDK's loader code, and Ajv's version and options. A function's schema object comes from the loaded release, not from the entry. Validation results, error objects and issues are the same with the cache off, cold and warm, in any call order. An entry that doesn't fit the release is ignored and the validator compiles live.
+
+  The cache now lists its directory at its first write and then about once per eighth of `ADCP_VALIDATOR_CACHE_MAX_MB` written, and prunes to seven eighths of the limit, instead of listing it after every write.
+
 ## 17.2.0
 
 ### Minor Changes
