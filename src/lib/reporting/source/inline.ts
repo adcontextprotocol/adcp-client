@@ -325,6 +325,8 @@ export interface InlineReportingReplayRetentionV1 {
 
 export interface CreateInlineReportingSourceExecutorOptionsV1 {
   readonly replayRetention?: InlineReportingReplayRetentionV1;
+  /** Additional contracts accepted for installed reporting configurations. */
+  readonly installedOfferings?: readonly ReportingSourceOfferingV1[];
   /**
    * A simulated clock for the acquisition instant, so a virtual clock (the reporting test kit, a
    * sandbox `advance_time`) can produce periods that have not ended in real time. Honoured only when
@@ -443,6 +445,27 @@ function createInlineExecutorWithCapacities(
   });
 
   const capabilities = reportingSourceCapabilitiesV1([offering], `inline-${offering.adapterBuild.adapterVersion}`);
+  const installedOfferings = new Map<
+    string,
+    {
+      offering: ReportingSourceOfferingV1;
+      capabilities: typeof capabilities;
+    }
+  >();
+  installedOfferings.set(canonicalJsonV1(offering.contract), { offering, capabilities });
+  for (const input of executorOptions.installedOfferings ?? []) {
+    const installed = ReportingSourceOfferingV1Schema.parse(input);
+    if (canonicalJsonV1({ ...installed, contract: parsedOffering.contract }) !== canonicalJsonV1(parsedOffering)) {
+      throw new TypeError('Installed inline offerings may differ from the current offering only in the contract');
+    }
+    const key = canonicalJsonV1(installed.contract);
+    if (installedOfferings.has(key)) throw new TypeError('Installed inline offering contracts must be unique');
+    const retained = ReportingSourceOfferingV1Schema.parse({ ...offering, contract: installed.contract });
+    installedOfferings.set(key, {
+      offering: retained,
+      capabilities: reportingSourceCapabilitiesV1([retained], `inline-${retained.adapterBuild.adapterVersion}`),
+    });
+  }
   const executions = new Map<string, ExecutionEntry>();
   const storage = {
     objects: new Map<string, StoredObject>(),
@@ -469,8 +492,12 @@ function createInlineExecutorWithCapacities(
       if (Date.parse(request.deadline.deadlineAt) <= Date.now()) {
         return failure('DEADLINE_EXCEEDED', 'retryable', 'Inline reporting execution deadline elapsed');
       }
+      const installed =
+        request.offeringId === offering.offeringId
+          ? installedOfferings.get(canonicalJsonV1(request.contract))
+          : undefined;
       try {
-        validateReportingSourceRequestAgainstCapabilitiesV1(capabilities, request, 'basic');
+        validateReportingSourceRequestAgainstCapabilitiesV1(installed?.capabilities ?? capabilities, request, 'basic');
       } catch {
         return failure('UNSUPPORTED_OFFERING', 'terminal', 'Request does not match the inline reporting offering');
       }
@@ -577,7 +604,7 @@ function createInlineExecutorWithCapacities(
         .then(() =>
           executeAndSeal(
             deliveryFetch,
-            offering,
+            installed?.offering ?? offering,
             format,
             request,
             deliveryDates,

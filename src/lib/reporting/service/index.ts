@@ -174,6 +174,8 @@ function reportingAdcp33OnlyOfferings(
 export interface ReliableReportingAdapterV1 {
   readonly sourceOffering: ReportingSourceOfferingV1;
   readonly deliveryOffering: ReportingDeliveryOffering;
+  /** Additional contracts accepted for installed configurations under this offering ID. */
+  readonly installedOfferings?: readonly ReportingSourceOfferingV1[];
   /**
    * Adapted through the bounded inline executor, which retains every admitted
    * execution so an admitted key stays replayable — and therefore caps a scope
@@ -694,6 +696,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
   const inlineAdapterIds = new Set<string>();
   const adapterOfferings = new Map<string, ReportingSourceOfferingV1>();
   const offerings = new Map<string, ReportingSourceOfferingV1>();
+  const installedOfferings: ReportingSourceOfferingV1[] = [];
   const deliveryOfferings: ReportingDeliveryOffering[] = [];
   for (const [adapterId, adapter] of adapterEntries) {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(adapterId)) throw new TypeError('Reporting adapter IDs must be bounded IDs');
@@ -710,6 +713,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       adapter.executor ??
       createInlineReportingSourceExecutor(adapter.fetchSlice!, sourceOffering, {
         ...(adapter.inlineReplayRetention ? { replayRetention: adapter.inlineReplayRetention } : {}),
+        ...(adapter.installedOfferings ? { installedOfferings: adapter.installedOfferings } : {}),
         // Under a simulated clock (the test kit, a sandbox advance_time), acquisitions are stamped at
         // the cycle's now, so periods that have not ended in real time can still be produced.
         ...(SIMULATED_CLOCK_ENVIRONMENTS.has(process.env.NODE_ENV ?? '')
@@ -730,6 +734,13 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     const routedOffering = routed[0]!;
     if (canonicalize(routedOffering.contract) !== canonicalize(sourceOffering.contract)) {
       throw new TypeError('Reporting adapter executor offering contract differs from its declared source offering');
+    }
+    for (const input of adapter.installedOfferings ?? []) {
+      const installed = ReportingSourceOfferingV1Schema.parse(structuredClone(input));
+      if (canonicalize({ ...installed, contract: sourceOffering.contract }) !== canonicalize(sourceOffering)) {
+        throw new TypeError('Installed reporting offerings may differ from the current offering only in the contract');
+      }
+      installedOfferings.push({ ...routedOffering, contract: installed.contract });
     }
     const declaredProducts = listedReportingSourceProductIdsV1(sourceOffering.applicability);
     const routedProducts = listedReportingSourceProductIdsV1(routedOffering.applicability);
@@ -767,6 +778,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     store: options.store,
     source: routedSource,
     offerings: [...offerings.values()],
+    installedOfferings,
     contact: options.contact,
     ...(options.subscribers ? { subscribers: options.subscribers } : {}),
   });

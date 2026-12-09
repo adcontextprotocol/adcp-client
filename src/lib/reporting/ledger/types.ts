@@ -1596,6 +1596,8 @@ export interface CreateReportingProducerOptionsV1 {
   store: ReportingLedgerStore;
   source: ReportingSourceWithReaderV1;
   offerings: readonly ReportingSourceOfferingV1[];
+  /** Offerings retained only for configurations that already froze their contracts. */
+  installedOfferings?: readonly ReportingSourceOfferingV1[];
   contact: ReportingProducerContactV1;
   subscribers?: readonly ReportingLedgerSubscriberV1[];
 }
