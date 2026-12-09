@@ -67,6 +67,12 @@ export interface ReportingResourceReadRequest<TCredential = unknown> {
   role: ReportingResourceReadRole;
   location: string;
   objectRef?: string;
+  /**
+   * For an `object` read, the manifest file entry's `native_version_ref`, decoded and unmodified. A reader for a
+   * versioned store reads exactly this version. A reader that cannot address versions must refuse a request that
+   * carries one rather than read the current object.
+   */
+  nativeVersionRef?: string;
   expectedSizeBytes?: number;
   maxBytes: number;
   credential?: TCredential;
@@ -120,6 +126,11 @@ export function createHttpsReportingResourceReader(
 ): ReportingResourceReader<ReportingHttpCredentials> {
   return {
     async read(request) {
+      if (request.nativeVersionRef !== undefined) {
+        // An HTTPS GET cannot select a provider-native version. Reading the current object instead would let a
+        // rewritten key replace the bytes the manifest listed.
+        throw inspectionError('RESOURCE_READ_FAILED', 'The HTTPS reader cannot read an exact native object version');
+      }
       let target: URL;
       try {
         const base = new URL(request.location);
@@ -207,6 +218,8 @@ interface ReportingFileEntry {
   sha256: string;
   row_count: number;
   partition?: Record<string, string>;
+  /** Decoded provider-native immutable version of this object, such as an S3 VersionId. */
+  native_version_ref?: string;
 }
 
 interface ReportingFileManifest {
@@ -474,6 +487,7 @@ export function createReportingManifestInspector<TCredential = unknown>(
             role: 'object',
             location: resource.location,
             objectRef: file.object_ref,
+            ...(file.native_version_ref === undefined ? {} : { nativeVersionRef: file.native_version_ref }),
             expectedSizeBytes: file.size_bytes,
             maxBytes: Math.min(maxObjectBytes, file.size_bytes + 1),
             credential,
@@ -1663,10 +1677,16 @@ function isPeriod(value: unknown): value is ReportingFileManifest['period'] {
 function isFileEntry(value: unknown): value is ReportingFileEntry {
   return (
     isRecord(value) &&
-    Object.keys(value).every(key => ['object_ref', 'size_bytes', 'sha256', 'row_count', 'partition'].includes(key)) &&
+    Object.keys(value).every(key =>
+      ['object_ref', 'size_bytes', 'sha256', 'row_count', 'partition', 'native_version_ref'].includes(key)
+    ) &&
     typeof value.object_ref === 'string' &&
     value.object_ref.length > 0 &&
     value.object_ref.length <= 1024 &&
+    (value.native_version_ref === undefined ||
+      (typeof value.native_version_ref === 'string' &&
+        value.native_version_ref.length > 0 &&
+        value.native_version_ref.length <= 1024)) &&
     isNonNegativeInteger(value.size_bytes) &&
     typeof value.sha256 === 'string' &&
     /^[a-fA-F0-9]{64}$/.test(value.sha256) &&
