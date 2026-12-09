@@ -2,9 +2,9 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [main, 16.x]
+    branches: [main, 16.x, next]
   pull_request:
-    branches: [main, 16.x]
+    branches: [main, 16.x, next]
 
 permissions:
   contents: read
