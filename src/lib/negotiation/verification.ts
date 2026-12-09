@@ -4,7 +4,11 @@ import { canonicalize } from '../utils/jcs';
 import { getSchemaDocumentByRef, getSchemaValidatorByRef } from '../validation/schema-loader';
 import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
 import { ConfigurationError } from '../errors';
+import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 import { compareProposalRefinementVersions, describeRefinementVersion, isProposalRefinementVersion } from './version';
+
+/** The releases that carry `refine_proposals`; see `isProposalRefinementVersion`. */
+const REFINEMENT_RELEASES = 'AdCP 3.2, 3.3 or a later release that defines refine_proposals';
 import { commercialTermsSchemaSupportError } from './commercial-terms-schema';
 import { COMMERCIAL_TERMS_KEYWORDS } from './commercial-terms-keywords';
 import { MAX_INSTALLMENT_CHANGES, installmentChangeIdentity, isInstallmentChange } from './installment-changes';
@@ -532,7 +536,11 @@ export function selectRefinementSchemaVersion(
   const configured = options.adcpVersion ?? ADCP_VERSION;
   const configuredWire = toReleasePrecisionVersion(configured);
   if (!isProposalRefinementVersion(configuredWire)) {
-    shape(issues, 'adcp_version', `selected schema ${describeRefinementVersion(configured)} must be AdCP 3.2 or 3.3`);
+    shape(
+      issues,
+      'adcp_version',
+      `selected schema ${describeRefinementVersion(configured)} must be ${REFINEMENT_RELEASES}`
+    );
     return undefined;
   }
   const ceiling = requested ?? configuredWire;
@@ -540,7 +548,7 @@ export function selectRefinementSchemaVersion(
     shape(
       issues,
       'adcp_version',
-      `request ceiling must be release-precision AdCP 3.2 or 3.3; received ${describeRefinementVersion(ceiling)}`
+      `request ceiling must be release-precision ${REFINEMENT_RELEASES}; received ${describeRefinementVersion(ceiling)}`
     );
     return undefined;
   }
@@ -549,7 +557,7 @@ export function selectRefinementSchemaVersion(
     shape(
       issues,
       'adcp_version',
-      `response must echo release-precision AdCP 3.2 or 3.3 at or below request ceiling ${ceiling}; received ${describeRefinementVersion(echo)}`
+      `response must echo release-precision ${REFINEMENT_RELEASES} at or below request ceiling ${ceiling}; received ${describeRefinementVersion(echo)}`
     );
     return undefined;
   }
@@ -559,7 +567,7 @@ export function selectRefinementSchemaVersion(
     shape(
       issues,
       'adcp_version',
-      `served version metadata must identify AdCP 3.2 or 3.3; received ${describeRefinementVersion(options.servedAdcpVersion)}`
+      `served version metadata must identify ${REFINEMENT_RELEASES}; received ${describeRefinementVersion(options.servedAdcpVersion)}`
     );
     return undefined;
   }
@@ -602,14 +610,15 @@ function validateResponseShape(
     return false;
   }
   // The 3.3 response adds collections and expected_confirmation_at. A 3.2
-  // contract keeps rejecting them like any other undeclared key.
-  const selectedIs33 = toReleasePrecisionVersion(adcpVersion).startsWith('3.3');
+  // contract keeps rejecting them like any other undeclared key; 3.3 and later
+  // releases accept them, and each release's own schema validates them below.
+  const selectedIs33 = isAdcpVersionAtLeast(toReleasePrecisionVersion(adcpVersion).split('-')[0], '3.3');
   let valid = allowedKeys(value, selectedIs33 ? RESPONSE_KEYS_33 : RESPONSE_KEYS, 'response', issues);
   if (value.adcp_version !== undefined && !isProposalRefinementVersion(value.adcp_version)) {
     valid = shape(
       issues,
       'adcp_version',
-      `refine_proposals response adcp_version must be release-precision AdCP 3.2 or 3.3; received ${describeRefinementVersion(
+      `refine_proposals response adcp_version must be release-precision ${REFINEMENT_RELEASES}; received ${describeRefinementVersion(
         value.adcp_version
       )}`
     );
@@ -619,7 +628,7 @@ function validateResponseShape(
     return shape(
       issues,
       'adcp_version',
-      `selected schema version ${describeRefinementVersion(adcpVersion)} must be AdCP 3.2 or 3.3`
+      `selected schema version ${describeRefinementVersion(adcpVersion)} must be ${REFINEMENT_RELEASES}`
     );
   }
   // Historical unbound shape-only callers keep the SDK's current minor as

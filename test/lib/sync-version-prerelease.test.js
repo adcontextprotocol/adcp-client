@@ -64,7 +64,7 @@ test('a later 3.3 patch enumerates its own line up to the pin', () => {
   assert.ok(versions.includes('3.2.8'));
 });
 
-// The 3.3 GA line is derived from GA_MINOR_LINES rather than its own branch,
+// The 3.3 GA line is derived from GA_LINES rather than its own branch,
 // so pin the older lines' output explicitly: a refactor there must not quietly
 // change what an existing stable pin advertises.
 test('older stable pins are unchanged by the derived GA enumeration', () => {
@@ -82,12 +82,45 @@ test('older stable pins are unchanged by the derived GA enumeration', () => {
   assert.ok(v3_0_25.every(version => !version.startsWith('3.1')));
 });
 
-// A minor absent from GA_MINOR_LINES must still fail closed rather than
-// inherit another line's compat semantics. These exit the process, so run
-// them out of band.
+// AdCP 4.0 betas (adcontextprotocol/adcp#9344). The spec repo's "Generate
+// TypeScript SDK" job pins the candidate bundle and runs sync-version; a 4.x
+// prerelease used to die with "unrecognized prerelease".
+for (const prerelease of ['4.0.0-beta.0', '4.0.0-beta.3', '4.0.0-rc.1']) {
+  test(`compatibility for ${prerelease} keeps the whole 3.x GA range and only its exact preview`, () => {
+    const versions = buildCompatibleVersions(prerelease);
+    const releasePrecision = prerelease.replace('4.0.0-', '4.0-');
+    assert.ok(versions.includes(prerelease));
+    assert.ok(versions.includes(releasePrecision));
+    for (const stable of ['v3', '3.0.25', '3.0', '3.1.31', '3.1', '3.2.1', '3.2.8', '3.2', '3.3.0', '3.3']) {
+      assert.ok(versions.includes(stable), stable);
+    }
+    assert.equal(versions.includes('3.2.0'), false);
+    // Neither the GA line nor the moving prerelease family is advertised.
+    assert.equal(versions.includes('4.0'), false);
+    assert.equal(versions.includes('4.0.0'), false);
+    assert.equal(versions.includes(`4.0-${prerelease.split('-')[1].split('.')[0]}`), false);
+    assert.deepEqual(
+      versions.filter(version => version.startsWith('4.')),
+      [prerelease, releasePrecision]
+    );
+  });
+}
+
+test('the stable 4.0.0 pin keeps every 3.x GA line and advertises 4.0', () => {
+  const versions = buildCompatibleVersions('4.0.0');
+  for (const stable of ['v3', '3.0.25', '3.1.31', '3.2.8', '3.3.0', '3.3', '4.0.0', '4.0']) {
+    assert.ok(versions.includes(stable), stable);
+  }
+  assert.ok(versions.every(version => !/-(?:beta|rc)/.test(version)));
+});
+
+// A line absent from GA_LINES must still fail closed rather than inherit
+// another line's compat semantics, and nothing past the final 3.x minor is
+// accepted. These exit the process, so run them out of band.
 for (const [version, expected] of [
-  ['3.4.0', /outside the 3\.x GA lines this script enumerates/],
-  ['4.0.0', /outside the 3\.x GA lines this script enumerates/],
+  ['3.4.0', /outside the GA lines this script enumerates/],
+  ['4.1.0', /outside the GA lines this script enumerates/],
+  ['3.4.0-beta.0', /past AdCP 3\.3, the final 3\.x minor/],
   ['3.2.0', /withdrawn AdCP 3\.2\.0 release/],
 ]) {
   test(`${version} fails closed instead of inheriting stale compat semantics`, () => {
