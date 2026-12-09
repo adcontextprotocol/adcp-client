@@ -1,5 +1,29 @@
 # @adcp/reporting-storage
 
+## 0.4.0
+
+### Minor Changes
+
+- c8dc805: Skip `reporting.ledger_changed` delivery for empty first snapshot revisions while preserving notifications for later or non-empty revisions, backed by durable logical-slice commit history. Publish the SDK port input for authoritative slice firstness and the storage migration that retains it.
+
+### Patch Changes
+
+- 2039d51: Suppress `reporting.status_changed` when an empty first snapshot is the only health change. Other status changes still notify.
+- fa0b894: Keep reporting publication queued for a bounded account-lock wait, project status snapshots without holding the publication lock, and retry contended configuration generations independently.
+- Updated dependencies [db25737]
+- Updated dependencies [f9b1e10]
+- Updated dependencies [e1a0925]
+- Updated dependencies [8e4b352]
+- Updated dependencies [c8dc805]
+- Updated dependencies [e0da083]
+- Updated dependencies [e0da083]
+- Updated dependencies [fa0b894]
+- Updated dependencies [e0da083]
+- Updated dependencies [e0da083]
+- Updated dependencies [e0da083]
+- Updated dependencies [e0da083]
+  - @adcp/sdk@17.3.0
+
 ## 0.3.0
 
 ### Minor Changes
