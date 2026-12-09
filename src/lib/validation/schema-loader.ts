@@ -283,9 +283,15 @@ export function bindIdentity33SchemaScope<T extends object>(instance: T): T {
   });
 }
 
-/** Whether the SDK's primary pin is an AdCP 3.3 prerelease, whose bundle carries the 3.3 drafts. */
-function isAdcp33PreviewPin(): boolean {
-  return /^3\.3\.0-/.test(ADCP_VERSION);
+/**
+ * Whether an identity33 lookup of bundle `key` borrows the primary pin's bundle. Only an AdCP 3.3
+ * prerelease pin does: its bundle carries the 3.3 drafts. On the 3.3 GA pin `3.3` is the pin's own
+ * key, and on a 4.x pin `3.3` is the maintained 3.3 side bundle, never the 4.x pin.
+ *
+ * @internal Takes the pin so tests can check a 4.x pin without rebuilding the SDK.
+ */
+export function identity33BorrowsPinBundle(key: string, pin: string = ADCP_VERSION): boolean {
+  return key === '3.3' && /^3\.3\.0-/.test(pin);
 }
 
 /** @internal Resolve the active schema authority for SDK-internal schema-derived behavior. */
@@ -298,9 +304,8 @@ export function resolveSchemaRoot(version: string): string {
   if (externalRoot && existsSync(externalRoot)) return externalRoot;
 
   // An identity33 instance on a 3.3 prerelease pin reads the 3.3 drafts from the pinned preview
-  // bundle. Once the pin is 3.3 GA, `3.3` is that bundle's own key and resolves below; on a
-  // 4.x pin `3.3` is the maintained 3.3 side bundle, never the 4.x pin.
-  if (isIdentity33SchemaScope() && key === '3.3' && isAdcp33PreviewPin()) return resolveSchemaRoot(ADCP_VERSION);
+  // bundle (see identity33BorrowsPinBundle).
+  if (isIdentity33SchemaScope() && identity33BorrowsPinBundle(key)) return resolveSchemaRoot(ADCP_VERSION);
   const distCandidate = path.join(__dirname, '..', 'schemas-data', key);
   if (existsSync(distCandidate)) return distCandidate;
 
@@ -1596,7 +1601,7 @@ export function getActiveSchemaArtifactLocation(version: string): {
  */
 export function isExternalSchemaRootActive(version: string): boolean {
   const key = resolveBundleKey(version);
-  if (isIdentity33SchemaScope() && key === '3.3' && isAdcp33PreviewPin()) return true;
+  if (isIdentity33SchemaScope() && identity33BorrowsPinBundle(key)) return true;
   const scopedRoot = scopedExternalSchemaRoots.getStore()?.get(key);
   if (scopedRoot && existsSync(scopedRoot)) return true;
   const registeredRoot = externalSchemaRoots.get(key);
