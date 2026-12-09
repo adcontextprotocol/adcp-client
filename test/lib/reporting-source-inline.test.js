@@ -93,6 +93,42 @@ function packageSlice(sourceExecutionKey) {
 }
 
 describe('createInlineReportingSourceExecutor', () => {
+  test('serves an installed contract while advertising only the current contract', async () => {
+    const installed = structuredClone(redactedReportingSourceOfferingV1);
+    const current = structuredClone(installed);
+    current.contract.reportDefinitionUri = 'https://contracts.example/reporting/delivery-daily-v2';
+    current.contract.reportDefinitionSha256 = 'd'.repeat(64);
+    const source = createInlineReportingSourceExecutor(
+      input => ({
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        reporting_rows: [{ media_buy_id: 'fixture-media-buy', impressions: 10, spend: '1.25' }],
+        availability_evidence: presentAvailability(input),
+      }),
+      current,
+      { installedOfferings: [installed] }
+    );
+    const result = await source.execute(request('fixture-installed-contract'), context());
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(
+      source.capabilities.offerings.map(offering => offering.contract),
+      [current.contract]
+    );
+    const unknown = request('fixture-unlisted-contract');
+    unknown.contract.reportDefinitionSha256 = 'e'.repeat(64);
+    const refused = await source.execute(unknown, context());
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error.code, 'UNSUPPORTED_OFFERING');
+    assert.equal(refused.error.retry, 'terminal');
+
+    const changedBuild = structuredClone(installed);
+    changedBuild.adapterBuild.adapterVersion = '9.0.0';
+    assert.throws(
+      () => createInlineReportingSourceExecutor(() => [], current, { installedOfferings: [changedBuild] }),
+      /only in the contract/
+    );
+  });
+
   test('seals a package row against its frozen media-buy binding', async () => {
     const offering = structuredClone(redactedReportingSourceOfferingV1);
     offering.applicability.constituentKinds.push('package_item');

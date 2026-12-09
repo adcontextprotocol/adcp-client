@@ -206,6 +206,79 @@ async function withdrawnHistoryBudgetFixture(t) {
 }
 
 describe('seller reporting ledger', () => {
+  test('publishes an installed generation under its declared frozen contract', async t => {
+    const installed = structuredClone(redactedReportingSourceOfferingV1);
+    const current = structuredClone(installed);
+    current.contract.reportDefinitionUri = 'https://contracts.example/reporting/delivery-daily-v2';
+    current.contract.reportDefinitionSha256 = 'd'.repeat(64);
+    const request = redactedReportingSourceRequestV1();
+    const anchor = Date.parse(request.period.start);
+    t.mock.timers.enable({ apis: ['Date'], now: anchor });
+    const store = new MemoryLedgerStore();
+    const source = createInlineReportingSourceExecutor(
+      input => ({
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        reporting_rows: [{ media_buy_id: 'fixture-media-buy', impressions: 10, spend: '1.25' }],
+        availability_evidence: {
+          version: '1.0',
+          cells: input.constituents.flatMap(constituent =>
+            input.requested_metrics.map(metric => ({
+              constituent_id: constituent.constituent_id,
+              metric,
+              status: 'present',
+              data_through: input.end_date,
+            }))
+          ),
+        },
+      }),
+      current,
+      { installedOfferings: [installed] }
+    );
+    const installing = createReportingProducer({
+      store,
+      source: createInlineReportingSourceExecutor(() => [], installed),
+      offerings: [installed],
+      contact: { name: 'Reporting operations' },
+    });
+    await installing.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+    t.mock.timers.tick(86_400_001);
+    const [obligation] = await installing.planObligations(new Date().toISOString());
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [current],
+      installedOfferings: [installed],
+      contact: { name: 'Reporting operations' },
+    });
+    const outcome = await producer.runWorker({ now: () => new Date(), maxIterations: 1 });
+    assert.equal(outcome.revisionsCommitted, 1, JSON.stringify(outcome));
+    const [revision] = await store.listRevisions(obligation.reporting_obligation_id);
+    assert.equal(revision.wireRevision.report_definition_sha256, installed.contract.reportDefinitionSha256);
+  });
+
   test('direct installs require each package binding to name an authorized media buy', async () => {
     const request = redactedReportingSourceRequestV1();
     const offering = structuredClone(redactedReportingSourceOfferingV1);

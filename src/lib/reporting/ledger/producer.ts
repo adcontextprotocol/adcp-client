@@ -10,6 +10,7 @@ import {
   canonicalJsonV1,
   reportingIsoDurationMillisecondsV1,
   reportingCoverageDenominatorFingerprintV1,
+  reportingSourceCapabilitiesV1,
   reportingScheduleOriginV1,
   reportingUtcOffsetChangesV1,
   REPORTING_SOURCE_CONTRACT_VERSION_V1,
@@ -71,6 +72,25 @@ class ReportingSourceConfigurationError extends Error {}
 export function createReportingProducer(options: CreateReportingProducerOptionsV1): ReportingProducerV1 {
   const offeringById = new Map(options.offerings.map(offering => [offering.offeringId, offering]));
   if (offeringById.size !== options.offerings.length) throw new TypeError('Reporting offering IDs must be unique');
+  const installedOfferings = new Map<string, ReportingSourceOfferingV1>();
+  for (const offering of options.installedOfferings ?? []) {
+    const current = requiredOffering(offeringById, offering.offeringId);
+    if (canonicalize({ ...offering, contract: current.contract }) !== canonicalize(current)) {
+      throw new TypeError('Installed reporting offerings may differ from the current offering only in the contract');
+    }
+    const key = `${offering.offeringId}\0${canonicalize(offering.contract)}`;
+    if (canonicalize(offering.contract) === canonicalize(current.contract) || installedOfferings.has(key)) {
+      throw new TypeError('Installed reporting offering contracts must be distinct');
+    }
+    installedOfferings.set(key, offering);
+  }
+  const offeringForConfiguration = (configuration: Pick<ReportingLedgerConfigurationV1, 'offeringId' | 'contract'>) => {
+    const current = requiredOffering(offeringById, configuration.offeringId);
+    if (canonicalize(current.contract) === canonicalize(configuration.contract)) return current;
+    const installed = installedOfferings.get(`${configuration.offeringId}\0${canonicalize(configuration.contract)}`);
+    if (!installed) throw new ReportingSourceConfigurationError('Frozen reporting contract has no installed offering');
+    return installed;
+  };
   if (!options.contact.name.trim()) throw new TypeError('Reporting producer contact name is required');
   const subscribersByAccount = new Map<string, number>();
   for (const subscriber of options.subscribers ?? []) {
@@ -228,7 +248,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       const history = normalizeConfigurationHistory(
         configuration,
         input.historyStart,
-        requiredOffering(offeringById, configuration.offeringId),
+        offeringForConfiguration(configuration),
         Date.now()
       );
       return options.store.extendConfigurationHistory({ configurationId: input.configurationId, ...history });
@@ -425,12 +445,8 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           generations.set(key, stored);
           continue;
         }
-        // Only a new generation needs a live offering, as in installConfiguration.
-        validateConfigurationAgainstOffering(
-          configuration,
-          requiredOffering(offeringById, configuration.offeringId),
-          'owed_set'
-        );
+        // The obligation retains the contract selected when its generation was installed.
+        validateConfigurationAgainstOffering(configuration, offeringForConfiguration(configuration), 'owed_set');
         const written = (await store.putConfiguration(configuration)).value;
         if (
           written.configurationId !== configuration.configurationId ||
@@ -457,7 +473,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         const obligation = planOwedSetObligation(
           configuration,
           input,
-          requiredOffering(offeringById, configuration.offeringId),
+          offeringForConfiguration(configuration),
           owedThroughMs,
           nowIso
         );
@@ -651,7 +667,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             activeRecoveryDeadlineAt = obligation.historyRecoveryDeadlineAt;
             await options.store.updateObligation(obligation, lease);
           }
-          const offering = requiredOffering(offeringById, obligation.offeringId);
+          const offering = offeringForConfiguration(obligation);
           if (isReportingCalendarDay(obligation.schedule, obligation.period.sourceTimezone)) {
             try {
               assertReportingCalendarDayPeriod(
@@ -744,7 +760,10 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           }
           const manifest = await validateReportingSourceExecutionV1({
             level: result.response.manifest.level,
-            capabilities: options.source.capabilities,
+            capabilities:
+              offering === offeringById.get(offering.offeringId)
+                ? options.source.capabilities
+                : reportingSourceCapabilitiesV1([offering], 'installed-reporting-offering'),
             request,
             result,
             objectReader: {

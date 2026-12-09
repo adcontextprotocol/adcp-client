@@ -220,6 +220,54 @@ function serviceFixture(overrides = {}) {
 }
 
 describe('ReliableReportingService', () => {
+  test('serves an installed contract after the advertised contract changes', async () => {
+    const installedAdapter = adapter();
+    const { service: installing, store } = serviceFixture({ adapters: { fixture: installedAdapter } });
+    const installed = await installing.installConfiguration(configuration(), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    const now = new Date();
+    const boundary = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const anchor = new Date(boundary - 86_400_000).toISOString();
+    store.configurations.get(installed.configurationId).schedule.anchor = anchor;
+    store.configurations.get(installed.configurationId).installedAt = anchor;
+
+    const calls = [];
+    const currentAdapter = adapter(calls);
+    currentAdapter.sourceOffering.contract.reportDefinitionUri =
+      'https://contracts.example/reporting/delivery-daily-v2';
+    currentAdapter.sourceOffering.contract.reportDefinitionSha256 = 'd'.repeat(64);
+    currentAdapter.deliveryOffering.report_definition_uri = currentAdapter.sourceOffering.contract.reportDefinitionUri;
+    currentAdapter.deliveryOffering.report_definition_sha256 =
+      currentAdapter.sourceOffering.contract.reportDefinitionSha256;
+    currentAdapter.installedOfferings = [installedAdapter.sourceOffering];
+    currentAdapter.executor = createInlineReportingSourceExecutor(
+      currentAdapter.fetchSlice,
+      currentAdapter.sourceOffering,
+      {
+        installedOfferings: currentAdapter.installedOfferings,
+      }
+    );
+    delete currentAdapter.fetchSlice;
+    const { service: serving } = serviceFixture({
+      store,
+      adapters: { fixture: currentAdapter },
+    });
+    const cycle = await serving.runCycle({ accountId: 'account-a', maxObligations: 1, maxWorkerIterations: 1 });
+    assert.equal(calls.length, 1, JSON.stringify(cycle));
+    assert.equal(store.revisions.size, 1);
+    const [obligation] = await store.listObligations();
+    const [revision] = await store.listRevisions(obligation.reporting_obligation_id);
+    assert.equal(
+      revision.wireRevision.report_definition_sha256,
+      installedAdapter.sourceOffering.contract.reportDefinitionSha256
+    );
+    assert.deepEqual(
+      serving.capabilities.offerings.map(offering => offering.report_definition_sha256),
+      [currentAdapter.sourceOffering.contract.reportDefinitionSha256]
+    );
+  });
+
   test('installs and executes per-buy products from trusted host-attested coverage', async () => {
     const calls = [];
     const reportingAdapter = adapter(calls);
