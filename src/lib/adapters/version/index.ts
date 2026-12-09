@@ -20,7 +20,7 @@
 
 import { shouldOmit31Fields } from '../../utils/adcp-version-config';
 import { ADCP_VERSION } from '../../version';
-import { parseAdcpRelease } from './negotiate';
+import { compareAdcpMinorLines, parseAdcpRelease } from './negotiate';
 import { hasSchemaBundle } from '../../validation/schema-loader';
 import { isMutatingTask } from '../../utils/idempotency';
 import type { VersionAdapter } from './types';
@@ -51,6 +51,8 @@ export {
 } from './negotiate';
 export type { NegotiatedAdcpRelease, AdcpNegotiationFailure, AdcpNegotiationSource } from './negotiate';
 export { projectToolPayload, releaseDefinesTool } from './schema-projection';
+export { applyReleaseRenames, registerReleaseRenameMap, unregisterReleaseRenameMap } from './renames';
+export type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
 export type { ProjectionDrop, ProjectionResult } from './schema-projection';
 
 const REGISTRY = new Map<string, ReadonlyMap<string, VersionAdapter>>();
@@ -172,15 +174,15 @@ export function projectResponseForRelease<T>(
   if (
     !source ||
     !target ||
-    source.major !== 3 ||
-    target.major !== 3 ||
-    target.minor > source.minor ||
-    (source.minor === target.minor && source.prerelease !== target.prerelease) ||
+    source.major < 3 ||
+    target.major < 3 ||
+    compareAdcpMinorLines(servedAdcpVersion, fromVersion) > 0 ||
+    (compareAdcpMinorLines(servedAdcpVersion, fromVersion) === 0 && source.prerelease !== target.prerelease) ||
     !hasSchemaBundle(fromVersion) ||
     !hasSchemaBundle(servedAdcpVersion)
   )
     throw new TypeError(
-      'projectResponseForRelease requires valid AdCP 3 schema bundles, with the served minor line on or below the source and matching same-line previews'
+      'projectResponseForRelease requires valid AdCP 3 or later schema bundles, with the served line on or below the source (across majors too) and matching same-line previews'
     );
   return downgradeResponse(toolName, payload, { fromVersion, toVersion: servedAdcpVersion }).data;
 }
