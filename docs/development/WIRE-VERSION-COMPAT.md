@@ -67,6 +67,22 @@ the 3.x line there, and there is no 3.4. So:
 While AdCP 4 has no recorded final minor, a 5.x pin would step straight to the target line under a
 registry key no adapter uses (`'5.0>3.1'`). Record the final minor when the spec closes the line.
 
+### Moving the pin to an AdCP 4.x release
+
+The pin moves only to a published, signed bundle. The steps for `4.0.0-beta.N`:
+
+1. Set `ADCP_VERSION` to `4.0.0-beta.N` and run `npm run sync-version -- --force`. `buildCompatibleVersions`
+   keeps every 3.x GA release through 3.3 and advertises only the exact preview (`4.0.0-beta.N`, `4.0-beta.N`).
+   `ADCP_MAJOR_VERSION` becomes 4.
+2. Run `npm run sync-schemas:all`. `scripts/lib/maintained-protocol-bundles.mjs` carries every maintained release on
+   an older line than the pin, so 3.3.0 becomes a side bundle next to 3.0.25, 3.1.31 and 3.2.8. Its schemas ship in
+   `dist/lib/schemas-data/3.3/`, and `check:publish-protocol-artifacts` requires them.
+3. In `package.json` `files`, add `compliance/cache/4.0.0-beta.N/**/*` beside the `3.3.0` entry, which stays.
+4. Regenerate types (`npm run generate-types`) and registry types, then build and test.
+
+A 3.3 patch the SDK should carry moves the `3.3.0` entry in `maintained-protocol-bundles.mjs` and
+`LAST_3_3_GA_PATCH` in `scripts/sync-version.ts` together.
+
 ### Rename steps
 
 AdCP 4.0 renames and removes 3.x fields, and the spec plans a machine-readable rename map for them. Removals need
