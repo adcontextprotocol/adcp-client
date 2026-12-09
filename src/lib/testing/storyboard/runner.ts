@@ -159,7 +159,12 @@ import { applyNativeA2AComplianceTransportOptions } from './native-a2a-complianc
 import { probeRequestSigningVector } from './request-signing/probe-dispatch';
 import { REQUEST_SIGNING_PROBE_TASK } from './request-signing/synthesize';
 import { createWebhookReceiver, type WebhookReceiver, type WebhookWaitResult } from './webhook-receiver';
-import { WEBHOOK_ASSERTION_TASKS, armWebhookAssertions, executeWebhookAssertionStep } from './webhook-assertions';
+import {
+  WEBHOOK_ASSERTION_TASKS,
+  armWebhookAssertions,
+  assertValidWebhookWindowCap,
+  executeWebhookAssertionStep,
+} from './webhook-assertions';
 import {
   buildSeedCalls,
   runControllerSeeding,
@@ -1752,13 +1757,20 @@ export async function runStoryboard(
   options: StoryboardRunOptions = {}
 ): Promise<StoryboardResult> {
   assertNoPreparationAuthorizer(options);
+  assertValidWebhookWindowCap(options);
   options = {
     ...applyReusableProfileOptions(options),
     _requireValidCapabilityEvidence: storyboardRequiresCapabilityEvidence(storyboard),
     _allowCapabilityDiagnostic: storyboardAllowsCapabilityDiagnostic(storyboard),
   };
   if (hasTestClientScope() && !options._discoveryPass) options = { ...options, _discoveryPass: {} };
-  const result = await runStoryboardGated(agentUrlOrUrls, storyboard, options);
+  const gated = await runStoryboardGated(agentUrlOrUrls, storyboard, options);
+  // Stamp the cap on every path out of the runner, so no capped result reads
+  // as a full-window one.
+  const result =
+    options.maxWebhookWindowSeconds === undefined
+      ? gated
+      : { ...gated, max_webhook_window_seconds: options.maxWebhookWindowSeconds };
   // Every path out of the runner — full runs, multi-pass, and the synthetic
   // discovery / refusal / requirement builders — explains a failing verdict
   // the same way (adcp#8576). The storyboard is passed so optional phases are
@@ -7447,6 +7459,7 @@ export async function runStoryboardStep(
   options: StoryboardRunOptions = {}
 ): Promise<StoryboardStepResult> {
   assertNoPreparationAuthorizer(options);
+  assertValidWebhookWindowCap(options);
   options = {
     ...applyReusableProfileOptions(options),
     _requireValidCapabilityEvidence: storyboardRequiresCapabilityEvidence(storyboard),
