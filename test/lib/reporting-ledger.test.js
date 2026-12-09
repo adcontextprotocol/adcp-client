@@ -2594,7 +2594,7 @@ describe('seller reporting ledger', () => {
 
     const commitRevision = store.commitRevision.bind(store);
     store.commitRevision = async (...args) => {
-      const committed = await commitRevision(...args);
+      await commitRevision(...args);
       throw new Error('fixture worker interruption after durable commit');
     };
     const interrupted = await producer.runWorker({
