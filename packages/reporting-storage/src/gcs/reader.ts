@@ -214,7 +214,9 @@ export function createGcsReportingResourceReaderV1(options: GcsReportingReaderOp
         uri,
         request.maxBytes,
         request.signal,
-        request.role === 'manifest' ? request.context.materialization.resource?.native_version_ref : undefined
+        request.role === 'manifest'
+          ? request.context.materialization.resource?.native_version_ref
+          : request.nativeVersionRef
       );
     },
   };
