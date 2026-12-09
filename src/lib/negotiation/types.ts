@@ -185,8 +185,17 @@ export type ProposalRefinement = ReviseProposalRefinement | FinalizeProposalRefi
 
 export type Adcp32Version = '3.2' | `3.2-${string}`;
 
+/**
+ * AdCP 4 release pins (`4.0`, `4.0-beta.0`). Whether a given 4.x release
+ * defines a refinement feature is decided at runtime from its schema bundle.
+ */
+export type Adcp4Version = `4.${bigint}` | `4.${bigint}-${string}`;
+
 /** Supported proposal-refinement release pins; patches belong to schema pins. */
-export type ProposalRefinementVersion = Adcp32Version | '3.3' | `3.3-${string}`;
+export type ProposalRefinementVersion = Adcp32Version | '3.3' | `3.3-${string}` | Adcp4Version;
+
+/** The `adcp_major_version` of a refinement request: the major of its `adcp_version`. */
+export type ProposalRefinementMajorVersion = 3 | 4;
 
 export interface RefineProposalsRequest {
   idempotency_key: string;
@@ -204,7 +213,7 @@ export interface RefineProposalsRequest {
   /** Vendor extension point; opaque to the protocol. */
   ext?: Record<string, unknown>;
   adcp_version: ProposalRefinementVersion;
-  adcp_major_version: 3;
+  adcp_major_version: ProposalRefinementMajorVersion;
 }
 
 export type RefineProposalsInput = Omit<
@@ -213,7 +222,7 @@ export type RefineProposalsInput = Omit<
 > & {
   idempotency_key?: string;
   adcp_version?: ProposalRefinementVersion;
-  adcp_major_version?: 3;
+  adcp_major_version?: ProposalRefinementMajorVersion;
 };
 
 export interface ProposalResolvedPricing {

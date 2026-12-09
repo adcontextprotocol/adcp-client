@@ -168,29 +168,71 @@ const LAST_3_1_GA_PATCH = 31;
 const LAST_3_2_GA_PATCH = 8;
 /** First published AdCP 3.2 GA patch; 3.2.0 was withdrawn before GA. */
 const FIRST_3_2_GA_PATCH = 1;
+/**
+ * Last AdCP 3.3 GA patch the SDK keeps wire compat with once the primary pin
+ * moves into AdCP 4. 3.3 keeps shipping patches on the spec's `3.3.x` line
+ * after 4.0, so update this alongside the maintained 3.3 schema bundle
+ * (`MAINTAINED_SCHEMA_VERSIONS` in scripts/schemas-ensure.ts).
+ */
+const LAST_3_3_GA_PATCH = 0;
 
 /**
- * The AdCP 3.x GA lines this script will pin, oldest first.
+ * The final minor of each closed AdCP major. AdCP 3.3 is the last 3.x minor:
+ * the release after it is 4.0, and there is no 3.4 (adcontextprotocol/adcp
+ * RFC #8756). Cross-major projection steps from a newer major's first minor
+ * down to this one, and a version gate never accepts a minor above it.
+ *
+ * Emitted into `src/lib/version.ts` as `ADCP_FINAL_MINOR_BY_MAJOR`. Add a
+ * major here only when the spec closes it.
+ */
+const FINAL_MINOR_BY_MAJOR: Readonly<Record<number, number>> = { 3: 3 };
+
+/**
+ * The AdCP GA lines this script will pin, oldest first.
  *
  * `lastPatch` is the final GA patch of a line the SDK keeps wire compat with;
  * `null` marks the line that is still open, whose upper bound is whatever
  * `ADCP_VERSION` pins. `firstPatch` is 0 everywhere except 3.2, whose 3.2.0 was
  * withdrawn before GA.
  *
- * Adding a stable minor line is one row here. Before this table, 3.1, 3.2 and
- * 3.3 would each have needed its own near-identical branch below — the 3.2 GA
- * pin (#3085) added one by copying 3.1's — and the branch for a line that had
- * not been added yet failed closed with "outside the ... range this script
- * enumerates". That failure is retained for any minor absent from this table,
- * so a future 3.4 still has to be added deliberately rather than inheriting
- * stale compat semantics.
+ * Adding a GA line is one row here. A line absent from this table fails closed
+ * with "outside the ... lines this script enumerates", so a future 4.1 has to
+ * be added deliberately rather than inheriting stale compat semantics. A
+ * prerelease pin of a line enumerates every GA line before it, so each of
+ * those needs a recorded `lastPatch`.
  */
-const GA_MINOR_LINES: readonly { minor: number; firstPatch: number; lastPatch: number | null }[] = [
-  { minor: 0, firstPatch: 0, lastPatch: LAST_3_0_GA_PATCH },
-  { minor: 1, firstPatch: 0, lastPatch: LAST_3_1_GA_PATCH },
-  { minor: 2, firstPatch: FIRST_3_2_GA_PATCH, lastPatch: LAST_3_2_GA_PATCH },
-  { minor: 3, firstPatch: 0, lastPatch: null },
+const GA_LINES: readonly { major: number; minor: number; firstPatch: number; lastPatch: number | null }[] = [
+  { major: 3, minor: 0, firstPatch: 0, lastPatch: LAST_3_0_GA_PATCH },
+  { major: 3, minor: 1, firstPatch: 0, lastPatch: LAST_3_1_GA_PATCH },
+  { major: 3, minor: 2, firstPatch: FIRST_3_2_GA_PATCH, lastPatch: LAST_3_2_GA_PATCH },
+  { major: 3, minor: 3, firstPatch: 0, lastPatch: LAST_3_3_GA_PATCH },
+  { major: 4, minor: 0, firstPatch: 0, lastPatch: null },
 ];
+
+function compareLines(a: { major: number; minor: number }, b: { major: number; minor: number }): number {
+  return a.major - b.major || a.minor - b.minor;
+}
+
+/**
+ * Every GA release of the lines before `pinned`, in full. Throws when one of
+ * those lines is still open: a pin cannot move past a line whose final patch
+ * the SDK has not recorded.
+ */
+function olderGaReleases(pinned: { major: number; minor: number }): string[] {
+  const out: string[] = [];
+  for (const line of GA_LINES) {
+    if (compareLines(line, pinned) >= 0) continue;
+    if (line.lastPatch === null) {
+      console.error(
+        `❌ AdCP ${line.major}.${line.minor} is still open in GA_LINES, but ADCP_VERSION pins a later line. ` +
+          `Record its last GA patch in scripts/sync-version.ts first.`
+      );
+      process.exit(1);
+    }
+    for (let p = line.firstPatch; p <= line.lastPatch; p++) out.push(`${line.major}.${line.minor}.${p}`);
+  }
+  return out;
+}
 
 function withVersionAliases(versions: readonly string[]): string[] {
   const out: string[] = [];
@@ -227,20 +269,22 @@ function buildCompatibleVersions(adcpVersion: string): string[] {
   const patch = Number(semverMatch[3]);
   const prerelease = semverMatch[4];
 
-  // 3.2/3.3 prereleases are exact. Keep maintained older GA releases
-  // available for pinned peers, but never add a moving prerelease-family
-  // alias: beta.0, beta.1, and later candidates may carry different
-  // wire contracts and bundles.
-  if (major === 3 && (minor === 2 || minor === 3) && patch === 0 && /^(beta|rc)\.\d+$/.test(prerelease ?? '')) {
-    const range3_0_x: string[] = [];
-    for (let p = 0; p <= LAST_3_0_GA_PATCH; p++) range3_0_x.push(`3.0.${p}`);
-    const range3_1_x: string[] = [];
-    for (let p = 0; p <= LAST_3_1_GA_PATCH; p++) range3_1_x.push(`3.1.${p}`);
-    const range3_2_x: string[] = [];
-    if (minor === 3) {
-      for (let p = FIRST_3_2_GA_PATCH; p <= LAST_3_2_GA_PATCH; p++) range3_2_x.push(`3.2.${p}`);
+  // Prereleases from 3.2 on are exact, in any major. Keep every maintained
+  // older GA release available for pinned peers, but never add a moving
+  // prerelease-family alias: beta.0, beta.1, and later candidates may carry
+  // different wire contracts and bundles. A 4.0 prerelease therefore keeps the
+  // whole 3.x GA range, ending at the last 3.3 patch the SDK carries.
+  const isLaterPrerelease =
+    (major > 3 || (major === 3 && minor >= 2)) && patch === 0 && /^(beta|rc)\.\d+$/.test(prerelease ?? '');
+  if (isLaterPrerelease) {
+    const finalMinor = FINAL_MINOR_BY_MAJOR[major];
+    if (finalMinor !== undefined && minor > finalMinor) {
+      console.error(
+        `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} is past AdCP ${major}.${finalMinor}, the final ${major}.x minor.`
+      );
+      process.exit(1);
     }
-    const historical = withVersionAliases([...PRE_3_1_COMPATIBLE_PREFIX, ...range3_0_x, ...range3_1_x, ...range3_2_x]);
+    const historical = withVersionAliases([...PRE_3_1_COMPATIBLE_PREFIX, ...olderGaReleases({ major, minor })]);
     const exactPrereleaseAliases = withVersionAliases([adcpVersion]).filter(
       version => version !== `${major}.${minor}-${prerelease!.split('.')[0]}`
     );
@@ -265,14 +309,14 @@ function buildCompatibleVersions(adcpVersion: string): string[] {
     process.exit(1);
   }
 
-  // Stable 3.x GA lines, derived from GA_MINOR_LINES. Enumerate every older
-  // line in full for pinned peers, then the pinned line up to its own patch.
-  // Peers negotiate the release-precision `3.x` alias on the wire.
+  // Stable GA lines, derived from GA_LINES. Enumerate every older line in
+  // full for pinned peers, then the pinned line up to its own patch. Peers
+  // negotiate the release-precision `MAJOR.MINOR` alias on the wire.
   //
   // AdCP 3.2.0 was withdrawn before GA (its June 2026 preview artifacts remain
   // on the CDN but are not the 3.2 contract), so that line starts at
   // FIRST_3_2_GA_PATCH and `3.2.0` is never advertised.
-  const pinnedLine = major === 3 ? GA_MINOR_LINES.find(line => line.minor === minor) : undefined;
+  const pinnedLine = GA_LINES.find(line => line.major === major && line.minor === minor);
   if (pinnedLine) {
     if (patch < pinnedLine.firstPatch) {
       console.error(
@@ -289,24 +333,17 @@ function buildCompatibleVersions(adcpVersion: string): string[] {
       );
       process.exit(1);
     }
-    const stableRange: string[] = [];
-    for (const line of GA_MINOR_LINES) {
-      if (line.minor > minor) continue;
-      // The pinned line stops at the pinned patch; closed older lines run to
-      // their recorded last GA patch.
-      const lastPatch = line.minor === minor ? patch : line.lastPatch;
-      if (lastPatch === null) continue;
-      for (let p = line.firstPatch; p <= lastPatch; p++) stableRange.push(`${major}.${line.minor}.${p}`);
-    }
+    const stableRange = [...olderGaReleases({ major, minor })];
+    for (let p = pinnedLine.firstPatch; p <= patch; p++) stableRange.push(`${major}.${minor}.${p}`);
     // 3.0 predates the 3.1 prefix split; every later GA line drops the 3.1.x
     // legacy aliases.
-    const prefix = minor === 0 ? COMPATIBLE_PREFIX : PRE_3_1_COMPATIBLE_PREFIX;
+    const prefix = major === 3 && minor === 0 ? COMPATIBLE_PREFIX : PRE_3_1_COMPATIBLE_PREFIX;
     return withVersionAliases([...prefix, ...stableRange]);
   }
 
   console.error(
-    `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} is outside the 3.x GA lines this ` +
-      `script enumerates. Add the new minor to GA_MINOR_LINES in scripts/sync-version.ts ` +
+    `❌ ADCP_VERSION ${JSON.stringify(adcpVersion)} is outside the GA lines this ` +
+      `script enumerates. Add the new line to GA_LINES in scripts/sync-version.ts ` +
       `to cover the new major/minor range, then re-run npm run sync-version.`
   );
   process.exit(1);
@@ -318,6 +355,10 @@ function generateVersionFile(libraryVersion: string, adcpVersion: string): void 
   assertSafeVersion(adcpVersion, 'ADCP_VERSION');
   const compatibleVersions = buildCompatibleVersions(adcpVersion);
   const compatibleVersionsLiteral = compatibleVersions.map(v => `  '${v}',`).join('\n');
+  const adcpMajorVersion = Number(/^(\d+)\./.exec(adcpVersion)![1]);
+  const finalMinorLiteral = Object.entries(FINAL_MINOR_BY_MAJOR)
+    .map(([closedMajor, finalMinor]) => `${closedMajor}: ${finalMinor}`)
+    .join(', ');
   const versionFilePath = path.join(__dirname, '../src/lib/version.ts');
   const versionContent = `// Generated version information
 // This file is auto-generated by sync-version.ts
@@ -335,9 +376,17 @@ export const ADCP_VERSION = '${adcpVersion}';
 /**
  * AdCP major version sent with every request (adcp_major_version field).
  * Sellers validate this against their supported versions and return
- * VERSION_UNSUPPORTED if the version is not in range.
+ * VERSION_UNSUPPORTED if the version is not in range. Derived from
+ * \`ADCP_VERSION\`; a per-instance pin sends its own major instead.
  */
-export const ADCP_MAJOR_VERSION = 3;
+export const ADCP_MAJOR_VERSION = ${adcpMajorVersion};
+
+/**
+ * The final minor of each closed AdCP major: AdCP 3 ends at 3.3, and the next
+ * release is 4.0. Version gates never accept a minor above it, and
+ * cross-major projection steps from the newer major down to it.
+ */
+export const ADCP_FINAL_MINOR_BY_MAJOR: Readonly<Record<number, number>> = Object.freeze({ ${finalMinorLiteral} });
 
 /**
  * AdCP versions this library maintains backward compatibility with.
@@ -544,4 +593,4 @@ if (require.main === module) {
   });
 }
 
-export { syncVersion, getTargetAdCPVersion, nextLibraryVersion, buildCompatibleVersions };
+export { syncVersion, getTargetAdCPVersion, nextLibraryVersion, buildCompatibleVersions, FINAL_MINOR_BY_MAJOR };

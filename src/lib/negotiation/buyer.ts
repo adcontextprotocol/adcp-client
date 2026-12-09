@@ -14,7 +14,12 @@ import type {
 import { PROPOSAL_REFINEMENT_DIMENSIONS } from './types';
 import { MAX_INSTALLMENT_CHANGES, installmentChangeKey, isInstallmentChange } from './installment-changes';
 import { assertRefineProposalsResponse, isStrictDateTime } from './verification';
-import { describeRefinementVersion, isProposalRefinementVersion } from './version';
+import {
+  describeRefinementVersion,
+  isProposalRefinementVersion,
+  proposalRefinementMajor,
+  proposalRefinementSupports,
+} from './version';
 
 export const MAX_PROPOSAL_REFINEMENTS = 25;
 export const MAX_PROPOSAL_ALTERNATIVES = 10;
@@ -103,12 +108,16 @@ export function validateRefineProposalsRequest(
   assertAllowedKeys(request, REQUEST_KEYS, 'request');
   if (!isProposalRefinementVersion(request.adcp_version)) {
     fail(
-      `refine_proposals requires a release-precision adcp_version on AdCP 3.2 or 3.3; received ${describeRefinementVersion(request.adcp_version)}`,
+      `refine_proposals requires a release-precision adcp_version on an AdCP release that defines it (3.2, 3.3 or a later major); received ${describeRefinementVersion(request.adcp_version)}`,
       'adcp_version'
     );
   }
-  if (request.adcp_major_version !== 3) {
-    fail('refine_proposals requires adcp_major_version 3', 'adcp_major_version');
+  const major = proposalRefinementMajor(request.adcp_version);
+  if (request.adcp_major_version !== major) {
+    fail(
+      `refine_proposals requires adcp_major_version ${major} to match adcp_version ${request.adcp_version}`,
+      'adcp_major_version'
+    );
   }
   if (request.context_id !== undefined && !isNonemptyString(request.context_id)) {
     fail('context_id must be a non-empty string', 'context_id');
@@ -124,9 +133,14 @@ export function validateRefineProposalsRequest(
   if (request.push_notification_config !== undefined && !isRecord(request.push_notification_config)) {
     fail('push_notification_config must be an object', 'push_notification_config');
   }
-  const is33 = String(request.adcp_version).startsWith('3.3');
+  const version = request.adcp_version;
   if (request.include_collections !== undefined) {
-    if (!is33) fail('include_collections requires AdCP 3.3', 'include_collections');
+    if (!proposalRefinementSupports(version, 'include_collections')) {
+      fail(
+        `include_collections requires AdCP 3.3 or a later release that defines it; received ${version}`,
+        'include_collections'
+      );
+    }
     if (typeof request.include_collections !== 'boolean') {
       fail('include_collections must be a boolean', 'include_collections');
     }
@@ -164,8 +178,8 @@ export function validateRefineProposalsRequest(
     if (refinement.action !== 'revise' && refinement.action !== 'finalize' && refinement.action !== 'extend_hold') {
       fail('action must be revise, finalize, or extend_hold', `${base}.action`);
     }
-    if (refinement.action === 'extend_hold' && !is33) {
-      fail('extend_hold requires AdCP 3.3', `${base}.action`);
+    if (refinement.action === 'extend_hold' && !proposalRefinementSupports(version, 'extend_hold')) {
+      fail(`extend_hold requires AdCP 3.3 or a later release that defines it; received ${version}`, `${base}.action`);
     }
     if (refinement.action === 'finalize') {
       assertAllowedKeys(refinement, FINALIZE_KEYS, base);
@@ -233,8 +247,11 @@ export function validateRefineProposalsRequest(
       }
       validateConstraints(refinement as Extract<ProposalRefinement, { action: 'revise' }>, base);
       if (refinement.installment_changes !== undefined) {
-        if (!is33) {
-          fail('installment_changes requires AdCP 3.3', `${base}.installment_changes`);
+        if (!proposalRefinementSupports(version, 'installment_changes')) {
+          fail(
+            `installment_changes requires AdCP 3.3 or a later release that defines it; received ${version}`,
+            `${base}.installment_changes`
+          );
         }
         validateInstallmentChanges(refinement.installment_changes, `${base}.installment_changes`);
       }
@@ -436,19 +453,24 @@ export function buildRefineProposalsRequest(
   if (!isRecord(input)) fail('request input must be an object');
   if (input.adcp_version !== undefined && !isProposalRefinementVersion(input.adcp_version)) {
     fail(
-      `refine_proposals requires a release-precision adcp_version on AdCP 3.2 or 3.3; received ${describeRefinementVersion(input.adcp_version)}`,
+      `refine_proposals requires a release-precision adcp_version on an AdCP release that defines it (3.2, 3.3 or a later major); received ${describeRefinementVersion(input.adcp_version)}`,
       'adcp_version'
     );
   }
-  if (input.adcp_major_version !== undefined && input.adcp_major_version !== 3) {
-    fail('refine_proposals requires adcp_major_version 3', 'adcp_major_version');
-  }
   const snapshot = structuredClone(input) as RefineProposalsInput;
+  const adcpVersion = (snapshot.adcp_version ??
+    toReleasePrecisionVersion(defaultAdcpVersion)) as RefineProposalsRequest['adcp_version'];
+  // The major is the release's own. A caller-supplied major that disagrees is
+  // kept so the validator below refuses the pair, as a seller would with
+  // VERSION_UNSUPPORTED.
   const request: RefineProposalsRequest = {
     ...snapshot,
-    adcp_version: (snapshot.adcp_version ??
-      toReleasePrecisionVersion(defaultAdcpVersion)) as RefineProposalsRequest['adcp_version'],
-    adcp_major_version: 3,
+    adcp_version: adcpVersion,
+    adcp_major_version:
+      snapshot.adcp_major_version ??
+      ((isProposalRefinementVersion(adcpVersion)
+        ? proposalRefinementMajor(adcpVersion)
+        : undefined) as RefineProposalsRequest['adcp_major_version']),
     idempotency_key: snapshot.idempotency_key ?? generateIdempotencyKey(),
   };
   validateRefineProposalsRequest(request, capabilities);
