@@ -1,19 +1,25 @@
 /**
- * Chained conversion between AdCP minor releases.
+ * Chained conversion between AdCP releases.
  *
  * Application code builds requests in the shape of the client's own release
  * and reads responses in that shape. When the negotiated wire release is
- * older, requests are converted down one minor at a time (3.2 → 3.1 → 3.0)
- * and responses are converted back up the same steps in reverse.
+ * older, requests are converted down one line at a time (3.2 → 3.1 → 3.0)
+ * and responses are converted back up the same steps in reverse. Steps cross
+ * majors too: a 4.x release steps down to the final minor of AdCP 3
+ * (4.0 → 3.3 → 3.2 → ...), so a seller serving 4.x answers a 3.x buyer in its
+ * own release's shape.
  *
- * Each downward step runs the step's hand-written adapter (renames and moves)
- * and then the schema projection, which removes whatever the older release
- * cannot express and reports it. Upward steps run hand-written adapters only:
- * a field an older seller sends that the newer release dropped is left for
- * the caller rather than silently discarded.
+ * Each downward step runs the step's hand-written adapter, then the step's
+ * registered field renames (see `renames.ts`), then the schema projection,
+ * which removes whatever the older release cannot express and reports it.
+ * Upward steps undo the renames and run hand-written adapters only: a field
+ * an older seller sends that the newer release dropped is left for the caller
+ * rather than silently discarded.
  */
 
+import { ADCP_FINAL_MINOR_BY_MAJOR } from '../../version';
 import { adcpMinorLine, parseAdcpRelease } from './negotiate';
+import { applyReleaseRenames } from './renames';
 import { projectSchemaPayload, projectToolPayload, type ProjectionDrop } from './schema-projection';
 import type { VersionAdapter, VersionDrift } from './types';
 
@@ -37,7 +43,11 @@ export interface TranslationStep {
   upper: string;
   /** Release the step converts to (downward) / from (upward). Also the adapter key. */
   lower: string;
-  /** Registry key for the step's hand-written adapters, e.g. `'3.1'`. */
+  /**
+   * Registry key for the step's hand-written adapters: the older line, e.g.
+   * `'3.1'`, or `'5.0>3.3'` for a direct step across a major whose final
+   * minor is not recorded, which no adapter is registered under.
+   */
   key: string;
 }
 
@@ -67,22 +77,49 @@ type AdapterLookup = (key: string, toolName: string) => VersionAdapter | undefin
 
 /**
  * Steps between two releases, newest first. Empty when both are on the same
- * minor line or `lower` is not older than `upper`.
+ * line or `lower` is not on an older line than `upper`.
+ *
+ * Within a major there is one step per minor. Across majors, the newer
+ * major's first minor steps down to the older major's final minor
+ * (`ADCP_FINAL_MINOR_BY_MAJOR`: 4.0 → 3.3), so every step is between
+ * consecutive lines and each has a registry key, the older line. A major with
+ * no recorded final minor is stepped directly to the target line: the schema
+ * projection works between any two bundles, though no hand-written adapter
+ * covers that step.
  */
 export function translationSteps(upperVersion: string, lowerVersion: string): TranslationStep[] {
   const upper = parseAdcpRelease(upperVersion);
   const lower = parseAdcpRelease(lowerVersion);
-  if (!upper || !lower || upper.major !== lower.major || upper.minor <= lower.minor) return [];
-  const steps: TranslationStep[] = [];
-  for (let minor = upper.minor; minor > lower.minor; minor--) {
-    const key = `${upper.major}.${minor - 1}`;
-    steps.push({
-      upper: minor === upper.minor ? upperVersion : `${upper.major}.${minor}`,
-      lower: minor - 1 === lower.minor ? lowerVersion : key,
-      key,
-    });
+  if (!upper || !lower) return [];
+  if (upper.major < lower.major || (upper.major === lower.major && upper.minor <= lower.minor)) return [];
+  const lines: Array<{ line: string; key: string }> = [];
+  let major = upper.major;
+  let minor = upper.minor;
+  while (major > lower.major || minor > lower.minor) {
+    const from = `${major}.${minor}`;
+    let direct = false;
+    if (minor > 0 && (major > lower.major || minor - 1 >= lower.minor)) {
+      minor -= 1;
+    } else {
+      const finalMinor = ADCP_FINAL_MINOR_BY_MAJOR[major - 1];
+      if (finalMinor !== undefined && (major - 1 > lower.major || finalMinor >= lower.minor)) {
+        major -= 1;
+        minor = finalMinor;
+      } else {
+        major = lower.major;
+        minor = lower.minor;
+        direct = true;
+      }
+    }
+    const line = `${major}.${minor}`;
+    // A direct step skips lines, so no consecutive-pair adapter applies to it.
+    lines.push({ line, key: direct ? `${from}>${line}` : line });
   }
-  return steps;
+  return lines.map(({ line, key }, index) => ({
+    upper: index === 0 ? upperVersion : lines[index - 1]!.line,
+    lower: index === lines.length - 1 ? lowerVersion : line,
+    key,
+  }));
 }
 
 const IDENTITY_FIELD_PATTERNS = [
@@ -146,6 +183,33 @@ function identityDrift(toolName: string, drops: ProjectionDrop[], step: Translat
 }
 
 /**
+ * Apply a step's registered field renames and report what moved. Downward
+ * moves newer names to older ones; upward moves them back.
+ */
+function renameStep(
+  toolName: string,
+  direction: 'request' | 'response',
+  current: unknown,
+  step: TranslationStep,
+  mode: 'down' | 'up',
+  drifts: VersionDrift[]
+): unknown {
+  const renamed = applyReleaseRenames(toolName, direction, current, step, mode);
+  if (renamed.moved.length === 0) return current;
+  const [fromVersion, toVersion] = mode === 'down' ? [step.upper, step.lower] : [step.lower, step.upper];
+  drifts.push({
+    type: 'version_fields_renamed',
+    message:
+      `${toolName}: renamed ${renamed.moved.length} field(s) between AdCP ${adcpMinorLine(fromVersion) ?? fromVersion} ` +
+      `and ${adcpMinorLine(toVersion) ?? toVersion}: ${renamed.moved.map(move => `${move.from} -> ${move.to}`).join(', ')}.`,
+    movedFields: renamed.moved,
+    fromVersion,
+    toVersion,
+  });
+  return renamed.value;
+}
+
+/**
  * Convert a request from `fromVersion` down to `toVersion`.
  *
  * Returns the original params reference when nothing changes. Identity
@@ -176,6 +240,7 @@ export function convertRequestToRelease<T>(
       current = adapted.params;
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
+    current = renameStep(toolName, 'request', current, step, 'down', drifts);
     const projected = projectToolPayload(toolName, 'request', current, step.upper, step.lower);
     // Reporting webhook schemas on 3.1 and 3.2 explicitly permit extensions.
     // Preserve the 3.3 operation ID there: sellers need it to echo the ID in
@@ -227,6 +292,7 @@ export function convertResponseFromRelease<T>(
   const drifts: VersionDrift[] = [];
   let current: unknown = data;
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
+    current = renameStep(toolName, 'response', current, step, 'up', drifts);
     const adapter = options.adapters(step.key, toolName);
     if (!adapter?.adaptResponse) continue;
     const adapted = adapter.adaptResponse(current);
@@ -249,6 +315,7 @@ export function convertRequestFromRelease<T>(
   const drifts: VersionDrift[] = [];
   let current: unknown = params;
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
+    current = renameStep(toolName, 'request', current, step, 'up', drifts);
     const adapter = options.adapters(step.key, toolName);
     if (!adapter?.upgradeRequest) continue;
     const adapted = adapter.upgradeRequest(current);
@@ -278,6 +345,7 @@ export function convertResponseToRelease<T>(
       current = adapted.data;
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
+    current = renameStep(toolName, 'response', current, step, 'down', drifts);
     const projected = projectToolPayload(toolName, 'sync', current, step.upper, step.lower);
     if (projected.dropped.length === 0) continue;
     current = projected.value;

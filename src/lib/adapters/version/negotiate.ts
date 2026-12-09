@@ -82,6 +82,11 @@ type NegotiationCapabilities = Pick<AdcpCapabilities, 'supportedVersions' | 'ser
   _raw?: Record<string, unknown>;
 };
 
+/** Whether `release` is on an older `MAJOR.MINOR` line than `client`, in any major. */
+function isOlderLine(release: ParsedAdcpRelease, client: ParsedAdcpRelease): boolean {
+  return release.major < client.major || (release.major === client.major && release.minor < client.minor);
+}
+
 /**
  * Pick the highest AdCP release both the client and the seller support.
  *
@@ -95,6 +100,10 @@ type NegotiationCapabilities = Pick<AdcpCapabilities, 'supportedVersions' | 'ser
  * the client's minor sees the same wire version as before negotiation
  * existed. Prereleases on older lines are never selected: a prerelease wire
  * shape matches only itself, and the SDK ships GA bundles for older lines.
+ *
+ * Older lines include older majors: a 4.x client and a seller that lists only
+ * 3.x releases negotiate the highest 3.x line the SDK carries a bundle for,
+ * and the translation chain converts across the major (see `translate.ts`).
  */
 export function negotiateAdcpRelease(
   clientVersion: string,
@@ -113,18 +122,18 @@ export function negotiateAdcpRelease(
     let best: { release: ParsedAdcpRelease; value: string } | undefined;
     for (const value of advertised) {
       const release = parseAdcpRelease(value);
-      if (!release || release.major !== client.major) continue;
-      if (release.minor === client.minor) {
+      if (!release || release.major > client.major) continue;
+      if (release.major === client.major && release.minor === client.minor) {
         // Same line. A prerelease speaks only its own exact shape, on either
         // side: a beta client and a GA seller of that line do not match.
         if (release.prerelease !== client.prerelease) continue;
         if (client.prerelease && release.patch !== client.patch) continue;
         return { version: clientVersion, source: 'same_release', downgraded: false };
       }
-      if (release.minor > client.minor || release.prerelease !== undefined) continue;
+      if (!isOlderLine(release, client) || release.prerelease !== undefined) continue;
       // Convert only to a release the SDK ships schemas for.
       if (!hasSchemaBundle(`${release.major}.${release.minor}`)) continue;
-      if (!best || release.minor > best.release.minor) best = { release, value };
+      if (!best || isOlderLine(best.release, release)) best = { release, value };
     }
     if (!best) return { reason: 'no_common_version', advertised };
     return {
@@ -138,6 +147,15 @@ export function negotiateAdcpRelease(
     capabilities.servedVersion ??
     (typeof capabilities._raw?.adcp_version === 'string' ? capabilities._raw.adcp_version : undefined);
   const servedRelease = served !== undefined ? parseAdcpRelease(served) : undefined;
+  if (servedRelease && servedRelease.major < client.major) {
+    // A seller that serves an older major is a downgrade target only when the
+    // echo is a GA line the SDK carries a bundle for.
+    const servedLine = `${servedRelease.major}.${servedRelease.minor}`;
+    if (servedRelease.prerelease !== undefined || !hasSchemaBundle(servedLine)) {
+      return client.prerelease ? { reason: 'no_common_version', advertised: served ? [served] : [] } : undefined;
+    }
+    return { version: servedLine, source: 'served_version', downgraded: true };
+  }
   if (servedRelease && servedRelease.major === client.major) {
     if (client.prerelease && (servedRelease.minor >= client.minor || servedRelease.prerelease !== undefined)) {
       // A served-version echo is not supported_versions evidence for a
@@ -152,10 +170,15 @@ export function negotiateAdcpRelease(
     return { version: servedLine, source: 'served_version', downgraded: true };
   }
 
-  if (capabilities.version === 'v3' && client.major === 3) {
+  if (capabilities.version === 'v3' && client.major >= 3) {
     // AdCP 3.0 predates release-precision capability metadata, so a real
     // AdCP 3 capability response with none of it is a 3.0 seller.
-    if (client.minor === 0) return { version: clientVersion, source: 'legacy_v3', downgraded: false };
+    if (client.major === 3 && client.minor === 0) {
+      return { version: clientVersion, source: 'legacy_v3', downgraded: false };
+    }
+    if (client.major > 3 && !hasSchemaBundle('3.0')) {
+      return client.prerelease ? { reason: 'no_common_version', advertised: [] } : undefined;
+    }
     return { version: '3.0', source: 'legacy_v3', downgraded: true };
   }
   return client.prerelease ? { reason: 'no_common_version', advertised: [] } : undefined;

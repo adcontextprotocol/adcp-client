@@ -1,6 +1,6 @@
 # Wire version compatibility
 
-The SDK supports AdCP 3. Its primary schema pin lives in `ADCP_VERSION`; maintained schema and compliance side bundles cover AdCP 3.0, 3.1 and 3.2. AdCP 2.5 reached end of life on August 1, 2026, and its compatibility layer has been removed. See [migration guidance](../migration-drop-adcp-2.md).
+The SDK supports AdCP 3 and, from SDK 18, AdCP 4.x pins. Its primary schema pin lives in `ADCP_VERSION`; maintained schema and compliance side bundles cover AdCP 3.0, 3.1 and 3.2, and 3.3 once the pin moves to AdCP 4. AdCP 2.5 reached end of life on August 1, 2026, and its compatibility layer has been removed. See [migration guidance](../migration-drop-adcp-2.md).
 
 The maintained AdCP 3.1 corpus is now the signed 3.1.31 release. It includes auction-compatible seller fixtures, capability-aware optional reporting and format coverage, strict currency/metric filters, and complete product-page collection. Upgrade explicit `--compliance-version` pins to `3.1.31` to use these fixture fixes; the primary protocol pin is unchanged.
 
@@ -47,6 +47,36 @@ entry point for conversion diagnostics. These helpers convert tool payloads;
 the emitter still owns the webhook envelope, credential stripping, and signing.
 Persist the served release with the webhook registration for deliveries sent
 after the originating request has completed.
+
+## AdCP 4 and AdCP 3 side by side
+
+SDK 18 serves an AdCP 4.x pin next to AdCP 3.3 (DR-0024, DR-0039 §6). The chain above crosses majors: a 4.x
+release steps down to the final minor of AdCP 3 and on from there (4.0 → 3.3 → 3.2 → 3.1).
+`ADCP_FINAL_MINOR_BY_MAJOR` in the generated `src/lib/version.ts` records that AdCP 3 ends at 3.3. The spec closed
+the 3.x line there, and there is no 3.4. So:
+
+- A seller pinned to 4.x serves a 3.x buyer in the buyer's release. The handler is written against 4.x. Its response
+  runs through the 4.0 → 3.3 step and every 3.x step below it, so a 3.1 buyer gets no 3.2+ fields
+  (`overlay_support`, `pacing_index`) and no 4.x-only fields.
+- A client pinned to 4.x negotiates the highest 3.x line a 3.x-only seller lists. It sends that release with
+  `adcp_major_version: 3` and reads the response back in its own shape. A 4.x preview still requires the seller to
+  list that exact preview; an older-major prerelease is never selected.
+- `adcp_major_version` must match the major of `adcp_version`. A mismatch stays `VERSION_UNSUPPORTED`.
+- `projectResponseForRelease` accepts a served release on an older major than the source.
+
+While AdCP 4 has no recorded final minor, a 5.x pin would step straight to the target line under a
+registry key no adapter uses (`'5.0>3.1'`). Record the final minor when the spec closes the line.
+
+### Rename steps
+
+AdCP 4.0 renames and removes 3.x fields, and the spec plans a machine-readable rename map for them. Removals need
+nothing: the schema projection removes and reports what the older release cannot express. Renames go through
+`registerReleaseRenameMap({ newer: '4.0', older: '3.3', renames })` from `@adcp/sdk/adapters/version`. Each rename
+names the tool, the payload direction (`request` or `response`) and the field's path in each release (`[]` walks
+array items). A downward step applies the hand-written adapter first, then the step's renames, then the
+projection. An upward step undoes the renames before its adapter. A rename never overwrites a field the payload
+already carries under the target name. Each move is a `version_fields_renamed` drift entry. The SDK registers no
+renames today: load the spec's map here once it is published.
 
 Established media-buy tools remain available for AdCP 3.0/3.1 sellers. Their compact-lifecycle projections and durable purchase continuations remain scoped to the negotiated AdCP 3 release. Creative-model v1/v2 projections under `src/lib/v2/projection/` are independent of AdCP protocol majors.
 
