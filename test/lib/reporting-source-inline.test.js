@@ -1494,31 +1494,64 @@ describe('createInlineReportingSourceExecutor', () => {
   });
 
   test('fetches fixed sub-day source periods with exact RFC 3339 bounds', async () => {
-    for (const { duration, start, end } of [
-      { duration: 'PT5M', start: '2026-03-08T06:55:00.000Z', end: '2026-03-08T07:00:00.000Z' },
-      { duration: 'PT1H', start: '2026-03-08T07:00:00.000Z', end: '2026-03-08T08:00:00.000Z' },
-      { duration: 'PT6H', start: '2026-03-08T08:00:00.000Z', end: '2026-03-08T14:00:00.000Z' },
+    for (const { duration, start, end, timezone, localDate } of [
+      {
+        duration: 'PT5M',
+        start: '2026-03-08T06:55:00.000Z',
+        end: '2026-03-08T07:00:00.000Z',
+        timezone: 'America/New_York',
+        localDate: '2026-03-08',
+      },
+      {
+        duration: 'PT1H',
+        start: '2026-03-08T07:00:00.000Z',
+        end: '2026-03-08T08:00:00.000Z',
+        timezone: 'America/New_York',
+        localDate: '2026-03-08',
+      },
+      {
+        duration: 'PT6H',
+        start: '2026-03-08T08:00:00.000Z',
+        end: '2026-03-08T14:00:00.000Z',
+        timezone: 'America/New_York',
+        localDate: '2026-03-08',
+      },
+      {
+        duration: 'PT1H',
+        start: '2026-09-01T00:00:00.000Z',
+        end: '2026-09-01T01:00:00.000Z',
+        timezone: 'UTC',
+        localDate: '2026-09-01',
+      },
     ]) {
       const offering = structuredClone(redactedReportingSourceOfferingV1);
       offering.grain = 'source_interval';
       offering.windowing.minimumWindow = duration;
       offering.windowing.maximumWindow = duration;
-      offering.sourceTimezone.ianaTimezone = 'America/New_York';
+      offering.sourceTimezone.ianaTimezone = timezone;
       let fetched;
-      const source = createInlineReportingSourceExecutor(input => {
-        fetched = input;
-        return {
-          reporting_period: { start: input.start_time, end: input.end_time },
-          reporting_rows: [],
-        };
-      }, offering);
+      const source = createInlineReportingSourceExecutor(
+        () => {
+          throw new Error('The date fetch must not receive sub-day periods');
+        },
+        offering,
+        {
+          windowDeliveryFetch(input) {
+            fetched = input;
+            return {
+              reporting_period: { start: input.start_time, end: input.end_time },
+              reporting_rows: [],
+            };
+          },
+        }
+      );
       const slice = request(`fixture-inline-${duration}-window`);
       slice.period = {
         ...slice.period,
-        sourceLocalDate: '2026-03-08',
+        sourceLocalDate: localDate,
         start,
         end,
-        sourceTimezone: 'America/New_York',
+        sourceTimezone: timezone,
         sourceReadCutoffAt: end,
         grain: offering.grain,
         windowing: structuredClone(offering.windowing),
@@ -1532,6 +1565,33 @@ describe('createInlineReportingSourceExecutor', () => {
       assert.equal('start_date' in fetched, false);
       assert.equal('end_date' in fetched, false);
     }
+  });
+
+  test('refuses sub-day windows without an explicit window fetch', async () => {
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT1H';
+    offering.windowing.maximumWindow = 'PT1H';
+    const slice = request('fixture-inline-hourly-without-window-fetch');
+    slice.period = {
+      ...slice.period,
+      start: '2026-09-01T00:00:00.000Z',
+      end: '2026-09-01T01:00:00.000Z',
+      sourceReadCutoffAt: '2026-09-01T01:00:00.000Z',
+      grain: offering.grain,
+      windowing: structuredClone(offering.windowing),
+    };
+    let fetches = 0;
+    const source = createInlineReportingSourceExecutor(() => {
+      fetches += 1;
+      return [];
+    }, offering);
+
+    const result = await source.execute(slice, context());
+
+    assert.equal(validateReportingSourceFailureV1(result, 'UNSUPPORTED_OFFERING').retry, 'terminal');
+    assert.match(result.error.safeMessage, /whole source-local days/);
+    assert.equal(fetches, 0);
   });
 
   test('advertises only the one wire format the inline executor emits', () => {

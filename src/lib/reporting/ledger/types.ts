@@ -292,6 +292,8 @@ export interface ReportingLedgerObligationV1 {
   publicationOffsets: number[];
   /** Successful source publication reads, including unchanged provisional snapshots. */
   publicationReadCount?: number;
+  /** Committed publications present when the latest successful source read completed. */
+  committedPublicationCountAtLastRead?: number;
   /** Latest successful source read, including one suppressed by change-only publication. */
   lastSourceRead?: {
     sourcePublicationId: string;

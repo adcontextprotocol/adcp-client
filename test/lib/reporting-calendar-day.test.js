@@ -827,6 +827,46 @@ const {
   reportingPeriodSchedule,
 } = require('../../dist/lib/reporting/ledger/schedule.js');
 
+test('sub-day local ordinals skip ordinary days when looking up a distant period', () => {
+  const anchor = '2026-10-02T13:30:00.000Z';
+  const { reportingSubDailyLocalBoundariesV1 } = require('../../dist/lib/reporting/subscriptions/calendar.js');
+  const schedule = reportingPeriodSchedule({
+    sourceTimezone: 'Australia/Lord_Howe',
+    installedAt: anchor,
+    schedule: {
+      anchor,
+      periodMilliseconds: 3_600_000,
+      periodDuration: 'PT1H',
+      alignment: 'source_timezone',
+      periodTimezone: 'Australia/Lord_Howe',
+    },
+  });
+  const target = Date.parse('2031-10-02T13:30:00.000Z');
+  const firstDay = Date.parse('2026-10-03T00:00:00.000Z') / 86_400_000;
+  const targetDay = Date.parse('2031-10-03T00:00:00.000Z') / 86_400_000;
+  let expectedOrdinal = 0;
+  for (let day = firstDay; day < targetDay; day += 1) {
+    expectedOrdinal += reportingSubDailyLocalBoundariesV1('Australia/Lord_Howe', day, 3_600_000).length;
+  }
+  const targetDayBoundaries = reportingSubDailyLocalBoundariesV1('Australia/Lord_Howe', targetDay, 3_600_000);
+  expectedOrdinal += targetDayBoundaries.findLastIndex(boundary => boundary <= target);
+  const formatToParts = Intl.DateTimeFormat.prototype.formatToParts;
+  let conversions = 0;
+  Intl.DateTimeFormat.prototype.formatToParts = function (...args) {
+    conversions += 1;
+    return formatToParts.apply(this, args);
+  };
+  try {
+    const ordinal = schedule.floor(target);
+    assert.equal(ordinal, expectedOrdinal);
+    assert.ok(schedule.boundary(ordinal) <= target);
+    assert.ok(schedule.boundary(ordinal + 1) > target);
+    assert.ok(conversions < 30_000, `five-year ordinal lookup used ${conversions} timezone conversions`);
+  } finally {
+    Intl.DateTimeFormat.prototype.formatToParts = formatToParts;
+  }
+});
+
 test('calendar generation refuses a host with different frozen timezone rules', async t => {
   const calendar = { zone: 'UTC', boundaries: ['2026-03-08T00:00:00.000Z'] };
   t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });

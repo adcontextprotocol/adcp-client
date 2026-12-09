@@ -795,8 +795,11 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           const adjustments = await listAdjustmentMetadataFromStore(options.store, obligation.reporting_obligation_id);
           const publicationCount = previous.length + adjustments.length;
           if (workerOptions.initialPublicationOnly && publicationCount > 0) continue;
+          const committedAtLastRead =
+            obligation.committedPublicationCountAtLastRead ?? obligation.publicationReadCount ?? publicationCount;
+          const recoveredCommittedReads = Math.max(0, publicationCount - committedAtLastRead);
           const completedPublicationReads = Math.max(
-            obligation.publicationReadCount ?? publicationCount,
+            (obligation.publicationReadCount ?? publicationCount) + recoveredCommittedReads,
             publicationCount
           );
           if (publicationCount > 0) {
@@ -909,7 +912,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           const latestSuccessfulRead = latestSourceRead(
             obligation.lastSourceRead,
             latestPublication,
-            publicationCount > (obligation.publicationReadCount ?? publicationCount)
+            recoveredCommittedReads > 0
           );
           const replaysCommittedPublication = sameSourcePublication(latestPublication, manifest);
           const repeatsSuccessfulRead = sameSourcePublication(latestSuccessfulRead, manifest);
@@ -924,9 +927,11 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           validateManifestFinalityForObligation(obligation, manifest);
           const unchangedProvisionalSnapshot =
             !replaysCommittedPublication &&
+            obligation.schedule.periodMilliseconds < DAY_MILLISECONDS &&
             offering.publicationClass === 'PROVISIONAL_SNAPSHOT' &&
             latestSuccessfulRead?.sourceContentFingerprint !== undefined &&
             latestSuccessfulRead.sourceContentFingerprint === manifest.publication.contentFingerprint;
+          let committedPublicationCount = publicationCount;
           if (!replaysCommittedPublication && !unchangedProvisionalSnapshot) {
             if (previous.some(value => value.finality === 'official')) {
               const official = previous.find(value => value.finality === 'official')!;
@@ -940,10 +945,12 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               );
               const committed = await options.store.commitAdjustment(adjustment, lease);
               if (committed.inserted) counts.revisionsCommitted += 1;
+              if (committed.inserted) committedPublicationCount += 1;
             } else {
               const revision = buildRevision(obligation, result.response.manifest, manifest, rows, previous);
               const committed = await options.store.commitRevision(revision, lease);
               if (committed.inserted) counts.revisionsCommitted += 1;
+              if (committed.inserted) committedPublicationCount += 1;
             }
           }
           const completedAfterRead = completedPublicationReads + 1;
@@ -952,6 +959,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           obligation.nextAttemptAt = nextAt ?? nowValue.toISOString();
           if (obligation.publicationOffsets.length > 0) {
             obligation.publicationReadCount = completedAfterRead;
+            obligation.committedPublicationCountAtLastRead = committedPublicationCount;
             obligation.lastSourceRead = {
               sourcePublicationId: manifest.publication.publicationId,
               sourceContentFingerprint: manifest.publication.contentFingerprint,
@@ -2426,7 +2434,9 @@ function assertScheduleIdentityMatchesBoundaries(
     assertReportingLocalSubdaySchedule(schedule, sourceTimezone);
     return;
   }
-  if (schedule.alignment === 'utc') assertReportingUtcAlignedSourceTimezone(sourceTimezone, now);
+  if (schedule.alignment === 'utc' && isElapsedSubdaySchedule(schedule)) {
+    assertReportingUtcAlignedSourceTimezone(sourceTimezone, now);
+  }
   const originMs = reportingScheduleOriginV1(schedule.alignment, sourceTimezone);
   const offset = anchorMs - originMs;
   const phase = ((offset % schedule.periodMilliseconds) + schedule.periodMilliseconds) % schedule.periodMilliseconds;

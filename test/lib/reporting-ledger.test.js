@@ -1924,14 +1924,13 @@ describe('seller reporting ledger', () => {
     const store = new MemoryLedgerStore();
     const request = redactedReportingSourceRequestV1();
     let completeNotificationAttempts = 0;
-    let snapshotNumber = 0;
-    const source = createInlineReportingSourceExecutor(() => {
-      snapshotNumber += 1;
-      return [
-        { media_buy_id: 'fixture-media-buy', impressions: snapshotNumber === 1 ? 3 : 4, spend: '1.2500' },
+    const source = createInlineReportingSourceExecutor(
+      () => [
+        { media_buy_id: 'fixture-media-buy', impressions: 3, spend: '1.2500' },
         { media_buy_id: 'fixture-media-buy', impressions: 0, spend: 0 },
-      ];
-    }, redactedReportingSourceOfferingV1);
+      ],
+      redactedReportingSourceOfferingV1
+    );
     const producer = createReportingProducer({
       store,
       source,
@@ -2331,11 +2330,19 @@ describe('seller reporting ledger', () => {
     offering.windowing.maximumWindow = 'PT5M';
     offering.cadence.fastestSafeCadence = 'PT5M';
     let fetches = 0;
-    const source = createInlineReportingSourceExecutor(() => {
-      fetches += 1;
-      if (fetches < 3) return [];
-      return [{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 1, spend: '0.10' }];
-    }, offering);
+    const source = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive sub-day periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => {
+          fetches += 1;
+          if (fetches < 3) return [];
+          return [{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 1, spend: '0.10' }];
+        },
+      }
+    );
     const producer = createReportingProducer({
       store,
       source,
@@ -2423,7 +2430,7 @@ describe('seller reporting ledger', () => {
     assert.equal(revisions.length, 2);
     assert.equal(revisions[0].binding.rowCount, 0);
     assert.equal(revisions[1].binding.rowCount, 1);
-    assert.equal(fetches, 3, 'crash recovery replays the committed source execution key');
+    assert.equal(fetches, 3, 'a durable commit does not repeat the source execution');
   });
 
   test('compares change-only re-reads with a revision committed before worker recovery', async () => {
@@ -2435,10 +2442,20 @@ describe('seller reporting ledger', () => {
     offering.windowing.maximumWindow = 'PT5M';
     offering.cadence.fastestSafeCadence = 'PT5M';
     let fetches = 0;
-    const source = createInlineReportingSourceExecutor(() => {
-      fetches += 1;
-      return fetches === 1 ? [] : [{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 1, spend: '0.10' }];
-    }, offering);
+    const source = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive sub-day periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => {
+          fetches += 1;
+          return fetches === 1
+            ? []
+            : [{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 1, spend: '0.10' }];
+        },
+      }
+    );
     const producer = createReportingProducer({
       store,
       source,
@@ -2504,6 +2521,167 @@ describe('seller reporting ledger', () => {
     assert.equal(unchanged.revisionsCommitted, 0);
     assert.equal((await store.listRevisions(obligation.reporting_obligation_id)).length, 2);
     assert.equal(fetches, 3, 'the later scheduled read still executes once');
+  });
+
+  test('advances an hourly read key after a suppressed read and a committed crash', async () => {
+    const store = new MemoryLedgerStore();
+    const request = redactedReportingSourceRequestV1();
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT1H';
+    offering.windowing.maximumWindow = 'PT1H';
+    offering.cadence.fastestSafeCadence = 'PT1H';
+    const row = impressions => ({
+      media_buy_id: request.coverage.mediaBuyIds[0],
+      impressions,
+      spend: '0.10',
+    });
+    let firstReads = 0;
+    const source = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive hourly periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => [row(++firstReads < 3 ? 1 : 2)],
+      }
+    );
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const anchor = Date.parse(request.period.start);
+    const hour = 60 * 60_000;
+    await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'pacing',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: hour,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 4 * hour,
+        restatementMilliseconds: [hour, 2 * hour, 3 * hour],
+        periodDuration: 'PT1H',
+        alignment: 'source_timezone',
+        periodTimezone: 'UTC',
+        deliverySlaDuration: 'PT0S',
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+    [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+    const [obligation] = await producer.planObligations(new Date(anchor + hour).toISOString());
+    const obligationId = obligation.reporting_obligation_id;
+
+    const initial = await producer.runWorker({ now: () => new Date(anchor + hour + 1), maxIterations: 1 });
+    const suppressed = await producer.runWorker({ now: () => new Date(anchor + 2 * hour), maxIterations: 1 });
+    assert.equal(initial.revisionsCommitted, 1);
+    assert.equal(suppressed.revisionsCommitted, 0);
+    assert.equal(store.obligations.get(obligationId).publicationReadCount, 2);
+
+    const commitRevision = store.commitRevision.bind(store);
+    store.commitRevision = async (...args) => {
+      const committed = await commitRevision(...args);
+      throw new Error('fixture worker interruption after durable commit');
+    };
+    const interrupted = await producer.runWorker({
+      now: () => new Date(anchor + 3 * hour),
+      maxIterations: 1,
+      retryDelayMilliseconds: 1,
+    });
+    assert.equal(interrupted.failed, 1);
+    store.commitRevision = commitRevision;
+    assert.equal((await store.listRevisions(obligationId)).length, 2);
+
+    let freshReads = 0;
+    const freshSource = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive hourly periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => {
+          freshReads += 1;
+          return [row(3)];
+        },
+      }
+    );
+    const recoveredProducer = createReportingProducer({
+      store,
+      source: freshSource,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const recovered = await recoveredProducer.runWorker({
+      now: () => new Date(anchor + 3 * hour + 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(recovered.failed, 0);
+    assert.equal(recovered.revisionsCommitted, 0);
+    assert.equal(freshReads, 0, 'the committed read is already complete');
+    assert.equal(store.obligations.get(obligationId).nextAttemptAt, new Date(anchor + 4 * hour).toISOString());
+
+    const next = await recoveredProducer.runWorker({ now: () => new Date(anchor + 4 * hour), maxIterations: 1 });
+    assert.equal(next.revisionsCommitted, 1);
+    assert.equal(freshReads, 1);
+    assert.deepEqual(
+      (await store.listRevisions(obligationId)).map(value => value.rows[0].impressions),
+      [1, 2, 3]
+    );
+  });
+
+  test('keeps UTC-aligned daily producer installations in stable non-UTC source zones', async () => {
+    const request = redactedReportingSourceRequestV1();
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.sourceTimezone.ianaTimezone = 'Asia/Kolkata';
+    const producer = createReportingProducer({
+      store: new MemoryLedgerStore(),
+      source: createInlineReportingSourceExecutor(() => [], offering),
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+
+    const installed = await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'Asia/Kolkata',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+        periodDuration: 'P1D',
+        alignment: 'utc',
+        deliverySlaDuration: 'PT0S',
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+
+    assert.equal(installed.sourceTimezone, 'Asia/Kolkata');
   });
 
   describe('conditional (partial-support) metrics', () => {

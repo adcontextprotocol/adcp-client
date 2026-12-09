@@ -154,6 +154,7 @@ function zonedFixture(
     accountResolved,
     retentionDays,
     evictSettled,
+    windowFetch,
   } = {}
 ) {
   const zoned = adapter();
@@ -185,6 +186,13 @@ function zonedFixture(
             period_timezone_policy: 'fixed',
             period_timezone: periodTimezone ?? timezone,
           };
+  if (windowFetch) {
+    zoned.executor = createInlineReportingSourceExecutor(zoned.fetchSlice, zoned.sourceOffering, {
+      replayRetention: zoned.inlineReplayRetention,
+      windowDeliveryFetch: zoned.fetchSlice,
+    });
+    delete zoned.fetchSlice;
+  }
   return serviceFixture({
     adapters: { fixture: zoned },
     resolveSource: account => ({
@@ -2120,6 +2128,7 @@ describe('ReliableReportingService', () => {
       minimumWindow: 'PT5M',
       retentionDays: 400,
       evictSettled: true,
+      windowFetch: true,
     });
     await service.installConfiguration(
       configuration({

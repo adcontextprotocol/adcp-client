@@ -386,36 +386,59 @@ function reportingLocalSubdaySchedule(configuration: ReportingLedgerConfiguratio
   };
   const baseIndex = boundariesForDay(baseDay).indexOf(base);
   if (baseIndex < 0) throw new RangeError('Reporting schedule base is not a source-local period boundary');
-  const dayOffsets = new Map<number, number>([[baseDay, -baseIndex]]);
-  let firstDay = baseDay;
-  let lastDay = baseDay;
+  const regularDayCount = DAY / schedule.periodMilliseconds;
+  const civilDayBoundaries = new Map<number, number>();
+  const civilDayBoundary = (day: number): number => {
+    let boundary = civilDayBoundaries.get(day);
+    if (boundary === undefined) {
+      boundary = civilBoundary(day, sourceTimezone);
+      civilDayBoundaries.set(day, boundary);
+    }
+    return boundary;
+  };
+  const dayCounts = new Map<number, number>();
+  const countForDay = (day: number): number => {
+    let count = dayCounts.get(day);
+    if (count === undefined) {
+      try {
+        count =
+          civilDayBoundary(day + 1) - civilDayBoundary(day) === DAY ? regularDayCount : boundariesForDay(day).length;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        count = boundariesForDay(day).length;
+      }
+      dayCounts.set(day, count);
+    }
+    return count;
+  };
+  const irregularDayCounts = new Map<number, number>();
+  let firstInspectedDay = baseDay;
+  let lastInspectedDay = baseDay;
+  const inspectDay = (day: number): void => {
+    const count = countForDay(day);
+    if (count !== regularDayCount) irregularDayCounts.set(day, count);
+  };
   const offsetForDay = (day: number): number => {
-    while (day < firstDay) {
-      const preceding = firstDay - 1;
-      dayOffsets.set(preceding, dayOffsets.get(firstDay)! - boundariesForDay(preceding).length);
-      firstDay = preceding;
+    if (day < firstInspectedDay) {
+      for (let current = day; current < firstInspectedDay; current += 1) inspectDay(current);
+      firstInspectedDay = day;
     }
-    while (day > lastDay) {
-      const following = lastDay + 1;
-      dayOffsets.set(following, dayOffsets.get(lastDay)! + boundariesForDay(lastDay).length);
-      lastDay = following;
+    if (day > lastInspectedDay) {
+      for (let current = lastInspectedDay; current < day; current += 1) inspectDay(current);
+      lastInspectedDay = day;
     }
-    return dayOffsets.get(day)!;
+    let offset = (day - baseDay) * regularDayCount - baseIndex;
+    for (const [changedDay, count] of irregularDayCounts) {
+      if (day > baseDay && changedDay >= baseDay && changedDay < day) offset += count - regularDayCount;
+      if (day < baseDay && changedDay >= day && changedDay < baseDay) offset -= count - regularDayCount;
+    }
+    return offset;
   };
   const dayForOrdinal = (ordinal: number): number => {
-    while (ordinal < offsetForDay(firstDay)) offsetForDay(firstDay - 1);
-    while (ordinal >= offsetForDay(lastDay) + boundariesForDay(lastDay).length) offsetForDay(lastDay + 1);
-    let low = firstDay;
-    let high = lastDay;
-    while (low <= high) {
-      const day = Math.floor((low + high) / 2);
-      const offset = offsetForDay(day);
-      const length = boundariesForDay(day).length;
-      if (ordinal < offset) high = day - 1;
-      else if (ordinal >= offset + length) low = day + 1;
-      else return day;
-    }
-    throw new RangeError('Reporting period ordinal did not resolve to a local day');
+    let day = baseDay + Math.floor((ordinal + baseIndex) / regularDayCount);
+    while (ordinal < offsetForDay(day)) day -= 1;
+    while (ordinal >= offsetForDay(day) + countForDay(day)) day += 1;
+    return day;
   };
   const boundary = (ordinal: number): number => {
     if (!Number.isSafeInteger(ordinal)) throw new TypeError('Reporting period ordinal must be a safe integer');
