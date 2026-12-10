@@ -1519,7 +1519,9 @@ function isValidReportDefinition(value: unknown): value is Record<string, any> {
   if (
     !isRecord(calendar) ||
     !hasOnlyKeys(calendar, ['timezone_basis', 'timezone']) ||
-    !['utc', 'account_timezone', 'configured_timezone'].includes(String(calendar.timezone_basis)) ||
+    !['utc', 'account_timezone', 'schedule_timezone', 'configured_timezone'].includes(
+      String(calendar.timezone_basis)
+    ) ||
     (calendar.timezone_basis === 'configured_timezone'
       ? typeof calendar.timezone !== 'string' || calendar.timezone.length === 0 || calendar.timezone.length > 255
       : calendar.timezone !== undefined)
