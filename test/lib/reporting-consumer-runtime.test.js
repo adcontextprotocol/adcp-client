@@ -512,6 +512,129 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
+  test('reports the original account generation when a read completes after roster replacement', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    let started;
+    let release;
+    const readStarted = new Promise(resolve => {
+      started = resolve;
+    });
+    const readGate = new Promise(resolve => {
+      release = resolve;
+    });
+    let readAborted;
+    let replacementReads = 0;
+    const results = [];
+    const original = {
+      ...account({
+        async getReportingStatus(_request, { signal }) {
+          started();
+          await readGate;
+          readAborted = signal.aborted;
+          return page({ checkpoint: 'original-generation' });
+        },
+        async syncReportingReceipts() {
+          return { status: 'completed', results: [] };
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const replacement = {
+      ...account({
+        async getReportingStatus() {
+          replacementReads += 1;
+          return page({ checkpoint: 'replacement-generation' });
+        },
+        async syncReportingReceipts() {
+          return { status: 'completed', results: [] };
+        },
+      }),
+      accountGenerationToken: 'generation-2',
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-generation-result',
+      runOnStart: false,
+      onResult(result) {
+        results.push(result);
+      },
+    });
+    try {
+      const running = consumer.runAccount(ACCOUNT_ID);
+      await readStarted;
+      consumer.replaceAccounts([replacement]);
+      release();
+      assert.equal((await running).state, 'reconciled');
+      assert.equal(readAborted, false);
+      assert.equal(replacementReads, 0);
+      assert.equal(results.length, 1);
+      assert.equal(results[0].accountGenerationToken, 'generation-1');
+    } finally {
+      release();
+      await consumer.stop();
+    }
+  });
+
+  test('reports the original account generation when a read fails after roster replacement', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    let started;
+    let release;
+    let observed;
+    const readStarted = new Promise(resolve => {
+      started = resolve;
+    });
+    const readGate = new Promise(resolve => {
+      release = resolve;
+    });
+    const errorObserved = new Promise(resolve => {
+      observed = resolve;
+    });
+    let readAborted;
+    const original = {
+      ...account({
+        async getReportingStatus(_request, { signal }) {
+          started();
+          await readGate;
+          readAborted = signal.aborted;
+          throw new Error('original read failed');
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const replacement = {
+      ...account({
+        async getReportingStatus() {
+          return page({ checkpoint: 'replacement-generation' });
+        },
+      }),
+      accountGenerationToken: 'generation-2',
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-generation-error',
+      runOnStart: true,
+      onError(error, accountId, context) {
+        observed({ error, accountId, context });
+      },
+    });
+    try {
+      consumer.start();
+      await readStarted;
+      consumer.replaceAccounts([replacement]);
+      release();
+      const { error, accountId, context } = await errorObserved;
+      assert.equal(error.message, 'original read failed');
+      assert.equal(accountId, ACCOUNT_ID);
+      assert.equal(context.accountGenerationToken, 'generation-1');
+      assert.equal(readAborted, false);
+    } finally {
+      release();
+      await consumer.stop();
+    }
+  });
+
   test('runs a follow-up reconciliation for a notification received during older work', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();

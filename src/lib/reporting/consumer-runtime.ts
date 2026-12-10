@@ -47,6 +47,8 @@ export interface ReliableReportingConsumerAccountV1<TCredential = unknown> {
   consumerScope: string;
   /** Must match `reconciliation.request.account.account_id`. */
   accountId: string;
+  /** Non-secret, caller-owned identity for this configuration; callbacks echo the run's original value. */
+  accountGenerationToken?: string;
   /** Full-snapshot reconciliation inputs. Durable stores are injected by this runtime. */
   reconciliation: Omit<ReconcileReportingOptions<TCredential>, DurableOptionKeys>;
   /**
@@ -132,6 +134,8 @@ export interface ReliableReportingConsumerErrorContextV1 {
   consumerScope: string;
   accountId: string;
   reason: ReliableReportingConsumerRunReasonV1;
+  /** The configured account generation used by this run, when supplied. */
+  accountGenerationToken?: string;
 }
 
 export type ReliableReportingConsumerRunResultV1 = ReliableReportingConsumerErrorContextV1 &
@@ -335,6 +339,18 @@ function changePageRecordCount(response: Record<string, unknown>): number {
   ].reduce((count, field) => count + (Array.isArray(response[field]) ? response[field].length : 0), 0);
 }
 
+function accountRunContext<TCredential>(
+  account: ReliableReportingConsumerAccountV1<TCredential>,
+  reason: ReliableReportingConsumerRunReasonV1
+): ReliableReportingConsumerErrorContextV1 {
+  return {
+    consumerScope: account.consumerScope,
+    accountId: account.accountId,
+    reason,
+    ...(account.accountGenerationToken === undefined ? {} : { accountGenerationToken: account.accountGenerationToken }),
+  };
+}
+
 export function createReliableReportingConsumerV1<TCredential = unknown>(
   input: CreateReliableReportingConsumerOptionsV1<TCredential>
 ): ReliableReportingConsumerV1<TCredential> {
@@ -382,6 +398,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     for (const account of configured) {
       boundedString(account.consumerScope, 'consumerScope', 4_096);
       boundedString(account.accountId, 'accountId', 512);
+      if (account.accountGenerationToken !== undefined) {
+        boundedString(account.accountGenerationToken, 'accountGenerationToken', 512);
+      }
       const inlineAccountId = accountIdFromRequest(account.reconciliation.request);
       if (inlineAccountId !== undefined && inlineAccountId !== account.accountId) {
         throw new TypeError(`reporting consumer account ${account.accountId} does not match its request account`);
@@ -405,7 +424,10 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   const shutdownAbort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let tickPromise: Promise<void> | undefined;
-  const active = new Map<string, Promise<ReliableReportingConsumerRunResultV1>>();
+  const active = new Map<
+    string,
+    { account: ReliableReportingConsumerAccountV1<TCredential>; work: Promise<ReliableReportingConsumerRunResultV1> }
+  >();
   let activeSlots = 0;
   const slotWaiters: Array<() => void> = [];
   const withAccountSlot = async <T>(work: () => Promise<T>): Promise<T> => {
@@ -427,11 +449,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     try {
       await options.onResult?.(result);
     } catch (error) {
-      await reportError(error, {
-        consumerScope: result.consumerScope,
-        accountId: result.accountId,
-        reason: result.reason,
-      });
+      await reportError(error, result);
     }
   };
 
@@ -453,7 +471,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       return;
     }
     try {
-      await options.onError(error, diagnostic.accountId, { ...diagnostic });
+      await options.onError(error, diagnostic.accountId, {
+        ...diagnostic,
+        ...(context.accountGenerationToken === undefined
+          ? {}
+          : { accountGenerationToken: context.accountGenerationToken }),
+      });
     } catch {
       // Observability must not turn a completed or failed reconciliation into
       // an unhandled rejection in the scheduler.
@@ -485,7 +508,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           try {
             await runSelectedAccount(queued, reason);
           } catch (error) {
-            await reportError(error, { consumerScope: queued.consumerScope, accountId: queued.accountId, reason });
+            await reportError(error, accountRunContext(queued, reason));
           }
         }
       })
@@ -497,12 +520,13 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     reason: ReliableReportingConsumerRunReasonV1
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = { consumerScope: account.consumerScope, accountId: account.accountId };
+    const context = accountRunContext(account, reason);
     const claimedLease = await options.persistence.workLeases.claim({
       key,
       ownerToken: options.ownerToken,
       leaseMilliseconds,
     });
-    if (!claimedLease) return { ...key, reason, state: 'busy' };
+    if (!claimedLease) return { ...context, state: 'busy' };
     let lease: ReportingConsumerWorkLeaseV1 = claimedLease;
 
     const leaseAbort = new AbortController();
@@ -586,7 +610,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             true
           );
           if (!delta.changed) {
-            if (leaseLost) return { ...key, reason, state: 'lease_lost' };
+            if (leaseLost) return { ...context, state: 'lease_lost' };
             await advanceCheckpoint(
               options.persistence.changesCheckpointStore,
               key,
@@ -596,8 +620,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
               assertLeaseCurrent
             );
             const unchanged: ReliableReportingConsumerRunResultV1 = {
-              ...key,
-              reason,
+              ...context,
               state: 'unchanged',
               changesCheckpoint: delta.changesCheckpoint,
             };
@@ -605,9 +628,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             return unchanged;
           }
         } catch (error) {
-          if (leaseLost) return { ...key, reason, state: 'lease_lost' };
+          if (leaseLost) return { ...context, state: 'lease_lost' };
           cursorRecovered = true;
-          await reportError(error, { ...key, reason });
+          await reportError(error, context);
         }
       }
 
@@ -630,8 +653,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ),
         pendingConsumerStatusScope: account.consumerScope,
       } as ReconcileReportingOptions<TCredential>);
-      if (shutdownAbort.signal.aborted) return { ...key, reason, state: 'stopping' };
-      if (leaseLost) return { ...key, reason, state: 'lease_lost' };
+      if (shutdownAbort.signal.aborted) return { ...context, state: 'stopping' };
+      if (leaseLost) return { ...context, state: 'lease_lost' };
       if (reconciliation.ledger.accountId !== account.accountId) {
         throw consumerError(
           'ACCOUNT_SCOPE_MISMATCH',
@@ -652,19 +675,18 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           );
           checkpointAdvanced = true;
         } catch (error) {
-          await reportError(error, { ...key, reason });
+          await reportError(error, context);
         }
       } else if (previous && options.persistence.changesCheckpointStore.clear) {
         try {
           assertLeaseCurrent();
           await options.persistence.changesCheckpointStore.clear(key, previous.checkpoint, lease);
         } catch (error) {
-          await reportError(error, { ...key, reason });
+          await reportError(error, context);
         }
       }
       const completed: ReliableReportingConsumerRunResultV1 = {
-        ...key,
-        reason,
+        ...context,
         state: 'reconciled',
         ...(checkpoint && checkpointAdvanced ? { changesCheckpoint: checkpoint } : {}),
         cursorRecovered,
@@ -674,17 +696,17 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       return completed;
     } catch (error) {
       if (shutdownAbort.signal.aborted) {
-        return { ...key, reason, state: 'stopping' };
+        return { ...context, state: 'stopping' };
       }
       if (leaseLost || leaseAbort.signal.aborted) {
-        return { ...key, reason, state: 'lease_lost' };
+        return { ...context, state: 'lease_lost' };
       }
       throw error;
     } finally {
       leaseFinished = true;
       clearInterval(renewal);
       if (expiryTimer) clearTimeout(expiryTimer);
-      await options.persistence.workLeases.release(lease).catch(error => reportError(error, { ...key, reason }));
+      await options.persistence.workLeases.release(lease).catch(error => reportError(error, context));
     }
   };
 
@@ -695,24 +717,20 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     const key = runtimeAccountKey(account.consumerScope, account.accountId);
     if (stopped)
       return Promise.resolve({
-        consumerScope: account.consumerScope,
-        accountId: account.accountId,
-        reason,
+        ...accountRunContext(account, reason),
         state: 'stopping',
       });
     const existing = active.get(key);
-    if (existing) return existing;
+    if (existing) return existing.work;
     const work = withAccountSlot(() =>
       stopped
         ? Promise.resolve({
-            consumerScope: account.consumerScope,
-            accountId: account.accountId,
-            reason,
+            ...accountRunContext(account, reason),
             state: 'stopping' as const,
           })
         : execute(account, reason)
     ).finally(() => active.delete(key));
-    active.set(key, work);
+    active.set(key, { account, work });
     return work;
   };
 
@@ -739,11 +757,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       try {
         results.push(await runSelectedAccount(account, 'principal.changed'));
       } catch (error) {
-        await reportError(error, {
-          consumerScope: account.consumerScope,
-          accountId: account.accountId,
-          reason: 'principal.changed',
-        });
+        await reportError(error, accountRunContext(account, 'principal.changed'));
       }
     }
     return results;
@@ -855,7 +869,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       shutdownAbort.abort(consumerError('WORK_STOPPING', 'reporting consumer is stopping'));
       if (timer) clearTimeout(timer);
       await tickPromise;
-      await Promise.allSettled([...active.values()]);
+      await Promise.allSettled([...active.values()].map(({ work }) => work));
     },
     replaceAccounts(configured) {
       if (stopped) throw new Error('Reliable reporting consumer is stopped');
@@ -914,9 +928,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       };
       if (await options.persistence.notifications?.isProcessed(notificationIdentity)) {
         return {
-          consumerScope: account.consumerScope,
-          accountId: account.accountId,
-          reason: notification.notification_type,
+          ...accountRunContext(account, notification.notification_type),
           state: 'duplicate',
         };
       }
@@ -924,22 +936,16 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const existing = active.get(accountKey);
       if (existing) {
         try {
-          await existing;
+          await existing.work;
         } catch (error) {
-          await reportError(error, {
-            consumerScope: account.consumerScope,
-            accountId: account.accountId,
-            reason: notification.notification_type,
-          });
+          await reportError(error, accountRunContext(existing.account, notification.notification_type));
         }
         // A concurrent delivery of this same logical notification may have
         // completed while we waited. Different notifications always receive a
         // follow-up read after the older in-flight snapshot settles.
         if (await options.persistence.notifications?.isProcessed(notificationIdentity)) {
           return {
-            consumerScope: account.consumerScope,
-            accountId: account.accountId,
-            reason: notification.notification_type,
+            ...accountRunContext(account, notification.notification_type),
             state: 'duplicate',
           };
         }
