@@ -2909,6 +2909,66 @@ describe('the buyer reads a revision when the seller lists it, not at the consum
     );
   });
 
+  test('bounded runs drain overdue revisions oldest first', async () => {
+    const seller = await harness();
+    const expected = [0, 1, 2].map(day => expectedPeriod(seller.request, seller.anchor + day * DAY));
+    await seller.producer.planObligations(new Date(seller.anchor + 3 * DAY).toISOString());
+    const committed = await seller.producer.runWorker({
+      now: () => new Date(seller.anchor + 3 * DAY + HOUR),
+      maxIterations: 6,
+    });
+    assert.equal(committed.revisionsCommitted, 3);
+
+    const revisions = new Map();
+    for (const obligation of seller.store.obligations.values()) {
+      const [revision] = await seller.store.listRevisions(obligation.reporting_obligation_id);
+      revisions.set(obligation.period.start, revision.reporting_revision_id);
+    }
+    const reads = [];
+    const read = seller.client.getMediaBuyDelivery;
+    const systemNow = Date.now;
+    let wallClock = systemNow();
+    seller.client.getMediaBuyDelivery = async params => {
+      reads.push(params.reporting_revision_id);
+      const response = await read(params);
+      wallClock += 201;
+      return response;
+    };
+
+    const at = seller.anchor + 3 * DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const request = {
+      account: seller.request.account,
+      period: { start: expected[0].periodStart, end: expected[2].periodEnd },
+    };
+    const newestFirst = [...expected].reverse();
+    let first;
+    let second;
+    try {
+      Date.now = () => wallClock;
+      first = await seller.reconcile(at, newestFirst, {
+        request,
+        ledgerLimits: { maxLoadMs: 200 },
+      });
+      seller.observeAt(at + HOUR);
+      second = await seller.reconcile(at + HOUR, newestFirst, {
+        request,
+        ledgerLimits: { maxLoadMs: 200 },
+      });
+    } finally {
+      Date.now = systemNow;
+    }
+
+    assert.deepEqual(reads, [revisions.get(expected[0].periodStart), revisions.get(expected[1].periodStart)]);
+    assert.equal(first.postedConsumerStatuses[0].period.start, expected[0].periodStart);
+    assert.equal(second.postedConsumerStatuses[0].period.start, expected[1].periodStart);
+    assert.equal(
+      second.consumerStatuses.find(plan => plan.period.start === expected[2].periodStart).suppressed,
+      'local_budget_exhausted',
+      'the bounded second run leaves the newest incomplete revision for a later run'
+    );
+  });
+
   test('an unknown revisionReadTiming is refused', async () => {
     const { seller, expected, end } = await daily();
     await assert.rejects(seller.reconcile(end + 3 * HOUR, expected, { revisionReadTiming: 'eventually' }), {

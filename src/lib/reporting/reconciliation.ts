@@ -4211,11 +4211,25 @@ export async function reconcileReporting<TCredential = unknown>(
   const readDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
   const plans = evaluated.consumerStatuses;
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
-  // Overdue periods read first. They carry the duty, so a budget spent on
-  // early reads must never starve them; results keep the planned order.
-  const readOrder = [...plans.keys()].sort(
-    (left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue)
-  );
+  // Overdue periods read first. Within that class, unfinished chains precede
+  // checks against an existing leaf, then the earliest deadline and period.
+  // A bounded run therefore advances the oldest incomplete work instead of
+  // spending every pass re-reading a leaf that is likely unchanged. Results
+  // still keep the planned order.
+  const readOrder = [...plans.keys()].sort((left, right) => {
+    const leftPlan = plans[left]!;
+    const rightPlan = plans[right]!;
+    return (
+      Number(rightPlan.overdue) - Number(leftPlan.overdue) ||
+      Number(leftPlan.supersedesReportingStatusId !== undefined) -
+        Number(rightPlan.supersedesReportingStatusId !== undefined) ||
+      (leftPlan.deadline ?? leftPlan.period.end).localeCompare(rightPlan.deadline ?? rightPlan.period.end) ||
+      leftPlan.period.start.localeCompare(rightPlan.period.start) ||
+      leftPlan.deliveryConfigId.localeCompare(rightPlan.deliveryConfigId) ||
+      leftPlan.deliveryConfigVersion - rightPlan.deliveryConfigVersion ||
+      leftPlan.reportDefinitionId.localeCompare(rightPlan.reportDefinitionId)
+    );
+  });
   let budgetExhausted = false;
   for (const index of readOrder) {
     const plan = plans[index]!;
