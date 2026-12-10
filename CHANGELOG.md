@@ -1,5 +1,14 @@
 # Changelog
 
+## 17.3.2
+
+### Patch Changes
+
+- 9c81a3c: Drain Reliable Reporting revisions with no current consumer leaf before
+  revalidating acknowledged revisions, ordered by earliest deadline and period.
+  This lets bounded reconciliation runs make deterministic progress through an
+  overdue backlog even when callers provide periods newest first.
+
 ## 17.3.1
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@adcp/sdk",
-  "version": "17.3.1",
+  "version": "17.3.2",
   "description": "AdCP SDK — client, server, and compliance harnesses for the AdContext Protocol (MCP + A2A)",
   "workspaces": [
     ".",
