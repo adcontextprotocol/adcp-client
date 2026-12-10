@@ -21,6 +21,7 @@ const {
   reportingScheduleOriginV1,
 } = require('../../dist/lib/reporting/source/index.js');
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform.js');
+const { getValidator } = require('../../dist/lib/validation/schema-loader.js');
 const { MemoryLedgerStore } = require('../helpers/memory-reporting-ledger-store.js');
 const { createTestPrincipalLifecycle } = require('../helpers/principal-runtime.js');
 const { canonicalize } = require('../../dist/lib/utils/jcs.js');
@@ -565,7 +566,10 @@ describe('ReliableReportingService', () => {
   test('plans, produces, and serves one exact revision through the installed service', async () => {
     const calls = [];
     const reportingAdapter = adapter(calls);
-    const { service, store } = serviceFixture({ adapters: { fixture: reportingAdapter } });
+    const { service, store } = serviceFixture({
+      adapters: { fixture: reportingAdapter },
+      resolveConsumerId: context => context.authInfo.clientId,
+    });
     const now = new Date();
     const boundary = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const anchor = new Date(boundary - 86_400_000).toISOString();
@@ -596,7 +600,7 @@ describe('ReliableReportingService', () => {
     assert.deepEqual(exact.reporting_rows, []);
 
     const platform = service.install({
-      capabilities: { specialisms: [], config: {} },
+      capabilities: { specialisms: [], supported_versions: ['3.2', '3.3'], config: {} },
       accounts: {
         resolution: 'explicit',
         resolve: async ref => ({ id: ref?.account_id ?? 'account-a', ctx_metadata: {} }),
@@ -606,24 +610,80 @@ describe('ReliableReportingService', () => {
     const server = createAdcpServerFromPlatform(platform, {
       name: 'reporting-revision-test',
       version: '1.0.0',
-      adcpVersion: '3.2.1',
+      adcpVersion: '3.3.0',
+      defaultAdcpVersion: '3.2',
       validation: { requests: 'strict', responses: 'strict' },
     });
-    const wireExact = await server.dispatchTestRequest(
-      {
+    for (const [release, schemaRelease] of [
+      ['3.2', '3.2.8'],
+      ['3.3', '3.3.0'],
+    ]) {
+      const capabilityResult = await server.dispatchTestRequest({
         method: 'tools/call',
-        params: {
-          name: 'get_media_buy_delivery',
-          arguments: {
-            account: { account_id: 'account-a' },
-            reporting_revision_id: revision.reporting_revision_id,
-          },
+        params: { name: 'get_adcp_capabilities', arguments: { adcp_version: release } },
+      });
+      assert.notEqual(capabilityResult.isError, true, JSON.stringify(capabilityResult.structuredContent));
+      const advertised = capabilityResult.structuredContent.media_buy.reporting_delivery;
+      const taskNames = Object.entries(advertised)
+        .filter(([key]) => key.endsWith('_task') || key.endsWith('_tasks'))
+        .flatMap(([, value]) => (Array.isArray(value) ? value : [value]));
+      assert.deepEqual(taskNames.sort(), [
+        'get_media_buy_delivery',
+        'get_reporting_status',
+        'sync_accounts',
+        'sync_reporting_status',
+      ]);
+
+      const listed = await server.dispatchTestRequest({
+        method: 'tools/list',
+        params: { _meta: { adcp_version: release } },
+      });
+      const requests = {
+        sync_accounts: { idempotency_key: `reporting-capability-${release}`, accounts: [] },
+        sync_reporting_status: {
+          account: { account_id: 'account-a' },
+          idempotency_key: `reporting-status-capability-${release}`,
+          statuses: [
+            {
+              reporting_status_id: `reporting-status-capability-${release}`,
+              delivery_config_id: installed.configurationId,
+              delivery_config_version: 1,
+              report_definition_id: input.report_definition_id,
+              period: { start: anchor, end: new Date(boundary).toISOString(), source_timezone: 'UTC' },
+              consumer_status: 'obligation_missing',
+              status_as_of: new Date().toISOString(),
+            },
+          ],
         },
-      },
-      { authInfo: { clientId: 'buyer-a' } }
-    );
-    assert.notEqual(wireExact.isError, true, JSON.stringify(wireExact.structuredContent));
-    assert.equal(wireExact.structuredContent.reporting_revision.reporting_revision_id, revision.reporting_revision_id);
+        get_reporting_status: { account: { account_id: 'account-a' }, view: 'summary' },
+        get_media_buy_delivery: {
+          account: { account_id: 'account-a' },
+          reporting_revision_id: revision.reporting_revision_id,
+        },
+      };
+      for (const taskName of taskNames) {
+        assert.ok(
+          listed.tools.some(tool => tool.name === taskName),
+          `${taskName} absent from ${release} tools/list`
+        );
+        const request = { adcp_version: release, ...requests[taskName] };
+        const validateRequest = getValidator(taskName, 'request', schemaRelease);
+        assert.equal(validateRequest(request), true, JSON.stringify(validateRequest.errors));
+        const result = await server.dispatchTestRequest(
+          { method: 'tools/call', params: { name: taskName, arguments: request } },
+          { authInfo: { clientId: 'buyer-a' } }
+        );
+        assert.notEqual(result.isError, true, `${taskName} at ${release}: ${JSON.stringify(result.structuredContent)}`);
+        const validateResponse = getValidator(taskName, 'sync', schemaRelease);
+        assert.equal(validateResponse(result.structuredContent), true, JSON.stringify(validateResponse.errors));
+        if (taskName === 'get_media_buy_delivery') {
+          assert.equal(
+            result.structuredContent.reporting_revision.reporting_revision_id,
+            revision.reporting_revision_id
+          );
+        }
+      }
+    }
   });
 
   test('preserves source data-through precision through the ledger and reporting reads', async () => {
@@ -1285,7 +1345,7 @@ describe('ReliableReportingService', () => {
     );
   });
 
-  test('advertises Reliable Reporting only on the mounted protocol pin', async () => {
+  test('advertises Reliable Reporting on 3.2 but not pre-3.2', async () => {
     const { service } = serviceFixture();
     const platform = service.install({
       capabilities: {
@@ -1324,7 +1384,7 @@ describe('ReliableReportingService', () => {
       assert.equal(
         currentTools.tools.some(candidate => candidate.name === tool),
         true,
-        `${tool} missing from rc.4`
+        `${tool} missing from 3.2`
       );
     }
 
