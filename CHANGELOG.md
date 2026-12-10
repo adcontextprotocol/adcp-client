@@ -1,5 +1,14 @@
 # Changelog
 
+## 17.3.1
+
+### Patch Changes
+
+- 4c17c23: Reliable Reporting consumer accounts can provide a non-secret `accountGenerationToken`. Result and error callbacks echo the token from the account configuration used by the run, even when `replaceAccounts` updates the roster while that run is active. This lets a buyer retain correct result attribution without stopping active revision reads.
+- cef1fbb: The manifest inspector now accepts `native_version_ref` on a manifest file entry, as AdCP's `core/reporting-file-entry.json` allows, instead of refusing the whole manifest as `MANIFEST_INVALID`. Each object read passes the entry's decoded, unmodified version to `ReportingResourceReader.read` as `nativeVersionRef`, so a reader for a versioned store (an S3 VersionId, a GCS generation) can read exactly the bytes the manifest listed rather than whatever the key holds now. A value that is not a 1 to 1024 character string is still `MANIFEST_INVALID`.
+
+  The GCS resource reader reads a data object at that generation. The HTTPS reader refuses an object read that names a version, because a GET cannot select one.
+
 ## 17.3.0
 
 ### Minor Changes
