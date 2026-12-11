@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.3.4
+
+### Patch Changes
+
+- bbadd04: Keep a deferred exact-revision read from stopping later Reliable Reporting reads, and resume bounded consumer runs after the last revision attempted.
+
 ## 17.3.3
 
 ### Patch Changes
