@@ -391,6 +391,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const accounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
+  const revisionReadAfterByAccount = new Map<string, string>();
   const replaceAccounts = (configured: readonly ReliableReportingConsumerAccountV1<TCredential>[]): void => {
     if (!Array.isArray(configured)) throw new TypeError('reporting consumer accounts must be an array');
     const nextAccounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
@@ -416,6 +417,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     accountsById.clear();
     for (const [key, account] of nextAccounts) accounts.set(key, account);
     for (const [accountId, candidates] of nextById) accountsById.set(accountId, candidates);
+    for (const key of revisionReadAfterByAccount.keys()) {
+      if (!nextAccounts.has(key)) revisionReadAfterByAccount.delete(key);
+    }
   };
   replaceAccounts(options.accounts);
 
@@ -520,6 +524,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     reason: ReliableReportingConsumerRunReasonV1
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = { consumerScope: account.consumerScope, accountId: account.accountId };
+    const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
     const context = accountRunContext(account, reason);
     const claimedLease = await options.persistence.workLeases.claim({
       key,
@@ -642,7 +647,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ...(subscriptionExpected
           ? { expectedPeriods: [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected] }
           : {}),
-        client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
+        client: abortableClient(account.reconciliation.client, runSignal, account.accountId, reportingRevisionId => {
+          if (accounts.get(accountKey) === account) {
+            revisionReadAfterByAccount.set(accountKey, reportingRevisionId);
+          }
+        }),
+        revisionReadAfter: revisionReadAfterByAccount.get(accountKey),
         request: withoutChangesAfter(account.reconciliation.request),
         checkpointStore: leaseGuardedCheckpointStore(options.persistence.checkpointStore, assertLeaseCurrent),
         checkpointScope: account.consumerScope,
@@ -1037,7 +1047,8 @@ function accountIdFromRequest(request: Pick<GetReportingStatusRequest, 'account'
 function abortableClient(
   client: ReportingReconciliationClient,
   runtimeSignal: AbortSignal,
-  expectedAccountId: string
+  expectedAccountId: string,
+  onRevisionRead?: (reportingRevisionId: string) => void
 ): ReportingReconciliationClient {
   const signal = (callSignal?: AbortSignal): AbortSignal => combineSignals(callSignal, runtimeSignal);
   return {
@@ -1066,7 +1077,10 @@ function abortableClient(
           getMediaBuyDelivery: (
             params: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[0],
             options?: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[1]
-          ) => client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) }),
+          ) => {
+            onRevisionRead?.(params.reporting_revision_id);
+            return client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) });
+          },
         }
       : {}),
   };

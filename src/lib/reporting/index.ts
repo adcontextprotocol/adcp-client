@@ -9,11 +9,13 @@ export type {
 export {
   ReportingReconciliationError,
   ReportingRevisionContentRejectedError,
+  ReportingRevisionReadDeferredError,
   buildReportingAdjustmentReceipt,
   buildReportingReceipt,
   evaluateReportingLedger,
   isReportingCoverageEvidence,
   isReportingRevisionContentRejectedError,
+  isReportingRevisionReadDeferredError,
   loadReportingLedger,
   reconcileReporting,
 } from './reconciliation';
