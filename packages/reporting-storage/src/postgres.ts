@@ -639,6 +639,7 @@ const MAX_CONSUMER_STATUS_BATCHES = 10_000;
 const MAX_CONSUMER_STATUS_STATEMENTS = 100_000;
 const SNAPSHOT_RETENTION_MS = 15 * 60 * 1000;
 const CHECKPOINT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const TERMINAL_REPAIR_SCAN_COOLDOWN_MS = 30_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type JsonRow<T> = QueryResultRow & { data: T };
@@ -809,6 +810,7 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly rowStorageWrites: boolean;
   private readonly changeFeed: boolean;
   private readonly producerLockTimeoutMilliseconds: number;
+  private terminalRepairScanNotBefore = 0;
 
   constructor(
     private readonly pool: ReportingPgPool,
@@ -1416,24 +1418,21 @@ ${managedDueArm}       )
   }): Promise<ReportingLedgerLeaseV1 | null> {
     positiveInteger(input.leaseMilliseconds, 'leaseMilliseconds');
     if (!Number.isFinite(Date.parse(input.now))) throw new TypeError('now must be an RFC 3339 instant');
+    const params = [
+      input.owner,
+      input.now,
+      input.leaseMilliseconds,
+      input.account_id ?? null,
+      input.excludeHistoryOfferingIds ?? [],
+      input.configurationId ?? null,
+      input.excludeConfigurationIds ?? [],
+    ];
     const result = await this.query<
       QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
     >(
       `WITH candidate AS (
          SELECT obligation_id FROM adcp_reporting_obligations
-          WHERE (state = 'pending' OR (
-              state = 'terminal'
-              AND data->>'requiredFinality' = 'official'
-              AND data->'mediaBuyIds' = '[]'::jsonb
-              AND data->'constituents' = '[]'::jsonb
-              AND data->'coverage'->>'status' = 'full'
-              AND data->'coverage'->'mediaBuyIds' = '[]'::jsonb
-              AND NOT EXISTS (
-                SELECT 1 FROM adcp_reporting_revisions revision
-                 WHERE revision.obligation_id = adcp_reporting_obligations.obligation_id
-              )
-            ))
-            AND next_attempt_at <= $2
+          WHERE state = 'pending' AND next_attempt_at <= $2
             AND ($4::text IS NULL OR account_id = $4)
             AND ($6::text IS NULL OR configuration_id = $6)
             AND NOT (configuration_id = ANY($7::text[]))
@@ -1448,17 +1447,45 @@ ${managedDueArm}       )
               lease_expires_at = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond')
          FROM candidate WHERE obligation.obligation_id = candidate.obligation_id
        RETURNING obligation.data, obligation.lease_generation::text, obligation.lease_expires_at`,
-      [
-        input.owner,
-        input.now,
-        input.leaseMilliseconds,
-        input.account_id ?? null,
-        input.excludeHistoryOfferingIds ?? [],
-        input.configurationId ?? null,
-        input.excludeConfigurationIds ?? [],
-      ]
+      params
     );
-    const row = result.rows[0];
+    let row = result.rows[0];
+    if (!row && Date.now() >= this.terminalRepairScanNotBefore) {
+      const repair = await this.query<
+        QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
+      >(
+        `WITH candidate AS (
+           SELECT obligation_id FROM adcp_reporting_obligations
+            WHERE state = 'terminal'
+              AND data->>'requiredFinality' = 'official'
+              AND data->'mediaBuyIds' = '[]'::jsonb
+              AND data->'constituents' = '[]'::jsonb
+              AND data->'coverage'->>'status' = 'full'
+              AND data->'coverage'->'mediaBuyIds' = '[]'::jsonb
+              AND NOT EXISTS (
+                SELECT 1 FROM adcp_reporting_revisions revision
+                 WHERE revision.obligation_id = adcp_reporting_obligations.obligation_id
+              )
+              AND next_attempt_at <= $2
+              AND ($4::text IS NULL OR account_id = $4)
+              AND ($6::text IS NULL OR configuration_id = $6)
+              AND NOT (configuration_id = ANY($7::text[]))
+              AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+              AND (COALESCE(data->>'history', 'false') <> 'true'
+                OR NOT (data->>'offeringId' = ANY($5::text[])))
+            ORDER BY (COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id
+            FOR UPDATE SKIP LOCKED LIMIT 1
+         )
+         UPDATE adcp_reporting_obligations obligation
+            SET lease_owner = $1, lease_generation = lease_generation + 1,
+                lease_expires_at = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond')
+           FROM candidate WHERE obligation.obligation_id = candidate.obligation_id
+         RETURNING obligation.data, obligation.lease_generation::text, obligation.lease_expires_at`,
+        params
+      );
+      row = repair.rows[0];
+      if (!row) this.terminalRepairScanNotBefore = Date.now() + TERMINAL_REPAIR_SCAN_COOLDOWN_MS;
+    }
     return row
       ? {
           obligation: clone(row.data),

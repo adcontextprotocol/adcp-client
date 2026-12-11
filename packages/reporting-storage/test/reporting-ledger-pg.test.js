@@ -136,6 +136,17 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     const source = require('@adcp/sdk/reporting/source');
     const request = source.redactedReportingSourceRequestV1();
     const account = { ...request.account, account_id: 'terminal-zero-buy-repair' };
+    let terminalRepairScans = 0;
+    const observedPool = {
+      query: (sql, values) => {
+        if (sql.includes("state = 'terminal'")) terminalRepairScans += 1;
+        return pool.query(sql, values);
+      },
+      connect: () => pool.connect(),
+    };
+    const claimStore = newReportingLedgerStoreForTest(require('./helpers/ledger.js'), observedPool, {
+      acknowledgeIsolatedDatabase: true,
+    });
     const now = new Date();
     const start = new Date(now.getTime() - 3_600_000).toISOString();
     const end = new Date(now.getTime() - 1_000).toISOString();
@@ -170,7 +181,7 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       installedAt: start,
       semanticFingerprint: 'sha256:terminal-zero-buy-configuration',
     };
-    await store.putConfiguration(configuration);
+    await claimStore.putConfiguration(configuration);
     const obligation = {
       reporting_obligation_id: 'robl_terminal_zero_buy_repair',
       configurationId: configuration.configurationId,
@@ -211,8 +222,8 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       semanticFingerprint: 'sha256:terminal-zero-buy-obligation',
       createdAt: end,
     };
-    await store.putObligation(obligation);
-    await store.putObligation({
+    await claimStore.putObligation(obligation);
+    await claimStore.putObligation({
       ...obligation,
       reporting_obligation_id: 'robl_terminal_buy_bearing',
       periodOrdinal: 1,
@@ -225,8 +236,36 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       mediaBuyIds: request.coverage.mediaBuyIds,
       semanticFingerprint: 'sha256:terminal-buy-bearing-obligation',
     });
+    const pending = {
+      ...obligation,
+      reporting_obligation_id: 'robl_pending_buy_bearing',
+      periodOrdinal: 2,
+      coverage: {
+        ...obligation.coverage,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        fullyCoveredMediaBuyIds: request.coverage.mediaBuyIds,
+      },
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      nextAttemptAt: start,
+      state: 'pending',
+      semanticFingerprint: 'sha256:pending-buy-bearing-obligation',
+    };
+    await claimStore.putObligation(pending);
 
-    const repair = await store.claimObligation({
+    const pendingLease = await claimStore.claimObligation({
+      owner: 'ordinary-pending-worker',
+      now: now.toISOString(),
+      leaseMilliseconds: 60_000,
+    });
+    assert.ok(pendingLease);
+    assert.equal(pendingLease.obligation.reporting_obligation_id, pending.reporting_obligation_id);
+    assert.equal(terminalRepairScans, 0, 'pending work must not invoke the terminal repair scan');
+    pendingLease.obligation.state = 'terminal';
+    await claimStore.updateObligation(pendingLease.obligation, pendingLease);
+    await claimStore.releaseObligationLease(pendingLease);
+
+    const repair = await claimStore.claimObligation({
       owner: 'zero-buy-repair-worker',
       now: now.toISOString(),
       leaseMilliseconds: 60_000,
@@ -243,7 +282,7 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       })
     );
     const sha256 = createHash('sha256').update(bytes).digest('hex');
-    await store.commitRevision(
+    await claimStore.commitRevision(
       {
         reporting_revision_id: revisionId,
         reporting_obligation_id: obligation.reporting_obligation_id,
@@ -269,15 +308,25 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       },
       repair
     );
-    await store.releaseObligationLease(repair);
+    await claimStore.releaseObligationLease(repair);
     assert.equal(
-      await store.claimObligation({
+      await claimStore.claimObligation({
         owner: 'zero-buy-replay-worker',
         now: now.toISOString(),
         leaseMilliseconds: 60_000,
       }),
       null
     );
+    assert.equal(terminalRepairScans, 2, 'a successful repair remains eligible for one follow-up scan');
+    assert.equal(
+      await claimStore.claimObligation({
+        owner: 'zero-buy-cooldown-worker',
+        now: now.toISOString(),
+        leaseMilliseconds: 60_000,
+      }),
+      null
+    );
+    assert.equal(terminalRepairScans, 2, 'an empty repair scan starts the store cooldown');
   });
 
   test('producer keeps its account lock queue position beyond the connection statement timeout', async t => {
