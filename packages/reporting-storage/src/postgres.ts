@@ -810,7 +810,7 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly rowStorageWrites: boolean;
   private readonly changeFeed: boolean;
   private readonly producerLockTimeoutMilliseconds: number;
-  private terminalRepairScanNotBefore = 0;
+  private readonly terminalRepairScanNotBefore = new Map<string, number>();
 
   constructor(
     private readonly pool: ReportingPgPool,
@@ -1450,7 +1450,18 @@ ${managedDueArm}       )
       params
     );
     let row = result.rows[0];
-    if (!row && Date.now() >= this.terminalRepairScanNotBefore) {
+    if (!row) {
+      const repairScanNow = Date.now();
+      const terminalRepairScanKey = canonicalize({
+        account_id: input.account_id ?? null,
+        configurationId: input.configurationId ?? null,
+        excludeConfigurationIds: [...new Set(input.excludeConfigurationIds ?? [])].sort(),
+        excludeHistoryOfferingIds: [...new Set(input.excludeHistoryOfferingIds ?? [])].sort(),
+      });
+      for (const [key, notBefore] of this.terminalRepairScanNotBefore) {
+        if (notBefore <= repairScanNow) this.terminalRepairScanNotBefore.delete(key);
+      }
+      if (this.terminalRepairScanNotBefore.has(terminalRepairScanKey)) return null;
       const repair = await this.query<
         QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
       >(
@@ -1484,7 +1495,9 @@ ${managedDueArm}       )
         params
       );
       row = repair.rows[0];
-      if (!row) this.terminalRepairScanNotBefore = Date.now() + TERMINAL_REPAIR_SCAN_COOLDOWN_MS;
+      if (!row) {
+        this.terminalRepairScanNotBefore.set(terminalRepairScanKey, repairScanNow + TERMINAL_REPAIR_SCAN_COOLDOWN_MS);
+      }
     }
     return row
       ? {
