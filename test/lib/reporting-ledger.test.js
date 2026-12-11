@@ -3307,6 +3307,25 @@ function subdayProducerFixture({
 }
 
 describe('latest closed sub-day production', () => {
+  test('reads only the target period instead of obligation or tombstone history', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+    fixture.store.listObligations = async () => {
+      throw new Error('latest-period production must not scan obligation history');
+    };
+    fixture.store.listRetiredObligationOrdinals = async () => {
+      throw new Error('latest-period production must not scan tombstone history');
+    };
+
+    const result = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:05:01.000Z'),
+    });
+
+    assert.equal(result.revisionsCommitted, 1);
+    assert.equal(fixture.calls.length, 1);
+  });
+
   test('publishes only the latest elapsed UTC period without traversing history or corrections', async () => {
     const fixture = subdayProducerFixture();
     const configuration = await fixture.install({

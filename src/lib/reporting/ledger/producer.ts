@@ -436,29 +436,27 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       ) {
         return empty;
       }
-      const retired = await options.store.listRetiredObligationOrdinals?.(configuration.account.account_id);
-      if (
-        retired?.some(
-          value => value.configurationId === configuration.configurationId && value.periodOrdinal === periodOrdinal
-        )
-      ) {
-        return empty;
-      }
+      const plannedObligation = planObligation(configuration, periodOrdinal, input.now.toISOString());
       const existing = options.store.findObligationByOrdinal
         ? await options.store.findObligationByOrdinal({
             account_id: configuration.account.account_id,
             configurationId: configuration.configurationId,
             periodOrdinal,
           })
-        : (await options.store.listObligations(configuration.account.account_id)).find(
-            value => value.configurationId === configuration.configurationId && value.periodOrdinal === periodOrdinal
+        : await options.store.getObligation(
+            plannedObligation.reporting_obligation_id,
+            configuration.account.account_id
           );
       let obligation = existing;
       let planned = 0;
       if (!obligation) {
-        const written = await options.store.putObligation(
-          planObligation(configuration, periodOrdinal, input.now.toISOString())
-        );
+        let written: { inserted: boolean; value: ReportingLedgerObligationV1 };
+        try {
+          written = await options.store.putObligation(plannedObligation);
+        } catch (error) {
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPeriodRetiredError')) return empty;
+          throw error;
+        }
         obligation = written.value;
         if (written.inserted) {
           planned = 1;
