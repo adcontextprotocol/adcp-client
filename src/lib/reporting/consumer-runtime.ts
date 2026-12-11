@@ -647,9 +647,11 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ...(subscriptionExpected
           ? { expectedPeriods: [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected] }
           : {}),
-        client: abortableClient(account.reconciliation.client, runSignal, account.accountId, reportingRevisionId =>
-          revisionReadAfterByAccount.set(accountKey, reportingRevisionId)
-        ),
+        client: abortableClient(account.reconciliation.client, runSignal, account.accountId, reportingRevisionId => {
+          if (accounts.get(accountKey) === account) {
+            revisionReadAfterByAccount.set(accountKey, reportingRevisionId);
+          }
+        }),
         revisionReadAfter: revisionReadAfterByAccount.get(accountKey),
         request: withoutChangesAfter(account.reconciliation.request),
         checkpointStore: leaseGuardedCheckpointStore(options.persistence.checkpointStore, assertLeaseCurrent),

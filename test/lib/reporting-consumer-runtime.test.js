@@ -301,6 +301,86 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
+  test('does not restore a removed account revision cursor from in-flight work', async () => {
+    const {
+      ReportingRevisionReadDeferredError,
+      createReliableReportingConsumerV1,
+    } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork();
+    const reads = [];
+    let run = 1;
+    let markFirstReadStarted;
+    let releaseFirstRead;
+    const firstReadStarted = new Promise(resolve => {
+      markFirstReadStarted = resolve;
+    });
+    const firstReadGate = new Promise(resolve => {
+      releaseFirstRead = resolve;
+    });
+    const client = {
+      async getReportingStatus() {
+        return revisionLedgerPage(work);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }) {
+        reads.push({ run, reportingRevisionId: reporting_revision_id });
+        const runReads = reads.filter(read => read.run === run);
+        if (run === 1 && runReads.length === 1) {
+          markFirstReadStarted();
+          await firstReadGate;
+          throw new ReportingRevisionReadDeferredError();
+        }
+        if (run === 1) return new Promise(() => {});
+        throw new ReportingRevisionReadDeferredError();
+      },
+    };
+    const configuredAccount = {
+      ...account(client),
+      reconciliation: {
+        ...account(client).reconciliation,
+        expectedPeriods: work.map(item => item.expected),
+        ledgerLimits: { maxLoadMs: 100 },
+      },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-removed-revision-cursor',
+      runOnStart: false,
+    });
+
+    try {
+      const running = consumer.runAccount(ACCOUNT_ID);
+      await firstReadStarted;
+      consumer.replaceAccounts([]);
+      releaseFirstRead();
+      await running;
+
+      consumer.replaceAccounts([configuredAccount]);
+      run = 2;
+      await consumer.runAccount(ACCOUNT_ID);
+      assert.equal(
+        reads.find(read => read.run === 2).reportingRevisionId,
+        'runtime-revision-0000',
+        're-adding the account starts from its first revision without stale cursor state'
+      );
+    } finally {
+      releaseFirstRead();
+      await consumer.stop();
+    }
+  });
+
   test('drains every change page and returns only a fully consumed checkpoint', async () => {
     const { drainReportingChangesV1 } = require('../../dist/lib/reporting/index.js');
     const calls = [];
