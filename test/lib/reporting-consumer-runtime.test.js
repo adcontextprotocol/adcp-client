@@ -4,6 +4,14 @@ const { describe, test } = require('node:test');
 const ACCOUNT_ID = 'buyer-account-1';
 const AUTHENTICATION = { consumerScope: 'seller.example|buyer-principal-1' };
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(settle => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
 function page({ checkpoint, total = 0, cursor, hasMore = false, snapshot = checkpoint }) {
   return {
     status: 'completed',
@@ -908,6 +916,307 @@ describe('Reliable Reporting buyer runtime', () => {
       assert.equal(readAborted, false);
     } finally {
       release();
+      await consumer.stop();
+    }
+  });
+
+  test('drains idle generations once across replacement and account removal', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const client = {
+      async getReportingStatus() {
+        return page({ checkpoint: 'idle-generation' });
+      },
+    };
+    const generation = token => ({ ...account(client), accountGenerationToken: token });
+    const drained = [];
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [generation('generation-1')],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-idle-drain',
+      runOnStart: false,
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      consumer.replaceAccounts([generation('generation-2')]);
+      assert.deepEqual(drained, ['generation-1']);
+      consumer.replaceAccounts([generation('generation-3')]);
+      consumer.replaceAccounts([]);
+      consumer.replaceAccounts([]);
+      assert.deepEqual(drained, ['generation-1', 'generation-2', 'generation-3']);
+    } finally {
+      await consumer.stop();
+    }
+  });
+
+  test('drains a retired generation only after its result callback finishes', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const readStarted = deferred();
+    const releaseRead = deferred();
+    const resultStarted = deferred();
+    const releaseResult = deferred();
+    const drained = [];
+    const original = {
+      ...account({
+        async getReportingStatus() {
+          readStarted.resolve();
+          await releaseRead.promise;
+          return page({ checkpoint: 'read-before-refresh' });
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-result-drain',
+      runOnStart: false,
+      async onResult(result) {
+        assert.equal(result.accountGenerationToken, 'generation-1');
+        resultStarted.resolve();
+        await releaseResult.promise;
+      },
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      const running = consumer.runAccount(ACCOUNT_ID);
+      await readStarted.promise;
+      consumer.replaceAccounts([{ ...original, accountGenerationToken: 'generation-2' }]);
+      assert.deepEqual(drained, []);
+      releaseRead.resolve();
+      await resultStarted.promise;
+      assert.deepEqual(drained, []);
+      releaseResult.resolve();
+      assert.equal((await running).state, 'reconciled');
+      assert.deepEqual(drained, ['generation-1']);
+    } finally {
+      releaseRead.resolve();
+      releaseResult.resolve();
+      await consumer.stop();
+    }
+  });
+
+  test('drains a removed account only after its in-flight read and result callback finish', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const readStarted = deferred();
+    const releaseRead = deferred();
+    const resultStarted = deferred();
+    const releaseResult = deferred();
+    const drained = [];
+    const original = {
+      ...account({
+        async getReportingStatus() {
+          readStarted.resolve();
+          await releaseRead.promise;
+          return page({ checkpoint: 'removed-account-read' });
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-removed-account-drain',
+      runOnStart: false,
+      async onResult(result) {
+        assert.equal(result.accountGenerationToken, 'generation-1');
+        resultStarted.resolve();
+        await releaseResult.promise;
+      },
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      const running = consumer.runAccount(ACCOUNT_ID);
+      await readStarted.promise;
+      consumer.replaceAccounts([]);
+      assert.deepEqual(drained, []);
+      await assert.rejects(consumer.runAccount(ACCOUNT_ID), /unknown reporting consumer account/);
+      releaseRead.resolve();
+      await resultStarted.promise;
+      assert.deepEqual(drained, []);
+      releaseResult.resolve();
+      assert.equal((await running).state, 'reconciled');
+      consumer.replaceAccounts([]);
+      assert.deepEqual(drained, ['generation-1']);
+    } finally {
+      releaseRead.resolve();
+      releaseResult.resolve();
+      await consumer.stop();
+    }
+  });
+
+  test('drains after a terminal error callback and attributes joined work to its starting generation', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const readStarted = deferred();
+    const releaseRead = deferred();
+    const errorStarted = deferred();
+    const releaseError = deferred();
+    const drained = [];
+    const errors = [];
+    const original = {
+      ...account({
+        async getReportingStatus() {
+          readStarted.resolve();
+          await releaseRead.promise;
+          throw new Error('seller read failed');
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-error-drain',
+      runOnStart: true,
+      async onError(error, _accountId, context) {
+        errors.push({ message: error.message, token: context.accountGenerationToken });
+        errorStarted.resolve();
+        await releaseError.promise;
+      },
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      const running = consumer.runAccount(ACCOUNT_ID).catch(() => undefined);
+      await readStarted.promise;
+      consumer.replaceAccounts([{ ...original, accountGenerationToken: 'generation-2' }]);
+      consumer.start();
+      releaseRead.resolve();
+      await errorStarted.promise;
+      assert.deepEqual(errors, [{ message: 'seller read failed', token: 'generation-1' }]);
+      assert.deepEqual(drained, []);
+      releaseError.resolve();
+      await consumer.stop();
+      await running;
+      assert.deepEqual(drained, ['generation-1']);
+    } finally {
+      releaseRead.resolve();
+      releaseError.resolve();
+      await consumer.stop();
+    }
+  });
+
+  test('keeps a generation through an intermediate error followed by success', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    await persistence.changesCheckpointStore.compareAndSet(
+      { consumerScope: AUTHENTICATION.consumerScope, accountId: ACCOUNT_ID },
+      null,
+      'previous-checkpoint'
+    );
+    const errorStarted = deferred();
+    const releaseError = deferred();
+    const drained = [];
+    const events = [];
+    const original = {
+      ...account({
+        async getReportingStatus(request) {
+          if (request.changes_after) throw new Error('incremental read failed');
+          return page({ checkpoint: 'recovered-checkpoint' });
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence,
+      ownerToken: 'buyer-worker-intermediate-drain',
+      runOnStart: false,
+      async onError(_error, _accountId, context) {
+        events.push(`error:${context.accountGenerationToken}`);
+        errorStarted.resolve();
+        await releaseError.promise;
+      },
+      onResult(result) {
+        events.push(`result:${result.accountGenerationToken}`);
+      },
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      const running = consumer.runAccount(ACCOUNT_ID, 'reporting.delivery_ready');
+      await errorStarted.promise;
+      consumer.replaceAccounts([{ ...original, accountGenerationToken: 'generation-2' }]);
+      assert.deepEqual(drained, []);
+      releaseError.resolve();
+      const result = await running;
+      assert.equal(result.state, 'reconciled');
+      assert.equal(result.cursorRecovered, true);
+      assert.deepEqual(events, ['error:generation-1', 'result:generation-1']);
+      assert.deepEqual(drained, ['generation-1']);
+    } finally {
+      releaseError.resolve();
+      await consumer.stop();
+    }
+  });
+
+  test('does not start captured principal-change work after its generation is retired', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const firstStarted = deferred();
+    const releaseFirst = deferred();
+    const drained = [];
+    let secondReads = 0;
+    const first = {
+      ...account({
+        async getReportingStatus() {
+          firstStarted.resolve();
+          await releaseFirst.promise;
+          return page({ checkpoint: 'principal-first' });
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const second = {
+      ...account({
+        async getReportingStatus() {
+          secondReads += 1;
+          return { ...page({ checkpoint: 'principal-second' }), account_id: 'buyer-account-2' };
+        },
+      }),
+      accountId: 'buyer-account-2',
+      accountGenerationToken: 'generation-1',
+    };
+    second.reconciliation = {
+      ...second.reconciliation,
+      request: { account: { account_id: 'buyer-account-2' } },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [first, second],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-principal-drain',
+      runOnStart: false,
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      const handling = consumer.handleAuthenticatedPrincipalChanged(
+        {
+          notification_type: 'principal.changed',
+          idempotency_key: 'principal-refresh-0001',
+          reason: 'account_changed',
+        },
+        AUTHENTICATION
+      );
+      await firstStarted.promise;
+      consumer.replaceAccounts([
+        { ...first, accountGenerationToken: 'generation-2' },
+        { ...second, accountGenerationToken: 'generation-2' },
+      ]);
+      assert.deepEqual(drained, []);
+      releaseFirst.resolve();
+      await handling;
+      assert.equal(secondReads, 0);
+      assert.deepEqual(drained, ['generation-1']);
+    } finally {
+      releaseFirst.resolve();
       await consumer.stop();
     }
   });
