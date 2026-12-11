@@ -1,5 +1,14 @@
 # Changelog
 
+## 17.3.3
+
+### Patch Changes
+
+- cff2b3f: Reliable Reporting consumer PostgreSQL failures continue to retain the database error as `cause` and expose `REPORTING_CONSUMER_POSTGRES_RETRYABLE` on transient connection, timeout, serialization, and deadlock failures. Callers can distinguish retryable persistence failures from permanent database errors without parsing messages.
+- 8d629de: Serve Reliable Reporting status and exact revision reads on supported AdCP 3.2
+  and 3.3 releases. Reporting delivery capabilities now name tasks that buyers
+  can call at either release.
+
 ## 17.3.2
 
 ### Patch Changes
