@@ -609,6 +609,7 @@ export interface ReliableReportingServiceV1<TCtxMeta = Record<string, unknown>> 
     notReady: number;
     failed: number;
     reconcilesDeferred: number;
+    configurationFailures: Array<{ configurationId: string; error: unknown }>;
     lockContendedConfigurationIds?: string[];
   }>;
   runCycle(options: ReliableReportingCycleOptionsV1): Promise<{
@@ -1532,20 +1533,26 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
         notReady: 0,
         failed: 0,
         reconcilesDeferred: 0,
+        configurationFailures: [] as Array<{ configurationId: string; error: unknown }>,
       };
       const lockContendedConfigurationIds = new Set<string>();
       for (const configuration of configurations) {
-        const result = await producer.runLatestClosedPeriod({
-          configurationId: configuration.configurationId,
-          now: runOptions.now,
-        });
-        aggregate.planned += result.planned;
-        aggregate.claimed += result.claimed;
-        aggregate.revisionsCommitted += result.revisionsCommitted;
-        aggregate.notReady += result.notReady;
-        aggregate.failed += result.failed;
-        aggregate.reconcilesDeferred += result.reconcilesDeferred;
-        for (const id of result.lockContendedConfigurationIds ?? []) lockContendedConfigurationIds.add(id);
+        try {
+          const result = await producer.runLatestClosedPeriod({
+            configurationId: configuration.configurationId,
+            now: runOptions.now,
+          });
+          aggregate.planned += result.planned;
+          aggregate.claimed += result.claimed;
+          aggregate.revisionsCommitted += result.revisionsCommitted;
+          aggregate.notReady += result.notReady;
+          aggregate.failed += result.failed;
+          aggregate.reconcilesDeferred += result.reconcilesDeferred;
+          for (const id of result.lockContendedConfigurationIds ?? []) lockContendedConfigurationIds.add(id);
+        } catch (error) {
+          aggregate.failed += 1;
+          aggregate.configurationFailures.push({ configurationId: configuration.configurationId, error });
+        }
       }
       return {
         ...aggregate,

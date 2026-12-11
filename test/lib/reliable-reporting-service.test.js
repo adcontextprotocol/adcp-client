@@ -281,6 +281,52 @@ describe('ReliableReportingService', () => {
     );
   });
 
+  test('isolates a latest-period failure to its configuration', async () => {
+    const { service, store } = serviceFixture();
+    const failing = await service.installConfiguration(configuration({ delivery_config_id: 'failing-config' }), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    const succeeding = await service.installConfiguration(configuration({ delivery_config_id: 'succeeding-config' }), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    for (const installed of [failing, succeeding]) {
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: '2026-01-01T00:00:00.000Z',
+        schedule: {
+          anchor: '2026-01-01T00:00:00.000Z',
+          periodMilliseconds: 300_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      });
+    }
+    const expected = new Error('configuration unavailable');
+    const attempted = [];
+    service.producer.runLatestClosedPeriod = async input => {
+      attempted.push(input.configurationId);
+      if (input.configurationId === failing.configurationId) throw expected;
+      return {
+        planned: 1,
+        claimed: 1,
+        revisionsCommitted: 1,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+      };
+    };
+
+    const result = await service.runLatestClosedSubdayPeriods({
+      now: new Date('2026-01-01T00:05:01.000Z'),
+      accountId: 'account-a',
+    });
+
+    assert.equal(result.planned, 1);
+    assert.equal(result.claimed, 1);
+    assert.equal(result.failed, 1);
+    assert.deepEqual(result.configurationFailures, [{ configurationId: failing.configurationId, error: expected }]);
+    assert.deepEqual(attempted, [failing.configurationId, succeeding.configurationId]);
+  });
+
   test('shares the latest period lease with a concurrent runCycle', async () => {
     let sourceEntered;
     const entered = new Promise(resolve => {
