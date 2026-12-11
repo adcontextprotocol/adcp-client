@@ -103,7 +103,204 @@ function account(client) {
   };
 }
 
+function revisionWork() {
+  const start = Date.parse('2026-09-01T00:00:00.000Z');
+  const periods = [0, 1, 2].map(index => {
+    const periodStart = new Date(start + index * 86_400_000).toISOString();
+    const periodEnd = new Date(start + (index + 1) * 86_400_000).toISOString();
+    const coverage = {
+      status: 'full',
+      media_buy_ids: ['runtime-buy-0001'],
+      fully_covered_media_buy_ids: ['runtime-buy-0001'],
+      partially_covered_media_buy_ids: [],
+      unsupported_media_buy_ids: [],
+      unknown_media_buy_ids: [],
+      package_ids: [],
+      covered_package_ids: [],
+      unsupported_package_ids: [],
+      unknown_package_ids: [],
+      limitations: [],
+    };
+    return {
+      obligation: {
+        reporting_obligation_id: `runtime-obligation-000${index}`,
+        delivery_config_id: 'runtime-delivery-config',
+        delivery_config_version: 1,
+        report_definition_id: 'runtime-delivery-v1',
+        feed_purpose: 'analytics',
+        reporting_profile: 'delivery',
+        account_id: ACCOUNT_ID,
+        media_buy_ids: ['runtime-buy-0001'],
+        scope_resolved_at: periodEnd,
+        coverage: { ...coverage, evaluated_at: periodEnd },
+        period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+        expected_at: new Date(Date.parse(periodEnd) + 3_600_000).toISOString(),
+        schedule: {
+          period_duration: 'P1D',
+          alignment: 'billing_cycle',
+          period_anchor: new Date(start).toISOString(),
+          period_timezone: 'UTC',
+          delivery_sla: 'PT1H',
+        },
+        required_finality: 'snapshot',
+        reconciliation_mode: 'delivery_only',
+        reconciliation_status: 'not_required',
+        health: 'complete',
+        production_status: 'published',
+        revision_count: 1,
+        adjustment_count: 0,
+        consumer_status_count: 0,
+        issues: [],
+      },
+      revision: {
+        reporting_revision_id: `runtime-revision-000${index}`,
+        revision_content_sha256: 'a'.repeat(64),
+        report_definition_id: 'runtime-delivery-v1',
+        report_definition_uri: 'https://contracts.example/reporting/runtime-delivery-v1',
+        report_definition_sha256: 'b'.repeat(64),
+        reporting_profile: 'delivery',
+        schema_version: '1.0.0',
+        schema_uri: 'https://contracts.example/reporting/runtime-delivery-v1/schema',
+        schema_sha256: 'c'.repeat(64),
+        schema_dialect: 'https://json-schema.org/draft/2020-12/schema',
+        schema_ref_policy: 'local_fragment_only',
+        account_id: ACCOUNT_ID,
+        media_buy_ids: ['runtime-buy-0001'],
+        coverage: { ...coverage, evaluated_at: periodEnd },
+        period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+        finality: 'snapshot',
+        observed_at: periodEnd,
+        data_through: periodEnd,
+        data_through_precision: 'exact',
+        row_count: 0,
+        control_totals: [],
+        created_at: periodEnd,
+      },
+      expected: {
+        deliveryConfigId: 'runtime-delivery-config',
+        deliveryConfigVersion: 1,
+        reportDefinitionId: 'runtime-delivery-v1',
+        feedPurpose: 'analytics',
+        reportingProfile: 'delivery',
+        mediaBuyIds: ['runtime-buy-0001'],
+        requiredFinality: 'snapshot',
+        reconciliationMode: 'delivery_only',
+        coverageRequirement: 'full',
+        coverage: {
+          status: coverage.status,
+          media_buy_ids: coverage.media_buy_ids,
+          fully_covered_media_buy_ids: coverage.fully_covered_media_buy_ids,
+          partially_covered_media_buy_ids: coverage.partially_covered_media_buy_ids,
+          unsupported_media_buy_ids: coverage.unsupported_media_buy_ids,
+          unknown_media_buy_ids: coverage.unknown_media_buy_ids,
+          package_ids: coverage.package_ids,
+          covered_package_ids: coverage.covered_package_ids,
+          unsupported_package_ids: coverage.unsupported_package_ids,
+          unknown_package_ids: coverage.unknown_package_ids,
+        },
+        reportDefinitionUri: 'https://contracts.example/reporting/runtime-delivery-v1',
+        reportDefinitionSha256: 'b'.repeat(64),
+        schemaVersion: '1.0.0',
+        schemaUri: 'https://contracts.example/reporting/runtime-delivery-v1/schema',
+        schemaSha256: 'c'.repeat(64),
+        schemaDialect: 'https://json-schema.org/draft/2020-12/schema',
+        schemaRefPolicy: 'local_fragment_only',
+        verificationProfile: 'manifest_checksums',
+        periodStart,
+        periodEnd,
+        deliverySlaSeconds: 3_600,
+        automatedRecoveryWindowSeconds: 3_600,
+      },
+    };
+  });
+  return periods;
+}
+
+function revisionLedgerPage(work) {
+  return {
+    ...page({ checkpoint: 'runtime-revision-checkpoint', total: work.length * 2 }),
+    ledger_as_of: '2026-09-05T00:00:00.000Z',
+    scope: {
+      period_start: work[0].obligation.period.start,
+      period_end: work.at(-1).obligation.period.end,
+      all_accessible_media_buys: true,
+      delivery_config_generations: [
+        { delivery_config_id: 'runtime-delivery-config', delivery_config_version: 1, feed_purpose: 'analytics' },
+      ],
+      feed_purposes: ['analytics'],
+      finality: ['snapshot'],
+      scope_closed: true,
+      coverage_complete: true,
+    },
+    periods: work.map(item => item.obligation),
+    revisions: work.map(item => item.revision),
+  };
+}
+
 describe('Reliable Reporting buyer runtime', () => {
+  test('resumes a bounded run after the last exact revision it attempted', async () => {
+    const {
+      ReportingRevisionReadDeferredError,
+      createReliableReportingConsumerV1,
+    } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork();
+    const reads = [];
+    let run = 1;
+    const client = {
+      async getReportingStatus() {
+        return revisionLedgerPage(work);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }) {
+        reads.push({ run, reportingRevisionId: reporting_revision_id });
+        if (run === 1 && reads.filter(read => read.run === 1).length > 1) {
+          return new Promise(() => {});
+        }
+        throw new ReportingRevisionReadDeferredError();
+      },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [
+        {
+          ...account(client),
+          reconciliation: {
+            ...account(client).reconciliation,
+            expectedPeriods: work.map(item => item.expected),
+            ledgerLimits: { maxLoadMs: 20 },
+          },
+        },
+      ],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-revision-rotation',
+      runOnStart: false,
+    });
+
+    await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(
+      reads.filter(read => read.run === 1).map(read => read.reportingRevisionId),
+      ['runtime-revision-0000', 'runtime-revision-0001']
+    );
+    run = 2;
+    await consumer.runAccount(ACCOUNT_ID);
+    assert.equal(
+      reads.find(read => read.run === 2).reportingRevisionId,
+      'runtime-revision-0002',
+      'the next run starts after the revision that consumed the prior run budget'
+    );
+    await consumer.stop();
+  });
+
   test('drains every change page and returns only a fully consumed checkpoint', async () => {
     const { drainReportingChangesV1 } = require('../../dist/lib/reporting/index.js');
     const calls = [];
