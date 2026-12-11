@@ -14,6 +14,23 @@ import type {
 const DEFAULT_PREFIX = 'adcp_reporting_consumer';
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_CHECKPOINT_BYTES = 16 * 1024;
+const RETRYABLE_POSTGRES_CODES = new Set([
+  '08001', // SQL client unable to establish a connection
+  '08003', // Connection does not exist
+  '08006', // Connection failure
+  '08007', // Transaction resolution unknown after connection failure
+  '55P03', // Lock not available, including lock timeout
+  '57P01', // Administrator shutdown
+  '57P02', // Server crash shutdown
+  '57P03', // Server cannot connect now
+  '40001', // Serialization failure
+  '40P01', // Deadlock detected
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+const RETRYABLE_POSTGRES_ERROR_CODE = 'REPORTING_CONSUMER_POSTGRES_RETRYABLE';
 
 export interface ReportingConsumerPostgresQueryable {
   query<Row extends Record<string, unknown> = Record<string, unknown>>(
@@ -554,7 +571,11 @@ export function createPostgresReportingConsumerRuntimeV1(
     try {
       return await options.db.query<Row>(text, values);
     } catch (cause) {
-      throw new Error(`PostgreSQL reporting consumer ${operation} failed`, { cause });
+      const error = new Error(`PostgreSQL reporting consumer ${operation} failed`, { cause });
+      if (isRetryablePostgresFailure(cause)) {
+        Object.assign(error, { code: RETRYABLE_POSTGRES_ERROR_CODE });
+      }
+      throw error;
     }
   }
 
@@ -583,6 +604,25 @@ export function createPostgresReportingConsumerRuntimeV1(
       );
     },
   };
+}
+
+function isRetryablePostgresFailure(cause: unknown): boolean {
+  const seen = new Set<object>();
+  let current = cause;
+  while (current !== null && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const failure = current as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+    if (typeof failure.code === 'string' && RETRYABLE_POSTGRES_CODES.has(failure.code)) return true;
+    if (failure.code === '57014' && typeof failure.message === 'string' && /statement timeout/i.test(failure.message)) {
+      return true;
+    }
+    if (failure.name === 'TimeoutError') return true;
+    if (failure.message === 'Connection terminated unexpectedly' || failure.message === 'Query read timeout') {
+      return true;
+    }
+    current = failure.cause;
+  }
+  return false;
 }
 
 function notificationIdentity(input: {
