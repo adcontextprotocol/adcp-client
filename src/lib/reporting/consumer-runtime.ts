@@ -121,6 +121,8 @@ export interface CreateReliableReportingConsumerOptionsV1<TCredential = unknown>
     accountId: string,
     context: ReliableReportingConsumerErrorContextV1
   ) => void | Promise<void>;
+  /** Called once when a replaced account generation has no work or callbacks remaining. */
+  onAccountGenerationDrained?: (accountGenerationToken: string) => void | Promise<void>;
 }
 
 export type ReliableReportingConsumerRunReasonV1 =
@@ -392,6 +394,33 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   const accounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
   const revisionReadAfterByAccount = new Map<string, string>();
+  const generationReferences = new Map<string, number>();
+  const retiredGenerations = new Set<string>();
+  const notifyGenerationDrained = (token: string): void => {
+    if (!retiredGenerations.has(token) || generationReferences.has(token)) return;
+    retiredGenerations.delete(token);
+    try {
+      const notification = options.onAccountGenerationDrained?.(token);
+      if (notification) {
+        void Promise.resolve(notification).catch(() => {
+          console.warn('[adcp/reporting] buyer consumer generation drain observer failed');
+        });
+      }
+    } catch {
+      console.warn('[adcp/reporting] buyer consumer generation drain observer failed');
+    }
+  };
+  const retainGeneration = (account: ReliableReportingConsumerAccountV1<TCredential>): (() => void) => {
+    const token = account.accountGenerationToken;
+    if (token === undefined) return () => undefined;
+    generationReferences.set(token, (generationReferences.get(token) ?? 0) + 1);
+    return () => {
+      const remaining = generationReferences.get(token)! - 1;
+      if (remaining === 0) generationReferences.delete(token);
+      else generationReferences.set(token, remaining);
+      notifyGenerationDrained(token);
+    };
+  };
   const replaceAccounts = (configured: readonly ReliableReportingConsumerAccountV1<TCredential>[]): void => {
     if (!Array.isArray(configured)) throw new TypeError('reporting consumer accounts must be an array');
     const nextAccounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
@@ -413,12 +442,22 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       sameId.push(account);
       nextById.set(account.accountId, sameId);
     }
+    const previousTokens = new Set([...accounts.values()].map(account => account.accountGenerationToken));
+    const nextTokens = new Set([...nextAccounts.values()].map(account => account.accountGenerationToken));
     accounts.clear();
     accountsById.clear();
     for (const [key, account] of nextAccounts) accounts.set(key, account);
     for (const [accountId, candidates] of nextById) accountsById.set(accountId, candidates);
     for (const key of revisionReadAfterByAccount.keys()) {
       if (!nextAccounts.has(key)) revisionReadAfterByAccount.delete(key);
+    }
+    for (const token of nextTokens) {
+      if (token !== undefined) retiredGenerations.delete(token);
+    }
+    for (const token of previousTokens) {
+      if (token === undefined || nextTokens.has(token)) continue;
+      retiredGenerations.add(token);
+      notifyGenerationDrained(token);
     }
   };
   replaceAccounts(options.accounts);
@@ -509,11 +548,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           if (index >= queue.length) return;
           const queued = queue[index]!;
           if (accounts.get(runtimeAccountKey(queued.consumerScope, queued.accountId)) !== queued) continue;
-          try {
-            await runSelectedAccount(queued, reason);
-          } catch (error) {
-            await reportError(error, accountRunContext(queued, reason));
-          }
+          await runSelectedAccountAndReportError(queued, reason);
         }
       })
     );
@@ -732,6 +767,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       });
     const existing = active.get(key);
     if (existing) return existing.work;
+    const releaseGeneration = retainGeneration(account);
     const work = withAccountSlot(() =>
       stopped
         ? Promise.resolve({
@@ -739,9 +775,29 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             state: 'stopping' as const,
           })
         : execute(account, reason)
-    ).finally(() => active.delete(key));
+    ).finally(() => {
+      active.delete(key);
+      releaseGeneration();
+    });
     active.set(key, { account, work });
     return work;
+  };
+
+  const runSelectedAccountAndReportError = async (
+    account: ReliableReportingConsumerAccountV1<TCredential>,
+    reason: ReliableReportingConsumerRunReasonV1
+  ): Promise<ReliableReportingConsumerRunResultV1 | undefined> => {
+    const work = runSelectedAccount(account, reason);
+    const selected = active.get(runtimeAccountKey(account.consumerScope, account.accountId))?.account ?? account;
+    const releaseGeneration = retainGeneration(selected);
+    try {
+      return await work;
+    } catch (error) {
+      await reportError(error, accountRunContext(selected, reason));
+      return undefined;
+    } finally {
+      releaseGeneration();
+    }
   };
 
   // principal.changed: a delivery retry carries the same idempotency_key and is dropped, and
@@ -764,11 +820,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     const scoped = [...accounts.values()].filter(account => account.consumerScope === consumerScope);
     const results: ReliableReportingConsumerRunResultV1[] = [];
     for (const account of scoped) {
-      try {
-        results.push(await runSelectedAccount(account, 'principal.changed'));
-      } catch (error) {
-        await reportError(error, accountRunContext(account, 'principal.changed'));
-      }
+      if (accounts.get(runtimeAccountKey(account.consumerScope, account.accountId)) !== account) continue;
+      const result = await runSelectedAccountAndReportError(account, 'principal.changed');
+      if (result) results.push(result);
     }
     return results;
   };
@@ -945,10 +999,13 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
       const existing = active.get(accountKey);
       if (existing) {
+        const releaseGeneration = retainGeneration(existing.account);
         try {
           await existing.work;
         } catch (error) {
           await reportError(error, accountRunContext(existing.account, notification.notification_type));
+        } finally {
+          releaseGeneration();
         }
         // A concurrent delivery of this same logical notification may have
         // completed while we waited. Different notifications always receive a
