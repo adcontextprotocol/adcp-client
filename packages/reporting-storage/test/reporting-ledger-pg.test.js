@@ -132,6 +132,241 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     }
   });
 
+  test('claims only terminal zero-buy official obligations that have no revision', async () => {
+    const source = require('@adcp/sdk/reporting/source');
+    const request = source.redactedReportingSourceRequestV1();
+    const account = { ...request.account, account_id: 'terminal-zero-buy-repair' };
+    let terminalRepairScans = 0;
+    const observedPool = {
+      query: (sql, values) => {
+        if (sql.includes("state = 'terminal'")) terminalRepairScans += 1;
+        return pool.query(sql, values);
+      },
+      connect: () => pool.connect(),
+    };
+    const claimStore = newReportingLedgerStoreForTest(require('./helpers/ledger.js'), observedPool, {
+      acknowledgeIsolatedDatabase: true,
+    });
+    const now = new Date();
+    const start = new Date(now.getTime() - 3_600_000).toISOString();
+    const end = new Date(now.getTime() - 1_000).toISOString();
+    const configuration = {
+      configurationId: 'rcfg_terminal_zero_buy_repair',
+      account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: 'rpt_terminal_zero_buy_repair',
+      delivery_config_version: 1,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'official',
+      finalityPolicy: {
+        policyId: 'terminal-zero-buy-source-final-v1',
+        basis: 'source_final',
+        sourceSignal: 'fixture.is_final',
+      },
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: [],
+      mediaBuyIds: [],
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: start,
+        periodMilliseconds: 3_600_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 3_600_000,
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+      installedAt: start,
+      semanticFingerprint: 'sha256:terminal-zero-buy-configuration',
+    };
+    await claimStore.putConfiguration(configuration);
+    const obligation = {
+      reporting_obligation_id: 'robl_terminal_zero_buy_repair',
+      configurationId: configuration.configurationId,
+      account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: configuration.delivery_config_id,
+      delivery_config_version: configuration.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'official',
+      finalityPolicy: configuration.finalityPolicy,
+      periodOrdinal: 0,
+      period: { start, end, sourceTimezone: 'UTC' },
+      schedule: configuration.schedule,
+      scopeResolvedAt: end,
+      coverage: {
+        status: 'full',
+        evaluatedAt: end,
+        mediaBuyIds: [],
+        fullyCoveredMediaBuyIds: [],
+        partiallyCoveredMediaBuyIds: [],
+        unsupportedMediaBuyIds: [],
+        unknownMediaBuyIds: [],
+      },
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: [],
+      mediaBuyIds: [],
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+      expectedAt: end,
+      recoveryDeadlineAt: now.toISOString(),
+      publicationOffsets: [],
+      nextAttemptAt: end,
+      attemptCount: 0,
+      state: 'terminal',
+      semanticFingerprint: 'sha256:terminal-zero-buy-obligation',
+      createdAt: end,
+    };
+    await claimStore.putObligation(obligation);
+    await claimStore.putObligation({
+      ...obligation,
+      reporting_obligation_id: 'robl_terminal_buy_bearing',
+      periodOrdinal: 1,
+      coverage: {
+        ...obligation.coverage,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        fullyCoveredMediaBuyIds: request.coverage.mediaBuyIds,
+      },
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      semanticFingerprint: 'sha256:terminal-buy-bearing-obligation',
+    });
+    const pending = {
+      ...obligation,
+      reporting_obligation_id: 'robl_pending_buy_bearing',
+      periodOrdinal: 2,
+      coverage: {
+        ...obligation.coverage,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        fullyCoveredMediaBuyIds: request.coverage.mediaBuyIds,
+      },
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      nextAttemptAt: start,
+      state: 'pending',
+      semanticFingerprint: 'sha256:pending-buy-bearing-obligation',
+    };
+    await claimStore.putObligation(pending);
+    const peerAccount = { ...account, account_id: 'terminal-zero-buy-repair-peer' };
+    const peerConfiguration = {
+      ...configuration,
+      configurationId: 'rcfg_terminal_zero_buy_repair_peer',
+      account: peerAccount,
+      delivery_config_id: 'rpt_terminal_zero_buy_repair_peer',
+      semanticFingerprint: 'sha256:terminal-zero-buy-peer-configuration',
+    };
+    await claimStore.putConfiguration(peerConfiguration);
+    const peerObligation = {
+      ...obligation,
+      reporting_obligation_id: 'robl_terminal_zero_buy_repair_peer',
+      configurationId: peerConfiguration.configurationId,
+      account: peerAccount,
+      delivery_config_id: peerConfiguration.delivery_config_id,
+      semanticFingerprint: 'sha256:terminal-zero-buy-peer-obligation',
+    };
+    await claimStore.putObligation(peerObligation);
+
+    const pendingLease = await claimStore.claimObligation({
+      owner: 'ordinary-pending-worker',
+      now: now.toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: account.account_id,
+    });
+    assert.ok(pendingLease);
+    assert.equal(pendingLease.obligation.reporting_obligation_id, pending.reporting_obligation_id);
+    assert.equal(terminalRepairScans, 0, 'pending work must not invoke the terminal repair scan');
+    pendingLease.obligation.state = 'terminal';
+    await claimStore.updateObligation(pendingLease.obligation, pendingLease);
+    await claimStore.releaseObligationLease(pendingLease);
+
+    const repair = await claimStore.claimObligation({
+      owner: 'zero-buy-repair-worker',
+      now: now.toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: account.account_id,
+    });
+    assert.ok(repair);
+    assert.equal(repair.obligation.reporting_obligation_id, obligation.reporting_obligation_id);
+    const zeroRevision = (revisionId, reportingObligationId) => {
+      const bytes = Buffer.from(
+        canonicalize({
+          reporting_revision_id: revisionId,
+          row_count: 0,
+          control_totals: [],
+          reporting_rows: [],
+        })
+      );
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      return {
+        reporting_revision_id: revisionId,
+        reporting_obligation_id: reportingObligationId,
+        revisionNumber: 1,
+        finality: 'official',
+        kind: 'official',
+        rows: [],
+        manifest: {
+          stagedCommitRef: revisionId,
+          manifestSha256: 'a'.repeat(64),
+          byteCount: 1,
+          encoding: 'canonical_json_utf8_v1',
+          level: 'basic',
+        },
+        sourcePublicationId: revisionId,
+        binding: { algorithm: 'rfc8785_jcs_v1', sha256, byteCount: bytes.byteLength, rowCount: 0 },
+        observedAt: end,
+        dataThrough: end,
+        dataThroughPrecision: 'exact',
+        sourceReadCutoffAt: end,
+        createdAt: now.toISOString(),
+        wireRevision: { reporting_revision_id: revisionId, revision_content_sha256: sha256, control_totals: [] },
+      };
+    };
+    await claimStore.commitRevision(
+      zeroRevision('rrev_terminal_zero_buy_repair', obligation.reporting_obligation_id),
+      repair
+    );
+    await claimStore.releaseObligationLease(repair);
+    assert.equal(
+      await claimStore.claimObligation({
+        owner: 'zero-buy-replay-worker',
+        now: now.toISOString(),
+        leaseMilliseconds: 60_000,
+        account_id: account.account_id,
+      }),
+      null
+    );
+    assert.equal(terminalRepairScans, 2, 'a successful repair remains eligible for one follow-up scan');
+    assert.equal(
+      await claimStore.claimObligation({
+        owner: 'zero-buy-cooldown-worker',
+        now: now.toISOString(),
+        leaseMilliseconds: 60_000,
+        account_id: account.account_id,
+      }),
+      null
+    );
+    assert.equal(terminalRepairScans, 2, 'an empty repair scan starts the store cooldown');
+    const peerRepair = await claimStore.claimObligation({
+      owner: 'zero-buy-peer-worker',
+      now: now.toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: peerAccount.account_id,
+    });
+    assert.ok(peerRepair, 'one account cooldown must not suppress another account repair');
+    assert.equal(peerRepair.obligation.reporting_obligation_id, peerObligation.reporting_obligation_id);
+    assert.equal(terminalRepairScans, 3);
+    await claimStore.commitRevision(
+      zeroRevision('rrev_terminal_zero_buy_repair_peer', peerObligation.reporting_obligation_id),
+      peerRepair
+    );
+    await claimStore.releaseObligationLease(peerRepair);
+  });
+
   test('producer keeps its account lock queue position beyond the connection statement timeout', async t => {
     const { Pool } = require('pg');
     const ledger = require('./helpers/ledger.js');
