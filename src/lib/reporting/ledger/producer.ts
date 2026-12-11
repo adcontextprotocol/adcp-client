@@ -23,6 +23,7 @@ import {
 import {
   assertReportingLedgerHistoryDoesNotOverlap,
   isReportingLedgerOwedSetV1,
+  relevantReportingLedgerConfigurations,
   reportingLedgerOwedSetOrdinalV1,
   reportingLedgerSuccessor,
 } from './coverage';
@@ -60,6 +61,7 @@ import type {
 } from './types';
 
 const DEFAULT_LEASE_MS = 300_000;
+const DAY_MILLISECONDS = 86_400_000;
 const EXECUTION_DEADLINE_MS = 240_000;
 const DEFAULT_SETTLEMENT_GRACE_MS = 10_000;
 const MAX_SETTLEMENT_GRACE_MS = 30_000;
@@ -99,7 +101,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
     subscribersByAccount.set(subscriber.account_id, count);
   }
 
-  return {
+  const producer: ReportingProducerV1 = {
     async installConfiguration(input, installOptions = {}) {
       if (Object.hasOwn(input, 'historyStart') || Object.hasOwn(input, 'historyStartOrdinal')) {
         throw new TypeError('Reporting history must be supplied through trusted install options');
@@ -396,6 +398,90 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       return created;
     },
 
+    async runLatestClosedPeriod(input) {
+      const nowMs = input.now.getTime();
+      if (!Number.isFinite(nowMs)) throw new TypeError('now must be a valid Date');
+      const configurations = await options.store.listConfigurations();
+      const configuration = configurations.find(value => value.configurationId === input.configurationId);
+      if (!configuration) throw new Error('Unknown reporting configuration');
+      if (isReportingLedgerOwedSetV1(configuration)) {
+        throw new TypeError('Subscription generations are not scheduled by the sub-day producer');
+      }
+      if (
+        !Number.isSafeInteger(configuration.schedule.periodMilliseconds) ||
+        configuration.schedule.periodMilliseconds <= 0 ||
+        configuration.schedule.periodMilliseconds >= DAY_MILLISECONDS
+      ) {
+        throw new TypeError('Latest-period production requires a sub-day reporting configuration');
+      }
+      const schedule = reportingPeriodSchedule(configuration);
+      const periodOrdinal = schedule.floor(nowMs) - 1;
+      const liveFirst = Math.max(0, schedule.ceil(instant(configuration.installedAt, 'installedAt')));
+      const empty = {
+        planned: 0,
+        claimed: 0,
+        revisionsCommitted: 0,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+      };
+      if (periodOrdinal < liveFirst) return empty;
+      const period = schedule.period(periodOrdinal);
+      if (
+        !relevantReportingLedgerConfigurations(
+          configurations,
+          new Date(period.start).toISOString(),
+          new Date(period.end).toISOString()
+        ).some(value => value.configurationId === configuration.configurationId)
+      ) {
+        return empty;
+      }
+      const retired = await options.store.listRetiredObligationOrdinals?.(configuration.account.account_id);
+      if (
+        retired?.some(
+          value => value.configurationId === configuration.configurationId && value.periodOrdinal === periodOrdinal
+        )
+      ) {
+        return empty;
+      }
+      const existing = options.store.findObligationByOrdinal
+        ? await options.store.findObligationByOrdinal({
+            account_id: configuration.account.account_id,
+            configurationId: configuration.configurationId,
+            periodOrdinal,
+          })
+        : (await options.store.listObligations(configuration.account.account_id)).find(
+            value => value.configurationId === configuration.configurationId && value.periodOrdinal === periodOrdinal
+          );
+      let obligation = existing;
+      let planned = 0;
+      if (!obligation) {
+        const written = await options.store.putObligation(
+          planObligation(configuration, periodOrdinal, input.now.toISOString())
+        );
+        obligation = written.value;
+        if (written.inserted) {
+          planned = 1;
+          await reconcileReportingStatusLifecycleV1({
+            store: options.store,
+            reporting_obligation_id: obligation.reporting_obligation_id,
+            now: () => new Date(nowMs),
+            subscribers: options.subscribers,
+          });
+        }
+      }
+      const result = await producer.runWorker({
+        now: () => new Date(nowMs),
+        maxIterations: 1,
+        maxHistorySlicesPerSource: 0,
+        account_id: configuration.account.account_id,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+        initialPublicationOnly: true,
+        omitLifecycleSweeps: true,
+      });
+      return { planned, ...result };
+    },
+
     async planSubscriptionObligations(plan) {
       const store = options.store;
       if (typeof store.recordOwedSetProgress !== 'function') {
@@ -608,7 +694,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       // what lands in each obligation's watermark — a worker host running
       // fast would otherwise permanently bury database-timestamped work
       // committed inside the skew.
-      if (!workerOptions.retryConfigurationId) {
+      if (!workerOptions.retryConfigurationId && !workerOptions.omitLifecycleSweeps) {
         await retryReportingStatusNotificationsV1({
           store: options.store,
           // A fallback, not a pin: a database-backed store uses its own clock,
@@ -638,9 +724,19 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           ),
           excludeConfigurationIds: [...lockContendedConfigurationIds],
           ...(workerOptions.retryConfigurationId ? { configurationId: workerOptions.retryConfigurationId } : {}),
+          ...(workerOptions.reporting_obligation_id
+            ? { reporting_obligation_id: workerOptions.reporting_obligation_id }
+            : {}),
           ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
         });
         if (!lease) break;
+        if (
+          workerOptions.reporting_obligation_id &&
+          lease.obligation.reporting_obligation_id !== workerOptions.reporting_obligation_id
+        ) {
+          await options.store.releaseObligationLease(lease);
+          throw new TypeError('Reporting ledger store must honor reporting_obligation_id');
+        }
         if (lease.obligation.history && (historyBySource.get(lease.obligation.offeringId) ?? 0) >= maxHistory) {
           await options.store.releaseObligationLease(lease);
           throw new TypeError('Reporting ledger store must honor excludeHistoryOfferingIds');
@@ -687,6 +783,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           const previous = await listRevisionMetadataFromStore(options.store, obligation.reporting_obligation_id);
           const adjustments = await listAdjustmentMetadataFromStore(options.store, obligation.reporting_obligation_id);
           const publicationCount = previous.length + adjustments.length;
+          if (workerOptions.initialPublicationOnly && publicationCount > 0) continue;
           if (publicationCount > 0) {
             const scheduledAt = nextPublicationAt(obligation, publicationCount);
             if (scheduledAt) {
@@ -855,7 +952,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           await options.store.releaseObligationLease(lease);
         }
       }
-      if (!workerOptions.retryConfigurationId) {
+      if (!workerOptions.retryConfigurationId && !workerOptions.omitLifecycleSweeps) {
         await retryReportingStatusNotificationsV1({
           store: options.store,
           // A fallback, not a pin: a database-backed store uses its own clock,
@@ -881,6 +978,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       };
     },
   };
+  return producer;
 }
 
 function sourceExecutionIssue(

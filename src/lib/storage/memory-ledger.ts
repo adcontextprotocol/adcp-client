@@ -247,6 +247,7 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     leaseMilliseconds,
     account_id,
     configurationId,
+    reporting_obligation_id,
     excludeConfigurationIds = [],
     excludeHistoryOfferingIds = [],
   }: {
@@ -255,6 +256,7 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     leaseMilliseconds: number;
     account_id?: string;
     configurationId?: string;
+    reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
     excludeHistoryOfferingIds?: string[];
   }): Promise<Row | null> {
@@ -268,6 +270,7 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
           (!item.history || !excludeHistoryOfferingIds.includes(item.offeringId)) &&
           (!account_id || item.account.account_id === account_id) &&
           (!configurationId || item.configurationId === configurationId) &&
+          (!reporting_obligation_id || item.reporting_obligation_id === reporting_obligation_id) &&
           !excludeConfigurationIds.includes(item.configurationId) &&
           (item.state === 'pending' ||
             (item.state === 'terminal' &&

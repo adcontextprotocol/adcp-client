@@ -38,6 +38,7 @@ import {
   createReportingStatusHandler,
   createSyncReportingStatusHandler,
   createReportingIssueEventDispatcherV1,
+  isReportingLedgerOwedSetV1,
   supportsReportingIssueEventsV1,
   type CreateReportingProducerOptionsV1,
   type ReportingConsumerMismatchEscalationV1,
@@ -600,6 +601,16 @@ export interface ReliableReportingServiceV1<TCtxMeta = Record<string, unknown>> 
   install<TPlatform extends DecisioningPlatform<any, TCtxMeta>>(
     platform: TPlatform
   ): TPlatform & { reporting: ReliableReportingPlatform<TCtxMeta> };
+  /** Publish only the latest elapsed period of each matching sub-day definition. */
+  runLatestClosedSubdayPeriods(options: { now: Date; accountId?: string; definitionIds?: readonly string[] }): Promise<{
+    planned: number;
+    claimed: number;
+    revisionsCommitted: number;
+    notReady: number;
+    failed: number;
+    reconcilesDeferred: number;
+    lockContendedConfigurationIds?: string[];
+  }>;
   runCycle(options: ReliableReportingCycleOptionsV1): Promise<{
     planned: number;
     claimed: number;
@@ -1501,6 +1512,47 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
         });
       }
       return platform as TPlatform & { reporting: ReliableReportingPlatform<TCtxMeta> };
+    },
+
+    async runLatestClosedSubdayPeriods(runOptions) {
+      if (!Number.isFinite(runOptions.now.getTime())) throw new TypeError('now must be a valid Date');
+      await checkSchema();
+      const definitionIds = runOptions.definitionIds ? new Set(runOptions.definitionIds) : undefined;
+      const configurations = (await options.store.listConfigurations(runOptions.accountId)).filter(
+        configuration =>
+          !isReportingLedgerOwedSetV1(configuration) &&
+          configuration.schedule.periodMilliseconds > 0 &&
+          configuration.schedule.periodMilliseconds < DAY_MILLISECONDS &&
+          (!definitionIds || definitionIds.has(configuration.report_definition_id))
+      );
+      const aggregate = {
+        planned: 0,
+        claimed: 0,
+        revisionsCommitted: 0,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+      };
+      const lockContendedConfigurationIds = new Set<string>();
+      for (const configuration of configurations) {
+        const result = await producer.runLatestClosedPeriod({
+          configurationId: configuration.configurationId,
+          now: runOptions.now,
+        });
+        aggregate.planned += result.planned;
+        aggregate.claimed += result.claimed;
+        aggregate.revisionsCommitted += result.revisionsCommitted;
+        aggregate.notReady += result.notReady;
+        aggregate.failed += result.failed;
+        aggregate.reconcilesDeferred += result.reconcilesDeferred;
+        for (const id of result.lockContendedConfigurationIds ?? []) lockContendedConfigurationIds.add(id);
+      }
+      return {
+        ...aggregate,
+        ...(lockContendedConfigurationIds.size
+          ? { lockContendedConfigurationIds: [...lockContendedConfigurationIds] }
+          : {}),
+      };
     },
 
     async runCycle(cycle) {

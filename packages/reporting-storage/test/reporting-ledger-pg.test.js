@@ -14,6 +14,105 @@ const { after, before, describe, test } = require('node:test');
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 
 describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL URL not set' }, () => {
+  test('claims one exact obligation without taking another due period', async () => {
+    const source = require('@adcp/sdk/reporting/source');
+    const request = source.redactedReportingSourceRequestV1();
+    const now = '2026-12-11T00:00:00.000Z';
+    const schedule = {
+      anchor: '2026-12-10T23:50:00.000Z',
+      periodMilliseconds: 300_000,
+      deliverySlaMilliseconds: 0,
+      recoveryWindowMilliseconds: 3_600_000,
+    };
+    await store.putConfiguration({
+      configurationId: 'subday-configuration',
+      account: { account_id: 'subday-account' },
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: 'subday-offering',
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule,
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+      installedAt: schedule.anchor,
+      semanticFingerprint: 'subday-configuration',
+    });
+    const obligations = ['older-period', 'latest-period'].map((id, periodOrdinal) => ({
+      reporting_obligation_id: id,
+      configurationId: 'subday-configuration',
+      account: { account_id: 'subday-account' },
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      periodOrdinal,
+      offeringId: 'subday-offering',
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
+      period: {
+        start: new Date(Date.parse(schedule.anchor) + periodOrdinal * schedule.periodMilliseconds).toISOString(),
+        end: new Date(Date.parse(schedule.anchor) + (periodOrdinal + 1) * schedule.periodMilliseconds).toISOString(),
+        sourceTimezone: 'UTC',
+      },
+      schedule,
+      scopeResolvedAt: new Date(
+        Date.parse(schedule.anchor) + (periodOrdinal + 1) * schedule.periodMilliseconds
+      ).toISOString(),
+      coverage: {
+        status: 'full',
+        evaluatedAt: now,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        fullyCoveredMediaBuyIds: request.coverage.mediaBuyIds,
+        partiallyCoveredMediaBuyIds: [],
+        unsupportedMediaBuyIds: [],
+        unknownMediaBuyIds: [],
+      },
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+      expectedAt: now,
+      recoveryDeadlineAt: '2026-12-11T01:00:00.000Z',
+      publicationOffsets: [],
+      state: 'pending',
+      nextAttemptAt: now,
+      attemptCount: 0,
+      semanticFingerprint: id,
+      createdAt: now,
+    }));
+    for (const obligation of obligations) await store.putObligation(obligation);
+
+    const lease = await store.claimObligation({
+      owner: 'subday-worker',
+      now,
+      leaseMilliseconds: 60_000,
+      reporting_obligation_id: 'latest-period',
+    });
+    assert.equal(lease.obligation.reporting_obligation_id, 'latest-period');
+    await store.releaseObligationLease(lease);
+    for (const obligation of obligations) {
+      const cleanupLease = await store.claimObligation({
+        owner: 'subday-cleanup',
+        now,
+        leaseMilliseconds: 60_000,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+      });
+      cleanupLease.obligation.state = 'terminal';
+      await store.updateObligation(cleanupLease.obligation, cleanupLease);
+      await store.releaseObligationLease(cleanupLease);
+    }
+  });
+
   const schema = `adcp_reporting_ledger_test_${process.pid}`;
   let bootstrapPool;
   let pool;

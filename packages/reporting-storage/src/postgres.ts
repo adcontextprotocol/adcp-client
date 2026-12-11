@@ -1413,6 +1413,7 @@ ${managedDueArm}       )
     leaseMilliseconds: number;
     account_id?: string;
     configurationId?: string;
+    reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
     excludeHistoryOfferingIds?: string[];
   }): Promise<ReportingLedgerLeaseV1 | null> {
@@ -1426,6 +1427,7 @@ ${managedDueArm}       )
       input.excludeHistoryOfferingIds ?? [],
       input.configurationId ?? null,
       input.excludeConfigurationIds ?? [],
+      input.reporting_obligation_id ?? null,
     ];
     const result = await this.query<
       QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
@@ -1435,6 +1437,7 @@ ${managedDueArm}       )
           WHERE state = 'pending' AND next_attempt_at <= $2
             AND ($4::text IS NULL OR account_id = $4)
             AND ($6::text IS NULL OR configuration_id = $6)
+            AND ($8::text IS NULL OR obligation_id = $8)
             AND NOT (configuration_id = ANY($7::text[]))
             AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
             AND (COALESCE(data->>'history', 'false') <> 'true'
@@ -1455,6 +1458,7 @@ ${managedDueArm}       )
       const terminalRepairScanKey = canonicalize({
         account_id: input.account_id ?? null,
         configurationId: input.configurationId ?? null,
+        reporting_obligation_id: input.reporting_obligation_id ?? null,
         excludeConfigurationIds: [...new Set(input.excludeConfigurationIds ?? [])].sort(),
         excludeHistoryOfferingIds: [...new Set(input.excludeHistoryOfferingIds ?? [])].sort(),
       });
@@ -1480,6 +1484,7 @@ ${managedDueArm}       )
               AND next_attempt_at <= $2
               AND ($4::text IS NULL OR account_id = $4)
               AND ($6::text IS NULL OR configuration_id = $6)
+              AND ($8::text IS NULL OR obligation_id = $8)
               AND NOT (configuration_id = ANY($7::text[]))
               AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
               AND (COALESCE(data->>'history', 'false') <> 'true'
