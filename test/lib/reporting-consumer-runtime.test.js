@@ -999,6 +999,57 @@ describe('Reliable Reporting buyer runtime', () => {
     }
   });
 
+  test('drains a removed account only after its in-flight read and result callback finish', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const readStarted = deferred();
+    const releaseRead = deferred();
+    const resultStarted = deferred();
+    const releaseResult = deferred();
+    const drained = [];
+    const original = {
+      ...account({
+        async getReportingStatus() {
+          readStarted.resolve();
+          await releaseRead.promise;
+          return page({ checkpoint: 'removed-account-read' });
+        },
+      }),
+      accountGenerationToken: 'generation-1',
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-removed-account-drain',
+      runOnStart: false,
+      async onResult(result) {
+        assert.equal(result.accountGenerationToken, 'generation-1');
+        resultStarted.resolve();
+        await releaseResult.promise;
+      },
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      const running = consumer.runAccount(ACCOUNT_ID);
+      await readStarted.promise;
+      consumer.replaceAccounts([]);
+      assert.deepEqual(drained, []);
+      await assert.rejects(consumer.runAccount(ACCOUNT_ID), /unknown reporting consumer account/);
+      releaseRead.resolve();
+      await resultStarted.promise;
+      assert.deepEqual(drained, []);
+      releaseResult.resolve();
+      assert.equal((await running).state, 'reconciled');
+      consumer.replaceAccounts([]);
+      assert.deepEqual(drained, ['generation-1']);
+    } finally {
+      releaseRead.resolve();
+      releaseResult.resolve();
+      await consumer.stop();
+    }
+  });
+
   test('drains after a terminal error callback and attributes joined work to its starting generation', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const readStarted = deferred();
