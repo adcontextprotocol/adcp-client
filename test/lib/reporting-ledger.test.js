@@ -2810,7 +2810,7 @@ describe('seller reporting ledger', () => {
     assert.equal(validateResponse('get_reporting_status', exact, '3.2.1').valid, true);
   });
 
-  test('a zero-buy official obligation is source-free while a later obligation publishes', async () => {
+  test('publishes and repairs zero-buy official revisions without changing buy-bearing output', async () => {
     const store = new MemoryLedgerStore();
     const request = redactedReportingSourceRequestV1();
     const { cadence, ...offeringBase } = redactedReportingSourceOfferingV1;
@@ -2841,8 +2841,8 @@ describe('seller reporting ledger', () => {
       }),
       offering
     );
-    const execute = source.execute.bind(source);
     let emptyAcquisitions = 0;
+    const execute = source.execute.bind(source);
     source.execute = async (slice, executionOptions) => {
       if (slice.coverage.mediaBuyIds.length === 0) {
         emptyAcquisitions += 1;
@@ -2885,9 +2885,22 @@ describe('seller reporting ledger', () => {
     };
     await producer.installConfiguration({
       ...configuration,
-      delivery_config_id: 'zero-buy-official',
+      delivery_config_id: 'zero-buy-source-final',
       constituents: [],
       mediaBuyIds: [],
+      schedule: { ...configuration.schedule, officialAfterMilliseconds: 1_000 },
+    });
+    await producer.installConfiguration({
+      ...configuration,
+      delivery_config_id: 'zero-buy-contractual-cutoff',
+      constituents: [],
+      mediaBuyIds: [],
+      finalityPolicy: {
+        policyId: 'fixture-contractual-cutoff-v1',
+        basis: 'contractual_cutoff',
+        durationAfterPeriodEndMilliseconds: 2_000,
+      },
+      schedule: { ...configuration.schedule, officialAfterMilliseconds: 2_000 },
     });
     await producer.installConfiguration({
       ...configuration,
@@ -2897,24 +2910,70 @@ describe('seller reporting ledger', () => {
     });
     for (const stored of store.configurations.values()) stored.installedAt = new Date(anchor).toISOString();
     const obligations = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
-    assert.equal(obligations.length, 2);
-    const empty = obligations.find(value => value.mediaBuyIds.length === 0);
+    assert.equal(obligations.length, 3);
+    const sourceFinal = obligations.find(value => value.delivery_config_id === 'zero-buy-source-final');
+    const contractual = obligations.find(value => value.delivery_config_id === 'zero-buy-contractual-cutoff');
     const active = obligations.find(value => value.mediaBuyIds.length > 0);
-    assert.ok(empty && active);
+    assert.ok(sourceFinal && contractual && active);
 
-    const outcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
-    assert.equal(outcome.claimed, 2);
-    assert.equal(outcome.failed, 0);
-    assert.equal(outcome.revisionsCommitted, 1);
+    const beforeFinality = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 3 });
+    assert.equal(beforeFinality.claimed, 3);
+    assert.equal(beforeFinality.failed, 0);
+    assert.equal(beforeFinality.revisionsCommitted, 1);
     assert.equal(emptyAcquisitions, 0);
-    assert.deepEqual(await store.listRevisions(empty.reporting_obligation_id), []);
-    const [revision] = await store.listRevisions(active.reporting_obligation_id);
-    assert.equal(revision.finality, 'official');
+    assert.deepEqual(await store.listRevisions(sourceFinal.reporting_obligation_id), []);
+    assert.deepEqual(await store.listRevisions(contractual.reporting_obligation_id), []);
+
+    const atFinality = await producer.runWorker({ now: () => new Date(anchor + 86_401_000), maxIterations: 2 });
+    assert.equal(atFinality.claimed, 1);
+    assert.equal(atFinality.failed, 0);
+    assert.equal(atFinality.revisionsCommitted, 1);
+    const [emptyRevision] = await store.listRevisions(sourceFinal.reporting_obligation_id);
+    assert.equal(emptyRevision.finality, 'official');
+    assert.deepEqual(emptyRevision.rows, []);
+    assert.equal(emptyRevision.wireRevision.row_count, 0);
+    assert.equal(emptyRevision.wireRevision.finality_basis, 'source_final');
+    assert.equal(emptyRevision.wireRevision.finality_policy_id, 'fixture-source-final-v1');
+    assert.deepEqual(await store.listRevisions(contractual.reporting_obligation_id), []);
+
+    const atContractualCutoff = await producer.runWorker({
+      now: () => new Date(anchor + 86_402_000),
+      maxIterations: 2,
+    });
+    assert.equal(atContractualCutoff.claimed, 1);
+    assert.equal(atContractualCutoff.failed, 0);
+    assert.equal(atContractualCutoff.revisionsCommitted, 1);
+    const [contractualRevision] = await store.listRevisions(contractual.reporting_obligation_id);
+    assert.equal(contractualRevision.finality, 'official');
+    assert.deepEqual(contractualRevision.rows, []);
+    assert.equal(contractualRevision.wireRevision.finality_basis, 'contractual_cutoff');
+    assert.equal(contractualRevision.wireRevision.finality_policy_id, 'fixture-contractual-cutoff-v1');
+    assert.equal(contractualRevision.wireRevision.finalized_at, new Date(anchor + 86_402_000).toISOString());
+    const [activeRevision] = await store.listRevisions(active.reporting_obligation_id);
+    assert.equal(activeRevision.finality, 'official');
+    assert.equal(activeRevision.rows.length, 1);
+    assert.equal(activeRevision.rows[0].media_buy_id, request.coverage.mediaBuyIds[0]);
     assert.equal(
-      (await store.listObligations()).find(value => value.reporting_obligation_id === empty.reporting_obligation_id)
-        .state,
+      (await store.listObligations()).find(
+        value => value.reporting_obligation_id === sourceFinal.reporting_obligation_id
+      ).state,
       'terminal'
     );
+
+    // Model a terminal obligation whose required revision is absent. The next
+    // ordinary worker pass repairs it without changing the obligation row.
+    store.revisions.delete(emptyRevision.reporting_revision_id);
+    const repaired = await producer.runWorker({ now: () => new Date(anchor + 86_402_001), maxIterations: 2 });
+    assert.equal(repaired.claimed, 1);
+    assert.equal(repaired.failed, 0);
+    assert.equal(repaired.revisionsCommitted, 1);
+    assert.equal((await store.listRevisions(sourceFinal.reporting_obligation_id)).length, 1);
+    assert.equal((await store.listRevisions(contractual.reporting_obligation_id)).length, 1);
+    assert.equal((await store.listRevisions(active.reporting_obligation_id)).length, 1);
+
+    const replay = await producer.runWorker({ now: () => new Date(anchor + 86_402_002), maxIterations: 2 });
+    assert.equal(replay.claimed, 0);
+    assert.equal(replay.revisionsCommitted, 0);
   });
 
   test('correction deltas retain the unit of an immutable earlier official revision', async () => {

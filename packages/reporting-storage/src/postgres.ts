@@ -1421,7 +1421,19 @@ ${managedDueArm}       )
     >(
       `WITH candidate AS (
          SELECT obligation_id FROM adcp_reporting_obligations
-          WHERE state = 'pending' AND next_attempt_at <= $2
+          WHERE (state = 'pending' OR (
+              state = 'terminal'
+              AND data->>'requiredFinality' = 'official'
+              AND data->'mediaBuyIds' = '[]'::jsonb
+              AND data->'constituents' = '[]'::jsonb
+              AND data->'coverage'->>'status' = 'full'
+              AND data->'coverage'->'mediaBuyIds' = '[]'::jsonb
+              AND NOT EXISTS (
+                SELECT 1 FROM adcp_reporting_revisions revision
+                 WHERE revision.obligation_id = adcp_reporting_obligations.obligation_id
+              )
+            ))
+            AND next_attempt_at <= $2
             AND ($4::text IS NULL OR account_id = $4)
             AND ($6::text IS NULL OR configuration_id = $6)
             AND NOT (configuration_id = ANY($7::text[]))

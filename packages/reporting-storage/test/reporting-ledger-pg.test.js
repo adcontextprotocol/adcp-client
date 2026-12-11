@@ -132,6 +132,154 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     }
   });
 
+  test('claims only terminal zero-buy official obligations that have no revision', async () => {
+    const source = require('@adcp/sdk/reporting/source');
+    const request = source.redactedReportingSourceRequestV1();
+    const account = { ...request.account, account_id: 'terminal-zero-buy-repair' };
+    const now = new Date();
+    const start = new Date(now.getTime() - 3_600_000).toISOString();
+    const end = new Date(now.getTime() - 1_000).toISOString();
+    const configuration = {
+      configurationId: 'rcfg_terminal_zero_buy_repair',
+      account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: 'rpt_terminal_zero_buy_repair',
+      delivery_config_version: 1,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'official',
+      finalityPolicy: {
+        policyId: 'terminal-zero-buy-source-final-v1',
+        basis: 'source_final',
+        sourceSignal: 'fixture.is_final',
+      },
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: [],
+      mediaBuyIds: [],
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: start,
+        periodMilliseconds: 3_600_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 3_600_000,
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+      installedAt: start,
+      semanticFingerprint: 'sha256:terminal-zero-buy-configuration',
+    };
+    await store.putConfiguration(configuration);
+    const obligation = {
+      reporting_obligation_id: 'robl_terminal_zero_buy_repair',
+      configurationId: configuration.configurationId,
+      account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: configuration.delivery_config_id,
+      delivery_config_version: configuration.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'official',
+      finalityPolicy: configuration.finalityPolicy,
+      periodOrdinal: 0,
+      period: { start, end, sourceTimezone: 'UTC' },
+      schedule: configuration.schedule,
+      scopeResolvedAt: end,
+      coverage: {
+        status: 'full',
+        evaluatedAt: end,
+        mediaBuyIds: [],
+        fullyCoveredMediaBuyIds: [],
+        partiallyCoveredMediaBuyIds: [],
+        unsupportedMediaBuyIds: [],
+        unknownMediaBuyIds: [],
+      },
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: [],
+      mediaBuyIds: [],
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+      expectedAt: end,
+      recoveryDeadlineAt: now.toISOString(),
+      publicationOffsets: [],
+      nextAttemptAt: end,
+      attemptCount: 0,
+      state: 'terminal',
+      semanticFingerprint: 'sha256:terminal-zero-buy-obligation',
+      createdAt: end,
+    };
+    await store.putObligation(obligation);
+    await store.putObligation({
+      ...obligation,
+      reporting_obligation_id: 'robl_terminal_buy_bearing',
+      periodOrdinal: 1,
+      coverage: {
+        ...obligation.coverage,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        fullyCoveredMediaBuyIds: request.coverage.mediaBuyIds,
+      },
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      semanticFingerprint: 'sha256:terminal-buy-bearing-obligation',
+    });
+
+    const repair = await store.claimObligation({
+      owner: 'zero-buy-repair-worker',
+      now: now.toISOString(),
+      leaseMilliseconds: 60_000,
+    });
+    assert.ok(repair);
+    assert.equal(repair.obligation.reporting_obligation_id, obligation.reporting_obligation_id);
+    const revisionId = 'rrev_terminal_zero_buy_repair';
+    const bytes = Buffer.from(
+      canonicalize({
+        reporting_revision_id: revisionId,
+        row_count: 0,
+        control_totals: [],
+        reporting_rows: [],
+      })
+    );
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    await store.commitRevision(
+      {
+        reporting_revision_id: revisionId,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+        revisionNumber: 1,
+        finality: 'official',
+        kind: 'official',
+        rows: [],
+        manifest: {
+          stagedCommitRef: 'ledger-zero-buy-repair',
+          manifestSha256: 'a'.repeat(64),
+          byteCount: 1,
+          encoding: 'canonical_json_utf8_v1',
+          level: 'basic',
+        },
+        sourcePublicationId: 'ledger-zero-buy-repair',
+        binding: { algorithm: 'rfc8785_jcs_v1', sha256, byteCount: bytes.byteLength, rowCount: 0 },
+        observedAt: end,
+        dataThrough: end,
+        dataThroughPrecision: 'exact',
+        sourceReadCutoffAt: end,
+        createdAt: now.toISOString(),
+        wireRevision: { reporting_revision_id: revisionId, revision_content_sha256: sha256, control_totals: [] },
+      },
+      repair
+    );
+    await store.releaseObligationLease(repair);
+    assert.equal(
+      await store.claimObligation({
+        owner: 'zero-buy-replay-worker',
+        now: now.toISOString(),
+        leaseMilliseconds: 60_000,
+      }),
+      null
+    );
+  });
+
   test('producer keeps its account lock queue position beyond the connection statement timeout', async t => {
     const { Pool } = require('pg');
     const ledger = require('./helpers/ledger.js');

@@ -711,15 +711,21 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               continue;
             }
           }
-          if (
-            obligation.requiredFinality === 'official' &&
-            obligation.mediaBuyIds.length === 0 &&
-            obligation.constituents.length === 0 &&
-            obligation.coverage.status === 'full' &&
-            obligation.coverage.mediaBuyIds.length === 0
-          ) {
+          if (isZeroBuyOfficialObligation(obligation)) {
+            const readyAt = zeroBuyOfficialReadyAt(obligation);
+            if (nowValue.getTime() < readyAt) {
+              obligation.state = 'pending';
+              obligation.nextAttemptAt = new Date(readyAt).toISOString();
+              await options.store.updateObligation(obligation, lease);
+              await reconcileQuietly(obligation.reporting_obligation_id, nowValue);
+              continue;
+            }
+            const revision = buildZeroBuyOfficialRevision(obligation, offering, previous, readyAt);
+            const committed = await options.store.commitRevision(revision, lease);
+            if (committed.inserted) counts.revisionsCommitted += 1;
             obligation.state = 'terminal';
             obligation.nextAttemptAt = nowValue.toISOString();
+            obligation.attemptCount += 1;
             await options.store.updateObligation(obligation, lease);
             await options.store.resolveIssue(sourceExecutionIssueId(obligation), nowValue.toISOString());
             await reconcileQuietly(obligation.reporting_obligation_id, nowValue);
@@ -1512,6 +1518,88 @@ function settleAfterAbort<T>(operation: Promise<T>, signal: AbortSignal, graceMi
   });
 }
 
+interface RevisionPublication {
+  manifest: ReportingLedgerRevisionV1['manifest'];
+  namespace: string;
+  publicationId: string;
+  finality: ReportingFinalityV1;
+  finalityBasis?: 'source_final' | 'contractual_cutoff';
+  finalizedAt?: string;
+  observedAt: string;
+  dataThrough: string | null;
+  dataThroughPrecision?: ReportingLedgerRevisionV1['dataThroughPrecision'];
+  sourceReadCutoffAt: string;
+}
+
+function isZeroBuyOfficialObligation(obligation: ReportingLedgerObligationV1): boolean {
+  return (
+    obligation.requiredFinality === 'official' &&
+    obligation.mediaBuyIds.length === 0 &&
+    obligation.constituents.length === 0 &&
+    obligation.coverage.status === 'full' &&
+    obligation.coverage.mediaBuyIds.length === 0
+  );
+}
+
+function zeroBuyOfficialReadyAt(obligation: ReportingLedgerObligationV1): number {
+  const policy = obligation.finalityPolicy;
+  if (!policy) throw new Error('Official reporting requires a pinned finality policy');
+  const offset =
+    policy.basis === 'contractual_cutoff'
+      ? policy.durationAfterPeriodEndMilliseconds
+      : (obligation.schedule.officialAfterMilliseconds ?? obligation.schedule.deliverySlaMilliseconds);
+  return instant(obligation.period.end, 'period.end') + offset;
+}
+
+function buildZeroBuyOfficialRevision(
+  obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
+  previous: readonly ReportingLedgerRevisionMetadataV1[],
+  readyAt: number
+): ReportingLedgerRevisionV1 {
+  const policy = obligation.finalityPolicy!;
+  const finalizedAt = new Date(readyAt).toISOString();
+  const publicationId = `ledger-zero-buy-${digest([
+    'zero-buy-official-v1',
+    obligation.reporting_obligation_id,
+    policy,
+    finalizedAt,
+  ]).slice(0, 40)}`;
+  const manifestBytes = Buffer.from(
+    canonicalize({
+      contractVersion: REPORTING_SOURCE_CONTRACT_VERSION_V1,
+      kind: 'ledger_zero_buy_official_v1',
+      reportingObligationId: obligation.reporting_obligation_id,
+      finalityPolicy: policy,
+      finalizedAt,
+    }),
+    'utf8'
+  );
+  return buildLedgerRevision(
+    obligation,
+    {
+      manifest: {
+        stagedCommitRef: publicationId,
+        manifestSha256: createHash('sha256').update(manifestBytes).digest('hex'),
+        byteCount: manifestBytes.byteLength,
+        encoding: 'canonical_json_utf8_v1',
+        level: 'basic',
+      },
+      namespace: offering.publicationNamespace,
+      publicationId,
+      finality: 'official',
+      finalityBasis: policy.basis,
+      finalizedAt,
+      observedAt: finalizedAt,
+      dataThrough: obligation.period.end,
+      dataThroughPrecision: 'exact',
+      sourceReadCutoffAt: obligation.period.end,
+    },
+    [],
+    previous
+  );
+}
+
 function buildRevision(
   obligation: ReportingLedgerObligationV1,
   manifestReference: ReportingLedgerRevisionV1['manifest'],
@@ -1519,11 +1607,39 @@ function buildRevision(
   rows: Record<string, unknown>[],
   previous: readonly ReportingLedgerRevisionMetadataV1[]
 ): ReportingLedgerRevisionV1 {
+  const finality = manifest.publication.publicationClass === 'AUTHORITATIVE' ? 'official' : 'snapshot';
+  return buildLedgerRevision(
+    obligation,
+    {
+      manifest: manifestReference,
+      namespace: manifest.publication.namespace,
+      publicationId: manifest.publication.publicationId,
+      finality,
+      finalityBasis: finalityBasisForManifest(manifest),
+      ...(finality === 'official' ? { finalizedAt: manifest.finality.evidence.observedAt } : {}),
+      observedAt: manifest.period.observedAt,
+      dataThrough: manifest.period.dataThrough,
+      ...(manifest.period.dataThroughPrecision === undefined
+        ? {}
+        : { dataThroughPrecision: manifest.period.dataThroughPrecision }),
+      sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
+    },
+    rows,
+    previous
+  );
+}
+
+function buildLedgerRevision(
+  obligation: ReportingLedgerObligationV1,
+  publication: RevisionPublication,
+  rows: Record<string, unknown>[],
+  previous: readonly ReportingLedgerRevisionMetadataV1[]
+): ReportingLedgerRevisionV1 {
   const revisionNumber = previous.length + 1;
   const revisionId = `rrev_${digest([
     obligation.reporting_obligation_id,
-    manifest.publication.namespace,
-    manifest.publication.publicationId,
+    publication.namespace,
+    publication.publicationId,
   ]).slice(0, 32)}`;
   const controlTotals = reportingControlTotals(rows, obligation.requestedMetrics);
   const contentBytes = Buffer.from(
@@ -1537,9 +1653,8 @@ function buildRevision(
   );
   const sha256 = createHash('sha256').update(contentBytes).digest('hex');
   const createdAt = new Date().toISOString();
-  const finality = manifest.publication.publicationClass === 'AUTHORITATIVE' ? 'official' : 'snapshot';
+  const finality = publication.finality;
   const kind = finality;
-  const finalityBasis = finalityBasisForManifest(manifest);
   const wireRevision = ReportingRevisionSchema.parse({
     reporting_revision_id: revisionId,
     revision_content_sha256: sha256,
@@ -1563,14 +1678,14 @@ function buildRevision(
     finality,
     ...(finality === 'official'
       ? {
-          finality_basis: finalityBasis,
+          finality_basis: publication.finalityBasis,
           finality_policy_id: obligation.finalityPolicy!.policyId,
-          finalized_at: manifest.finality.evidence.observedAt,
+          finalized_at: publication.finalizedAt,
         }
       : {}),
-    observed_at: manifest.period.observedAt,
-    data_through: manifest.period.dataThrough,
-    data_through_precision: manifest.period.dataThroughPrecision ?? 'exact',
+    observed_at: publication.observedAt,
+    data_through: publication.dataThrough,
+    data_through_precision: publication.dataThroughPrecision ?? 'exact',
     ...(previous.at(-1) ? { supersedes_reporting_revision_id: previous.at(-1)!.reporting_revision_id } : {}),
     row_count: rows.length,
     control_totals: controlTotals,
@@ -1594,8 +1709,8 @@ function buildRevision(
     finality,
     kind,
     ...(previous.at(-1) ? { supersedes_reporting_revision_id: previous.at(-1)!.reporting_revision_id } : {}),
-    manifest: structuredClone(manifestReference),
-    sourcePublicationId: manifest.publication.publicationId,
+    manifest: structuredClone(publication.manifest),
+    sourcePublicationId: publication.publicationId,
     binding: {
       algorithm: 'rfc8785_jcs_v1',
       sha256,
@@ -1603,12 +1718,12 @@ function buildRevision(
       rowCount: rows.length,
     },
     rows: structuredClone(rows),
-    observedAt: manifest.period.observedAt,
-    dataThrough: manifest.period.dataThrough,
-    ...(manifest.period.dataThroughPrecision === undefined
+    observedAt: publication.observedAt,
+    dataThrough: publication.dataThrough,
+    ...(publication.dataThroughPrecision === undefined
       ? {}
-      : { dataThroughPrecision: manifest.period.dataThroughPrecision }),
-    sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
+      : { dataThroughPrecision: publication.dataThroughPrecision }),
+    sourceReadCutoffAt: publication.sourceReadCutoffAt,
     createdAt: (wireRevision as unknown as { created_at: string }).created_at,
     wireRevision,
   };
