@@ -4,6 +4,86 @@ const { after, before, describe, test } = require('node:test');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 
+const pendingStatusKey = {
+  consumerScope: 'seller.example|buyer-agent.example',
+  accountId: 'account-1',
+  deliveryConfigId: 'delivery-1',
+  deliveryConfigVersion: 1,
+  reportDefinitionId: 'report-1',
+  periodStart: '2026-01-01T00:00:00.000Z',
+  periodEnd: '2026-01-02T00:00:00.000Z',
+};
+const pendingStatus = {
+  statement: { reporting_status_id: 'status-1', consumer_status: 'revision_missing' },
+  claimFingerprint: 'b'.repeat(64),
+};
+
+test('classifies retryable PostgreSQL pending-status write failures and retains their cause', async t => {
+  const { createPostgresReportingConsumerRuntimeV1 } = require('../../dist/lib/reporting/index.js');
+  const failures = [
+    { code: 'ECONNRESET', message: 'read ECONNRESET' },
+    { code: '08006', message: 'connection failure' },
+    { code: '57P01', message: 'terminating connection due to administrator command' },
+    { code: '57014', message: 'canceling statement due to statement timeout' },
+    { code: '55P03', message: 'canceling statement due to lock timeout' },
+    { code: '40001', message: 'could not serialize access' },
+    { code: '40P01', message: 'deadlock detected' },
+    { name: 'TimeoutError', message: 'Query read timeout' },
+    { message: 'Connection terminated unexpectedly' },
+  ];
+  for (const failure of failures) {
+    await t.test(failure.code ?? failure.message, async () => {
+      const cause = Object.assign(new Error(failure.message), failure);
+      const runtime = createPostgresReportingConsumerRuntimeV1({
+        db: {
+          async query() {
+            throw cause;
+          },
+        },
+        namespace: 'buyer-test',
+      });
+      await assert.rejects(
+        () => runtime.pendingConsumerStatusStore.put(pendingStatusKey, pendingStatus),
+        error => {
+          assert.equal(error.code, 'REPORTING_CONSUMER_POSTGRES_RETRYABLE');
+          assert.equal(error.cause, cause);
+          assert.match(error.message, /write pending consumer status failed/);
+          return true;
+        }
+      );
+    });
+  }
+});
+
+test('keeps non-transient PostgreSQL failures distinct from retryable writes', async t => {
+  const { createPostgresReportingConsumerRuntimeV1 } = require('../../dist/lib/reporting/index.js');
+  for (const failure of [
+    { code: '23505', message: 'duplicate key violates unique constraint' },
+    { code: '57014', message: 'canceling statement due to user request' },
+  ]) {
+    await t.test(failure.code + ': ' + failure.message, async () => {
+      const cause = Object.assign(new Error(failure.message), { code: failure.code });
+      const runtime = createPostgresReportingConsumerRuntimeV1({
+        db: {
+          async query() {
+            throw cause;
+          },
+        },
+        namespace: 'buyer-test',
+      });
+      await assert.rejects(
+        () => runtime.pendingConsumerStatusStore.put(pendingStatusKey, pendingStatus),
+        error => {
+          assert.equal(error.code, undefined);
+          assert.equal(error.cause, cause);
+          assert.match(error.message, /write pending consumer status failed/);
+          return true;
+        }
+      );
+    });
+  }
+});
+
 describe('Postgres reporting consumer runtime', { skip: !DATABASE_URL && 'PostgreSQL URL not set' }, () => {
   const schema = `adcp_reporting_consumer_${process.pid}`;
   let bootstrap;
