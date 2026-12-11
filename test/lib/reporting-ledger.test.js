@@ -2883,6 +2883,17 @@ describe('seller reporting ledger', () => {
       sourceSettings: request.sourceSettings,
       contract: request.contract,
     };
+    await assert.rejects(
+      () =>
+        producer.installConfiguration({
+          ...configuration,
+          delivery_config_id: 'unsupported-stabilized',
+          constituents: [],
+          mediaBuyIds: [],
+          finalityPolicy: { policyId: 'fixture-stabilized-v1', basis: 'stabilized' },
+        }),
+      /supports only source_final and contractual_cutoff finality policies/
+    );
     await producer.installConfiguration({
       ...configuration,
       delivery_config_id: 'zero-buy-source-final',
@@ -2916,25 +2927,26 @@ describe('seller reporting ledger', () => {
     const active = obligations.find(value => value.mediaBuyIds.length > 0);
     assert.ok(sourceFinal && contractual && active);
 
-    const beforeFinality = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 3 });
-    assert.equal(beforeFinality.claimed, 3);
-    assert.equal(beforeFinality.failed, 0);
-    assert.equal(beforeFinality.revisionsCommitted, 1);
+    const afterPeriodClose = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 3 });
+    assert.equal(afterPeriodClose.claimed, 3);
+    assert.equal(afterPeriodClose.failed, 0);
+    assert.equal(afterPeriodClose.revisionsCommitted, 2);
     assert.equal(emptyAcquisitions, 0);
-    assert.deepEqual(await store.listRevisions(sourceFinal.reporting_obligation_id), []);
-    assert.deepEqual(await store.listRevisions(contractual.reporting_obligation_id), []);
-
-    const atFinality = await producer.runWorker({ now: () => new Date(anchor + 86_401_000), maxIterations: 2 });
-    assert.equal(atFinality.claimed, 1);
-    assert.equal(atFinality.failed, 0);
-    assert.equal(atFinality.revisionsCommitted, 1);
     const [emptyRevision] = await store.listRevisions(sourceFinal.reporting_obligation_id);
     assert.equal(emptyRevision.finality, 'official');
     assert.deepEqual(emptyRevision.rows, []);
     assert.equal(emptyRevision.wireRevision.row_count, 0);
     assert.equal(emptyRevision.wireRevision.finality_basis, 'source_final');
     assert.equal(emptyRevision.wireRevision.finality_policy_id, 'fixture-source-final-v1');
+    assert.equal(emptyRevision.wireRevision.finalized_at, new Date(anchor + 86_400_000).toISOString());
     assert.deepEqual(await store.listRevisions(contractual.reporting_obligation_id), []);
+
+    const beforeContractualCutoff = await producer.runWorker({
+      now: () => new Date(anchor + 86_401_000),
+      maxIterations: 2,
+    });
+    assert.equal(beforeContractualCutoff.claimed, 0);
+    assert.equal(beforeContractualCutoff.revisionsCommitted, 0);
 
     const atContractualCutoff = await producer.runWorker({
       now: () => new Date(anchor + 86_402_000),

@@ -1544,11 +1544,10 @@ function isZeroBuyOfficialObligation(obligation: ReportingLedgerObligationV1): b
 function zeroBuyOfficialReadyAt(obligation: ReportingLedgerObligationV1): number {
   const policy = obligation.finalityPolicy;
   if (!policy) throw new Error('Official reporting requires a pinned finality policy');
-  const offset =
-    policy.basis === 'contractual_cutoff'
-      ? policy.durationAfterPeriodEndMilliseconds
-      : (obligation.schedule.officialAfterMilliseconds ?? obligation.schedule.deliverySlaMilliseconds);
-  return instant(obligation.period.end, 'period.end') + offset;
+  const periodEnd = instant(obligation.period.end, 'period.end');
+  if (policy.basis === 'source_final') return periodEnd;
+  if (policy.basis === 'contractual_cutoff') return periodEnd + policy.durationAfterPeriodEndMilliseconds;
+  throw new Error('The reporting producer supports only source_final and contractual_cutoff finality policies');
 }
 
 function buildZeroBuyOfficialRevision(
@@ -2342,6 +2341,12 @@ function validateConfigurationAgainstOffering(
   if (configuration.requiredFinality === 'official') {
     if (!configuration.finalityPolicy || !/^[A-Za-z0-9_.:-]{1,255}$/.test(configuration.finalityPolicy.policyId)) {
       throw new Error('Official reporting requires a pinned finality policy');
+    }
+    if (
+      configuration.finalityPolicy.basis !== 'source_final' &&
+      configuration.finalityPolicy.basis !== 'contractual_cutoff'
+    ) {
+      throw new Error('The reporting producer supports only source_final and contractual_cutoff finality policies');
     }
     if (
       configuration.finalityPolicy.basis === 'source_final' &&
