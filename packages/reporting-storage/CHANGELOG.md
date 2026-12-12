@@ -1,5 +1,14 @@
 # @adcp/reporting-storage
 
+## 0.4.3
+
+### Patch Changes
+
+- de4842e: Persist Reliable Reporting exact-read progress and prioritize revisions interrupted by consumer shutdown after restart.
+- Updated dependencies [12869bc]
+- Updated dependencies [de4842e]
+  - @adcp/sdk@17.5.0
+
 ## 0.4.2
 
 ### Patch Changes
