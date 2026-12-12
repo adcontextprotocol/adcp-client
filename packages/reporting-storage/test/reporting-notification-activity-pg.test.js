@@ -131,6 +131,10 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
           }
           if (failNextFetch) {
             failNextFetch = false;
+            authorizeDeliveryHook = () => {
+              authorizeDeliveryHook = undefined;
+              throw new Error('pause delivery until the recovery pass');
+            };
             return { status: 503, headers: { get: () => undefined } };
           }
           if (fetchHook) {
@@ -140,7 +144,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
           fetchCalls.push({ url, body });
           return { status: 204, headers: { get: () => undefined } };
         },
-        retries: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+        retries: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
         sleep: async () => {},
       },
       proofAdapter: { prove: async () => ({ proved: true }) },
@@ -221,7 +225,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal((await activity.listActivity({ tenantId: 'tenant-a', accountId: 'account-a' })).activities.length, 0);
   });
 
-  test('recovers after commit and keeps stable retry identity after an ambiguous worker crash', async () => {
+  test('recovers after commit without repeating a settled delivery after an ambiguous worker crash', async () => {
     const obligation = await putObligation('crash', 'account-a');
     const transition = await ledger.reconcileReportingStatusLifecycleV1({
       store,
@@ -282,12 +286,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     const second = await crashRuntime.recoverOnce({ ownerToken: 'activity-worker-two' });
     assert.equal(second.projected, 1);
     const replayedCalls = fetchCalls.filter(value => value.body.notification_id === transition.transitionId);
-    assert.equal(replayedCalls.length, 2, 'ambiguous delivery is allowed to repeat at least once');
-    assert.equal(
-      replayedCalls[0].body.idempotency_key,
-      replayedCalls[1].body.idempotency_key,
-      'stable emission identity reuses the existing webhook delivery binding and retry identity'
-    );
+    assert.equal(replayedCalls.length, 1, 'a settled durable delivery does not reopen its post budget');
   });
 
   test('fences concurrent workers and isolates account activity across tenants', async () => {
@@ -2618,6 +2617,48 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     return { scope, recovery, transition };
   }
 
+  function retryableNotificationPort(suffix, finalStatus) {
+    return {
+      hasDeliveryAttemptCheckpoint: true,
+      deliveryAttemptCheckpoint: attemptCheckpoint,
+      async emit(event) {
+        const [recipient] = await event.freezeRecipients([
+          {
+            scope: {
+              kind: 'account',
+              tenantId: event.tenantId,
+              principalId: `principal-${suffix}`,
+              accountId: event.accountId,
+            },
+            subscriberId: `sub-${suffix}`,
+            destinationGeneration: `destination-${suffix}`,
+          },
+        ]);
+        return {
+          notificationId: event.notificationId,
+          emissionId: event.emissionId,
+          matched: 1,
+          deliveries: [
+            {
+              scope: recipient.scope,
+              subscriberId: recipient.subscriberId,
+              destinationGeneration: recipient.destinationGeneration,
+              result: {
+                delivery_id: `delivery-${suffix}`,
+                idempotency_key: `idempotency-${suffix}`,
+                attempts: 1,
+                delivered: false,
+                terminal: false,
+                ...(finalStatus === undefined ? {} : { final_status: finalStatus }),
+                errors: ['retryable delivery failure'],
+              },
+            },
+          ],
+        };
+      },
+    };
+  }
+
   async function runPass(recovery, transition, label) {
     await makeClaimEligible(recovery.namespace, transition.transitionId);
     const errors = [];
@@ -2630,105 +2671,92 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     return { pass, errors };
   }
 
-  test('reports a subscriber answering 503 as a typed unsettled error without the subscriber URL', async () => {
+  test('reports a retryable 503 result as a typed unsettled error without the subscriber URL', async () => {
     const url = 'https://buyer.example/unsettled-503-secret-path';
-    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-503', url, { maxAttempts: 3 });
-    fetchHook = requestUrl =>
-      requestUrl.startsWith(url) ? { status: 503, headers: { get: () => undefined } } : undefined;
-    try {
-      const { pass, errors } = await runPass(recovery, transition, 'unsettled-503-worker');
-      assert.equal(pass.projected, 0);
-      assert.equal(pass.abandoned, 0);
-      assert.equal(errors.length, 1);
-      const error = errors[0];
-      assert.ok(error instanceof ledger.ReportingNotificationUnsettledError);
-      assert.equal(error.name, 'ReportingNotificationUnsettledError');
-      assert.equal(error.transitionId, transition.transitionId);
-      assert.equal(error.unsettled, 1);
-      assert.equal(error.attempt, 1);
-      assert.equal(error.maxAttempts, 3);
-      assert.match(error.message, /not settled for 1 recipient\(s\); retrying$/);
-      assert.equal(error.recipients.length, 1);
-      assert.equal(error.recipients[0].subscriberId, 'sub-unsettled-503');
-      assert.equal(error.recipients[0].scope.accountId, scope.accountId);
-      assert.equal(error.recipients[0].reason, 'delivery_failed');
-      assert.equal(error.recipients[0].finalStatus, 503);
-      assert.equal(JSON.stringify(error.recipients).includes('unsettled-503-secret-path'), false);
-      assert.equal(JSON.stringify(error.recipients).includes('buyer.example'), false);
-      const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
-      const record = page.activities.find(value => value.transitionId === transition.transitionId);
-      assert.equal(record.notificationProjectedAt, undefined, 'the activity stays pending');
-      assert.equal(record.notificationAbandonedAt, undefined);
-    } finally {
-      fetchHook = undefined;
-    }
+    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-503', url, {
+      maxAttempts: 3,
+      notifications: retryableNotificationPort('unsettled-503', 503),
+    });
+    const { pass, errors } = await runPass(recovery, transition, 'unsettled-503-worker');
+    assert.equal(pass.projected, 0);
+    assert.equal(pass.abandoned, 0);
+    assert.equal(errors.length, 1);
+    const error = errors[0];
+    assert.ok(error instanceof ledger.ReportingNotificationUnsettledError);
+    assert.equal(error.name, 'ReportingNotificationUnsettledError');
+    assert.equal(error.transitionId, transition.transitionId);
+    assert.equal(error.unsettled, 1);
+    assert.equal(error.attempt, 1);
+    assert.equal(error.maxAttempts, 3);
+    assert.match(error.message, /not settled for 1 recipient\(s\); retrying$/);
+    assert.equal(error.recipients.length, 1);
+    assert.equal(error.recipients[0].subscriberId, 'sub-unsettled-503');
+    assert.equal(error.recipients[0].scope.accountId, scope.accountId);
+    assert.equal(error.recipients[0].reason, 'delivery_failed');
+    assert.equal(error.recipients[0].finalStatus, 503);
+    assert.equal(JSON.stringify(error.recipients).includes('unsettled-503-secret-path'), false);
+    assert.equal(JSON.stringify(error.recipients).includes('buyer.example'), false);
+    const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
+    const record = page.activities.find(value => value.transitionId === transition.transitionId);
+    assert.equal(record.notificationProjectedAt, undefined, 'the activity stays pending');
+    assert.equal(record.notificationAbandonedAt, undefined);
   });
 
   test('reports each unsettled attempt, then one abandonment whose cause is the final unsettled error', async () => {
     const url = 'https://buyer.example/unsettled-abandon';
-    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-abandon', url, { maxAttempts: 3 });
-    fetchHook = requestUrl =>
-      requestUrl.startsWith(url) ? { status: 503, headers: { get: () => undefined } } : undefined;
-    try {
-      const unsettled = [];
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        const { pass, errors } = await runPass(recovery, transition, `unsettled-abandon-worker-${attempt}`);
-        assert.equal(pass.projected, 0);
-        const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
-        assert.equal(typed.length, 1, `attempt ${attempt} reports one unsettled error`);
-        assert.equal(typed[0].attempt, attempt);
-        assert.equal(typed[0].maxAttempts, 3);
-        unsettled.push(typed[0]);
-        const abandonedErrors = errors.filter(error => error.name === 'ReportingNotificationAbandonedError');
-        if (attempt < 3) {
-          assert.equal(pass.abandoned, 0);
-          assert.equal(abandonedErrors.length, 0);
-          assert.match(typed[0].message, /; retrying$/);
-        } else {
-          assert.equal(pass.abandoned, 1);
-          assert.match(typed[0].message, /; attempt 3 of 3, not retrying$/);
-          assert.equal(abandonedErrors.length, 1, 'exactly one abandonment is reported');
-          const abandoned = abandonedErrors[0];
-          assert.ok(abandoned instanceof ledger.ReportingNotificationAbandonedError);
-          assert.equal(abandoned.transitionId, transition.transitionId);
-          assert.equal(abandoned.attempt, 3);
-          assert.equal(abandoned.maxAttempts, 3);
-          assert.equal(abandoned.cause, typed[0], 'the cause is the final attempt error');
-          assert.equal(errors.indexOf(abandoned), errors.indexOf(typed[0]) + 1);
-        }
+    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-abandon', url, {
+      maxAttempts: 3,
+      notifications: retryableNotificationPort('unsettled-abandon', 503),
+    });
+    const unsettled = [];
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const { pass, errors } = await runPass(recovery, transition, `unsettled-abandon-worker-${attempt}`);
+      assert.equal(pass.projected, 0);
+      const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
+      assert.equal(typed.length, 1, `attempt ${attempt} reports one unsettled error`);
+      assert.equal(typed[0].attempt, attempt);
+      assert.equal(typed[0].maxAttempts, 3);
+      unsettled.push(typed[0]);
+      const abandonedErrors = errors.filter(error => error.name === 'ReportingNotificationAbandonedError');
+      if (attempt < 3) {
+        assert.equal(pass.abandoned, 0);
+        assert.equal(abandonedErrors.length, 0);
+        assert.match(typed[0].message, /; retrying$/);
+      } else {
+        assert.equal(pass.abandoned, 1);
+        assert.match(typed[0].message, /; attempt 3 of 3, not retrying$/);
+        assert.equal(abandonedErrors.length, 1, 'exactly one abandonment is reported');
+        const abandoned = abandonedErrors[0];
+        assert.ok(abandoned instanceof ledger.ReportingNotificationAbandonedError);
+        assert.equal(abandoned.transitionId, transition.transitionId);
+        assert.equal(abandoned.attempt, 3);
+        assert.equal(abandoned.maxAttempts, 3);
+        assert.equal(abandoned.cause, typed[0], 'the cause is the final attempt error');
+        assert.equal(errors.indexOf(abandoned), errors.indexOf(typed[0]) + 1);
       }
-      assert.equal(unsettled.length, 3);
-      const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
-      const record = page.activities.find(value => value.transitionId === transition.transitionId);
-      assert.ok(record?.notificationAbandonedAt);
-      const after = await runPass(recovery, transition, 'unsettled-abandon-worker-after');
-      assert.equal(after.pass.claimed, 0);
-      assert.deepEqual(after.errors, []);
-    } finally {
-      fetchHook = undefined;
     }
+    assert.equal(unsettled.length, 3);
+    const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
+    const record = page.activities.find(value => value.transitionId === transition.transitionId);
+    assert.ok(record?.notificationAbandonedAt);
+    const after = await runPass(recovery, transition, 'unsettled-abandon-worker-after');
+    assert.equal(after.pass.claimed, 0);
+    assert.deepEqual(after.errors, []);
   });
 
-  test('reports a transport error as an unsettled recipient with no final status', async () => {
-    // A fetch that throws is a transport error: the emitter returns delivered:false
-    // without a status, so this is delivery_failed rather than delivery_runtime_error.
+  test('reports a retryable transport result as an unsettled recipient with no final status', async () => {
     const url = 'https://buyer.example/unsettled-transport';
-    const { recovery, transition } = await seedUnsettledClaim('unsettled-transport', url, { maxAttempts: 3 });
-    fetchHook = requestUrl => {
-      if (requestUrl.startsWith(url)) throw new Error('connect ECONNREFUSED');
-      return undefined;
-    };
-    try {
-      const { errors } = await runPass(recovery, transition, 'unsettled-transport-worker');
-      const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
-      assert.equal(typed.length, 1);
-      assert.equal(typed[0].recipients.length, 1);
-      assert.equal(typed[0].recipients[0].reason, 'delivery_failed');
-      assert.equal('finalStatus' in typed[0].recipients[0], false);
-      assert.equal(JSON.stringify(typed[0].recipients).includes('buyer.example'), false);
-    } finally {
-      fetchHook = undefined;
-    }
+    const { recovery, transition } = await seedUnsettledClaim('unsettled-transport', url, {
+      maxAttempts: 3,
+      notifications: retryableNotificationPort('unsettled-transport'),
+    });
+    const { errors } = await runPass(recovery, transition, 'unsettled-transport-worker');
+    const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
+    assert.equal(typed.length, 1);
+    assert.equal(typed[0].recipients.length, 1);
+    assert.equal(typed[0].recipients[0].reason, 'delivery_failed');
+    assert.equal('finalStatus' in typed[0].recipients[0], false);
+    assert.equal(JSON.stringify(typed[0].recipients).includes('buyer.example'), false);
   });
 
   test('runs the canonical documentation wiring against a fresh database', async () => {

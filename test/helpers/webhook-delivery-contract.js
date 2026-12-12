@@ -129,6 +129,15 @@ function runWebhookRecoveryBackendContract(name, factory) {
     });
     assert.equal(initial.result, 'inserted');
     assert.ok(initial.lease);
+    assert.equal(initial.lease.postCount, 0);
+    assert.equal(await backend.reservePost(initial.lease, 2), 1);
+    const competingReservations = await Promise.all([
+      backend.reservePost(initial.lease, 2),
+      backend.reservePost(initial.lease, 2),
+    ]);
+    assert.equal(competingReservations.filter(value => value === 2).length, 1);
+    assert.equal(competingReservations.filter(value => value === null).length, 1);
+    assert.equal(await backend.reservePost(initial.lease, 2), null, 'the delivery-wide post limit is atomic');
     const renewedUntil = await backend.renew(initial.lease, 45_000);
     assert.equal(typeof renewedUntil, 'number');
     assert.ok(renewedUntil > initial.lease.leaseExpiresAtMs);
@@ -162,12 +171,17 @@ function runWebhookRecoveryBackendContract(name, factory) {
     });
     assert.equal(restarted.result, 'duplicate');
     assert.ok(restarted.lease, 'an exact checkpoint is recoverable after restart without rebinding');
+    assert.equal(restarted.lease.postCount, 2, 'post reservations survive a process restart');
+    assert.equal(await backend.reservePost(initial.lease, 3), null, 'a stale lease cannot reserve a post');
+    assert.equal(await backend.reservePost(restarted.lease, 3), 3);
+    assert.equal(await backend.reservePost(restarted.lease, 3), null);
     assert.equal(await backend.release(restarted.lease, 0), true);
 
     const [first] = await backend.claimPending({ ownerToken: 'worker-owner-a', leaseMs: 30_000, limit: 1 });
     assert.ok(first);
     assert.deepEqual(first.snapshot.payload.empty, []);
     assert.equal(first.attemptCount, 3);
+    assert.equal(first.postCount, 3);
     assert.equal(await backend.release(first, 0), true);
 
     const [second] = await backend.claimPending({ ownerToken: 'worker-owner-b', leaseMs: 30_000, limit: 1 });
@@ -175,6 +189,13 @@ function runWebhookRecoveryBackendContract(name, factory) {
     assert.ok(second.leaseVersion > first.leaseVersion);
     assert.equal(await backend.settleLease(first, 'delivered'), false);
     assert.equal(await backend.settleLease(second, 'delivered'), true);
+    assert.deepEqual(
+      await backend.checkpoint(KEY, snapshot, 'a'.repeat(64), 'f'.repeat(64), {
+        ownerToken: 'settled-replay-owner',
+        leaseMs: 30_000,
+      }),
+      { result: 'duplicate', settled: true, disposition: 'delivered' }
+    );
     assert.deepEqual(await backend.claimPending({ ownerToken: 'worker-owner-c', leaseMs: 30_000, limit: 1 }), []);
 
     const scopedKeys = [

@@ -1193,16 +1193,22 @@ test('durable recovery round-trips non-secret authorization context and suppress
   const recovery = createWebhookDeliveryRecovery({ backend });
   const deliveryStore = memoryWebhookDeliveryStore();
   const firstFetch = scriptedFetch([503]);
+  let authorizationCalls = 0;
   const first = createWebhookEmitter({
     signerKey: signerKey(),
     fetch: firstFetch,
     sleep: async () => {},
-    retries: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+    retries: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
     publisherScope: 'publisher',
     tenantScope: 'tenant',
     deliveryStore,
     deliveryRecovery: recovery,
-    authorizeAttempt: async () => ({ decision: 'allow' }),
+    authorizeAttempt: async () => {
+      authorizationCalls++;
+      return authorizationCalls === 1
+        ? { decision: 'allow' }
+        : { decision: 'suppress', reason: 'authorization_error', retryable: true };
+    },
   });
   const authorizationContext = {
     kind: 'adcp_notification_subscription',

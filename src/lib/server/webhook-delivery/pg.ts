@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS ${table} (
   state               TEXT NOT NULL DEFAULT 'pending',
   disposition         TEXT,
   attempt_count       INTEGER NOT NULL DEFAULT 0,
+  post_count          INTEGER NOT NULL DEFAULT 0,
   next_attempt_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   lease_owner         TEXT,
   lease_claim_id      TEXT,
@@ -110,6 +111,9 @@ CREATE TABLE IF NOT EXISTS ${table} (
 
 ALTER TABLE ${table}
   ADD COLUMN IF NOT EXISTS intent_fingerprint TEXT;
+
+ALTER TABLE ${table}
+  ADD COLUMN IF NOT EXISTS post_count INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_${raw}_pending
   ON ${table}(next_attempt_at, lease_expires_at) WHERE state = 'pending';
@@ -242,7 +246,7 @@ export function pgWebhookDeliveryRecoveryBackend(
       try {
         await db.query(
           `SELECT publisher_scope, tenant_scope, delivery_id, snapshot, snapshot_fingerprint,
-                  storage_fingerprint, intent_fingerprint, state, disposition, attempt_count, next_attempt_at, lease_owner,
+                  storage_fingerprint, intent_fingerprint, state, disposition, attempt_count, post_count, next_attempt_at, lease_owner,
                   lease_claim_id, lease_version, lease_expires_at FROM ${table} LIMIT 0`
         );
       } catch (cause) {
@@ -284,7 +288,8 @@ export function pgWebhookDeliveryRecoveryBackend(
                FROM backend_clock
              ) AS decision
            )
-         RETURNING snapshot, snapshot_fingerprint, storage_fingerprint, state, attempt_count, (xmax = 0) AS inserted,
+         RETURNING snapshot, snapshot_fingerprint, storage_fingerprint, state, disposition, attempt_count, post_count,
+           (xmax = 0) AS inserted,
            FLOOR(EXTRACT(EPOCH FROM next_attempt_at) * 1000)::bigint AS next_attempt_at_ms,
            lease_owner, lease_claim_id, lease_version,
            FLOOR(EXTRACT(EPOCH FROM lease_expires_at) * 1000)::bigint AS lease_expires_at_ms`,
@@ -303,7 +308,12 @@ export function pgWebhookDeliveryRecoveryBackend(
       const row = result.rows[0];
       if (!row) throw new Error('pgWebhookDeliveryRecoveryBackend.checkpoint: database returned no row');
       if (row.snapshot_fingerprint !== snapshotFingerprint) return { result: 'conflict' };
-      if (row.state === 'settled') return { result: 'duplicate', settled: true };
+      if (row.state === 'settled') {
+        if (row.disposition !== 'delivered' && row.disposition !== 'terminal') {
+          throw new Error('pgWebhookDeliveryRecoveryBackend.checkpoint: corrupt settlement disposition');
+        }
+        return { result: 'duplicate', settled: true, disposition: row.disposition };
+      }
       const ownsLease = row.lease_claim_id === leaseClaimId;
       return {
         result: row.inserted === true ? 'inserted' : 'duplicate',
@@ -361,7 +371,7 @@ export function pgWebhookDeliveryRecoveryBackend(
            AND outbox.delivery_id = candidates.delivery_id
          RETURNING outbox.publisher_scope, outbox.tenant_scope, outbox.delivery_id,
            outbox.snapshot, outbox.snapshot_fingerprint, outbox.attempt_count,
-           outbox.storage_fingerprint,
+           outbox.post_count, outbox.storage_fingerprint,
            FLOOR(EXTRACT(EPOCH FROM outbox.next_attempt_at) * 1000)::bigint AS next_attempt_at_ms,
            outbox.lease_owner, outbox.lease_version,
            FLOOR(EXTRACT(EPOCH FROM outbox.lease_expires_at) * 1000)::bigint AS lease_expires_at_ms`,
@@ -400,6 +410,31 @@ export function pgWebhookDeliveryRecoveryBackend(
         ]
       );
       return result.rows[0] ? Number(result.rows[0].lease_expires_at_ms) : null;
+    },
+    async reservePost(lease, maxAttempts): Promise<number | null> {
+      assertDeliveryKey(lease.key);
+      assertConfiguredScope(lease.key);
+      assertLeaseControls(lease.leaseOwner, 1);
+      if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 1_000_000) {
+        throw new TypeError('maxAttempts must be an integer from 1 through 1000000');
+      }
+      const result = await query(
+        'reservePost',
+        `UPDATE ${table} SET post_count = COALESCE(post_count, 0) + 1
+         WHERE publisher_scope = $1 AND tenant_scope = $2 AND delivery_id = $3
+           AND state = 'pending' AND lease_owner = $4 AND lease_version = $5
+           AND lease_expires_at >= clock_timestamp() AND COALESCE(post_count, 0) < $6
+         RETURNING post_count`,
+        [
+          lease.key.publisherScope,
+          lease.key.tenantScope,
+          lease.key.deliveryId,
+          lease.leaseOwner,
+          lease.leaseVersion,
+          maxAttempts,
+        ]
+      );
+      return result.rows[0] ? Number(result.rows[0].post_count) : null;
     },
     async release(lease, retryAfterMs): Promise<boolean> {
       assertDeliveryKey(lease.key);
@@ -465,6 +500,7 @@ function rowToRecoveryRecord(row: Record<string, unknown>): WebhookRecoveryRecor
     snapshotFingerprint: String(row.snapshot_fingerprint),
     storageFingerprint: String(row.storage_fingerprint),
     attemptCount: Number(row.attempt_count),
+    postCount: Number(row.post_count ?? 0),
     nextAttemptAtMs: Number(row.next_attempt_at_ms),
     leaseOwner: String(row.lease_owner),
     leaseVersion: Number(row.lease_version),

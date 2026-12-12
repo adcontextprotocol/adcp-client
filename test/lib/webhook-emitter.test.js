@@ -115,8 +115,16 @@ test('does not POST after an awaited observer loses the recovery lease', async (
   const { signerKey } = makeSignerKey();
   const fetch = stubFetch([{ status: 204 }]);
   let ownsLease = true;
+  let reservedPosts = 0;
   const claim = {
     ...recordingRecoveryClaim([]),
+    get postCount() {
+      return reservedPosts;
+    },
+    async reservePost() {
+      reservedPosts++;
+      return reservedPosts;
+    },
     async renew() {
       return ownsLease;
     },
@@ -141,6 +149,7 @@ test('does not POST after an awaited observer loses the recovery lease', async (
     /recovery lease was lost/
   );
   assert.equal(fetch.calls.length, 0);
+  assert.equal(reservedPosts, 0, 'lease loss before the transport boundary does not consume the post budget');
 });
 
 test('releases a retryable suppression when the configured backoff is fractional', async () => {
@@ -361,6 +370,27 @@ test('floors and clamps a finite attempt bound up to one', async () => {
     assert.strictEqual(calls.length, expected, `${label}: posts the normalized number of attempts`);
     assert.strictEqual(result.attempts, expected, `${label}: reports the attempts it actually made`);
   }
+});
+
+test('clamps a finite attempt bound before durable checkpointing', async () => {
+  const { signerKey } = makeSignerKey();
+  let checkpointedRetries;
+  const emitter = createWebhookEmitter({
+    signerKey,
+    retries: { maxAttempts: 1_000_001 },
+    deliveryRecovery: {
+      durability: 'durable',
+      checkpoint(_key, snapshot) {
+        checkpointedRetries = snapshot.retries;
+      },
+      settle() {},
+    },
+    fetch: stubFetch([{ status: 204 }]),
+  });
+
+  await emitter.emit({ url: 'http://x/h', payload: {}, delivery_id: 'delivery.max-attempt-bound' });
+
+  assert.equal(checkpointedRetries.maxAttempts, 1_000_000);
 });
 
 // ────────────────────────────────────────────────────────────
@@ -1087,6 +1117,36 @@ describe('createWebhookEmitter: observability', () => {
 // ────────────────────────────────────────────────────────────
 
 describe('createWebhookEmitter: signerProvider path', () => {
+  test('counts only HTTP attempts when signing recovers before delivery', async () => {
+    const { signerKey } = makeSignerKey();
+    const provider = signerKeyToProvider(signerKey);
+    let signingCalls = 0;
+    const fetch = stubFetch([{ status: 204 }]);
+    const emitter = createWebhookEmitter({
+      signerProvider: {
+        ...provider,
+        async sign(bytes) {
+          signingCalls++;
+          if (signingCalls === 1) throw new Error('temporary signing outage');
+          return provider.sign(bytes);
+        },
+      },
+      fetch,
+      sleep: noSleep,
+      retries: { maxAttempts: 2, initialDelayMs: 1, maxDelayMs: 1, jitter: 0 },
+    });
+
+    const result = await emitter.emit({
+      url: 'https://buyer.example/webhook',
+      payload: {},
+      delivery_id: 'delivery.provider-signing-recovery',
+    });
+
+    assert.equal(fetch.calls.length, 1);
+    assert.equal(result.attempts, 1);
+    assert.equal(result.delivered, true);
+  });
+
   test('provider-signed webhook produces a 9421 signature the public verifier accepts', async () => {
     const { signerKey, publicJwk } = makeSignerKey();
     const provider = signerKeyToProvider(signerKey);

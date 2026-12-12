@@ -98,6 +98,7 @@ export interface WebhookRecoveryRecord {
   snapshotFingerprint: string;
   storageFingerprint: string;
   attemptCount: number;
+  postCount?: number;
   nextAttemptAtMs: number;
   leaseOwner: string;
   leaseVersion: number;
@@ -117,6 +118,7 @@ export interface WebhookRecoveryCheckpointOutcome {
   result: WebhookRecoveryCheckpointResult;
   lease?: WebhookRecoveryRecord;
   settled?: boolean;
+  disposition?: 'delivered' | 'terminal';
 }
 
 /** Atomic persistence primitives implemented by PostgreSQL and Redis. */
@@ -135,6 +137,11 @@ export interface WebhookDeliveryRecoveryBackend {
   renew(
     lease: Pick<WebhookRecoveryRecord, 'key' | 'leaseOwner' | 'leaseVersion'>,
     leaseMs: number
+  ): Promise<number | null>;
+  /** Atomically reserve a delivery-wide HTTP post while retaining the lease fence. */
+  reservePost?(
+    lease: Pick<WebhookRecoveryRecord, 'key' | 'leaseOwner' | 'leaseVersion'>,
+    maxAttempts: number
   ): Promise<number | null>;
   release(
     lease: Pick<WebhookRecoveryRecord, 'key' | 'leaseOwner' | 'leaseVersion'>,
@@ -193,7 +200,9 @@ export function memoryWebhookDeliveryRecoveryBackend(
       const existing = records.get(id(key));
       if (existing) {
         if (existing.snapshotFingerprint !== snapshotFingerprint) return { result: 'conflict' };
-        if (existing.state === 'settled') return { result: 'duplicate', settled: true };
+        if (existing.state === 'settled') {
+          return { result: 'duplicate', settled: true, disposition: existing.disposition };
+        }
         if (existing.leaseExpiresAtMs >= now()) return { result: 'duplicate' };
         existing.leaseOwner = initialLease.ownerToken;
         existing.leaseVersion++;
@@ -208,6 +217,7 @@ export function memoryWebhookDeliveryRecoveryBackend(
         storageFingerprint,
         state: 'pending',
         attemptCount: 1,
+        postCount: 0,
         nextAttemptAtMs: now(),
         leaseOwner: initialLease.ownerToken,
         leaseVersion: 1,
@@ -247,6 +257,14 @@ export function memoryWebhookDeliveryRecoveryBackend(
       record.leaseExpiresAtMs = now() + leaseMs;
       return record.leaseExpiresAtMs;
     },
+    async reservePost(lease, maxAttempts) {
+      assertLeaseControls(lease.leaseOwner, 1);
+      assertMaxAttempts(maxAttempts);
+      const record = records.get(id(lease.key));
+      if (!record || !owns(record, lease, now()) || (record.postCount ?? 0) >= maxAttempts) return null;
+      record.postCount = (record.postCount ?? 0) + 1;
+      return record.postCount;
+    },
     async release(lease, retryAfterMs) {
       assertLeaseControls(lease.leaseOwner, 1);
       assertRetryAfterMs(retryAfterMs);
@@ -285,6 +303,12 @@ function owns(
   );
 }
 
+function assertMaxAttempts(maxAttempts: number): void {
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 1_000_000) {
+    throw new TypeError('maxAttempts must be an integer from 1 through 1000000');
+  }
+}
+
 export function createWebhookDeliveryRecovery(
   options: CreateWebhookDeliveryRecoveryOptions
 ): DurableWebhookDeliveryRecovery {
@@ -316,7 +340,7 @@ export function createWebhookDeliveryRecovery(
         storageFingerprint: canonicalJsonSha256(stored),
       };
     },
-    async checkpoint(key, snapshot): Promise<void | WebhookDeliveryRecoveryClaim> {
+    async checkpoint(key, snapshot) {
       assertDeliveryKey(key);
       const stored = await protectSnapshot(
         snapshot,
@@ -336,7 +360,12 @@ export function createWebhookDeliveryRecovery(
         throw new Error('Webhook recovery snapshot conflicts with an existing delivery identity.');
       }
       if (!outcome.lease) {
-        if (outcome.settled) return;
+        if (outcome.settled) {
+          if (outcome.disposition === undefined) return;
+          if (outcome.disposition !== 'delivered' && outcome.disposition !== 'terminal')
+            throw new Error('Webhook recovery delivery has a corrupt settlement disposition.');
+          return { settled: true, disposition: outcome.disposition };
+        }
         throw new Error('Webhook recovery delivery is already leased by another worker.');
       }
       return liveClaim(options.backend, outcome.lease, defaultLeaseMs);
@@ -681,7 +710,7 @@ function liveClaim(
   record: WebhookRecoveryRecord,
   leaseMs: number
 ): WebhookDeliveryRecoveryClaim {
-  return {
+  const claim: WebhookDeliveryRecoveryClaim = {
     get leaseExpiresAtMs() {
       return record.leaseExpiresAtMs;
     },
@@ -701,6 +730,18 @@ function liveClaim(
     release: (retryAfterMs = 0) => backend.release(record, retryAfterMs),
     settle: disposition => backend.settleLease(record, disposition),
   };
+  if (backend.reservePost) {
+    Object.defineProperty(claim, 'postCount', {
+      enumerable: true,
+      get: () => record.postCount ?? 0,
+    });
+    claim.reservePost = async maxAttempts => {
+      const reserved = await backend.reservePost!(record, maxAttempts);
+      if (reserved !== null) record.postCount = reserved;
+      return reserved;
+    };
+  }
+  return claim;
 }
 
 function recoveredLease(
@@ -710,8 +751,9 @@ function recoveredLease(
   leaseMs: number
 ): WebhookRecoveryLease {
   const claim = liveClaim(backend, record, leaseMs);
-  return {
-    ...record,
+  const { postCount: _postCount, ...recordWithoutPostCount } = record;
+  const lease: WebhookRecoveryLease = {
+    ...recordWithoutPostCount,
     snapshot,
     get leaseExpiresAtMs() {
       return record.leaseExpiresAtMs;
@@ -723,6 +765,14 @@ function recoveredLease(
     release: claim.release,
     settle: claim.settle,
   };
+  if (claim.reservePost) {
+    Object.defineProperty(lease, 'postCount', {
+      enumerable: true,
+      get: () => record.postCount ?? 0,
+    });
+    lease.reservePost = claim.reservePost;
+  }
+  return lease;
 }
 
 function snapshotFingerprint(snapshot: StoredWebhookDeliverySnapshot): string {
