@@ -2683,11 +2683,9 @@ export interface RunnerSkipResult {
   detail: string;
   /**
    * Set on storyboard-level `requires:` skips to name the requirement that was
-   * not available on this run. Most such skips use
-   * `reason === 'requirement_unmet'`; legacy-preserving mappings such as
-   * `controller -> missing_test_controller` also carry this field. Carries the
-   * same value authored in `Storyboard.requires`, including unknown
-   * forward-compatible strings. Consumers (skip-cause aggregation, dashboards)
+   * not available on this run. Carries the value authored in
+   * `Storyboard.requires`, including unknown forward-compatible strings.
+   * Consumers (skip-cause aggregation, dashboards)
    * key on this field to group not-applicable scenarios by cause. Spec:
    * adcp-client#1626.
    */

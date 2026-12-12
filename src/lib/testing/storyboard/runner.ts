@@ -2269,21 +2269,8 @@ function buildPhaseCapabilitySkippedSteps(
   }));
 }
 
-/**
- * Map a `requires:` requirement onto the canonical `RunnerSkipReason` to
- * emit when that requirement is unmet. `controller` reuses the existing
- * `missing_test_controller` value so back-compat consumers (skip-cause
- * aggregators, dashboards keyed on the existing string) keep grouping
- * controller-driven skips into the same bucket they already track. Other
- * requirements use the new `requirement_unmet` reason; consumers that
- * want per-requirement granularity read `RunnerSkipResult.requirement`.
- *
- * Spec: adcp-client#1626 (no-rename design — keep existing skip_reason
- * values stable as the back-compat surface; add `requirement_unmet` only
- * for requirement names that have no existing canonical reason).
- */
 const REQUIREMENT_TO_SKIP_REASON: Record<RequirementName, RunnerSkipReason> = {
-  controller: 'missing_test_controller',
+  controller: 'requirement_unmet',
   collect_product_pages_runner: 'requirement_unmet',
   field_excludes_runner: 'requirement_unmet',
   test_kit_format_catalog_runner: 'requirement_unmet',
