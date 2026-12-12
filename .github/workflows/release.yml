@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - 16.x
+      - next
 
 permissions:
   contents: read
