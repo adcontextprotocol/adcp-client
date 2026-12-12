@@ -104,7 +104,13 @@ describe('@adcp/sdk/storage', () => {
     assert.equal(storage.principals.durability, 'process-local');
     assert.equal(storage.subscriptions.durability, 'process-local');
     assert.equal(typeof storage.ledger.putConfiguration, 'function');
-    for (const role of ['checkpointStore', 'pendingConsumerStatusStore', 'changesCheckpointStore', 'workLeases']) {
+    for (const role of [
+      'checkpointStore',
+      'pendingConsumerStatusStore',
+      'changesCheckpointStore',
+      'revisionReadStateStore',
+      'workLeases',
+    ]) {
       assert.equal(typeof storage.consumer[role], 'object', role);
     }
     await storage.checkSchema();
@@ -143,6 +149,19 @@ describe('@adcp/sdk/storage', () => {
     assert.equal(await consumer.changesCheckpointStore.compareAndSet(key, 'c1', 'c2', lease), 'conflict');
     assert.equal(await consumer.changesCheckpointStore.compareAndSet(key, 'c1', 'c2', next), 'applied');
     assert.deepEqual(await consumer.changesCheckpointStore.get(key), { checkpoint: 'c2', generation: 2 });
+    await assert.rejects(
+      consumer.revisionReadStateStore.put(key, { retryRevisionId: 'revision-stale' }, lease),
+      /no longer current/
+    );
+    await consumer.revisionReadStateStore.put(
+      key,
+      { revisionReadAfter: 'revision-1', retryRevisionId: 'revision-2' },
+      next
+    );
+    assert.deepEqual(await consumer.revisionReadStateStore.get(key), {
+      revisionReadAfter: 'revision-1',
+      retryRevisionId: 'revision-2',
+    });
     await assert.rejects(
       consumer.pendingConsumerStatusStore.put({ ...key, chain: 'x' }, { status: 'pending' }, lease),
       /no longer current/

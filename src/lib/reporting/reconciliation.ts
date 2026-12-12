@@ -172,9 +172,10 @@ export interface ReportingReconciliationClient {
    * and posts neither. Attesting consumption we did not perform is the one
    * outcome worse than staying silent.
    *
-   * A thrown error is posted as `unreadable` / `transport_failed`. To report
-   * that you read the content and rejected it, throw
-   * {@link ReportingRevisionContentRejectedError} instead.
+   * A thrown error is posted as `unreadable` / `transport_failed`. For local,
+   * retryable unavailability that must stay silent, throw
+   * {@link ReportingRevisionReadDeferredError}. To report that you read the
+   * content and rejected it, throw {@link ReportingRevisionContentRejectedError}.
    *
    * `options.reportingObligation` names the obligation the read is for. A
    * revision does not name its obligation, and a seller may list one slice
@@ -977,6 +978,16 @@ interface ReconcileReportingBaseOptions {
    * at that deadline under either value.
    */
   revisionReadTiming?: ReportingRevisionReadTiming;
+  /**
+   * Start exact-revision reads after this revision in the ordered work set,
+   * wrapping once at the end. Consumer runtimes use this cursor so a bounded
+   * run resumes after its last attempted revision.
+   */
+  revisionReadAfter?: string;
+  /** Read this revision before the rest of the ordered work set. */
+  revisionReadPriority?: string;
+  /** Return after attesting the priority revision so its status can be committed immediately. */
+  revisionReadPriorityOnly?: boolean;
 }
 
 /** When `reconcileReporting` reads an advertised revision. See `revisionReadTiming`. */
@@ -1027,6 +1038,28 @@ export class ReportingReconciliationError extends Error {
     super(message);
     this.name = 'ReportingReconciliationError';
   }
+}
+
+const REVISION_READ_DEFERRED_BRAND = Symbol.for('adcp.reportingRevisionReadDeferredError');
+
+/**
+ * Throw this from `client.getMediaBuyDelivery` when an exact-revision read is
+ * temporarily unavailable and should be retried without consuming the shared
+ * reconciliation budget for every later revision.
+ */
+export class ReportingRevisionReadDeferredError extends Error {
+  constructor(options: { cause?: unknown } = {}) {
+    super('reporting revision read deferred', options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'ReportingRevisionReadDeferredError';
+    Object.defineProperty(this, REVISION_READ_DEFERRED_BRAND, { value: true });
+  }
+}
+
+/** Whether `error` is a {@link ReportingRevisionReadDeferredError}, from any copy of this SDK. */
+export function isReportingRevisionReadDeferredError(error: unknown): error is ReportingRevisionReadDeferredError {
+  return (
+    !!error && typeof error === 'object' && (error as Record<symbol, unknown>)[REVISION_READ_DEFERRED_BRAND] === true
+  );
 }
 
 /**
@@ -4211,12 +4244,45 @@ export async function reconcileReporting<TCredential = unknown>(
   const readDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
   const plans = evaluated.consumerStatuses;
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
-  // Overdue periods read first. They carry the duty, so a budget spent on
-  // early reads must never starve them; results keep the planned order.
-  const readOrder = [...plans.keys()].sort(
-    (left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue)
-  );
+  // Overdue periods read first. Within that class, unfinished chains precede
+  // checks against an existing leaf, then the earliest deadline and period.
+  // A bounded run therefore advances the oldest incomplete work instead of
+  // spending every pass re-reading a leaf that is likely unchanged. Results
+  // still keep the planned order.
+  let readOrder = [...plans.keys()].sort((left, right) => {
+    const leftPlan = plans[left]!;
+    const rightPlan = plans[right]!;
+    return (
+      Number(rightPlan.overdue) - Number(leftPlan.overdue) ||
+      Number(leftPlan.supersedesReportingStatusId !== undefined) -
+        Number(rightPlan.supersedesReportingStatusId !== undefined) ||
+      (leftPlan.deadline ?? leftPlan.period.end).localeCompare(rightPlan.deadline ?? rightPlan.period.end) ||
+      leftPlan.period.start.localeCompare(rightPlan.period.start) ||
+      leftPlan.deliveryConfigId.localeCompare(rightPlan.deliveryConfigId) ||
+      leftPlan.deliveryConfigVersion - rightPlan.deliveryConfigVersion ||
+      leftPlan.reportDefinitionId.localeCompare(rightPlan.reportDefinitionId)
+    );
+  });
+  if (options.revisionReadAfter !== undefined) {
+    const cursorIndex = readOrder.findIndex(index => plans[index]?.reportingRevisionId === options.revisionReadAfter);
+    if (cursorIndex >= 0) {
+      readOrder = [...readOrder.slice(cursorIndex + 1), ...readOrder.slice(0, cursorIndex + 1)];
+    }
+  }
+  if (options.revisionReadPriority !== undefined) {
+    const priorityIndex = readOrder.findIndex(
+      index => plans[index]?.reportingRevisionId === options.revisionReadPriority
+    );
+    if (priorityIndex > 0) {
+      readOrder = [
+        readOrder[priorityIndex]!,
+        ...readOrder.slice(0, priorityIndex),
+        ...readOrder.slice(priorityIndex + 1),
+      ];
+    }
+  }
   let budgetExhausted = false;
+  let priorityRead = false;
   for (const index of readOrder) {
     const plan = plans[index]!;
     if (!plan.overdue && !(readEarly && plan.requiresConsumption)) continue;
@@ -4226,7 +4292,11 @@ export async function reconcileReporting<TCredential = unknown>(
     // attestation — that comparison includes the recomputed digest, which is
     // how a revision rewritten under a stable id gets caught.
     if (plan.suppressed !== undefined) continue;
-    if (budgetExhausted || (plan.requiresConsumption && Date.now() >= readDeadline)) {
+    if (
+      budgetExhausted ||
+      (priorityRead && plan.requiresConsumption) ||
+      (plan.requiresConsumption && Date.now() >= readDeadline)
+    ) {
       attested[index] = plan.requiresConsumption
         ? {
             ...plan,
@@ -4237,8 +4307,15 @@ export async function reconcileReporting<TCredential = unknown>(
       continue;
     }
     const next = await attestConsumerStatusPlan(plan, ledger, options, readDeadline, now);
-    // Only the shared wall-clock budget stops the loop; a per-revision page or
-    // record limit is that revision's problem alone.
+    if (
+      options.revisionReadPriorityOnly === true &&
+      plan.reportingRevisionId === options.revisionReadPriority &&
+      plan.requiresConsumption
+    ) {
+      priorityRead = true;
+    }
+    // A per-revision page or record limit is that revision's problem alone;
+    // only the shared wall-clock budget carries across unrelated revisions.
     if (next.suppressed === 'local_budget_exhausted' && next.budgetScope === 'run') budgetExhausted = true;
     const { budgetScope: _scope, ...carried } = next;
     attested[index] = carried.overdue || carried.suppressed !== undefined ? carried : withheldUntilDeadline(carried);
@@ -4447,9 +4524,10 @@ interface UnconsumableReportingRevisionV1 {
  *
  * The scope matters. `run` is the wall-clock budget, which is genuinely shared,
  * so nothing after it can succeed either and the loop stops. `revision` is a
- * per-revision page or record limit that resets on the next call: latching on
- * it would let one pathologically paginating revision starve every revision
- * ordered after it, run after run, without a single read being attempted.
+ * per-revision page or record limit, or a deferred local read, that resets on
+ * the next call: latching on it would let one pathologically paginating or
+ * repeatedly deferred revision starve every revision ordered after it, run
+ * after run, without a single read being attempted.
  */
 interface ExhaustedReportingReadBudgetV1 {
   budgetExhausted: 'run' | 'revision';
@@ -4757,6 +4835,9 @@ async function consumeReportingRevision(
     // closed `failure_code` precisely so agents dispatch on the code.
     if (error instanceof ReportingReconciliationError && error.code === 'CONSUMER_STATUS_READ_FAILED') {
       return { budgetExhausted: 'run' };
+    }
+    if (isReportingRevisionReadDeferredError(error)) {
+      return { budgetExhausted: 'revision' };
     }
     // Opt-in: the consumer read the content and rejected it. Only the closed
     // code goes on the wire; the consumer's own `reason` stays in the local

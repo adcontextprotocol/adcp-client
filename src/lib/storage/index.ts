@@ -182,6 +182,7 @@ function createMemoryConsumerPersistence(now: () => Date): ReliableReportingCons
   const cursors = new Map<string, { checkpoint: string; generation: number }>();
   const leases = new Map<string, { ownerToken: string; generation: number; expiresAt: number }>();
   const processed = new Map<string, { payloadSha256: string; processedAt: number }>();
+  const revisionReads = new Map<string, { revisionReadAfter?: string; retryRevisionId?: string }>();
   const scopeOf = (key: { consumerScope: string; accountId: string }) => digest([key.consumerScope, key.accountId]);
 
   function leaseCurrent(scope: string, lease: ReportingPersistenceLeaseFenceV1 | undefined): boolean {
@@ -272,6 +273,19 @@ function createMemoryConsumerPersistence(now: () => Date): ReliableReportingCons
     },
   };
 
+  const revisionReadStateStore: NonNullable<ReliableReportingConsumerPersistenceV1['revisionReadStateStore']> = {
+    async get(key) {
+      return structuredClone(revisionReads.get(scopeOf(key)));
+    },
+    async put(key, state, lease) {
+      const scope = scopeOf(key);
+      if (!leaseCurrent(scope, lease)) {
+        throw new MemoryConsumerConflictError('The revision read state lease is no longer current');
+      }
+      revisionReads.set(scope, structuredClone(state));
+    },
+  };
+
   const workLeases: ReportingConsumerWorkLeaseStoreV1 = {
     async claim({ key, ownerToken, leaseMilliseconds }) {
       const scope = scopeOf(key);
@@ -330,7 +344,14 @@ function createMemoryConsumerPersistence(now: () => Date): ReliableReportingCons
     },
   };
 
-  return { checkpointStore, pendingConsumerStatusStore, changesCheckpointStore, workLeases, notifications };
+  return {
+    checkpointStore,
+    pendingConsumerStatusStore,
+    changesCheckpointStore,
+    revisionReadStateStore,
+    workLeases,
+    notifications,
+  };
 }
 
 // The buyer's reporting-event snapshot store, for consumers that build their own storage object.

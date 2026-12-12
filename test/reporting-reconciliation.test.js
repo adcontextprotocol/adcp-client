@@ -4130,3 +4130,88 @@ test('media_buy_ids seller-frozen package coverage distinguishes leap second fro
   assertMatchedButBlocked(result, 'SCOPE_CUTOFF_MISMATCH');
   assert.deepEqual(result.submittedReceipts, []);
 });
+
+async function inspectWithVersionedFileEntry(mutateFile) {
+  const manifest = JSON.parse(fixtureBytes('manifest.json'));
+  mutateFile(manifest.files[0]);
+  const manifestBody = Buffer.from(JSON.stringify(manifest));
+  const manifestSha256 = crypto.createHash('sha256').update(manifestBody).digest('hex');
+  const requests = [];
+  const result = await inspectWithOverrides(
+    {
+      reader: {
+        async read(request) {
+          requests.push(request);
+          return { body: request.role === 'manifest' ? manifestBody : fixtureBytes('rows.jsonl') };
+        },
+      },
+    },
+    () => {},
+    raw => {
+      raw.materializations[0].resource.manifest_sha256 = manifestSha256;
+    }
+  );
+  return { result, requests };
+}
+
+test('accepts a file entry native_version_ref and passes it to the object read unmodified', async () => {
+  const version = '3HL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY+MTRCxf3vjVBH40Nr8X8gdRQBpUMLUo';
+  const { requests } = await inspectWithVersionedFileEntry(file => {
+    file.native_version_ref = version;
+  });
+
+  const objectReads = requests.filter(request => request.role === 'object');
+  assert.equal(objectReads.length, 1);
+  assert.equal(objectReads[0].objectRef, 'rows.jsonl');
+  assert.equal(objectReads[0].nativeVersionRef, version);
+  for (const request of requests.filter(request => request.role === 'manifest')) {
+    assert.equal('nativeVersionRef' in request, false);
+  }
+});
+
+test('omits nativeVersionRef from the object read when the file entry has none', async () => {
+  const { requests } = await inspectWithVersionedFileEntry(() => {});
+
+  const objectReads = requests.filter(request => request.role === 'object');
+  assert.equal(objectReads.length, 1);
+  assert.equal('nativeVersionRef' in objectReads[0], false);
+});
+
+test('rejects a file entry native_version_ref that is not a 1 to 1024 character string', async () => {
+  for (const value of ['', 'v'.repeat(1025), 42, null]) {
+    await assert.rejects(
+      inspectWithVersionedFileEntry(file => {
+        file.native_version_ref = value;
+      }),
+      error => error instanceof ReportingInspectionError && error.code === 'MANIFEST_INVALID' && !error.retryable
+    );
+  }
+});
+
+test('the HTTPS reader refuses an object read that names a native version', async () => {
+  const raw = fixtureLedgerResponse();
+  let fetchCalls = 0;
+  const reader = createHttpsReportingResourceReader({
+    trustedFetchFn: async () => {
+      fetchCalls += 1;
+      return new Response('{}', { status: 200 });
+    },
+  });
+
+  await assert.rejects(
+    reader.read({
+      role: 'object',
+      location: raw.materializations[0].resource.location,
+      objectRef: 'rows.jsonl',
+      nativeVersionRef: 'version-1',
+      maxBytes: 1024,
+      context: {
+        obligation: raw.periods[0],
+        revision: raw.revisions[0],
+        materialization: raw.materializations[0],
+      },
+    }),
+    error => error instanceof ReportingInspectionError && error.code === 'RESOURCE_READ_FAILED'
+  );
+  assert.equal(fetchCalls, 0);
+});

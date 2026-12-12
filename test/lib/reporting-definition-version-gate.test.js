@@ -447,12 +447,10 @@ describe('get_adcp_capabilities per caller pin', () => {
     assert.ok(legacy.experimental_features.includes(FEATURE));
   });
 
-  // With no media_buy tool available at 3.2 (the reporting tools are bound to the server's 3.3 pin),
-  // filterCapabilitiesForToolAvailability drops the whole media_buy protocol for a 3.2 caller.
-  test('on a reporting-only platform a 3.2 caller gets no reporting_delivery', async () => {
+  test('on a reporting-only platform a 3.2 caller sees only the 1.1 offering', async () => {
     const { service } = twoOfferings();
     const server = serverFor(platformFor(service));
-    assert.equal((await capabilities(server, '3.2')).media_buy?.reporting_delivery, undefined);
+    assert.deepEqual(ids(await capabilities(server, '3.2')), [ID_11]);
     assert.deepEqual(ids(await capabilities(server, CALLER_3_3)), [ID_11, ID_12].sort());
   });
 });

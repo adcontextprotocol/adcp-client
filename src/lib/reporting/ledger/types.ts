@@ -290,6 +290,18 @@ export interface ReportingLedgerObligationV1 {
   expectedAt: string;
   recoveryDeadlineAt: string;
   publicationOffsets: number[];
+  /** Successful source publication reads, including unchanged provisional snapshots. */
+  publicationReadCount?: number;
+  /** Committed publications present when the latest successful source read completed. */
+  committedPublicationCountAtLastRead?: number;
+  /** Latest successful source read, including one suppressed by change-only publication. */
+  lastSourceRead?: {
+    sourcePublicationId: string;
+    sourceContentFingerprint: string;
+    observedAt: string;
+    dataThrough: string | null;
+    sourceReadCutoffAt: string;
+  };
   nextAttemptAt: string;
   attemptCount: number;
   state: 'pending' | 'terminal';
@@ -320,6 +332,8 @@ export interface ReportingLedgerRevisionV1 {
   supersedes_reporting_revision_id?: string;
   manifest: SourceBatchManifestReferenceV1;
   sourcePublicationId: string;
+  /** Verified source content identity used by change-only provisional re-reads. */
+  sourceContentFingerprint?: string;
   binding: ReportingRevisionBindingV1;
   rows: Record<string, unknown>[];
   observedAt: string;
@@ -337,6 +351,8 @@ export interface ReportingLedgerAdjustmentV1 {
   adjustmentNumber: number;
   manifest: SourceBatchManifestReferenceV1;
   sourcePublicationId: string;
+  /** Verified source content identity used to recognize committed execution replays. */
+  sourceContentFingerprint?: string;
   binding: ReportingRevisionBindingV1;
   rows: Record<string, unknown>[];
   observedAt: string;
@@ -1171,6 +1187,8 @@ export interface ReportingLedgerStore {
     leaseMilliseconds: number;
     account_id?: string;
     configurationId?: string;
+    /** Restrict the lease to one exact reporting period. */
+    reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
     /** Claim live work first; omit history for these source offering IDs once their cycle budget is spent. */
     excludeHistoryOfferingIds?: string[];
@@ -1512,6 +1530,19 @@ export interface ReportingProducerV1 {
   planSubscriptionObligations(
     input: ReportingSubscriptionLedgerPlanV1
   ): Promise<{ configurations: ReportingLedgerConfigurationV1[]; created: ReportingLedgerObligationV1[] }>;
+  /**
+   * Publish at most the latest elapsed period of one sub-day generation.
+   * This path never traverses history or publishes corrections.
+   */
+  runLatestClosedPeriod(input: { configurationId: string; now: Date }): Promise<{
+    planned: number;
+    claimed: number;
+    revisionsCommitted: number;
+    notReady: number;
+    failed: number;
+    reconcilesDeferred: number;
+    lockContendedConfigurationIds?: string[];
+  }>;
   runWorker(options?: {
     signal?: AbortSignal;
     now?: () => Date;
@@ -1524,6 +1555,12 @@ export interface ReportingProducerV1 {
     account_id?: string;
     /** Restrict a scheduled lock-contention retry to one configuration generation. */
     retryConfigurationId?: string;
+    /** Restrict this pass to one exact reporting period. */
+    reporting_obligation_id?: string;
+    /** Do not publish a restatement or correction when the period already has a publication. */
+    initialPublicationOnly?: boolean;
+    /** Omit deployment-wide lifecycle sweeps around an exact-period pass. */
+    omitLifecycleSweeps?: boolean;
   }): Promise<{
     claimed: number;
     revisionsCommitted: number;
@@ -1596,6 +1633,8 @@ export interface CreateReportingProducerOptionsV1 {
   store: ReportingLedgerStore;
   source: ReportingSourceWithReaderV1;
   offerings: readonly ReportingSourceOfferingV1[];
+  /** Offerings retained only for configurations that already froze their contracts. */
+  installedOfferings?: readonly ReportingSourceOfferingV1[];
   contact: ReportingProducerContactV1;
   subscribers?: readonly ReportingLedgerSubscriberV1[];
 }

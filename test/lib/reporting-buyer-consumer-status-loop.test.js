@@ -12,7 +12,10 @@ const {
   redactedReportingSourceOfferingV1,
   redactedReportingSourceRequestV1,
 } = require('../../dist/lib/reporting/source/index.js');
-const { reconcileReporting } = require('../../dist/lib/reporting/reconciliation.js');
+const {
+  ReportingRevisionReadDeferredError,
+  reconcileReporting,
+} = require('../../dist/lib/reporting/reconciliation.js');
 const { MemoryLedgerStore } = require('../helpers/memory-reporting-ledger-store.js');
 
 const DAY = 86_400_000;
@@ -744,6 +747,71 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
     assert.equal(second.consumerStatus, 'received');
     assert.equal(second.observedRevisionContentSha256, revisions[1].wireRevision.revision_content_sha256);
     assert.equal(result.postedConsumerStatuses.length, 1);
+  });
+
+  test('a deferred exact-revision read does not exhaust the shared run budget', async () => {
+    const seller = await harness();
+    await seller.producer.planObligations(new Date(seller.anchor + 2 * DAY).toISOString());
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + 2 * DAY + HOUR), maxIterations: 4 });
+    const obligations = [...seller.store.obligations.values()].sort((left, right) =>
+      left.period.start.localeCompare(right.period.start)
+    );
+    const revisions = await Promise.all(
+      obligations.map(async value => (await seller.store.listRevisions(value.reporting_obligation_id))[0])
+    );
+    assert.ok(revisions[0] && revisions[1], 'both periods published');
+    const at = seller.anchor + 2 * DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const expected = [
+      expectedPeriod(seller.request, seller.anchor),
+      expectedPeriod(seller.request, seller.anchor + DAY),
+    ];
+    const honest = seller.client.getMediaBuyDelivery;
+    seller.client.getMediaBuyDelivery = params => {
+      if (params.reporting_revision_id === revisions[0].reporting_revision_id) {
+        throw new ReportingRevisionReadDeferredError();
+      }
+      return honest(params);
+    };
+
+    const result = await seller.reconcile(at, expected);
+    const byPeriod = new Map(result.consumerStatuses.map(plan => [plan.period.start, plan]));
+    assert.equal(byPeriod.get(new Date(seller.anchor).toISOString()).suppressed, 'local_budget_exhausted');
+    assert.equal(
+      byPeriod.get(new Date(seller.anchor + DAY).toISOString()).consumerStatus,
+      'received',
+      'the later revision is still consumed'
+    );
+    assert.equal(result.postedConsumerStatuses.length, 1);
+  });
+
+  test('a revision-read cursor rotates a bounded run past its last attempted revision', async () => {
+    const seller = await harness();
+    await seller.producer.planObligations(new Date(seller.anchor + 3 * DAY).toISOString());
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + 3 * DAY + HOUR), maxIterations: 6 });
+    const obligations = [...seller.store.obligations.values()].sort((left, right) =>
+      left.period.start.localeCompare(right.period.start)
+    );
+    const revisions = await Promise.all(
+      obligations.map(async value => (await seller.store.listRevisions(value.reporting_obligation_id))[0])
+    );
+    assert.equal(revisions.length, 3);
+    const at = seller.anchor + 3 * DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const expected = [0, 1, 2].map(index => expectedPeriod(seller.request, seller.anchor + index * DAY));
+    const reads = [];
+    const honest = seller.client.getMediaBuyDelivery;
+    seller.client.getMediaBuyDelivery = params => {
+      reads.push(params.reporting_revision_id);
+      return honest(params);
+    };
+
+    await seller.reconcile(at, expected, {
+      revisionReadAfter: revisions[0].reporting_revision_id,
+    });
+
+    assert.equal(reads[0], revisions[1].reporting_revision_id);
+    assert.deepEqual(new Set(reads), new Set(revisions.map(revision => revision.reporting_revision_id)));
   });
 
   test('a batch that fails keeps the statuses earlier batches already posted', async () => {
@@ -2906,6 +2974,66 @@ describe('the buyer reads a revision when the seller lists it, not at the consum
     assert.deepEqual(
       result.postedConsumerStatuses.map(plan => plan.consumerStatus),
       ['received', 'received']
+    );
+  });
+
+  test('bounded runs drain overdue revisions oldest first', async () => {
+    const seller = await harness();
+    const expected = [0, 1, 2].map(day => expectedPeriod(seller.request, seller.anchor + day * DAY));
+    await seller.producer.planObligations(new Date(seller.anchor + 3 * DAY).toISOString());
+    const committed = await seller.producer.runWorker({
+      now: () => new Date(seller.anchor + 3 * DAY + HOUR),
+      maxIterations: 6,
+    });
+    assert.equal(committed.revisionsCommitted, 3);
+
+    const revisions = new Map();
+    for (const obligation of seller.store.obligations.values()) {
+      const [revision] = await seller.store.listRevisions(obligation.reporting_obligation_id);
+      revisions.set(obligation.period.start, revision.reporting_revision_id);
+    }
+    const reads = [];
+    const read = seller.client.getMediaBuyDelivery;
+    const systemNow = Date.now;
+    let wallClock = systemNow();
+    seller.client.getMediaBuyDelivery = async params => {
+      reads.push(params.reporting_revision_id);
+      const response = await read(params);
+      wallClock += 201;
+      return response;
+    };
+
+    const at = seller.anchor + 3 * DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const request = {
+      account: seller.request.account,
+      period: { start: expected[0].periodStart, end: expected[2].periodEnd },
+    };
+    const newestFirst = [...expected].reverse();
+    let first;
+    let second;
+    try {
+      Date.now = () => wallClock;
+      first = await seller.reconcile(at, newestFirst, {
+        request,
+        ledgerLimits: { maxLoadMs: 200 },
+      });
+      seller.observeAt(at + HOUR);
+      second = await seller.reconcile(at + HOUR, newestFirst, {
+        request,
+        ledgerLimits: { maxLoadMs: 200 },
+      });
+    } finally {
+      Date.now = systemNow;
+    }
+
+    assert.deepEqual(reads, [revisions.get(expected[0].periodStart), revisions.get(expected[1].periodStart)]);
+    assert.equal(first.postedConsumerStatuses[0].period.start, expected[0].periodStart);
+    assert.equal(second.postedConsumerStatuses[0].period.start, expected[1].periodStart);
+    assert.equal(
+      second.consumerStatuses.find(plan => plan.period.start === expected[2].periodStart).suppressed,
+      'local_budget_exhausted',
+      'the bounded second run leaves the newest incomplete revision for a later run'
     );
   });
 

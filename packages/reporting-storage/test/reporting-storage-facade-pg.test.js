@@ -115,6 +115,15 @@ describe('PostgreSQL reporting storage facade', { skip: !DATABASE_URL && 'Postgr
     assert.equal(lease.generation, 1);
     assert.equal(await storage.consumer.changesCheckpointStore.compareAndSet(key, null, 'cursor-1', lease), 'applied');
     assert.equal((await storage.consumer.changesCheckpointStore.get(key)).checkpoint, 'cursor-1');
+    await storage.consumer.revisionReadStateStore.put(
+      key,
+      { revisionReadAfter: 'revision-1', retryRevisionId: 'revision-2' },
+      lease
+    );
+    assert.deepEqual(await storage.consumer.revisionReadStateStore.get(key), {
+      revisionReadAfter: 'revision-1',
+      retryRevisionId: 'revision-2',
+    });
 
     // The ledger and managed delivery tables exist and are empty.
     assert.deepEqual(await storage.ledger.listConfigurations(), []);

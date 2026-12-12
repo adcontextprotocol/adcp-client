@@ -65,6 +65,19 @@ import { createInlineReportingSourceExecutor } from '@adcp/sdk/reporting/source'
 const source = createInlineReportingSourceExecutor(getMediaBuyDelivery, offering);
 ```
 
+The date fetch continues to receive `start_date` and `end_date` as `YYYY-MM-DD`
+strings. A sub-day offering needs an explicit instant-window fetch; without one,
+the inline executor refuses sub-day requests. Supply the resulting executor to
+`createReliableReportingService` through its adapter's `executor` field.
+
+```ts
+const source = createInlineReportingSourceExecutor(getMediaBuyDelivery, offering, {
+  windowDeliveryFetch: getDeliveryForWindow,
+});
+```
+
+`windowDeliveryFetch` receives `start_time` and `end_time` as RFC 3339 instants.
+
 Return `null` while the report is not ready, `[]` for a real observed zero-row period, and rows for success. A `get_media_buy_delivery` response must include its exact `reporting_period`, matching `currency`, and either `reporting_rows` or `media_buy_deliveries`. An unclassified throw becomes retryable `SOURCE_TRANSIENT`; throw `InlineReportingSourceError` to retain a specific typed classification. Partial-data flags, unavailable counts, response errors, and unproved full constituent coverage fail closed with `PARTIAL_RESULT`.
 
 When availability differs by metric, add the versioned `availability_evidence` envelope to the existing response object. The callback request supplies the frozen `constituents` mapping; use its `constituent_id` values rather than deriving manifest identities from media-buy IDs. Cells cover the exact requested constituent/metric matrix once each. The adapter supplies semantic-contract IDs and checksums from the offering.
