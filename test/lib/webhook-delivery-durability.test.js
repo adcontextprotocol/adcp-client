@@ -14,6 +14,7 @@ const {
   redisWebhookDeliveryRecoveryBackend,
   getWebhookDeliveryMigration,
   getWebhookDeliveryRecoveryMigration,
+  toWebhookRecoveryDisposition,
   WebhookAuthenticationResolutionError,
 } = require('../../dist/lib/server/index.js');
 const {
@@ -38,6 +39,70 @@ test('PostgreSQL recovery probe rejects an outbox missing the settlement intent 
   });
   await assert.rejects(() => backend.probe(), /Run getWebhookDeliveryRecoveryMigration/);
   assert.match(probeSql, /intent_fingerprint/);
+  assert.match(probeSql, /post_count/);
+});
+
+test('durable backends treat an in-flight row without a post count as unattempted', async () => {
+  const snapshot = {
+    url: 'https://buyer.invalid/webhook',
+    payload: { task_id: 'upgrade-safe' },
+    authentication: { kind: 'none' },
+    retries: { maxAttempts: 5, initialDelayMs: 1, maxDelayMs: 10, jitter: 0 },
+  };
+  const record = {
+    key: { publisherScope: 'publisher', tenantScope: 'tenant', deliveryId: 'upgrade-safe' },
+    snapshot,
+    snapshotFingerprint: 'a'.repeat(64),
+    storageFingerprint: 'b'.repeat(64),
+    attemptCount: 17,
+    nextAttemptAtMs: 1_000,
+    leaseOwner: 'upgrade-worker',
+    leaseVersion: 3,
+    leaseExpiresAtMs: 31_000,
+  };
+  const pgBackend = pgWebhookDeliveryRecoveryBackend({
+    async query() {
+      return {
+        rows: [
+          {
+            publisher_scope: record.key.publisherScope,
+            tenant_scope: record.key.tenantScope,
+            delivery_id: record.key.deliveryId,
+            snapshot,
+            snapshot_fingerprint: record.snapshotFingerprint,
+            storage_fingerprint: record.storageFingerprint,
+            attempt_count: record.attemptCount,
+            next_attempt_at_ms: record.nextAttemptAtMs,
+            lease_owner: record.leaseOwner,
+            lease_version: record.leaseVersion,
+            lease_expires_at_ms: record.leaseExpiresAtMs,
+          },
+        ],
+        rowCount: 1,
+      };
+    },
+  });
+  const [pgRecord] = await pgBackend.claimPending({ ownerToken: 'upgrade-worker', leaseMs: 30_000, limit: 1 });
+  assert.equal(pgRecord.attemptCount, 17);
+  assert.equal(pgRecord.postCount, 0, 'lease attempts are not inferred to be HTTP posts');
+
+  const redisBackend = redisWebhookDeliveryRecoveryBackend({
+    async ping() {
+      return 'PONG';
+    },
+    async eval() {
+      return JSON.stringify({ result: 'duplicate', lease: record });
+    },
+  });
+  const redisOutcome = await redisBackend.checkpoint(
+    record.key,
+    snapshot,
+    record.snapshotFingerprint,
+    record.storageFingerprint,
+    { ownerToken: 'upgrade-worker', leaseMs: 30_000 }
+  );
+  assert.equal(redisOutcome.lease.attemptCount, 17);
+  assert.equal(redisOutcome.lease.postCount, 0, 'lease attempts are not inferred to be HTTP posts');
 });
 
 test('memory delivery store permanently retires an expired identity', async () => {
@@ -860,6 +925,351 @@ test('recovered leases replay through the standard signed emitter without a comp
   assert.equal(await lease.settle('delivered'), true, 'poller retains fenced settlement ownership');
 });
 
+test('durable retry budget survives recovery passes and a process restart', async () => {
+  let now = 1_000;
+  const memoryStore = memoryWebhookDeliveryStore({ now: () => now });
+  let binding;
+  const deliveryStore = {
+    ...memoryStore,
+    async claim(...args) {
+      binding = await memoryStore.claim(...args);
+      return binding;
+    },
+  };
+  const backend = { ...memoryWebhookDeliveryRecoveryBackend({ now: () => now }), durability: 'durable' };
+  const firstRecovery = createWebhookDeliveryRecovery({ backend, defaultLeaseMs: 1_000 });
+  const { privateKey } = generateKeyPairSync('ed25519');
+  const privateJwk = privateKey.export({ format: 'jwk' });
+  const signerKey = {
+    keyid: 'restart-budget-key',
+    alg: 'ed25519',
+    privateKey: {
+      ...privateJwk,
+      kid: 'restart-budget-key',
+      alg: 'EdDSA',
+      key_ops: ['sign'],
+      adcp_use: 'request-signing',
+    },
+  };
+  let posts = 0;
+  const fetch = async () => {
+    posts++;
+    return { status: 503, headers: { get: () => undefined } };
+  };
+  let delays = 0;
+  const firstEmitter = createWebhookEmitter({
+    signerKey,
+    publisherScope: 'publisher',
+    tenantScope: 'tenant',
+    deliveryStore,
+    deliveryRecovery: firstRecovery,
+    deliveryRetryHorizonSeconds: 86_400,
+    now: () => now,
+    fetch,
+    sleep: async () => {
+      delays++;
+      if (delays === 2) throw new Error('simulated process restart');
+    },
+    retries: { maxAttempts: 5, initialDelayMs: 10, maxDelayMs: 100, jitter: 0 },
+  });
+
+  await assert.rejects(
+    () =>
+      firstEmitter.emit({
+        url: 'https://buyer.invalid/hook',
+        payload: { task_id: 'restart-budget-task' },
+        delivery_id: 'restart-budget-delivery',
+      }),
+    /simulated process restart/
+  );
+  assert.equal(posts, 2);
+  assert.equal(binding.firstAttemptAtMs, 1_000);
+  assert.equal(binding.retainUntilMs, 86_401_000);
+
+  now = 2_001;
+  const restartedRecovery = createWebhookDeliveryRecovery({ backend, defaultLeaseMs: 1_000 });
+  const observedResults = [];
+  const authorizedAttempts = [];
+  const recoveryDelays = [];
+  let recoverySleeps = 0;
+  const restartedEmitter = createWebhookEmitter({
+    signerKey,
+    publisherScope: 'publisher',
+    tenantScope: 'tenant',
+    deliveryStore,
+    deliveryRecovery: restartedRecovery,
+    deliveryRetryHorizonSeconds: 86_400,
+    now: () => now,
+    fetch,
+    sleep: async delay => {
+      recoveryDelays.push(delay);
+      recoverySleeps++;
+      if (recoverySleeps === 1) throw new Error('simulated recovery restart');
+    },
+    authorizeAttempt: attempt => {
+      authorizedAttempts.push(attempt.attempt);
+      return { decision: 'allow' };
+    },
+    onAttemptResult: result => observedResults.push(result),
+  });
+  let finalResult;
+  const firstRecoveryResult = await pollWebhookDeliveryRecovery({
+    recovery: restartedRecovery,
+    ownerToken: 'restart-budget-worker',
+    leaseMs: 1_000,
+    limit: 1,
+    deliver: async lease => {
+      finalResult = await restartedEmitter.emitRecovered(lease);
+      return toWebhookRecoveryDisposition(finalResult, 30_000);
+    },
+  });
+  assert.deepEqual(firstRecoveryResult, { claimed: 1, settled: 0, released: 1 });
+  assert.equal(posts, 3);
+
+  now = 3_002;
+  const finalRecovery = createWebhookDeliveryRecovery({ backend, defaultLeaseMs: 1_000 });
+  const finalEmitter = createWebhookEmitter({
+    signerKey,
+    publisherScope: 'publisher',
+    tenantScope: 'tenant',
+    deliveryStore,
+    deliveryRecovery: finalRecovery,
+    deliveryRetryHorizonSeconds: 86_400,
+    now: () => now,
+    fetch,
+    retries: { maxAttempts: 5, initialDelayMs: 10, maxDelayMs: 100, jitter: 0 },
+    sleep: async delay => recoveryDelays.push(delay),
+    authorizeAttempt: attempt => {
+      authorizedAttempts.push(attempt.attempt);
+      return { decision: 'allow' };
+    },
+    onAttemptResult: result => observedResults.push(result),
+  });
+  const recoveryResult = await pollWebhookDeliveryRecovery({
+    recovery: finalRecovery,
+    ownerToken: 'final-budget-worker',
+    leaseMs: 1_000,
+    limit: 1,
+    deliver: async lease => {
+      finalResult = await finalEmitter.emitRecovered(lease);
+      return toWebhookRecoveryDisposition(finalResult, 30_000);
+    },
+  });
+
+  assert.equal(posts, 5, 'maxAttempts caps all HTTP posts for one delivery');
+  assert.deepEqual(recoveryResult, { claimed: 1, settled: 1, released: 0 });
+  assert.equal(finalResult.attempts, 2);
+  assert.equal(finalResult.terminal, true);
+  assert.match(finalResult.errors.at(-1), /attempt 5: HTTP 503/);
+  assert.equal(observedResults.at(-1).attempt, 5);
+  assert.equal(observedResults.at(-1).willRetry, false);
+  assert.deepEqual(authorizedAttempts, [3, 4, 5]);
+  assert.deepEqual(recoveryDelays, [40, 80], 'recovery keeps the delivery-wide exponential backoff ordinal');
+  assert.equal(binding.firstAttemptAtMs, 1_000);
+  assert.equal(binding.retainUntilMs, 86_401_000, 'terminal settlement preserves the 24 hour binding');
+  assert.deepEqual(await finalRecovery.claimPending({ ownerToken: 'after-terminal', limit: 1 }), []);
+  const repeated = await finalEmitter.emit({
+    url: 'https://buyer.invalid/hook',
+    payload: { task_id: 'restart-budget-task' },
+    delivery_id: 'restart-budget-delivery',
+  });
+  assert.equal(posts, 5, 'a settled delivery cannot open a fresh post budget');
+  assert.deepEqual(
+    { attempts: repeated.attempts, delivered: repeated.delivered, terminal: repeated.terminal },
+    { attempts: 0, delivered: false, terminal: true }
+  );
+});
+
+test('custom recovery backends without post reservations keep local retry ordinals', async () => {
+  const backend = { ...memoryWebhookDeliveryRecoveryBackend(), durability: 'durable' };
+  delete backend.reservePost;
+  const recovery = createWebhookDeliveryRecovery({ backend });
+  const { privateKey } = generateKeyPairSync('ed25519');
+  const privateJwk = privateKey.export({ format: 'jwk' });
+  const attempts = [];
+  const emitter = createWebhookEmitter({
+    signerKey: {
+      keyid: 'custom-recovery-key',
+      alg: 'ed25519',
+      privateKey: {
+        ...privateJwk,
+        kid: 'custom-recovery-key',
+        alg: 'EdDSA',
+        key_ops: ['sign'],
+        adcp_use: 'request-signing',
+      },
+    },
+    publisherScope: 'publisher',
+    tenantScope: 'tenant',
+    deliveryRecovery: recovery,
+    retries: { maxAttempts: 3, initialDelayMs: 1, maxDelayMs: 1, jitter: 0 },
+    sleep: async () => {},
+    fetch: async () => ({ status: 503, headers: { get: () => undefined } }),
+    onAttempt: attempt => attempts.push(attempt.attempt),
+  });
+
+  await emitter.emit({ url: 'https://buyer.invalid/hook', payload: {}, delivery_id: 'custom-recovery' });
+
+  assert.deepEqual(attempts, [1, 2, 3]);
+});
+
+test('custom recovery backends may omit a settled disposition', async () => {
+  const base = memoryWebhookDeliveryRecoveryBackend();
+  const recovery = createWebhookDeliveryRecovery({
+    backend: {
+      ...base,
+      durability: 'durable',
+      async checkpoint() {
+        return { result: 'duplicate', settled: true };
+      },
+    },
+  });
+
+  const outcome = await recovery.checkpoint(
+    { publisherScope: 'publisher', tenantScope: 'tenant', deliveryId: 'custom-settled' },
+    {
+      url: 'https://buyer.invalid/hook',
+      payload: {},
+      authentication: null,
+      retries: { maxAttempts: 1, initialDelayMs: 1, maxDelayMs: 1, jitter: 0 },
+    }
+  );
+
+  assert.equal(outcome, undefined);
+});
+
+test('signing failures do not consume the durable HTTP post budget', async () => {
+  const backend = { ...memoryWebhookDeliveryRecoveryBackend(), durability: 'durable' };
+  const recovery = createWebhookDeliveryRecovery({ backend });
+  let posts = 0;
+  const emitter = createWebhookEmitter({
+    signerProvider: {
+      keyid: 'unavailable-signing-key',
+      algorithm: 'ed25519',
+      async sign() {
+        throw new Error('temporary signing outage');
+      },
+    },
+    publisherScope: 'publisher',
+    tenantScope: 'tenant',
+    deliveryRecovery: recovery,
+    retries: { maxAttempts: 2, initialDelayMs: 1, maxDelayMs: 1, jitter: 0 },
+    sleep: async () => {},
+    fetch: async () => {
+      posts++;
+      return { status: 204, headers: { get: () => undefined } };
+    },
+  });
+
+  const result = await emitter.emit({
+    url: 'https://buyer.invalid/hook',
+    payload: {},
+    delivery_id: 'signing-outage',
+  });
+
+  assert.equal(posts, 0);
+  assert.equal(result.attempts, 0);
+  assert.equal(result.terminal, false);
+  const [pending] = await recovery.claimPending({ ownerToken: 'signing-recovery-worker', limit: 1 });
+  assert.equal(pending.postCount, 0);
+  assert.equal(await pending.settle('terminal'), true);
+});
+
+test('a signing timeout cannot reserve after its transport deadline', async () => {
+  const backend = { ...memoryWebhookDeliveryRecoveryBackend(), durability: 'durable' };
+  const recovery = createWebhookDeliveryRecovery({ backend });
+  let posts = 0;
+  const emitter = createWebhookEmitter({
+    signerProvider: {
+      keyid: 'slow-signing-key',
+      algorithm: 'ed25519',
+      async sign() {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return Buffer.alloc(64);
+      },
+    },
+    publisherScope: 'publisher',
+    tenantScope: 'tenant',
+    deliveryRecovery: recovery,
+    deliveryTimeoutMs: 5,
+    retries: { maxAttempts: 1, initialDelayMs: 1, maxDelayMs: 1, jitter: 0 },
+    fetch: async () => {
+      posts++;
+      return { status: 204, headers: { get: () => undefined } };
+    },
+  });
+
+  const result = await emitter.emit({
+    url: 'https://buyer.invalid/hook',
+    payload: {},
+    delivery_id: 'signing-timeout',
+  });
+  await new Promise(resolve => setTimeout(resolve, 30));
+
+  assert.equal(posts, 0);
+  assert.equal(result.attempts, 0);
+  assert.equal(result.terminal, false);
+  const [pending] = await recovery.claimPending({ ownerToken: 'timeout-recovery-worker', limit: 1 });
+  assert.equal(pending.postCount, 0);
+  assert.equal(await pending.settle('terminal'), true);
+});
+
+test('a lease renewal timeout cannot reserve after its transport deadline', async () => {
+  const base = memoryWebhookDeliveryRecoveryBackend();
+  let renewals = 0;
+  const backend = {
+    ...base,
+    durability: 'durable',
+    async renew(...args) {
+      renewals++;
+      if (renewals === 2) await new Promise(resolve => setTimeout(resolve, 100));
+      return base.renew(...args);
+    },
+  };
+  const recovery = createWebhookDeliveryRecovery({ backend });
+  const { privateKey } = generateKeyPairSync('ed25519');
+  const privateJwk = privateKey.export({ format: 'jwk' });
+  let posts = 0;
+  const emitter = createWebhookEmitter({
+    signerKey: {
+      keyid: 'renewal-timeout-key',
+      alg: 'ed25519',
+      privateKey: {
+        ...privateJwk,
+        kid: 'renewal-timeout-key',
+        alg: 'EdDSA',
+        key_ops: ['sign'],
+        adcp_use: 'request-signing',
+      },
+    },
+    publisherScope: 'publisher',
+    tenantScope: 'tenant',
+    deliveryRecovery: recovery,
+    deliveryTimeoutMs: 50,
+    retries: { maxAttempts: 1, initialDelayMs: 1, maxDelayMs: 1, jitter: 0 },
+    fetch: async () => {
+      posts++;
+      return { status: 204, headers: { get: () => undefined } };
+    },
+    onAttemptResult: async () => {
+      await new Promise(resolve => setTimeout(resolve, 150));
+    },
+  });
+
+  const result = await emitter.emit({
+    url: 'https://buyer.invalid/hook',
+    payload: {},
+    delivery_id: 'renewal-timeout',
+  });
+
+  assert.equal(posts, 0);
+  assert.equal(result.attempts, 0);
+  assert.equal(result.terminal, false);
+  const [pending] = await recovery.claimPending({ ownerToken: 'renewal-timeout-worker', limit: 1 });
+  assert.equal(pending.postCount, 0);
+  assert.equal(await pending.settle('terminal'), true);
+});
+
 test('recovery verifies persisted snapshot integrity before resolving secrets', async () => {
   const base = memoryWebhookDeliveryRecoveryBackend();
   const backend = {
@@ -898,6 +1308,7 @@ test('PostgreSQL migrations use separate binding and outbox namespaces', () => {
   assert.match(recovery, /lease_claim_id\s+TEXT/);
   assert.match(recovery, /lease_version\s+BIGINT NOT NULL DEFAULT 0/);
   assert.match(recovery, /ADD COLUMN IF NOT EXISTS intent_fingerprint TEXT/);
+  assert.match(recovery, /ADD COLUMN IF NOT EXISTS post_count INTEGER NOT NULL DEFAULT 0/);
 });
 
 test('PostgreSQL claim is one backend-clock upsert and never overwrites immutable evidence', async () => {
@@ -942,6 +1353,14 @@ test('PostgreSQL recovery claims use SKIP LOCKED and fenced owner/version predic
     claimScope: { publisherScope: 'publisher-a', tenantScope: 'tenant-a' },
   });
   await backend.claimPending({ ownerToken: 'owner-token', leaseMs: 1000, limit: 10 });
+  await backend.reservePost(
+    {
+      key: { publisherScope: 'publisher-a', tenantScope: 'tenant-a', deliveryId: 'd' },
+      leaseOwner: 'owner-token',
+      leaseVersion: 4,
+    },
+    5
+  );
   await backend.settleLease(
     {
       key: { publisherScope: 'publisher-a', tenantScope: 'tenant-a', deliveryId: 'd' },
@@ -954,12 +1373,14 @@ test('PostgreSQL recovery claims use SKIP LOCKED and fenced owner/version predic
   assert.match(queries[0].sql, /lease_version = outbox\.lease_version \+ 1/);
   assert.match(queries[0].sql, /publisher_scope = \$4 AND tenant_scope = \$5/);
   assert.deepStrictEqual(queries[0].params, ['owner-token', 1000, 10, 'publisher-a', 'tenant-a']);
-  assert.match(queries[1].sql, /lease_owner = \$4 AND lease_version = \$5/);
+  assert.match(queries[1].sql, /post_count = COALESCE\(post_count, 0\) \+ 1/);
+  assert.match(queries[1].sql, /COALESCE\(post_count, 0\) < \$6/);
+  assert.match(queries[2].sql, /lease_owner = \$4 AND lease_version = \$5/);
   await assert.rejects(
     backend.settle({ publisherScope: 'publisher-b', tenantScope: 'tenant-a', deliveryId: 'foreign' }, 'terminal'),
     /outside the configured claim scope/
   );
-  assert.strictEqual(queries.length, 2, 'out-of-scope mutation fails before reaching PostgreSQL');
+  assert.strictEqual(queries.length, 3, 'out-of-scope mutation fails before reaching PostgreSQL');
 });
 
 test('PostgreSQL recovery can fence all tenants under one publisher', async () => {

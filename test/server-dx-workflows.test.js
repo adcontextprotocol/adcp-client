@@ -150,6 +150,7 @@ describe('opinionated production workflows', () => {
                 storage_fingerprint: values[5],
                 state: 'pending',
                 attempt_count: 1,
+                post_count: 0,
                 inserted: true,
                 next_attempt_at_ms: Date.now(),
                 lease_owner: values[6],
@@ -178,6 +179,7 @@ describe('opinionated production workflows', () => {
         if (text.includes('SET lease_expires_at')) {
           return { rows: [{ lease_expires_at_ms: Date.now() + 30_000 }], rowCount: 1 };
         }
+        if (text.includes('SET post_count')) return { rows: [{ post_count: 1 }], rowCount: 1 };
         if (text.includes("SET state = 'settled'")) return { rows: [{ delivery_id: values[2] }], rowCount: 1 };
         throw new Error(`Unexpected query: ${text}`);
       },
@@ -241,7 +243,7 @@ describe('opinionated production workflows', () => {
     for (const scenario of [
       { status: 204, expected: { claimed: 1, settled: 1, released: 0 }, disposition: 'delivered' },
       { status: 400, expected: { claimed: 1, settled: 1, released: 0 }, disposition: 'terminal' },
-      { status: 503, expected: { claimed: 1, settled: 0, released: 1 }, disposition: 'retry' },
+      { status: 503, expected: { claimed: 1, settled: 1, released: 0 }, disposition: 'terminal' },
     ]) {
       const deliveryId = `recovered-${scenario.status}`;
       const key = { publisherScope: 'publisher-test', tenantScope: `tenant-${scenario.status}`, deliveryId };
@@ -274,6 +276,7 @@ describe('opinionated production workflows', () => {
                   snapshot_fingerprint: prepared.snapshotFingerprint,
                   storage_fingerprint: prepared.storageFingerprint,
                   attempt_count: 2,
+                  post_count: 0,
                   next_attempt_at_ms: Date.now(),
                   lease_owner: 'worker-test',
                   lease_version: 2,
@@ -286,6 +289,7 @@ describe('opinionated production workflows', () => {
           if (text.includes('SET lease_expires_at')) {
             return { rows: [{ lease_expires_at_ms: Date.now() + 30_000 }], rowCount: 1 };
           }
+          if (text.includes('SET post_count')) return { rows: [{ post_count: 1 }], rowCount: 1 };
           if (text.includes('INSERT INTO "adcp_webhook_deliveries"')) {
             return {
               rows: [
@@ -336,14 +340,7 @@ describe('opinionated production workflows', () => {
       assert.equal(body.token, `validation-${scenario.status}`);
       const claim = queries.find(query => query.text.includes('WITH candidates AS'));
       assert.deepEqual(claim.values, ['worker-test', 30000, 1, 'publisher-test']);
-      if (scenario.disposition === 'retry') {
-        assert.equal(queries.find(query => query.text.includes('SET lease_owner = NULL')).values[5], 1_234);
-      } else {
-        assert.equal(
-          queries.find(query => query.text.includes("SET state = 'settled'")).values[5],
-          scenario.disposition
-        );
-      }
+      assert.equal(queries.find(query => query.text.includes("SET state = 'settled'")).values[5], scenario.disposition);
     }
   });
 });
