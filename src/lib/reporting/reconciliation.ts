@@ -984,6 +984,10 @@ interface ReconcileReportingBaseOptions {
    * run resumes after its last attempted revision.
    */
   revisionReadAfter?: string;
+  /** Read this revision before the rest of the ordered work set. */
+  revisionReadPriority?: string;
+  /** Return after attesting the priority revision so its status can be committed immediately. */
+  revisionReadPriorityOnly?: boolean;
 }
 
 /** When `reconcileReporting` reads an advertised revision. See `revisionReadTiming`. */
@@ -4265,7 +4269,20 @@ export async function reconcileReporting<TCredential = unknown>(
       readOrder = [...readOrder.slice(cursorIndex + 1), ...readOrder.slice(0, cursorIndex + 1)];
     }
   }
+  if (options.revisionReadPriority !== undefined) {
+    const priorityIndex = readOrder.findIndex(
+      index => plans[index]?.reportingRevisionId === options.revisionReadPriority
+    );
+    if (priorityIndex > 0) {
+      readOrder = [
+        readOrder[priorityIndex]!,
+        ...readOrder.slice(0, priorityIndex),
+        ...readOrder.slice(priorityIndex + 1),
+      ];
+    }
+  }
   let budgetExhausted = false;
+  let priorityRead = false;
   for (const index of readOrder) {
     const plan = plans[index]!;
     if (!plan.overdue && !(readEarly && plan.requiresConsumption)) continue;
@@ -4275,7 +4292,11 @@ export async function reconcileReporting<TCredential = unknown>(
     // attestation — that comparison includes the recomputed digest, which is
     // how a revision rewritten under a stable id gets caught.
     if (plan.suppressed !== undefined) continue;
-    if (budgetExhausted || (plan.requiresConsumption && Date.now() >= readDeadline)) {
+    if (
+      budgetExhausted ||
+      (priorityRead && plan.requiresConsumption) ||
+      (plan.requiresConsumption && Date.now() >= readDeadline)
+    ) {
       attested[index] = plan.requiresConsumption
         ? {
             ...plan,
@@ -4286,8 +4307,15 @@ export async function reconcileReporting<TCredential = unknown>(
       continue;
     }
     const next = await attestConsumerStatusPlan(plan, ledger, options, readDeadline, now);
-    // Only the shared wall-clock budget stops the loop; a per-revision page or
-    // record limit is that revision's problem alone.
+    if (
+      options.revisionReadPriorityOnly === true &&
+      plan.reportingRevisionId === options.revisionReadPriority &&
+      plan.requiresConsumption
+    ) {
+      priorityRead = true;
+    }
+    // A per-revision page or record limit is that revision's problem alone;
+    // only the shared wall-clock budget carries across unrelated revisions.
     if (next.suppressed === 'local_budget_exhausted' && next.budgetScope === 'run') budgetExhausted = true;
     const { budgetScope: _scope, ...carried } = next;
     attested[index] = carried.overdue || carried.suppressed !== undefined ? carried : withheldUntilDeadline(carried);

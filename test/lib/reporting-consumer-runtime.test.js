@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { describe, test } = require('node:test');
 
 const ACCOUNT_ID = 'buyer-account-1';
@@ -44,6 +45,7 @@ function memoryPersistence() {
   const cursors = new Map();
   const leases = new Map();
   const notifications = new Map();
+  const revisionReads = new Map();
   const id = key => `${key.consumerScope}|${key.accountId}`;
   return {
     checkpointStore: { async get() {}, async put() {} },
@@ -58,6 +60,14 @@ function memoryPersistence() {
         if (expected === checkpoint) return 'unchanged';
         cursors.set(id(key), { checkpoint, generation: (existing?.generation ?? 0) + 1 });
         return 'applied';
+      },
+    },
+    revisionReadStateStore: {
+      async get(key) {
+        return structuredClone(revisionReads.get(id(key)));
+      },
+      async put(key, state) {
+        revisionReads.set(id(key), structuredClone(state));
       },
     },
     workLeases: {
@@ -95,6 +105,7 @@ function memoryPersistence() {
       },
     },
     cursors,
+    revisionReads,
   };
 }
 
@@ -245,7 +256,217 @@ function revisionLedgerPage(work) {
   };
 }
 
+function exactRevisionResponse(revision) {
+  const content = `{"control_totals":[],"reporting_revision_id":"${revision.reporting_revision_id}","reporting_rows":[],"row_count":0}`;
+  const contentSha256 = createHash('sha256').update(content).digest('hex');
+  revision.revision_content_sha256 = contentSha256;
+  return {
+    status: 'completed',
+    reporting_rows: [],
+    reporting_revision_binding: {
+      reporting_revision_id: revision.reporting_revision_id,
+      row_count: 0,
+      control_totals: [],
+      content_sha256: contentSha256,
+    },
+    pagination: { total_count: 0, has_more: false },
+  };
+}
+
 describe('Reliable Reporting buyer runtime', () => {
+  test('resumes after a successfully attested revision across a process restart', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork();
+    const persistence = memoryPersistence();
+    const reads = [];
+    let visibleWork = work.slice(0, 1);
+    const client = {
+      async getReportingStatus() {
+        return revisionLedgerPage(visibleWork);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }) {
+        reads.push(reporting_revision_id);
+        const revision = work.find(item => item.revision.reporting_revision_id === reporting_revision_id).revision;
+        return exactRevisionResponse(revision);
+      },
+    };
+    const configuredAccount = {
+      ...account(client),
+      reconciliation: {
+        ...account(client).reconciliation,
+        expectedPeriods: work.map(item => item.expected),
+      },
+    };
+    const first = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence,
+      ownerToken: 'buyer-worker-cursor-one',
+      runOnStart: false,
+    });
+    await first.runAccount(ACCOUNT_ID);
+    await first.stop();
+
+    visibleWork = work;
+    const restarted = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence,
+      ownerToken: 'buyer-worker-cursor-two',
+      runOnStart: false,
+    });
+    await restarted.runAccount(ACCOUNT_ID);
+    await restarted.stop();
+
+    assert.deepEqual(reads.slice(0, 2), ['runtime-revision-0000', 'runtime-revision-0001']);
+  });
+
+  test('retries a shutdown-cancelled exact revision first after restart', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork();
+    const persistence = memoryPersistence();
+    let visibleWork = work.slice(0, 1);
+    let cancelledReadStarted;
+    const cancelledRead = new Promise(resolve => {
+      cancelledReadStarted = resolve;
+    });
+    let cancelNextRead = false;
+    const reads = [];
+    const postedRevisionIds = [];
+    const client = {
+      async getReportingStatus() {
+        return revisionLedgerPage(visibleWork);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        postedRevisionIds.push(...params.statuses.map(status => status.reporting_revision_id));
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }, { signal } = {}) {
+        reads.push(reporting_revision_id);
+        if (cancelNextRead) {
+          cancelNextRead = false;
+          cancelledReadStarted();
+          return new Promise((resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        const revision = work.find(item => item.revision.reporting_revision_id === reporting_revision_id).revision;
+        return exactRevisionResponse(revision);
+      },
+    };
+    const configuredAccount = {
+      ...account(client),
+      reconciliation: {
+        ...account(client).reconciliation,
+        expectedPeriods: work.map(item => item.expected),
+      },
+    };
+    const bootstrap = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence,
+      ownerToken: 'buyer-worker-priority-bootstrap',
+      runOnStart: false,
+    });
+    await bootstrap.runAccount(ACCOUNT_ID);
+    await bootstrap.stop();
+
+    visibleWork = work;
+    cancelNextRead = true;
+    const interrupted = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence,
+      ownerToken: 'buyer-worker-priority-interrupted',
+      runOnStart: false,
+    });
+    const interruptedRun = interrupted.runAccount(ACCOUNT_ID);
+    await cancelledRead;
+    await interrupted.stop();
+    await interruptedRun;
+
+    const replacement = structuredClone(work[0]);
+    replacement.obligation.reporting_obligation_id = 'runtime-obligation-replacement';
+    replacement.revision.reporting_revision_id = 'runtime-revision-replacement';
+    replacement.obligation.period.start = '2026-08-30T00:00:00.000Z';
+    replacement.obligation.period.end = '2026-08-31T00:00:00.000Z';
+    replacement.revision.period = structuredClone(replacement.obligation.period);
+    replacement.expected.periodStart = replacement.obligation.period.start;
+    replacement.expected.periodEnd = replacement.obligation.period.end;
+    visibleWork = [replacement, ...work.slice(1)];
+    configuredAccount.reconciliation.expectedPeriods = visibleWork.map(item => item.expected);
+    const beforeRestart = reads.length;
+    const restarted = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence,
+      ownerToken: 'buyer-worker-priority-restarted',
+      runOnStart: false,
+    });
+    await restarted.runAccount(ACCOUNT_ID);
+    await restarted.stop();
+
+    assert.deepEqual(reads.slice(beforeRestart), ['runtime-revision-0001']);
+    assert.ok(postedRevisionIds.includes('runtime-revision-0001'));
+  });
+
+  test('runs an account with an interrupted revision before the startup walk', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const calls = [];
+    const allAccountsRead = deferred();
+    const configuredAccounts = ['account-without-retry', 'account-with-retry'].map(accountId => ({
+      consumerScope: AUTHENTICATION.consumerScope,
+      accountId,
+      reconciliation: {
+        request: { account: { account_id: accountId } },
+        expectedPeriods: [],
+        inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+        client: {
+          async getReportingStatus() {
+            calls.push(accountId);
+            if (calls.length === 2) allAccountsRead.resolve();
+            return { ...page({ checkpoint: `checkpoint-${accountId}` }), account_id: accountId };
+          },
+          async syncReportingReceipts() {
+            return { status: 'completed', results: [] };
+          },
+        },
+      },
+    }));
+    await persistence.revisionReadStateStore.put(
+      { consumerScope: AUTHENTICATION.consumerScope, accountId: 'account-with-retry' },
+      { retryRevisionId: 'interrupted-revision' }
+    );
+    const consumer = createReliableReportingConsumerV1({
+      accounts: configuredAccounts,
+      persistence,
+      ownerToken: 'buyer-worker-startup-priority',
+      maxConcurrentAccounts: 1,
+    });
+    consumer.start();
+    await allAccountsRead.promise;
+    await consumer.stop();
+
+    assert.deepEqual(calls, ['account-with-retry', 'account-without-retry']);
+  });
+
   test('resumes a bounded run after the last exact revision it attempted', async () => {
     const {
       ReportingRevisionReadDeferredError,

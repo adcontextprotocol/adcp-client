@@ -50,6 +50,8 @@ export type {
   ReportingChangesCheckpointV1,
   ReportingConsumerPostgresQueryable,
   ReportingConsumerNotificationStoreV1,
+  ReportingRevisionReadStateStoreV1,
+  ReportingRevisionReadStateV1,
   ReportingConsumerWorkLeaseStoreV1,
   ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';
