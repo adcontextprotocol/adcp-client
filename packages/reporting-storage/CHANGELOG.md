@@ -1,5 +1,17 @@
 # @adcp/reporting-storage
 
+## 0.4.2
+
+### Patch Changes
+
+- b91082a: Publish zero-row Official revisions for zero-buy reporting periods, and reclaim terminal obligations when that required revision is absent.
+- 3eef405: Add a bounded Reliable Reporting operation that publishes only the latest elapsed sub-day period through an exact obligation lease.
+- Updated dependencies [b91082a]
+- Updated dependencies [348c896]
+- Updated dependencies [3eef405]
+- Updated dependencies [420313d]
+  - @adcp/sdk@17.4.0
+
 ## 0.4.1
 
 ### Patch Changes

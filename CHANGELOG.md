@@ -1,5 +1,17 @@
 # Changelog
 
+## 17.4.0
+
+### Minor Changes
+
+- 3eef405: Add a bounded Reliable Reporting operation that publishes only the latest elapsed sub-day period through an exact obligation lease.
+
+### Patch Changes
+
+- b91082a: Publish zero-row Official revisions for zero-buy reporting periods, and reclaim terminal obligations when that required revision is absent.
+- 348c896: Preindex Reliable Reporting status snapshot records so period projection scales linearly with elapsed periods.
+- 420313d: Notify buyer consumers when a replaced account generation can no longer produce callbacks, so they can release its retained roster context after in-flight reporting reads finish.
+
 ## 17.3.4
 
 ### Patch Changes
