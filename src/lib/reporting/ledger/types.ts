@@ -290,6 +290,18 @@ export interface ReportingLedgerObligationV1 {
   expectedAt: string;
   recoveryDeadlineAt: string;
   publicationOffsets: number[];
+  /** Successful source publication reads, including unchanged provisional snapshots. */
+  publicationReadCount?: number;
+  /** Committed publications present when the latest successful source read completed. */
+  committedPublicationCountAtLastRead?: number;
+  /** Latest successful source read, including one suppressed by change-only publication. */
+  lastSourceRead?: {
+    sourcePublicationId: string;
+    sourceContentFingerprint: string;
+    observedAt: string;
+    dataThrough: string | null;
+    sourceReadCutoffAt: string;
+  };
   nextAttemptAt: string;
   attemptCount: number;
   state: 'pending' | 'terminal';
@@ -320,6 +332,8 @@ export interface ReportingLedgerRevisionV1 {
   supersedes_reporting_revision_id?: string;
   manifest: SourceBatchManifestReferenceV1;
   sourcePublicationId: string;
+  /** Verified source content identity used by change-only provisional re-reads. */
+  sourceContentFingerprint?: string;
   binding: ReportingRevisionBindingV1;
   rows: Record<string, unknown>[];
   observedAt: string;
@@ -337,6 +351,8 @@ export interface ReportingLedgerAdjustmentV1 {
   adjustmentNumber: number;
   manifest: SourceBatchManifestReferenceV1;
   sourcePublicationId: string;
+  /** Verified source content identity used to recognize committed execution replays. */
+  sourceContentFingerprint?: string;
   binding: ReportingRevisionBindingV1;
   rows: Record<string, unknown>[];
   observedAt: string;

@@ -622,6 +622,29 @@ describe('reporting source contract V1', () => {
     }
   });
 
+  test('validates an exact PT5M window across a source-timezone DST transition', () => {
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.sourceTimezone.ianaTimezone = 'America/New_York';
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT5M';
+    offering.windowing.maximumWindow = 'PT5M';
+    const request = structuredClone(redactedReportingSourceRequestV1());
+    request.period = {
+      ...request.period,
+      sourceLocalDate: '2026-03-08',
+      start: '2026-03-08T06:55:00.000Z',
+      end: '2026-03-08T07:00:00.000Z',
+      sourceTimezone: 'America/New_York',
+      sourceReadCutoffAt: '2026-03-08T07:00:00.000Z',
+      grain: offering.grain,
+      windowing: structuredClone(offering.windowing),
+    };
+
+    assert.doesNotThrow(() =>
+      validateReportingSourceRequestAgainstCapabilitiesV1(reportingSourceCapabilitiesV1([offering]), request, 'basic')
+    );
+  });
+
   test('rejects freshness regression in a revision sequence', () => {
     const prior = structuredClone(redactedReportingSourceResultV1('basic').manifest);
     prior.period.observedAt = '2026-09-02T01:00:00.000Z';

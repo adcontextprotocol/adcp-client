@@ -91,6 +91,11 @@ account, report definition, reporting profile, media-buy denominator, and
 period. A qualifying revision with `row_count: 0` satisfies its obligation;
 zero rows is explicit reporting, while no revision is a missing report.
 
+At PT5M cadence, one feed has 288 obligations per day. With three revisions
+per obligation, it reaches the buyer's default `maxRecords` budget of 100,000
+records in about 85 days. Drain the seller's `changes_after` feed from a durable
+checkpoint instead of repeatedly loading that whole history.
+
 `scope.coverage_complete` proves retention coverage, not that the seller emitted
 every obligation the buyer independently expected. Buyers that derive an
 expected-period denominator from an accepted schedule must compare that set to
