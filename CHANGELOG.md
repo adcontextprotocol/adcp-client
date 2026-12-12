@@ -1,5 +1,15 @@
 # Changelog
 
+## 17.5.0
+
+### Minor Changes
+
+- 12869bc: Support source-local sub-day reliable-reporting periods, including opt-in inline instant-window fetches, change-only provisional re-reads and crash-safe publication replay. A scheduled restatement read now uses `trigger.kind: 'scheduled_poll'`; `retry` remains for another attempt at the same scheduled read.
+
+### Patch Changes
+
+- de4842e: Persist Reliable Reporting exact-read progress and prioritize revisions interrupted by consumer shutdown after restart.
+
 ## 17.4.0
 
 ### Minor Changes
