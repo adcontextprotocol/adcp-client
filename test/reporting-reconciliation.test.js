@@ -2900,6 +2900,26 @@ test('accepts report definitions at contract_version 1.1 and 1.2 and enforces th
   }
 });
 
+test('accepts a schedule_timezone calendar and refuses a timezone beside it', async () => {
+  await inspectWithOverrides({}, definition => {
+    definition.calendar = { timezone_basis: 'schedule_timezone' };
+  });
+  for (const timezone_basis of ['utc', 'account_timezone', 'schedule_timezone']) {
+    await assert.rejects(
+      inspectWithOverrides({}, definition => {
+        definition.calendar = { timezone_basis, timezone: 'America/New_York' };
+      }),
+      error => error.code === 'REPORT_DEFINITION_INVALID'
+    );
+  }
+  await assert.rejects(
+    inspectWithOverrides({}, definition => {
+      definition.calendar = { timezone_basis: 'local_timezone' };
+    }),
+    error => error.code === 'REPORT_DEFINITION_INVALID'
+  );
+});
+
 test('rejects a synchronous calculator overrun before calling the consumer commit callback', async () => {
   const realNow = Date.now;
   let clock = realNow();
