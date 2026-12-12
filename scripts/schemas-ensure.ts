@@ -1,8 +1,10 @@
 #!/usr/bin/env tsx
 /**
  * Idempotent guard for the schema cache. Tests load schemas from
- * `schemas/cache/{current,3.2.8,3.1.31,3.0.25}/` (gitignored, populated by
- * `npm run sync-schemas:all`). Fresh clones, branch switches that wipe
+ * `schemas/cache/{current,...maintained}/` (gitignored, populated by
+ * `npm run sync-schemas:all`). The maintained side bundles are every release
+ * in scripts/lib/maintained-protocol-bundles.mjs on an older line than the
+ * pin: 3.0.25, 3.1.31 and 3.2.8 under a 3.3 pin, plus 3.3.0 under a 4.x pin. Fresh clones, branch switches that wipe
  * the cache, and `git clean -fdx` all leave a dev environment that
  * silently fails test suites with "AdCP schema data for version '3.2'
  * not found" — CI passes because it runs `sync-schemas:all` explicitly,
@@ -21,15 +23,22 @@ import { existsSync, lstatSync, readFileSync, rmSync, symlinkSync } from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { cacheMatchesCodegenProvenance } from './sync-schemas';
+import { maintainedProtocolVersions } from './lib/maintained-protocol-bundles.mjs';
 
 const REPO_ROOT = path.join(__dirname, '..');
 const CACHE_ROOT = path.join(REPO_ROOT, 'schemas/cache');
 const COMPLIANCE_CACHE_ROOT = path.join(REPO_ROOT, 'compliance/cache');
-const MAINTAINED_SCHEMA_VERSIONS = ['3.0.25', '3.1.31', '3.2.8'];
-
 function currentAdcpVersion(): string {
   return readFileSync(path.join(REPO_ROOT, 'ADCP_VERSION'), 'utf8').trim();
 }
+
+const MAINTAINED_SCHEMA_VERSIONS = maintainedProtocolVersions(currentAdcpVersion());
+/**
+ * `--sync-maintained` resyncs every maintained side bundle whether or not it
+ * is cached, as `npm run sync-schemas:all` does in CI. Without it, only
+ * missing or provenance-stale caches are synced.
+ */
+const SYNC_ALL_MAINTAINED = process.argv.includes('--sync-maintained');
 
 function hasCurrentV3Cache(): boolean {
   const current = currentAdcpVersion();
@@ -64,7 +73,12 @@ const maintained = MAINTAINED_SCHEMA_VERSIONS.map(version => ({
 }));
 
 const current = currentAdcpVersion();
-if (currentV3Ok && currentComplianceOk && maintained.every(bundle => bundle.schemas && bundle.compliance)) {
+if (
+  !SYNC_ALL_MAINTAINED &&
+  currentV3Ok &&
+  currentComplianceOk &&
+  maintained.every(bundle => bundle.schemas && bundle.compliance)
+) {
   pointLatestAtCurrent(CACHE_ROOT, current);
   pointLatestAtCurrent(COMPLIANCE_CACHE_ROOT, current);
   process.exit(0);
@@ -75,10 +89,14 @@ if (currentV3Ok && currentComplianceOk && maintained.every(bundle => bundle.sche
 const scripts: string[] = [];
 if (!currentV3Ok || !currentComplianceOk) scripts.push('sync-schemas');
 for (const bundle of maintained) {
-  if (!bundle.schemas || !bundle.compliance) scripts.push(`sync-schemas -- ${bundle.version}`);
+  if (SYNC_ALL_MAINTAINED || !bundle.schemas || !bundle.compliance) scripts.push(`sync-schemas -- ${bundle.version}`);
 }
 
-console.log(`[schemas:ensure] Missing or provenance-stale schema cache; running: ${scripts.join(', ')}`);
+console.log(
+  SYNC_ALL_MAINTAINED
+    ? `[schemas:ensure] Resyncing the maintained side bundles; running: ${scripts.join(', ')}`
+    : `[schemas:ensure] Missing or provenance-stale schema cache; running: ${scripts.join(', ')}`
+);
 
 for (const script of scripts) {
   const [name, ...args] = script.split(' ');

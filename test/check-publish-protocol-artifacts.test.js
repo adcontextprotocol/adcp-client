@@ -137,26 +137,46 @@ test('rejects preview type entry points and superseded advertised previews', asy
 test('allows a beta only when it is the exact current primary pin', async () => {
   const { assertPublishProtocolArtifacts } = await modulePromise;
   const beta = '4.0.0-beta.2';
-  assert.doesNotThrow(() =>
-    assertPublishProtocolArtifacts(
-      fixture({
-        currentProtocolVersion: beta,
-        compatibleVersions: [beta, '4.0-beta.2'],
-        packageInfo: {
-          files: [
-            { path: 'dist/lib/schemas-data/3.0/bundled.schemas.br' },
-            { path: 'dist/lib/schemas-data/3.1/bundled.schemas.br' },
-            { path: 'dist/lib/schemas-data/3.2/bundled.schemas.br' },
-            { path: `dist/lib/schemas-data/${beta}/bundled.schemas.br` },
-            { path: 'compliance/cache/3.0.25/index.json' },
-            { path: 'compliance/cache/3.1.31/index.json' },
-            { path: 'compliance/cache/3.2.8/index.json' },
-            { path: `compliance/cache/${beta}/index.json` },
-          ],
-        },
-      })
-    )
+  const betaPackage = () =>
+    fixture({
+      currentProtocolVersion: beta,
+      compatibleVersions: [beta, '4.0-beta.2'],
+      packageInfo: {
+        files: [
+          { path: 'dist/lib/schemas-data/3.0/bundled.schemas.br' },
+          { path: 'dist/lib/schemas-data/3.1/bundled.schemas.br' },
+          { path: 'dist/lib/schemas-data/3.2/bundled.schemas.br' },
+          { path: 'dist/lib/schemas-data/3.3/bundled.schemas.br' },
+          { path: `dist/lib/schemas-data/${beta}/bundled.schemas.br` },
+          { path: 'compliance/cache/3.0.25/index.json' },
+          { path: 'compliance/cache/3.1.31/index.json' },
+          { path: 'compliance/cache/3.2.8/index.json' },
+          { path: 'compliance/cache/3.3.0/index.json' },
+          { path: `compliance/cache/${beta}/index.json` },
+        ],
+      },
+    });
+  assert.doesNotThrow(() => assertPublishProtocolArtifacts(betaPackage()));
+
+  // A 4.x package serves 3.3 next to its pin, so it must carry the 3.3 bundles.
+  for (const [prefix, expected] of [
+    ['dist/lib/schemas-data/3.3/', /3\.3 \(required schema bundle is missing\)/],
+    ['compliance/cache/3.3.0/', /3\.3\.0 \(required compliance bundle is missing\)/],
+  ]) {
+    const value = betaPackage();
+    value.packageInfo.files = value.packageInfo.files.filter(file => !file.path.startsWith(prefix));
+    assert.throws(() => assertPublishProtocolArtifacts(value), expected);
+  }
+});
+
+test('the maintained side bundles are the older lines than the pin', async () => {
+  const { maintainedProtocolVersions } = await import(
+    pathToFileURL(path.resolve(__dirname, '..', 'scripts', 'lib', 'maintained-protocol-bundles.mjs')).href
   );
+  assert.deepEqual(maintainedProtocolVersions('3.3.0'), ['3.0.25', '3.1.31', '3.2.8']);
+  assert.deepEqual(maintainedProtocolVersions('3.3.4'), ['3.0.25', '3.1.31', '3.2.8']);
+  assert.deepEqual(maintainedProtocolVersions('4.0.0-beta.0'), ['3.0.25', '3.1.31', '3.2.8', '3.3.0']);
+  assert.deepEqual(maintainedProtocolVersions('4.0.0'), ['3.0.25', '3.1.31', '3.2.8', '3.3.0']);
 });
 
 test('release scripts do not sync or export the retired 3.1 beta bundle', () => {
