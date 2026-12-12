@@ -64,6 +64,7 @@ import type {
 } from './types';
 
 const DEFAULT_LEASE_MS = 300_000;
+/** Periods the planner will generate before a configuration is revisited. */
 const DAY_MILLISECONDS = 86_400_000;
 const EXECUTION_DEADLINE_MS = 240_000;
 const DEFAULT_SETTLEMENT_GRACE_MS = 10_000;
@@ -2360,8 +2361,6 @@ function boundedDiagnostic(value: unknown): string {
     .slice(0, 64);
 }
 
-/** Periods the planner will generate before a configuration is revisited. */
-const DAY_MILLISECONDS = 86_400_000;
 const OFFSET_HORIZON_MILLISECONDS = 400 * DAY_MILLISECONDS;
 /** Bounds the probe; a century of 10-day samples is a few milliseconds. */
 const MAX_OFFSET_SCAN_MILLISECONDS = 100 * 365 * DAY_MILLISECONDS;
