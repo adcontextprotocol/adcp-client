@@ -1,3 +1,4 @@
+import type { McpListedTool } from '../protocols/mcp-tools-list';
 import type { MediaBuyDeliveryWebhookEnvelope } from '../webhooks/media-buy-delivery';
 import {
   ReportingClient,
@@ -438,6 +439,7 @@ type CapabilityDiscoveryContext = {
   toolSchemas?: ToolSchemaMap;
   capabilities?: AdcpCapabilities;
 };
+const CAPTURE_MCP_CATALOG = Symbol('captureMcpCatalog');
 const CAPABILITY_DISCOVERY_CONTEXT = Symbol('capabilityDiscoveryContext');
 /** Release evidence `resolveCreativeWireMode` records for the projection that follows it. */
 type CreativeWireReleaseContext = {
@@ -445,6 +447,7 @@ type CreativeWireReleaseContext = {
   formatOptionRefs?: boolean;
 };
 type InternalReadRequestOptions = ReadRequestOptions & {
+  [CAPTURE_MCP_CATALOG]?: (tools: McpListedTool[]) => void;
   [CAPABILITY_DISCOVERY_CONTEXT]?: CapabilityDiscoveryContext;
 };
 type UnprojectedPreDispatchHook<T> = BeforeProtocolDispatchHook<T>;
@@ -2890,6 +2893,28 @@ export class SingleAgentClient {
       ...(config.wireAdcpVersion !== undefined && { wireAdcpVersion: config.wireAdcpVersion }),
       ...(config.versionEnvelope !== undefined && { versionEnvelope: config.versionEnvelope }),
       transport: config.transport,
+      readMcpToolCatalog: config.discoveryCache
+        ? async (agent, options) => {
+            if (
+              (agent !== this.normalizedAgent && agent !== this.discoveredAgent) ||
+              this.usesScopedDiscoveryTransport(options) ||
+              (options.wireAdcpVersion &&
+                toReleasePrecisionVersion(options.wireAdcpVersion) !==
+                  toReleasePrecisionVersion(this.getWireAdcpVersion()))
+            ) {
+              return;
+            }
+            const entry = await this.readSharedDiscovery(options);
+            const catalog = entry?.mcpToolCatalog;
+            if (
+              isCapabilityEvidence(entry?.capabilities) &&
+              !entry.capabilities._synthetic &&
+              catalog?.endpoint === agent.agent_uri
+            ) {
+              return catalog.tools;
+            }
+          }
+        : undefined,
       resolveTaskStatusTool: async (pollAgent, options) => {
         const client =
           pollAgent.id === this.normalizedAgent.id
@@ -12074,6 +12099,7 @@ export class SingleAgentClient {
       ...(options?.signal && { signal: options.signal }),
       ...(clientRequestTimeoutMs !== undefined && { timeout: clientRequestTimeoutMs }),
     };
+    const captureCatalog = (options as InternalReadRequestOptions | undefined)?.[CAPTURE_MCP_CATALOG];
     const discoveryAdcpVersion = this.getWireAdcpVersion();
     const mcpListParams =
       parseAdcpMajorVersion(discoveryAdcpVersion) >= 3
@@ -12099,7 +12125,8 @@ export class SingleAgentClient {
           mcpClient,
           mcpListParams,
           mcpRequestOptions,
-          pageAllowance
+          pageAllowance,
+          captureCatalog
         );
         const tools = toolsList.map(tool => ({
           name: tool.name,
@@ -12195,7 +12222,7 @@ export class SingleAgentClient {
       // session so discovery and the tool calls that follow initialize once.
       const { withScopedLegacyConnection } = await import('../protocols/mcp');
       const scopedList = await withScopedLegacyConnection(connectOptions, 'tools/list', client =>
-        listMcpToolCatalog(client, mcpListParams, mcpRequestOptions, pageAllowance)
+        listMcpToolCatalog(client, mcpListParams, mcpRequestOptions, pageAllowance, captureCatalog)
       );
       if (scopedList) {
         return {
@@ -12218,7 +12245,8 @@ export class SingleAgentClient {
           mcpClient,
           mcpListParams,
           mcpRequestOptions,
-          pageAllowance
+          pageAllowance,
+          captureCatalog
         );
 
         const tools = toolsList.map(tool => ({
@@ -12514,7 +12542,17 @@ export class SingleAgentClient {
     const superseded = () => startedAtEpoch !== undefined && !this.discoveryEpochIs(startedAtEpoch);
 
     // First get tool list to support both detection methods
-    const agentInfo = await this.getAgentInfo(options);
+    let catalogTools: McpListedTool[] | undefined;
+    const discoveryOptions: InternalReadRequestOptions | undefined =
+      this.config.discoveryCache && !usesScopedFetch
+        ? {
+            ...options,
+            [CAPTURE_MCP_CATALOG]: tools => {
+              catalogTools = tools;
+            },
+          }
+        : options;
+    const agentInfo = await this.getAgentInfo(discoveryOptions);
     const tools: ToolInfo[] = agentInfo.tools.map(t => ({
       name: t.name,
       description: t.description,
@@ -12608,6 +12646,10 @@ export class SingleAgentClient {
                   capabilities: structuredClone(capabilities),
                   toolSchemas: Object.fromEntries(discoveredToolSchemas),
                   toolInputSchemas: Object.fromEntries(discoveredInputSchemas),
+                  ...(catalogTools &&
+                    this.isDiscoverableEndpoint(agentInfo.url) && {
+                      mcpToolCatalog: { endpoint: agentInfo.url, tools: catalogTools },
+                    }),
                 },
                 false,
                 startedAtEpoch
@@ -13162,7 +13204,10 @@ export class SingleAgentClient {
    */
   private async writeSharedDiscovery(
     options: ReadRequestOptions | undefined,
-    patch: Pick<AgentDiscoveryEntry, 'endpoint' | 'capabilities' | 'toolSchemas' | 'toolInputSchemas'>,
+    patch: Pick<
+      AgentDiscoveryEntry,
+      'endpoint' | 'capabilities' | 'toolSchemas' | 'toolInputSchemas' | 'mcpToolCatalog'
+    >,
     replace = false,
     epoch = this.discoveryEpochSnapshot(options)
   ): Promise<AgentDiscoveryEntry | undefined> {
@@ -13230,6 +13275,10 @@ export class SingleAgentClient {
               existing?.toolInputSchemas && {
                 toolInputSchemas: existing.toolInputSchemas,
               }),
+            ...(existing?.mcpToolCatalog &&
+              !patch.capabilities &&
+              !patch.toolSchemas && { mcpToolCatalog: existing.mcpToolCatalog }),
+            ...(patch.mcpToolCatalog && { mcpToolCatalog: patch.mcpToolCatalog }),
             ...(existing?.endpoint && { endpoint: existing.endpoint }),
             ...(patch.endpoint && { endpoint: { ...patch.endpoint, observedAt: now } }),
             ...(patch.capabilities && { capabilities: patch.capabilities }),
