@@ -1171,6 +1171,8 @@ export interface ReportingLedgerStore {
     leaseMilliseconds: number;
     account_id?: string;
     configurationId?: string;
+    /** Restrict the lease to one exact reporting period. */
+    reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
     /** Claim live work first; omit history for these source offering IDs once their cycle budget is spent. */
     excludeHistoryOfferingIds?: string[];
@@ -1512,6 +1514,19 @@ export interface ReportingProducerV1 {
   planSubscriptionObligations(
     input: ReportingSubscriptionLedgerPlanV1
   ): Promise<{ configurations: ReportingLedgerConfigurationV1[]; created: ReportingLedgerObligationV1[] }>;
+  /**
+   * Publish at most the latest elapsed period of one sub-day generation.
+   * This path never traverses history or publishes corrections.
+   */
+  runLatestClosedPeriod(input: { configurationId: string; now: Date }): Promise<{
+    planned: number;
+    claimed: number;
+    revisionsCommitted: number;
+    notReady: number;
+    failed: number;
+    reconcilesDeferred: number;
+    lockContendedConfigurationIds?: string[];
+  }>;
   runWorker(options?: {
     signal?: AbortSignal;
     now?: () => Date;
@@ -1524,6 +1539,12 @@ export interface ReportingProducerV1 {
     account_id?: string;
     /** Restrict a scheduled lock-contention retry to one configuration generation. */
     retryConfigurationId?: string;
+    /** Restrict this pass to one exact reporting period. */
+    reporting_obligation_id?: string;
+    /** Do not publish a restatement or correction when the period already has a publication. */
+    initialPublicationOnly?: boolean;
+    /** Omit deployment-wide lifecycle sweeps around an exact-period pass. */
+    omitLifecycleSweeps?: boolean;
   }): Promise<{
     claimed: number;
     revisionsCommitted: number;

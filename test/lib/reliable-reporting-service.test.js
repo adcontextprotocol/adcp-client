@@ -18,6 +18,7 @@ const {
   createInlineReportingSourceExecutor,
   redactedReportingSourceOfferingV1,
   redactedReportingSourceRequestV1,
+  reportingSourceCapabilitiesV1,
   reportingScheduleOriginV1,
 } = require('../../dist/lib/reporting/source/index.js');
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform.js');
@@ -221,6 +222,162 @@ function serviceFixture(overrides = {}) {
 }
 
 describe('ReliableReportingService', () => {
+  test('runs only matching installed sub-day definitions', async () => {
+    const calls = [];
+    const reportingAdapter = adapter(calls);
+    const { service, store } = serviceFixture({ adapters: { fixture: reportingAdapter } });
+    const subday = await service.installConfiguration(configuration(), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    const {
+      configurationId: _configurationId,
+      installedAt: _installedAt,
+      semanticFingerprint: _semanticFingerprint,
+      calendarRules: _calendarRules,
+      historyStart: _historyStart,
+      historyStartOrdinal: _historyStartOrdinal,
+      subscription: _subscription,
+      owedSet: _owedSet,
+      ...installedInput
+    } = store.configurations.get(subday.configurationId);
+    const daily = await service.producer.installConfiguration({
+      ...installedInput,
+      delivery_config_id: 'daily-config',
+      report_definition_id: 'delivery-daily-v1',
+      schedule: {
+        anchor: '2026-01-01T00:00:00.000Z',
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+      },
+    });
+    Object.assign(store.configurations.get(subday.configurationId), {
+      installedAt: '2026-01-01T00:00:00.000Z',
+      schedule: {
+        anchor: '2026-01-01T00:00:00.000Z',
+        periodMilliseconds: 300_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+      },
+    });
+    store.configurations.get(daily.configurationId).installedAt = '2026-01-01T00:00:00.000Z';
+
+    const skipped = await service.runLatestClosedSubdayPeriods({
+      now: new Date('2026-01-01T00:05:01.000Z'),
+      accountId: 'account-a',
+      definitionIds: ['another-definition'],
+    });
+    assert.equal(skipped.planned, 0);
+    const result = await service.runLatestClosedSubdayPeriods({
+      now: new Date('2026-01-01T00:05:01.000Z'),
+      accountId: 'account-a',
+      definitionIds: [subday.report_definition_id],
+    });
+    assert.equal(result.planned, 1);
+    assert.equal(result.claimed, 1);
+    assert.equal(
+      (await store.listObligations()).every(value => value.configurationId === subday.configurationId),
+      true
+    );
+  });
+
+  test('isolates a latest-period failure to its configuration', async () => {
+    const { service, store } = serviceFixture();
+    const failing = await service.installConfiguration(configuration({ delivery_config_id: 'failing-config' }), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    const succeeding = await service.installConfiguration(configuration({ delivery_config_id: 'succeeding-config' }), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    for (const installed of [failing, succeeding]) {
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: '2026-01-01T00:00:00.000Z',
+        schedule: {
+          anchor: '2026-01-01T00:00:00.000Z',
+          periodMilliseconds: 300_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      });
+    }
+    const expected = new Error('configuration unavailable');
+    const attempted = [];
+    service.producer.runLatestClosedPeriod = async input => {
+      attempted.push(input.configurationId);
+      if (input.configurationId === failing.configurationId) throw expected;
+      return {
+        planned: 1,
+        claimed: 1,
+        revisionsCommitted: 1,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+      };
+    };
+
+    const result = await service.runLatestClosedSubdayPeriods({
+      now: new Date('2026-01-01T00:05:01.000Z'),
+      accountId: 'account-a',
+    });
+
+    assert.equal(result.planned, 1);
+    assert.equal(result.claimed, 1);
+    assert.equal(result.failed, 1);
+    assert.deepEqual(result.configurationFailures, [{ configurationId: failing.configurationId, error: expected }]);
+    assert.deepEqual(attempted, [failing.configurationId, succeeding.configurationId]);
+  });
+
+  test('shares the latest period lease with a concurrent runCycle', async () => {
+    let sourceEntered;
+    const entered = new Promise(resolve => {
+      sourceEntered = resolve;
+    });
+    let releaseSource;
+    const release = new Promise(resolve => {
+      releaseSource = resolve;
+    });
+    const reportingAdapter = adapter();
+    reportingAdapter.executor = {
+      capabilities: reportingSourceCapabilitiesV1([reportingAdapter.sourceOffering]),
+      async execute() {
+        sourceEntered();
+        await release;
+        return { ok: false, error: { code: 'NOT_READY', retry: 'retryable', message: 'pending observation' } };
+      },
+      async read() {
+        throw new Error('no manifest object');
+      },
+    };
+    delete reportingAdapter.fetchSlice;
+    const { service, store } = serviceFixture({ adapters: { fixture: reportingAdapter } });
+    const installed = await service.installConfiguration(configuration(), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    Object.assign(store.configurations.get(installed.configurationId), {
+      installedAt: '2026-01-01T00:00:00.000Z',
+      schedule: {
+        anchor: '2026-01-01T00:00:00.000Z',
+        periodMilliseconds: 300_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+      },
+    });
+    const now = new Date('2026-01-01T00:05:01.000Z');
+    const latest = service.runLatestClosedSubdayPeriods({ now, accountId: 'account-a' });
+    await entered;
+    const cycle = await service.runCycle({
+      accountId: 'account-a',
+      now,
+      maxObligations: 1,
+      maxWorkerIterations: 1,
+    });
+    assert.equal(cycle.claimed, 0);
+    releaseSource();
+    const result = await latest;
+    assert.equal(result.claimed, 1);
+    assert.equal(result.notReady, 1);
+  });
+
   test('serves an installed contract after the advertised contract changes', async () => {
     const installedAdapter = adapter();
     const { service: installing, store } = serviceFixture({ adapters: { fixture: installedAdapter } });

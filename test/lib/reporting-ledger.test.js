@@ -3186,3 +3186,249 @@ test('lock contention defers only its generation while another generation publis
   );
   assert.equal((await store.listRevisions(readyObligation.reporting_obligation_id)).length, 1);
 });
+
+function subdayProducerFixture({
+  anchor = '2026-01-01T00:00:00.000Z',
+  periodMilliseconds = 300_000,
+  sourceTimezone = 'UTC',
+  beforeExecute,
+} = {}) {
+  const store = new MemoryLedgerStore();
+  const request = redactedReportingSourceRequestV1();
+  const offering = structuredClone(redactedReportingSourceOfferingV1);
+  offering.offeringId = `fixture-subday-${periodMilliseconds}`;
+  offering.windowing.minimumWindow = periodMilliseconds === 300_000 ? 'PT5M' : 'PT1H';
+  offering.windowing.maximumWindow = offering.windowing.minimumWindow;
+  offering.cadence.fastestSafeCadence = offering.windowing.minimumWindow;
+  offering.sourceTimezone.ianaTimezone = sourceTimezone;
+  const calls = [];
+  let stagedBytes;
+  const source = {
+    capabilities: reportingSourceCapabilitiesV1([offering]),
+    async execute(input) {
+      calls.push(structuredClone(input));
+      await beforeExecute?.(input, calls.length);
+      stagedBytes = Buffer.from(
+        `${JSON.stringify({ media_buy_id: input.coverage.mediaBuyIds[0], impressions: 1, spend: '0.01' })}\n`
+      );
+      const object = {
+        ordinal: 0,
+        objectRef: `subday-object-${calls.length}`,
+        objectGeneration: `subday-generation-${calls.length}`,
+        mediaType: 'application/x-ndjson',
+        compression: 'none',
+        sha256: createHash('sha256').update(stagedBytes).digest('hex'),
+        byteCount: stagedBytes.length,
+        rowCount: 1,
+      };
+      const built = buildReportingSourceManifestV1({
+        level: 'basic',
+        request: input,
+        stagedCommitRef: `subday-manifest-${calls.length}`,
+        objects: [object],
+        metricAvailability: input.coverage.constituents.flatMap(constituent =>
+          input.requestedMetrics.map(metric => {
+            const declaration = offering.metrics.find(value => value.name === metric);
+            return {
+              constituentId: constituent.constituentId,
+              metric,
+              semanticContractId: declaration.semanticContractId,
+              semanticContractVersion: declaration.semanticContractVersion,
+              semanticContractSha256: declaration.semanticContractSha256,
+              status: 'present',
+              dataThrough: input.period.end,
+            };
+          })
+        ),
+        coverage: {
+          status: 'full',
+          constituents: input.coverage.constituents.map(constituent => ({
+            ...constituent,
+            status: 'present',
+            dataThrough: input.period.end,
+          })),
+        },
+        observedAt: input.period.end,
+        dataThrough: input.period.end,
+        finalityEvidence: { owner: 'adapter', basis: 'provisional_observation', observedAt: input.period.end },
+        acquiredAt: input.period.end,
+        explicitZero: false,
+        eventTimeRange: { start: input.period.start, end: input.period.end },
+        completeness: { terminal: true, rowsComplete: true, requestedGroupsComplete: true },
+      });
+      return {
+        ok: true,
+        response: completedReportingSourceResponseV1({ request: input, manifest: built.reference }),
+        manifestBytes: built.manifestBytes,
+      };
+    },
+    async read() {
+      return stagedBytes;
+    },
+  };
+  const producer = createReportingProducer({
+    store,
+    source,
+    offerings: [offering],
+    contact: { name: 'Reporting operations' },
+  });
+  const install = async ({ historyStart, restatementMilliseconds } = {}) => {
+    const configuration = await producer.installConfiguration(
+      {
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: `subday-${periodMilliseconds}`,
+        delivery_config_version: 1,
+        offeringId: offering.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'analytics',
+        requiredFinality: 'snapshot',
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone,
+        schedule: {
+          anchor,
+          periodMilliseconds,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+          ...(restatementMilliseconds ? { restatementMilliseconds } : {}),
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      },
+      historyStart ? { historyStart } : undefined
+    );
+    store.configurations.get(configuration.configurationId).installedAt = anchor;
+    return configuration;
+  };
+  return { calls, install, producer, store };
+}
+
+describe('latest closed sub-day production', () => {
+  test('reads only the target period instead of obligation or tombstone history', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+    fixture.store.listObligations = async () => {
+      throw new Error('latest-period production must not scan obligation history');
+    };
+    fixture.store.listRetiredObligationOrdinals = async () => {
+      throw new Error('latest-period production must not scan tombstone history');
+    };
+
+    const result = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:05:01.000Z'),
+    });
+
+    assert.equal(result.revisionsCommitted, 1);
+    assert.equal(fixture.calls.length, 1);
+  });
+
+  test('publishes only the latest elapsed UTC period without traversing history or corrections', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install({
+      restatementMilliseconds: [420_000],
+    });
+    fixture.store.configurations.get(configuration.configurationId).historyStart = '2025-12-31T00:00:00.000Z';
+    fixture.store.configurations.get(configuration.configurationId).historyStartOrdinal = -288;
+
+    const first = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T03:17:00.000Z'),
+    });
+    assert.deepEqual(
+      { planned: first.planned, claimed: first.claimed, revisionsCommitted: first.revisionsCommitted },
+      { planned: 1, claimed: 1, revisionsCommitted: 1 }
+    );
+    const [obligation] = await fixture.store.listObligations();
+    assert.deepEqual(obligation.period, {
+      start: '2026-01-01T03:10:00.000Z',
+      end: '2026-01-01T03:15:00.000Z',
+      sourceTimezone: 'UTC',
+    });
+    assert.equal(obligation.history, undefined);
+    assert.equal(fixture.calls.length, 1);
+
+    const replay = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T03:19:00.000Z'),
+    });
+    assert.equal(replay.revisionsCommitted, 0, 'the latest-period runner never publishes a correction');
+    assert.equal(fixture.calls.length, 1);
+    assert.equal((await fixture.store.listObligations()).length, 1);
+  });
+
+  test('selects the period immediately before an exact UTC boundary', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+    await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-02T00:00:00.000Z'),
+    });
+    assert.deepEqual(
+      fixture.calls.map(call => [call.period.start, call.period.end]),
+      [['2026-01-01T23:55:00.000Z', '2026-01-02T00:00:00.000Z']]
+    );
+  });
+
+  test('keeps distinct elapsed periods across the repeated DST hour', async () => {
+    const fixture = subdayProducerFixture({
+      anchor: '2026-11-01T04:00:00.000Z',
+      periodMilliseconds: 3_600_000,
+      sourceTimezone: 'America/New_York',
+    });
+    const configuration = await fixture.install();
+    await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-11-01T06:00:00.000Z'),
+    });
+    await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-11-01T07:00:00.000Z'),
+    });
+    assert.deepEqual(
+      fixture.calls.map(call => [call.period.start, call.period.end]),
+      [
+        ['2026-11-01T05:00:00.000Z', '2026-11-01T06:00:00.000Z'],
+        ['2026-11-01T06:00:00.000Z', '2026-11-01T07:00:00.000Z'],
+      ]
+    );
+  });
+
+  test('shares the exact obligation lease with the ordinary worker and retries a failed attempt', async () => {
+    let releaseFirstExecution;
+    const firstExecution = new Promise(resolve => {
+      releaseFirstExecution = resolve;
+    });
+    const fixture = subdayProducerFixture({
+      beforeExecute: async (_input, callNumber) => {
+        if (callNumber === 1) await firstExecution;
+        if (callNumber === 2) throw new Error('source stopped during the period attempt');
+      },
+    });
+    const configuration = await fixture.install();
+    const now = new Date('2026-01-01T00:05:01.000Z');
+    const latest = fixture.producer.runLatestClosedPeriod({ configurationId: configuration.configurationId, now });
+    while (fixture.calls.length === 0) await new Promise(resolve => setImmediate(resolve));
+    const overlapping = await fixture.producer.runWorker({ now: () => now, maxIterations: 1 });
+    assert.equal(overlapping.claimed, 0, 'runCycle workers use the same period lease');
+    releaseFirstExecution();
+    assert.equal((await latest).revisionsCommitted, 1);
+
+    const nextNow = new Date('2026-01-01T00:10:01.000Z');
+    const failed = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: nextNow,
+    });
+    assert.equal(failed.failed, 1);
+    assert.equal((await fixture.store.listObligations()).length, 2);
+    const retry = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:10:31.000Z'),
+    });
+    assert.equal(retry.revisionsCommitted, 1);
+    assert.equal((await fixture.store.listObligations()).length, 2, 'a failed attempt retries the same period');
+  });
+});
