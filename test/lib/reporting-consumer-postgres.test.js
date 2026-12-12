@@ -365,6 +365,43 @@ describe('Postgres reporting consumer runtime', { skip: !DATABASE_URL && 'Postgr
     assert.equal(await runtime.pendingConsumerStatusStore.get(statusKey), undefined);
   });
 
+  test('persists revision read state and fences it across lease takeover', async () => {
+    const key = {
+      consumerScope: 'seller.example|buyer-agent.example',
+      accountId: 'account-revision-read-state',
+    };
+    const firstLease = await runtime.workLeases.claim({
+      key,
+      ownerToken: 'buyer-revision-worker-one',
+      leaseMilliseconds: 30_000,
+    });
+    assert.ok(firstLease);
+    await runtime.revisionReadStateStore.put(
+      key,
+      { revisionReadAfter: 'revision-settled', retryRevisionId: 'revision-interrupted' },
+      firstLease
+    );
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), {
+      revisionReadAfter: 'revision-settled',
+      retryRevisionId: 'revision-interrupted',
+    });
+    assert.equal(await runtime.workLeases.release(firstLease), true);
+    const successorLease = await runtime.workLeases.claim({
+      key,
+      ownerToken: 'buyer-revision-worker-two',
+      leaseMilliseconds: 30_000,
+    });
+    assert.ok(successorLease);
+    await assert.rejects(
+      () => runtime.revisionReadStateStore.put(key, { revisionReadAfter: 'revision-stale' }, firstLease),
+      error => error?.name === 'ReportingConsumerPersistenceConflictError'
+    );
+    await runtime.revisionReadStateStore.put(key, { revisionReadAfter: 'revision-current' }, successorLease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), {
+      revisionReadAfter: 'revision-current',
+    });
+  });
+
   test('serializes a blocked pending write before lease takeover', async () => {
     const leaseKey = {
       consumerScope: 'seller.example|buyer-agent.example',

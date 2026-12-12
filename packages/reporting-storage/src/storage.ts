@@ -100,6 +100,7 @@ export function postgresStorage(options: PostgresStorageOptions): PostgresReport
       checkpointStore: consumer.checkpointStore,
       pendingConsumerStatusStore: consumer.pendingConsumerStatusStore,
       changesCheckpointStore: consumer.changesCheckpointStore,
+      revisionReadStateStore: consumer.revisionReadStateStore,
       workLeases: consumer.workLeases,
       notifications: consumer.notifications,
     },

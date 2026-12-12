@@ -9,6 +9,8 @@ import type {
 import type {
   ReportingChangesCheckpointStoreV1,
   ReportingConsumerNotificationStoreV1,
+  ReportingRevisionReadStateStoreV1,
+  ReportingRevisionReadStateV1,
   ReportingConsumerWorkLeaseStoreV1,
   ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';
@@ -82,6 +84,8 @@ export interface ReliableReportingConsumerPersistenceV1 {
   checkpointStore: ReportingCheckpointStore;
   pendingConsumerStatusStore: ReportingPendingConsumerStatusStore;
   changesCheckpointStore: ReportingChangesCheckpointStoreV1;
+  /** Durable restart position and interrupted-read priority. */
+  revisionReadStateStore?: ReportingRevisionReadStateStoreV1;
   workLeases: ReportingConsumerWorkLeaseStoreV1;
   /** Enables durable at-least-once notification deduplication across restarts. */
   notifications?: ReportingConsumerNotificationStoreV1;
@@ -393,7 +397,15 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const accounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
-  const revisionReadAfterByAccount = new Map<string, string>();
+  const localRevisionReadStates = new Map<string, ReportingRevisionReadStateV1>();
+  const revisionReadStateStore: ReportingRevisionReadStateStoreV1 = options.persistence.revisionReadStateStore ?? {
+    async get(key) {
+      return structuredClone(localRevisionReadStates.get(runtimeAccountKey(key.consumerScope, key.accountId)));
+    },
+    async put(key, state) {
+      localRevisionReadStates.set(runtimeAccountKey(key.consumerScope, key.accountId), structuredClone(state));
+    },
+  };
   const generationReferences = new Map<string, number>();
   const retiredGenerations = new Set<string>();
   const notifyGenerationDrained = (token: string): void => {
@@ -448,8 +460,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     accountsById.clear();
     for (const [key, account] of nextAccounts) accounts.set(key, account);
     for (const [accountId, candidates] of nextById) accountsById.set(accountId, candidates);
-    for (const key of revisionReadAfterByAccount.keys()) {
-      if (!nextAccounts.has(key)) revisionReadAfterByAccount.delete(key);
+    for (const key of localRevisionReadStates.keys()) {
+      if (!nextAccounts.has(key)) localRevisionReadStates.delete(key);
     }
     for (const token of nextTokens) {
       if (token !== undefined) retiredGenerations.delete(token);
@@ -539,7 +551,28 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   };
 
   const runAll = async (reason: 'startup' | 'poll'): Promise<void> => {
-    const queue = [...accounts.values()];
+    const configured = [...accounts.values()];
+    const queued: Array<{ account: ReliableReportingConsumerAccountV1<TCredential>; prioritized: boolean }> = [];
+    let nextState = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(maxConcurrentAccounts, configured.length) }, async () => {
+        while (true) {
+          const index = nextState++;
+          const account = configured[index];
+          if (!account) return;
+          const state = await revisionReadStateStore
+            .get({ consumerScope: account.consumerScope, accountId: account.accountId })
+            .catch(async error => {
+              await reportError(error, accountRunContext(account, reason));
+              return undefined;
+            });
+          queued[index] = { account, prioritized: state?.retryRevisionId !== undefined };
+        }
+      })
+    );
+    const queue = queued
+      .sort((left, right) => Number(right.prioritized) - Number(left.prioritized))
+      .map(item => item.account);
     let next = 0;
     await Promise.all(
       Array.from({ length: Math.min(maxConcurrentAccounts, queue.length) }, async () => {
@@ -633,8 +666,24 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     );
     renewal.unref?.();
 
+    let revisionReadState: ReportingRevisionReadStateV1 | undefined;
+    let lastRevisionRead: string | undefined;
+    let interruptedRevisionRead: string | undefined;
+    const persistInterruptedRevisionRead = async (): Promise<void> => {
+      if (!interruptedRevisionRead || accounts.get(accountKey) !== account || leaseLost) return;
+      await revisionReadStateStore.put(
+        key,
+        {
+          ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
+          retryRevisionId: interruptedRevisionRead,
+        },
+        lease
+      );
+    };
+
     try {
       const previous = await options.persistence.changesCheckpointStore.get(key);
+      revisionReadState = await revisionReadStateStore.get(key);
       const incremental = reason === 'reporting.delivery_ready' || reason === 'reporting.ledger_changed';
       let cursorRecovered = false;
       if (incremental && previous) {
@@ -682,12 +731,17 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ...(subscriptionExpected
           ? { expectedPeriods: [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected] }
           : {}),
-        client: abortableClient(account.reconciliation.client, runSignal, account.accountId, reportingRevisionId => {
-          if (accounts.get(accountKey) === account) {
-            revisionReadAfterByAccount.set(accountKey, reportingRevisionId);
-          }
+        client: abortableClient(account.reconciliation.client, runSignal, account.accountId, {
+          started(reportingRevisionId) {
+            lastRevisionRead = reportingRevisionId;
+          },
+          interrupted(reportingRevisionId) {
+            interruptedRevisionRead ??= reportingRevisionId;
+          },
         }),
-        revisionReadAfter: revisionReadAfterByAccount.get(accountKey),
+        revisionReadAfter: revisionReadState?.revisionReadAfter,
+        revisionReadPriority: revisionReadState?.retryRevisionId,
+        revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
         request: withoutChangesAfter(account.reconciliation.request),
         checkpointStore: leaseGuardedCheckpointStore(options.persistence.checkpointStore, assertLeaseCurrent),
         checkpointScope: account.consumerScope,
@@ -698,12 +752,26 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ),
         pendingConsumerStatusScope: account.consumerScope,
       } as ReconcileReportingOptions<TCredential>);
-      if (shutdownAbort.signal.aborted) return { ...context, state: 'stopping' };
+      if (shutdownAbort.signal.aborted) {
+        await persistInterruptedRevisionRead();
+        return { ...context, state: 'stopping' };
+      }
       if (leaseLost) return { ...context, state: 'lease_lost' };
       if (reconciliation.ledger.accountId !== account.accountId) {
         throw consumerError(
           'ACCOUNT_SCOPE_MISMATCH',
           'reporting reconciliation returned a different resolved account than the configured durable partition'
+        );
+      }
+      if (accounts.get(accountKey) === account) {
+        await revisionReadStateStore.put(
+          key,
+          {
+            ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
+              ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
+              : {}),
+          },
+          lease
         );
       }
       const checkpoint = reconciliation.ledger.changesCheckpoint;
@@ -741,6 +809,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       return completed;
     } catch (error) {
       if (shutdownAbort.signal.aborted) {
+        await persistInterruptedRevisionRead().catch(persistenceError => reportError(persistenceError, context));
         return { ...context, state: 'stopping' };
       }
       if (leaseLost || leaseAbort.signal.aborted) {
@@ -1105,7 +1174,10 @@ function abortableClient(
   client: ReportingReconciliationClient,
   runtimeSignal: AbortSignal,
   expectedAccountId: string,
-  onRevisionRead?: (reportingRevisionId: string) => void
+  revisionReadObserver?: {
+    started(reportingRevisionId: string): void;
+    interrupted(reportingRevisionId: string): void;
+  }
 ): ReportingReconciliationClient {
   const signal = (callSignal?: AbortSignal): AbortSignal => combineSignals(callSignal, runtimeSignal);
   return {
@@ -1131,12 +1203,17 @@ function abortableClient(
       : {}),
     ...(client.getMediaBuyDelivery
       ? {
-          getMediaBuyDelivery: (
+          getMediaBuyDelivery: async (
             params: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[0],
             options?: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[1]
           ) => {
-            onRevisionRead?.(params.reporting_revision_id);
-            return client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) });
+            runtimeSignal.throwIfAborted();
+            revisionReadObserver?.started(params.reporting_revision_id);
+            try {
+              return await client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) });
+            } finally {
+              if (runtimeSignal.aborted) revisionReadObserver?.interrupted(params.reporting_revision_id);
+            }
           },
         }
       : {}),
