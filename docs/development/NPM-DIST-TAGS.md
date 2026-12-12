@@ -14,8 +14,9 @@ dist-tag:
 | `adcp-3.2` | 16.7.x | 3.2 (maintenance line) | `16.x` branch, with `ADCP_NPM_TAG=adcp-3.2` (see Release Automation) |
 | `adcp-3.1` | 13.x | 3.1 (maintenance line) | `13.x` branch, with `ADCP_NPM_TAG=adcp-3.1` |
 | `adcp-3.0` | 7.11.x | 3.0 | 7.x maintenance releases, with `ADCP_NPM_TAG=adcp-3.0` |
+| `beta` | 18.0.0-beta.N | 4.0 betas next to 3.3 | `next` branch, in Changesets pre mode `beta` (see SDK 18 beta) |
 
-The `beta` and `rc` tags hold the SDK 17 previews (`17.0.0-beta.N`, `17.0.0-rc.N`; `rc` was also the SDK 14 preview channel) and are no longer maintained. Do not recommend them.
+Before SDK 18, the `beta` and `rc` tags held the SDK 17 previews (`17.0.0-beta.N`, `17.0.0-rc.N`; `rc` was also the SDK 14 preview channel). The first `18.0.0-beta.N` publish moves `beta` to SDK 18. `rc` is not maintained until SDK 18 enters its rc cycle. Do not recommend the SDK 17 previews.
 
 Compatibility tags are long-lived CI targets. They should move forward within a
 protocol minor line, but should not move across protocol minor lines. For
@@ -59,6 +60,24 @@ Changesets pre-mode normally uses the pre-mode tag for both the npm dist-tag and
 the semver prerelease identifier. The release wrapper keeps that pre-mode tag
 unless `ADCP_NPM_TAG` is set. That prevents prereleases from moving `latest`
 accidentally.
+
+## SDK 18 beta
+
+SDK 18 is the SDK for AdCP 4.x. Its previews are cut from the `next` branch, not `main`: `main` stays the stable
+SDK 17 line for AdCP 3.3 and keeps publishing to `latest`. `next` was branched from `main` at 17.2.0 and is in
+Changesets pre mode with tag `beta`, so its first release is `18.0.0-beta.0`, published under `beta` by the
+pre-mode branch of `scripts/publish-adcp-release.ts`. No `ADCP_NPM_TAG` is needed, and `latest` cannot move.
+
+The branch name follows the Python SDK, whose next-major line is also `next`, and the spec repo's schema-bundle
+workflow, which already checks the Python SDK out at `next`. Pull requests for SDK 18 target `next`. Fixes that
+apply to both lines land on `main` first and are merged forward into `next`.
+
+`release.yml`, `ci.yml`, `changeset-check.yml` and `interop-python.yml` list their branches explicitly. Until each
+one names `next`, pull requests to `next` do not run CI and merges to `next` do not open a release PR or publish.
+Those files are gated workflow paths, so the change is its own reviewed pull request.
+
+Exit pre mode on `next` (`npx changeset pre exit`) for 18.0.0 GA. That release moves `latest` to SDK 18 and makes
+`main` the SDK 18 line, with SDK 17 continuing on a `17.x` maintenance branch under `adcp-3.3`.
 
 ## SDK 17 GA
 
