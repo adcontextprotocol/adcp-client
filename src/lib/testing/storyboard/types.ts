@@ -2376,18 +2376,37 @@ export interface StoryboardRunOptions extends TestOptions {
    */
   prepared_fixtures_run_id?: string;
   /**
-   * Dependencies for `expect_webhook_signature_valid`. When omitted the step
-   * grades `not_applicable` — matches the spec's "pending" gate. Supply the
-   * publisher's JWKS resolver (typically fetched via `brand.json`
-   * `agents[]` `jwks_uri`) to turn the step on. The two optional stores
-   * default to process-local in-memory implementations; override when the
-   * runner needs durable state across runs.
+   * Dependencies for `expect_webhook_signature_valid`. Supply the publisher's
+   * JWKS resolver to enable signature grading. Replay and revocation stores
+   * default to process-local implementations.
+   *
+   * @example
+   * ```ts
+   * import { ResolvedAgentJwksResolver } from '@adcp/sdk/signing/server';
+   * import type { StoryboardRunOptions } from '@adcp/sdk/testing';
+   *
+   * const options: StoryboardRunOptions = {
+   *   protocol: 'mcp',
+   *   webhook_receiver: { mode: 'loopback_mock' },
+   *   webhook_signing: {
+   *     jwks: new ResolvedAgentJwksResolver('https://seller.example.com/mcp', 'mcp', {
+   *       agentType: 'sales',
+   *       legacyWebhookFallback: true,
+   *     }),
+   *   },
+   * };
+   * ```
    */
   webhook_signing?: {
     jwks: import('../../signing/jwks').JwksResolver;
     replayStore?: import('../../signing/replay').ReplayStore;
     revocationStore?: import('../../signing/revocation').RevocationStore;
-    /** Override the required tag. Defaults to `adcp/webhook-signing/v1`. */
+    /** Enable grading under the Web Bot Auth webhook profile. */
+    webBotAuth?: {
+      directory: import('../../signing/web-bot-auth').SignatureDirectoryResolver;
+      revocation: Pick<import('../../identity-3.3/revocation').OriginRevocationResolver, 'status'>;
+    };
+    /** Pin a signature tag. The default profile is RFC 9421 unless Web Bot Auth is selected. */
     required_tag?: string;
   };
   /**
@@ -2690,6 +2709,7 @@ export interface RunnerSkipResult {
    * forward-compatible strings. Consumers (skip-cause aggregation, dashboards)
    * key on this field to group not-applicable scenarios by cause. Spec:
    * adcp-client#1626.
+   * Webhook signature assertions also use it to identify missing runner configuration.
    */
   requirement?: string;
 }
@@ -2798,7 +2818,9 @@ export type NoticeCode =
   /** Runner stripped request fields missing from the agent's advertised tool input schema. */
   | 'input_schema_field_stripped'
   /** The preflight get_adcp_capabilities response failed schema validation. */
-  | 'capabilities_response_schema_invalid';
+  | 'capabilities_response_schema_invalid'
+  /** A webhook signature assertion skipped because the verifier or receiver was unavailable. */
+  | 'webhook_signature_grading_inactive';
 
 /**
  * Severity of a runner notice. Deliberately separate from `ObservationSeverity`

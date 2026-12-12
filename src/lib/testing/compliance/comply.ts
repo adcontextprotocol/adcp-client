@@ -611,6 +611,8 @@ export interface ComplyOptions extends TestOptions {
    * Passed through to `runStoryboard`. See `StoryboardRunOptions.webhook_receiver`.
    */
   webhook_receiver?: StoryboardRunOptions['webhook_receiver'];
+  /** Key discovery and verification options for webhook signature assertions. */
+  webhook_signing?: StoryboardRunOptions['webhook_signing'];
   /**
    * Target an inbound buyer/orchestrator receiver for `replay_webhook_vector`
    * storyboards. Passed through to `runStoryboard`.
@@ -2360,6 +2362,7 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
     storyboard_start_offset,
     signal: externalSignal,
     webhook_receiver,
+    webhook_signing,
     webhook_replay_receiver,
     trusted_match_context_router_runner,
     trusted_match_publisher_auth_runner,
@@ -2668,6 +2671,7 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
       ...(complianceDir !== undefined && { complianceDir }),
       agentTools: profile.tools,
       ...(webhook_receiver !== undefined && { webhook_receiver }),
+      ...(webhook_signing !== undefined && { webhook_signing }),
       ...(webhook_replay_receiver !== undefined && { webhook_replay_receiver }),
       ...(trusted_match_context_router_runner !== undefined && {
         trusted_match_context_router_runner:
@@ -3054,6 +3058,7 @@ async function runWithDegradedProfile(
     // in for anything else, which is what we want.
     agentTools: [],
     ...(options.webhook_receiver !== undefined && { webhook_receiver: options.webhook_receiver }),
+    ...(options.webhook_signing !== undefined && { webhook_signing: options.webhook_signing }),
     ...(options.webhook_replay_receiver !== undefined && {
       webhook_replay_receiver: options.webhook_replay_receiver,
     }),
