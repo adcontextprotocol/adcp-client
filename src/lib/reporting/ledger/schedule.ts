@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 
 import { canonicalize } from '../../utils/jcs';
-import { reportingIsoDurationMillisecondsV1, type ReportingSourceOfferingV1 } from '../source';
+import {
+  reportingIsoDurationMillisecondsV1,
+  reportingUtcOffsetChangesV1,
+  reportingUtcOffsetMinutesV1,
+  type ReportingSourceOfferingV1,
+} from '../source';
+import { createReportingPeriodCalendarV1, reportingSubDailyLocalBoundariesV1 } from '../subscriptions/calendar';
 import { canonicalReportingInstant } from './instant';
 import type { ReportingCalendarRulesV1, ReportingLedgerConfigurationV1 } from './types';
 
@@ -300,11 +306,165 @@ export function reportingCalendarDayNeedsNewIdentity(input: ConfigurationInput, 
   return false;
 }
 
+export function isReportingLocalSubday(schedule: Schedule, sourceTimezone: string): boolean {
+  return (
+    schedule.alignment === 'source_timezone' &&
+    schedule.periodTimezone === sourceTimezone &&
+    typeof schedule.periodDuration === 'string' &&
+    /^PT/.test(schedule.periodDuration) &&
+    schedule.periodMilliseconds < DAY
+  );
+}
+
+export function assertReportingLocalSubdaySchedule(schedule: Schedule, sourceTimezone: string): void {
+  if (!isReportingLocalSubday(schedule, sourceTimezone)) return;
+  createReportingPeriodCalendarV1({
+    period_duration: schedule.periodDuration!,
+    alignment: 'source_timezone',
+    timezone: sourceTimezone,
+  });
+}
+
+export function assertReportingUtcAlignedSourceTimezone(sourceTimezone: string, now: number): void {
+  if (
+    reportingUtcOffsetMinutesV1(sourceTimezone, now) !== 0 ||
+    reportingUtcOffsetChangesV1(sourceTimezone, now - HORIZON, now + HORIZON)
+  ) {
+    throw new TypeError(
+      'UTC-aligned reporting requires a source timezone whose UTC offset is zero throughout the operational horizon'
+    );
+  }
+}
+
+function reportingLocalSubdaySchedule(configuration: ReportingLedgerConfigurationV1): PeriodSchedule {
+  const { schedule, sourceTimezone } = configuration;
+  assertReportingLocalSubdaySchedule(schedule, sourceTimezone);
+  const calendar = createReportingPeriodCalendarV1({
+    period_duration: schedule.periodDuration!,
+    alignment: 'source_timezone',
+    timezone: sourceTimezone,
+  });
+  const anchor = Date.parse(schedule.anchor);
+  const installedAt = Date.parse(configuration.installedAt);
+  const base = calendar.floor(Math.max(anchor, installedAt));
+  const operationalStart = installedAt - HORIZON;
+  const operationalEnd = installedAt + HORIZON;
+  const baselineOffset = reportingUtcOffsetMinutesV1(sourceTimezone, operationalStart) * 60_000;
+  let elapsedPhaseIsStable = true;
+  for (let instant = operationalStart; instant <= operationalEnd; instant += 10 * DAY) {
+    const difference = reportingUtcOffsetMinutesV1(sourceTimezone, instant) * 60_000 - baselineOffset;
+    if (
+      ((difference % schedule.periodMilliseconds) + schedule.periodMilliseconds) % schedule.periodMilliseconds !==
+      0
+    ) {
+      elapsedPhaseIsStable = false;
+      break;
+    }
+  }
+  const endDifference = reportingUtcOffsetMinutesV1(sourceTimezone, operationalEnd) * 60_000 - baselineOffset;
+  if (
+    elapsedPhaseIsStable &&
+    ((endDifference % schedule.periodMilliseconds) + schedule.periodMilliseconds) % schedule.periodMilliseconds === 0
+  ) {
+    const duration = schedule.periodMilliseconds;
+    return {
+      boundary: ordinal => base + ordinal * duration,
+      floor: instant => Math.floor((instant - base) / duration),
+      ceil: instant => Math.ceil((instant - base) / duration),
+      period: ordinal => ({ start: base + ordinal * duration, end: base + (ordinal + 1) * duration }),
+    };
+  }
+  const baseDay = Math.floor(wallTime(base, sourceTimezone) / DAY);
+  const dayBoundaries = new Map<number, number[]>();
+  const boundariesForDay = (day: number): number[] => {
+    let boundaries = dayBoundaries.get(day);
+    if (!boundaries) {
+      boundaries = reportingSubDailyLocalBoundariesV1(sourceTimezone, day, schedule.periodMilliseconds);
+      dayBoundaries.set(day, boundaries);
+    }
+    return boundaries;
+  };
+  const baseIndex = boundariesForDay(baseDay).indexOf(base);
+  if (baseIndex < 0) throw new RangeError('Reporting schedule base is not a source-local period boundary');
+  const regularDayCount = DAY / schedule.periodMilliseconds;
+  const civilDayBoundaries = new Map<number, number>();
+  const civilDayBoundary = (day: number): number => {
+    let boundary = civilDayBoundaries.get(day);
+    if (boundary === undefined) {
+      boundary = civilBoundary(day, sourceTimezone);
+      civilDayBoundaries.set(day, boundary);
+    }
+    return boundary;
+  };
+  const dayCounts = new Map<number, number>();
+  const countForDay = (day: number): number => {
+    let count = dayCounts.get(day);
+    if (count === undefined) {
+      try {
+        count =
+          civilDayBoundary(day + 1) - civilDayBoundary(day) === DAY ? regularDayCount : boundariesForDay(day).length;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        count = boundariesForDay(day).length;
+      }
+      dayCounts.set(day, count);
+    }
+    return count;
+  };
+  const irregularDayCounts = new Map<number, number>();
+  let firstInspectedDay = baseDay;
+  let lastInspectedDay = baseDay;
+  const inspectDay = (day: number): void => {
+    const count = countForDay(day);
+    if (count !== regularDayCount) irregularDayCounts.set(day, count);
+  };
+  const offsetForDay = (day: number): number => {
+    if (day < firstInspectedDay) {
+      for (let current = day; current < firstInspectedDay; current += 1) inspectDay(current);
+      firstInspectedDay = day;
+    }
+    if (day > lastInspectedDay) {
+      for (let current = lastInspectedDay; current < day; current += 1) inspectDay(current);
+      lastInspectedDay = day;
+    }
+    let offset = (day - baseDay) * regularDayCount - baseIndex;
+    for (const [changedDay, count] of irregularDayCounts) {
+      if (day > baseDay && changedDay >= baseDay && changedDay < day) offset += count - regularDayCount;
+      if (day < baseDay && changedDay >= day && changedDay < baseDay) offset -= count - regularDayCount;
+    }
+    return offset;
+  };
+  const dayForOrdinal = (ordinal: number): number => {
+    let day = baseDay + Math.floor((ordinal + baseIndex) / regularDayCount);
+    while (ordinal < offsetForDay(day)) day -= 1;
+    while (ordinal >= offsetForDay(day) + countForDay(day)) day += 1;
+    return day;
+  };
+  const boundary = (ordinal: number): number => {
+    if (!Number.isSafeInteger(ordinal)) throw new TypeError('Reporting period ordinal must be a safe integer');
+    const day = dayForOrdinal(ordinal);
+    return boundariesForDay(day)[ordinal - offsetForDay(day)]!;
+  };
+  const ordinalForBoundary = (target: number): number => {
+    const day = Math.floor(wallTime(target, sourceTimezone) / DAY);
+    const index = boundariesForDay(day).indexOf(target);
+    if (index < 0) throw new RangeError('Reporting instant is not on a period boundary');
+    return offsetForDay(day) + index;
+  };
+  return {
+    boundary,
+    floor: instant => ordinalForBoundary(calendar.floor(instant)),
+    ceil: instant => ordinalForBoundary(calendar.ceil(instant)),
+    period: ordinal => canonicalCalendarPeriod(boundary(ordinal), boundary(ordinal + 1)),
+  };
+}
+
 /** Shared by planning, coverage, projections and consumer status eligibility. */
 export function reportingPeriodSchedule(configuration: ReportingLedgerConfigurationV1): PeriodSchedule {
   const { schedule, sourceTimezone } = configuration;
   const anchor = Date.parse(schedule.anchor);
   const duration = schedule.periodMilliseconds;
+  if (isReportingLocalSubday(schedule, sourceTimezone)) return reportingLocalSubdaySchedule(configuration);
   if (!isReportingCalendarDay(schedule, sourceTimezone)) {
     return {
       boundary: ordinal => anchor + ordinal * duration,

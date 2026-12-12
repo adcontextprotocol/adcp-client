@@ -30,7 +30,7 @@ const B = { tenantId: TENANT, principalId: 'principal-b' };
 const C = { tenantId: TENANT, principalId: 'principal-c' };
 const day = n => new Date(Date.parse('2026-09-01T00:00:00.000Z') + n * 86_400_000).toISOString();
 
-function deliveryOffering() {
+function deliveryOffering({ periodDuration = 'P1D', alignment = 'source_timezone' } = {}) {
   const source = redactedReportingSourceOfferingV1;
   return {
     offering_id: source.offeringId,
@@ -48,26 +48,29 @@ function deliveryOffering() {
       grain: source.grain,
       primary_keys: ['account_id', 'media_buy_id'],
     },
-    schedule: {
-      period_duration: 'P1D',
-      alignment: 'source_timezone',
-      period_timezone_policy: 'fixed',
-      period_timezone: 'UTC',
-      delivery_sla: 'PT0S',
-    },
+    schedule:
+      alignment === 'account_timezone'
+        ? { period_duration: periodDuration, alignment, delivery_sla: 'PT0S' }
+        : {
+            period_duration: periodDuration,
+            alignment,
+            period_timezone_policy: 'fixed',
+            period_timezone: 'UTC',
+            delivery_sla: 'PT0S',
+          },
     supported_finality: ['snapshot'],
     reconciliation_mode: 'delivery_only',
     standard_dimensions: [],
   };
 }
 
-function subscription() {
+function subscription(periodDuration = 'P1D') {
   return {
     subscription_id: 'analytics-daily',
     subscription_version: 1,
     active: true,
     scope: { all_authorized_accounts: true },
-    selector: { feed_purpose: 'analytics', period_duration: 'P1D', required_finality: 'snapshot' },
+    selector: { feed_purpose: 'analytics', period_duration: periodDuration, required_finality: 'snapshot' },
     reconciliation_mode: 'delivery_only',
   };
 }
@@ -89,7 +92,13 @@ const BUYS = {
   'principal-b': [buy('mb-b', 4, 5)],
 };
 
-async function world({ failPolicyFor, withPackages = false, omitPackageDimension = false } = {}) {
+async function world({
+  failPolicyFor,
+  withPackages = false,
+  omitPackageDimension = false,
+  periodDuration = 'P1D',
+  alignment = 'source_timezone',
+} = {}) {
   const clock = { now: new Date(day(0.5)) };
   const { lifecycle } = createTestPrincipalLifecycle({ clock, reportingSubscriptions: {} });
   let key = 0;
@@ -97,7 +106,7 @@ async function world({ failPolicyFor, withPackages = false, omitPackageDimension
     const response = await lifecycle.protocol.syncPrincipal(
       {
         idempotency_key: `subscription-service-${String(++key).padStart(4, '0')}`,
-        configuration: { reporting_subscriptions: [subscription()] },
+        configuration: { reporting_subscriptions: [subscription(periodDuration)] },
       },
       {
         callerMutationScope: {
@@ -111,13 +120,13 @@ async function world({ failPolicyFor, withPackages = false, omitPackageDimension
   }
   const engine = createReportingSubscriptionEngineV1({
     principal: lifecycle,
-    offerings: [deliveryOffering()],
+    offerings: [deliveryOffering({ periodDuration, alignment })],
     store: createInMemoryReportingSubscriptionEngineStoreV1(),
     statusRetentionDays: redactedReportingSourceOfferingV1.retentionDays,
     now: () => clock.now,
     hooks: {
       listAuthorizedAccounts: () => ({
-        accounts: [{ account_id: ACCOUNT, authorized_at: '2026-08-01T00:00:00.000Z' }],
+        accounts: [{ account_id: ACCOUNT, authorized_at: '2026-08-01T00:00:00.000Z', timezone: 'UTC' }],
       }),
       listAccountBuys: principal => structuredClone(BUYS[principal.principalId] ?? []),
       resolveRevocationInstant: (_principal, _account, input) => input.observedAt,
@@ -148,6 +157,11 @@ async function world({ failPolicyFor, withPackages = false, omitPackageDimension
     },
   });
   const sourceOffering = structuredClone(redactedReportingSourceOfferingV1);
+  if (alignment === 'account_timezone') delete sourceOffering.sourceTimezone.ianaTimezone;
+  if (periodDuration !== 'P1D') {
+    sourceOffering.windowing.minimumWindow = periodDuration;
+    sourceOffering.cadence.fastestSafeCadence = periodDuration;
+  }
   if (withPackages) {
     sourceOffering.applicability.constituentKinds.push('package_item');
     sourceOffering.dimensions.push({ name: 'package_id', support: 'exact' });
@@ -165,7 +179,7 @@ async function world({ failPolicyFor, withPackages = false, omitPackageDimension
     adapters: {
       fixture: {
         sourceOffering,
-        deliveryOffering: deliveryOffering(),
+        deliveryOffering: deliveryOffering({ periodDuration, alignment }),
         fetchSlice: slice => {
           fetched.push({
             start: slice.start_date,
@@ -405,6 +419,34 @@ describe('reliable reporting service with subscription obligations', () => {
       ['principal-b']
     );
     assert.equal(store.revisions.size, 1, 'the account still executed what it could plan');
+  });
+
+  test('refuses a sub-day account_timezone owed period off the source-local grid', async () => {
+    const { clock, engine, service } = await world({ periodDuration: 'PT1H', alignment: 'account_timezone' });
+    clock.now = new Date(day(5));
+    await engine.reconcile(A);
+    const frozenOwedSets = engine.frozenOwedSets.bind(engine);
+    engine.frozenOwedSets = async (...args) => {
+      const sets = await frozenOwedSets(...args);
+      return sets.map(set => ({
+        ...set,
+        obligations: set.obligations.slice(0, 1).map(owed => ({
+          ...owed,
+          period_start: new Date(Date.parse(owed.period_start) + 30 * 60_000).toISOString(),
+          period_end: new Date(Date.parse(owed.period_end) + 30 * 60_000).toISOString(),
+        })),
+      }));
+    };
+
+    await assert.rejects(
+      service.runCycle({ accountId: ACCOUNT, now: new Date(day(5)), maxWorkerIterations: 1 }),
+      error => {
+        assert.ok(error instanceof AggregateError);
+        assert.equal(error.errors.length, 1);
+        assert.match(error.errors[0].message, /not a PT1H source-local period in UTC/);
+        return true;
+      }
+    );
   });
 
   test('requires the planning hooks when subscriptions are advertised', () => {

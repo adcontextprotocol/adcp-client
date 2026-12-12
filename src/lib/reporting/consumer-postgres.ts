@@ -14,6 +14,23 @@ import type {
 const DEFAULT_PREFIX = 'adcp_reporting_consumer';
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_CHECKPOINT_BYTES = 16 * 1024;
+const RETRYABLE_POSTGRES_CODES = new Set([
+  '08001', // SQL client unable to establish a connection
+  '08003', // Connection does not exist
+  '08006', // Connection failure
+  '08007', // Transaction resolution unknown after connection failure
+  '55P03', // Lock not available, including lock timeout
+  '57P01', // Administrator shutdown
+  '57P02', // Server crash shutdown
+  '57P03', // Server cannot connect now
+  '40001', // Serialization failure
+  '40P01', // Deadlock detected
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+const RETRYABLE_POSTGRES_ERROR_CODE = 'REPORTING_CONSUMER_POSTGRES_RETRYABLE';
 
 export interface ReportingConsumerPostgresQueryable {
   query<Row extends Record<string, unknown> = Record<string, unknown>>(
@@ -32,6 +49,20 @@ export interface ReportingChangesCheckpointKeyV1 {
 export interface ReportingChangesCheckpointV1 {
   checkpoint: string;
   generation: number;
+}
+
+export interface ReportingRevisionReadStateV1 {
+  revisionReadAfter?: string;
+  retryRevisionId?: string;
+}
+
+export interface ReportingRevisionReadStateStoreV1 {
+  get(key: ReportingChangesCheckpointKeyV1): Promise<ReportingRevisionReadStateV1 | undefined>;
+  put(
+    key: ReportingChangesCheckpointKeyV1,
+    state: ReportingRevisionReadStateV1,
+    lease?: ReportingConsumerWorkLeaseV1
+  ): Promise<void>;
 }
 
 export interface ReportingConsumerWorkLeaseV1 extends ReportingPersistenceLeaseFenceV1 {}
@@ -91,6 +122,7 @@ export interface PostgresReportingConsumerRuntimeV1 {
   readonly checkpointStore: ReportingCheckpointStore;
   readonly pendingConsumerStatusStore: ReportingPendingConsumerStatusStore;
   readonly changesCheckpointStore: ReportingChangesCheckpointStoreV1;
+  readonly revisionReadStateStore: ReportingRevisionReadStateStoreV1;
   readonly workLeases: ReportingConsumerWorkLeaseStoreV1;
   readonly notifications: ReportingConsumerNotificationStoreV1;
   readonly migrations: { persistence: string; all: readonly [string] };
@@ -424,6 +456,57 @@ export function createPostgresReportingConsumerRuntimeV1(
     },
   };
 
+  const revisionReadStateStore: ReportingRevisionReadStateStoreV1 = {
+    async get(key) {
+      const keySha = revisionReadStateKey(key);
+      const result = await query<{ value: ReportingRevisionReadStateV1 }>(
+        'read revision read state',
+        `SELECT value FROM ${checkpoints} WHERE namespace = $1 AND key_sha256 = $2`,
+        [namespace, keySha]
+      );
+      return result.rows[0] ? revisionReadState(result.rows[0].value) : undefined;
+    },
+    async put(key, state, lease) {
+      const keySha = revisionReadStateKey(key);
+      const scopeKey = consumerScopeKey(key.consumerScope);
+      const accountId = accountKey(key.accountId);
+      const fence = lease ? leaseFence(lease, scopeKey, accountId) : undefined;
+      const value = revisionReadState(state);
+      const valueSha = canonicalJsonSha256(value);
+      const result = await query(
+        'write revision read state',
+        `WITH current_lease AS MATERIALIZED (
+           SELECT 1 FROM ${leases}
+            WHERE $5::text IS NOT NULL
+              AND namespace = $1 AND scope_key = $7 AND account_id = $8
+              AND owner_token = $5 AND generation = $6 AND expires_at > clock_timestamp()
+            FOR UPDATE
+         )
+         INSERT INTO ${checkpoints} (namespace, key_sha256, value_sha256, value)
+         SELECT $1,$2,$3,$4::jsonb
+          WHERE $5::text IS NULL OR EXISTS (SELECT 1 FROM current_lease)
+         ON CONFLICT (namespace, key_sha256) DO UPDATE SET
+           value_sha256 = EXCLUDED.value_sha256,
+           value = EXCLUDED.value,
+           changed_at = clock_timestamp()
+         RETURNING key_sha256`,
+        [
+          namespace,
+          keySha,
+          valueSha,
+          JSON.stringify(value),
+          fence?.ownerToken ?? null,
+          fence?.generation ?? null,
+          scopeKey,
+          accountId,
+        ]
+      );
+      if (result.rowCount !== 1) {
+        throw new ReportingConsumerPersistenceConflictError('The revision read state lease is no longer current');
+      }
+    },
+  };
+
   const workLeases: ReportingConsumerWorkLeaseStoreV1 = {
     async claim(input) {
       const scopeKey = consumerScopeKey(input.key.consumerScope);
@@ -554,7 +637,11 @@ export function createPostgresReportingConsumerRuntimeV1(
     try {
       return await options.db.query<Row>(text, values);
     } catch (cause) {
-      throw new Error(`PostgreSQL reporting consumer ${operation} failed`, { cause });
+      const error = new Error(`PostgreSQL reporting consumer ${operation} failed`, { cause });
+      if (isRetryablePostgresFailure(cause)) {
+        Object.assign(error, { code: RETRYABLE_POSTGRES_ERROR_CODE });
+      }
+      throw error;
     }
   }
 
@@ -563,6 +650,7 @@ export function createPostgresReportingConsumerRuntimeV1(
     checkpointStore,
     pendingConsumerStatusStore,
     changesCheckpointStore,
+    revisionReadStateStore,
     workLeases,
     notifications: notificationStore,
     migrations: { persistence: migration, all: [migration] },
@@ -583,6 +671,25 @@ export function createPostgresReportingConsumerRuntimeV1(
       );
     },
   };
+}
+
+function isRetryablePostgresFailure(cause: unknown): boolean {
+  const seen = new Set<object>();
+  let current = cause;
+  while (current !== null && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const failure = current as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+    if (typeof failure.code === 'string' && RETRYABLE_POSTGRES_CODES.has(failure.code)) return true;
+    if (failure.code === '57014' && typeof failure.message === 'string' && /statement timeout/i.test(failure.message)) {
+      return true;
+    }
+    if (failure.name === 'TimeoutError') return true;
+    if (failure.message === 'Connection terminated unexpectedly' || failure.message === 'Query read timeout') {
+      return true;
+    }
+    current = failure.cause;
+  }
+  return false;
 }
 
 function notificationIdentity(input: {
@@ -644,6 +751,23 @@ function pendingStatusKey(key: ReportingPendingConsumerStatusKey): string {
   assertBoundedString(key.periodStart, 'periodStart', 128);
   assertBoundedString(key.periodEnd, 'periodEnd', 128);
   return canonicalJsonSha256(key);
+}
+
+function revisionReadStateKey(key: ReportingChangesCheckpointKeyV1): string {
+  assertBoundedString(key.consumerScope, 'consumerScope', 4_096);
+  assertBoundedString(key.accountId, 'accountId', 512);
+  return canonicalJsonSha256({ kind: 'revision_read_state', ...key });
+}
+
+function revisionReadState(value: ReportingRevisionReadStateV1): ReportingRevisionReadStateV1 {
+  const state = jsonObject(value, 'revision read state');
+  if (state.revisionReadAfter !== undefined) {
+    assertBoundedString(state.revisionReadAfter, 'revisionReadAfter', 512);
+  }
+  if (state.retryRevisionId !== undefined) {
+    assertBoundedString(state.retryRevisionId, 'retryRevisionId', 512);
+  }
+  return structuredClone(state);
 }
 
 function consumerScopeKey(scope: string): string {

@@ -3150,28 +3150,23 @@ export function createAdcpServerFromPlatform<P extends DecisioningPlatform<any, 
         'AdCP 3.3 server, or publish a 1.0 or 1.1 definition.'
     );
   }
-  // Reliable Reporting renders one frozen protocol contract. A multi-release
-  // server may continue serving older releases for its other tools, but it
-  // must not advertise the mounted reporting composition on those releases:
-  // the reporting handler, capability declaration, and validator all share
-  // `configuredAdcpVersion`. Bind the reporting-only tools to that exact pin.
-  // `get_media_buy_delivery` stays multi-release when a live sales/lifecycle
-  // implementation owns cumulative reads; the reporting ledger then handles
-  // only the exact-revision arm available on its pinned schema.
+  // Reporting reads use the selected release's request and response schemas.
+  // They are available wherever the Reliable Reporting Core contract exists.
+  // A live sales/lifecycle handler keeps its own range for cumulative reads.
   const liveMediaBuyDelivery = platform.mediaBuyLifecycle?.getMediaBuyDelivery ?? platform.sales?.getMediaBuyDelivery;
-  const exactReportingRange = { min: configuredAdcpVersion, max: configuredAdcpVersion } as const;
+  const reportingRange = { min: '3.2.0-rc.4', max: configuredAdcpVersion } as const;
   const effectiveToolVersions = reportingDelivery
     ? {
         ...runtimeOpts.toolVersions,
-        get_reporting_status: exactReportingRange,
+        get_reporting_status: reportingRange,
         ...(platform.reporting?.syncReportingStatus !== undefined && {
-          sync_reporting_status: exactReportingRange,
+          sync_reporting_status: reportingRange,
         }),
         ...(platform.reporting?.syncReportingReceipts !== undefined && {
-          sync_reporting_receipts: exactReportingRange,
+          sync_reporting_receipts: reportingRange,
         }),
         ...(liveMediaBuyDelivery === undefined && {
-          get_media_buy_delivery: exactReportingRange,
+          get_media_buy_delivery: reportingRange,
         }),
       }
     : runtimeOpts.toolVersions;

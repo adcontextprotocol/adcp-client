@@ -9,11 +9,13 @@ export type {
 export {
   ReportingReconciliationError,
   ReportingRevisionContentRejectedError,
+  ReportingRevisionReadDeferredError,
   buildReportingAdjustmentReceipt,
   buildReportingReceipt,
   evaluateReportingLedger,
   isReportingCoverageEvidence,
   isReportingRevisionContentRejectedError,
+  isReportingRevisionReadDeferredError,
   loadReportingLedger,
   reconcileReporting,
 } from './reconciliation';
@@ -48,6 +50,8 @@ export type {
   ReportingChangesCheckpointV1,
   ReportingConsumerPostgresQueryable,
   ReportingConsumerNotificationStoreV1,
+  ReportingRevisionReadStateStoreV1,
+  ReportingRevisionReadStateV1,
   ReportingConsumerWorkLeaseStoreV1,
   ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';

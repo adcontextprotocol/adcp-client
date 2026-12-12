@@ -10,6 +10,7 @@ import {
   canonicalJsonV1,
   reportingIsoDurationMillisecondsV1,
   reportingCoverageDenominatorFingerprintV1,
+  reportingSourceCapabilitiesV1,
   reportingScheduleOriginV1,
   reportingUtcOffsetChangesV1,
   REPORTING_SOURCE_CONTRACT_VERSION_V1,
@@ -22,15 +23,19 @@ import {
 import {
   assertReportingLedgerHistoryDoesNotOverlap,
   isReportingLedgerOwedSetV1,
+  relevantReportingLedgerConfigurations,
   reportingLedgerOwedSetOrdinalV1,
   reportingLedgerSuccessor,
 } from './coverage';
 import {
   assertReportingCalendarDayPeriod,
   assertReportingCalendarDaySource,
+  assertReportingLocalSubdaySchedule,
+  assertReportingUtcAlignedSourceTimezone,
   frozenCalendarObligationsCoverOwnership,
   isFrozenCalendarRulesMismatch,
   isReportingCalendarDay,
+  isReportingLocalSubday,
   reportingCalendarDayFingerprint,
   reportingCalendarDayRules,
   reportingCalendarDaySchedule,
@@ -59,6 +64,8 @@ import type {
 } from './types';
 
 const DEFAULT_LEASE_MS = 300_000;
+/** Periods the planner will generate before a configuration is revisited. */
+const DAY_MILLISECONDS = 86_400_000;
 const EXECUTION_DEADLINE_MS = 240_000;
 const DEFAULT_SETTLEMENT_GRACE_MS = 10_000;
 const MAX_SETTLEMENT_GRACE_MS = 30_000;
@@ -71,6 +78,25 @@ class ReportingSourceConfigurationError extends Error {}
 export function createReportingProducer(options: CreateReportingProducerOptionsV1): ReportingProducerV1 {
   const offeringById = new Map(options.offerings.map(offering => [offering.offeringId, offering]));
   if (offeringById.size !== options.offerings.length) throw new TypeError('Reporting offering IDs must be unique');
+  const installedOfferings = new Map<string, ReportingSourceOfferingV1>();
+  for (const offering of options.installedOfferings ?? []) {
+    const current = requiredOffering(offeringById, offering.offeringId);
+    if (canonicalize({ ...offering, contract: current.contract }) !== canonicalize(current)) {
+      throw new TypeError('Installed reporting offerings may differ from the current offering only in the contract');
+    }
+    const key = `${offering.offeringId}\0${canonicalize(offering.contract)}`;
+    if (canonicalize(offering.contract) === canonicalize(current.contract) || installedOfferings.has(key)) {
+      throw new TypeError('Installed reporting offering contracts must be distinct');
+    }
+    installedOfferings.set(key, offering);
+  }
+  const offeringForConfiguration = (configuration: Pick<ReportingLedgerConfigurationV1, 'offeringId' | 'contract'>) => {
+    const current = requiredOffering(offeringById, configuration.offeringId);
+    if (canonicalize(current.contract) === canonicalize(configuration.contract)) return current;
+    const installed = installedOfferings.get(`${configuration.offeringId}\0${canonicalize(configuration.contract)}`);
+    if (!installed) throw new ReportingSourceConfigurationError('Frozen reporting contract has no installed offering');
+    return installed;
+  };
   if (!options.contact.name.trim()) throw new TypeError('Reporting producer contact name is required');
   const subscribersByAccount = new Map<string, number>();
   for (const subscriber of options.subscribers ?? []) {
@@ -79,7 +105,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
     subscribersByAccount.set(subscriber.account_id, count);
   }
 
-  return {
+  const producer: ReportingProducerV1 = {
     async installConfiguration(input, installOptions = {}) {
       if (Object.hasOwn(input, 'historyStart') || Object.hasOwn(input, 'historyStartOrdinal')) {
         throw new TypeError('Reporting history must be supplied through trusted install options');
@@ -146,11 +172,16 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       }
       // Only a genuinely new generation is held to current rules, and only a
       // new generation needs a live offering.
-      validateConfigurationAgainstOffering(normalizedInput, requiredOffering(offeringById, normalizedInput.offeringId));
+      const installedAt = new Date().toISOString();
+      validateConfigurationAgainstOffering(
+        normalizedInput,
+        requiredOffering(offeringById, normalizedInput.offeringId),
+        'grid',
+        Date.parse(installedAt)
+      );
       if (existing.some(value => value.delivery_config_version > normalizedInput.delivery_config_version)) {
         throw new Error('Reporting configuration version cannot regress');
       }
-      const installedAt = new Date().toISOString();
       let calendarRules: ReportingLedgerConfigurationV1['calendarRules'];
       if (isReportingCalendarDay(normalizedInput.schedule, normalizedInput.sourceTimezone)) {
         const schedule = reportingCalendarDaySchedule(normalizedInput.schedule, normalizedInput.sourceTimezone);
@@ -228,7 +259,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       const history = normalizeConfigurationHistory(
         configuration,
         input.historyStart,
-        requiredOffering(offeringById, configuration.offeringId),
+        offeringForConfiguration(configuration),
         Date.now()
       );
       return options.store.extendConfigurationHistory({ configurationId: input.configurationId, ...history });
@@ -376,6 +407,88 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       return created;
     },
 
+    async runLatestClosedPeriod(input) {
+      const nowMs = input.now.getTime();
+      if (!Number.isFinite(nowMs)) throw new TypeError('now must be a valid Date');
+      const configurations = await options.store.listConfigurations();
+      const configuration = configurations.find(value => value.configurationId === input.configurationId);
+      if (!configuration) throw new Error('Unknown reporting configuration');
+      if (isReportingLedgerOwedSetV1(configuration)) {
+        throw new TypeError('Subscription generations are not scheduled by the sub-day producer');
+      }
+      if (
+        !Number.isSafeInteger(configuration.schedule.periodMilliseconds) ||
+        configuration.schedule.periodMilliseconds <= 0 ||
+        configuration.schedule.periodMilliseconds >= DAY_MILLISECONDS
+      ) {
+        throw new TypeError('Latest-period production requires a sub-day reporting configuration');
+      }
+      const schedule = reportingPeriodSchedule(configuration);
+      const periodOrdinal = schedule.floor(nowMs) - 1;
+      const liveFirst = Math.max(0, schedule.ceil(instant(configuration.installedAt, 'installedAt')));
+      const empty = {
+        planned: 0,
+        claimed: 0,
+        revisionsCommitted: 0,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+      };
+      if (periodOrdinal < liveFirst) return empty;
+      const period = schedule.period(periodOrdinal);
+      if (
+        !relevantReportingLedgerConfigurations(
+          configurations,
+          new Date(period.start).toISOString(),
+          new Date(period.end).toISOString()
+        ).some(value => value.configurationId === configuration.configurationId)
+      ) {
+        return empty;
+      }
+      const plannedObligation = planObligation(configuration, periodOrdinal, input.now.toISOString());
+      const existing = options.store.findObligationByOrdinal
+        ? await options.store.findObligationByOrdinal({
+            account_id: configuration.account.account_id,
+            configurationId: configuration.configurationId,
+            periodOrdinal,
+          })
+        : await options.store.getObligation(
+            plannedObligation.reporting_obligation_id,
+            configuration.account.account_id
+          );
+      let obligation = existing;
+      let planned = 0;
+      if (!obligation) {
+        let written: { inserted: boolean; value: ReportingLedgerObligationV1 };
+        try {
+          written = await options.store.putObligation(plannedObligation);
+        } catch (error) {
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPeriodRetiredError')) return empty;
+          throw error;
+        }
+        obligation = written.value;
+        if (written.inserted) {
+          planned = 1;
+          await reconcileReportingStatusLifecycleV1({
+            store: options.store,
+            reporting_obligation_id: obligation.reporting_obligation_id,
+            now: () => new Date(nowMs),
+            subscribers: options.subscribers,
+          });
+        }
+      }
+      const result = await producer.runWorker({
+        now: () => new Date(nowMs),
+        maxIterations: 1,
+        maxHistorySlicesPerSource: 0,
+        account_id: configuration.account.account_id,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+        initialPublicationOnly: true,
+        omitLifecycleSweeps: true,
+      });
+      return { planned, ...result };
+    },
+
     async planSubscriptionObligations(plan) {
       const store = options.store;
       if (typeof store.recordOwedSetProgress !== 'function') {
@@ -425,11 +538,12 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           generations.set(key, stored);
           continue;
         }
-        // Only a new generation needs a live offering, as in installConfiguration.
+        // The obligation retains the contract selected when its generation was installed.
         validateConfigurationAgainstOffering(
           configuration,
-          requiredOffering(offeringById, configuration.offeringId),
-          'owed_set'
+          offeringForConfiguration(configuration),
+          'owed_set',
+          Date.parse(nowIso)
         );
         const written = (await store.putConfiguration(configuration)).value;
         if (
@@ -457,7 +571,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         const obligation = planOwedSetObligation(
           configuration,
           input,
-          requiredOffering(offeringById, configuration.offeringId),
+          offeringForConfiguration(configuration),
           owedThroughMs,
           nowIso
         );
@@ -592,7 +706,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       // what lands in each obligation's watermark — a worker host running
       // fast would otherwise permanently bury database-timestamped work
       // committed inside the skew.
-      if (!workerOptions.retryConfigurationId) {
+      if (!workerOptions.retryConfigurationId && !workerOptions.omitLifecycleSweeps) {
         await retryReportingStatusNotificationsV1({
           store: options.store,
           // A fallback, not a pin: a database-backed store uses its own clock,
@@ -622,9 +736,19 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           ),
           excludeConfigurationIds: [...lockContendedConfigurationIds],
           ...(workerOptions.retryConfigurationId ? { configurationId: workerOptions.retryConfigurationId } : {}),
+          ...(workerOptions.reporting_obligation_id
+            ? { reporting_obligation_id: workerOptions.reporting_obligation_id }
+            : {}),
           ...(workerOptions.account_id ? { account_id: workerOptions.account_id } : {}),
         });
         if (!lease) break;
+        if (
+          workerOptions.reporting_obligation_id &&
+          lease.obligation.reporting_obligation_id !== workerOptions.reporting_obligation_id
+        ) {
+          await options.store.releaseObligationLease(lease);
+          throw new TypeError('Reporting ledger store must honor reporting_obligation_id');
+        }
         if (lease.obligation.history && (historyBySource.get(lease.obligation.offeringId) ?? 0) >= maxHistory) {
           await options.store.releaseObligationLease(lease);
           throw new TypeError('Reporting ledger store must honor excludeHistoryOfferingIds');
@@ -651,7 +775,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             activeRecoveryDeadlineAt = obligation.historyRecoveryDeadlineAt;
             await options.store.updateObligation(obligation, lease);
           }
-          const offering = requiredOffering(offeringById, obligation.offeringId);
+          const offering = offeringForConfiguration(obligation);
           if (isReportingCalendarDay(obligation.schedule, obligation.period.sourceTimezone)) {
             try {
               assertReportingCalendarDayPeriod(
@@ -671,8 +795,16 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           const previous = await listRevisionMetadataFromStore(options.store, obligation.reporting_obligation_id);
           const adjustments = await listAdjustmentMetadataFromStore(options.store, obligation.reporting_obligation_id);
           const publicationCount = previous.length + adjustments.length;
+          if (workerOptions.initialPublicationOnly && publicationCount > 0) continue;
+          const committedAtLastRead =
+            obligation.committedPublicationCountAtLastRead ?? obligation.publicationReadCount ?? publicationCount;
+          const recoveredCommittedReads = Math.max(0, publicationCount - committedAtLastRead);
+          const completedPublicationReads = Math.max(
+            (obligation.publicationReadCount ?? publicationCount) + recoveredCommittedReads,
+            publicationCount
+          );
           if (publicationCount > 0) {
-            const scheduledAt = nextPublicationAt(obligation, publicationCount);
+            const scheduledAt = nextPublicationAt(obligation, completedPublicationReads);
             if (scheduledAt) {
               const recoveryWindow =
                 instant(obligation.recoveryDeadlineAt, 'recoveryDeadlineAt') -
@@ -686,7 +818,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             }
           }
           if (publicationCount > 0) {
-            const nextExisting = nextPublicationAt(obligation, publicationCount);
+            const nextExisting = nextPublicationAt(obligation, completedPublicationReads);
             if (!nextExisting || instant(nextExisting, 'nextPublicationAt') > nowValue.getTime()) {
               obligation.state = nextExisting ? 'pending' : 'terminal';
               obligation.nextAttemptAt = nextExisting ?? nowValue.toISOString();
@@ -695,21 +827,34 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               continue;
             }
           }
-          if (
-            obligation.requiredFinality === 'official' &&
-            obligation.mediaBuyIds.length === 0 &&
-            obligation.constituents.length === 0 &&
-            obligation.coverage.status === 'full' &&
-            obligation.coverage.mediaBuyIds.length === 0
-          ) {
+          if (isZeroBuyOfficialObligation(obligation)) {
+            const readyAt = zeroBuyOfficialReadyAt(obligation);
+            if (nowValue.getTime() < readyAt) {
+              obligation.state = 'pending';
+              obligation.nextAttemptAt = new Date(readyAt).toISOString();
+              await options.store.updateObligation(obligation, lease);
+              await reconcileQuietly(obligation.reporting_obligation_id, nowValue);
+              continue;
+            }
+            const revision = buildZeroBuyOfficialRevision(obligation, offering, previous, readyAt);
+            const committed = await options.store.commitRevision(revision, lease);
+            if (committed.inserted) counts.revisionsCommitted += 1;
             obligation.state = 'terminal';
             obligation.nextAttemptAt = nowValue.toISOString();
+            obligation.attemptCount += 1;
             await options.store.updateObligation(obligation, lease);
             await options.store.resolveIssue(sourceExecutionIssueId(obligation), nowValue.toISOString());
             await reconcileQuietly(obligation.reporting_obligation_id, nowValue);
             continue;
           }
-          const request = sourceRequest(obligation, offering, previous, adjustments, nowValue);
+          const request = sourceRequest(
+            obligation,
+            offering,
+            previous,
+            adjustments,
+            completedPublicationReads,
+            nowValue
+          );
           const executionController = new AbortController();
           executionDeadlineTimer = setTimeout(
             () => executionController.abort(new Error('Reporting source execution deadline elapsed')),
@@ -744,7 +889,10 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           }
           const manifest = await validateReportingSourceExecutionV1({
             level: result.response.manifest.level,
-            capabilities: options.source.capabilities,
+            capabilities:
+              offering === offeringById.get(offering.offeringId)
+                ? options.source.capabilities
+                : reportingSourceCapabilitiesV1([offering], 'installed-reporting-offering'),
             request,
             result,
             objectReader: {
@@ -761,33 +909,66 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             },
             signal: executionSignal,
           });
-          assertPublicationProgress(adjustments.at(-1) ?? previous.at(-1), manifest);
+          const latestPublication = adjustments.at(-1) ?? previous.at(-1);
+          const latestSuccessfulRead = latestSourceRead(
+            obligation.lastSourceRead,
+            latestPublication,
+            recoveredCommittedReads > 0
+          );
+          const replaysCommittedPublication = sameSourcePublication(latestPublication, manifest);
+          const repeatsSuccessfulRead = sameSourcePublication(latestSuccessfulRead, manifest);
+          if (!replaysCommittedPublication && !repeatsSuccessfulRead) {
+            assertPublicationProgress(latestSuccessfulRead, manifest);
+          }
           const rows = withSubscriptionAccountId(
             obligation,
             await readManifestRows(options.source, obligation, manifest, executionSignal, settlementGrace)
           );
           assertRowsWithinFrozenPackageCoverage(obligation, rows);
           validateManifestFinalityForObligation(obligation, manifest);
-          if (previous.some(value => value.finality === 'official')) {
-            const official = previous.find(value => value.finality === 'official')!;
-            const adjustment = buildAdjustment(
-              obligation,
-              official,
-              result.response.manifest,
-              manifest,
-              rows,
-              adjustments
-            );
-            const committed = await options.store.commitAdjustment(adjustment, lease);
-            if (committed.inserted) counts.revisionsCommitted += 1;
-          } else {
-            const revision = buildRevision(obligation, result.response.manifest, manifest, rows, previous);
-            const committed = await options.store.commitRevision(revision, lease);
-            if (committed.inserted) counts.revisionsCommitted += 1;
+          const unchangedProvisionalSnapshot =
+            !replaysCommittedPublication &&
+            obligation.schedule.periodMilliseconds < DAY_MILLISECONDS &&
+            offering.publicationClass === 'PROVISIONAL_SNAPSHOT' &&
+            latestSuccessfulRead?.sourceContentFingerprint !== undefined &&
+            latestSuccessfulRead.sourceContentFingerprint === manifest.publication.contentFingerprint;
+          let committedPublicationCount = publicationCount;
+          if (!replaysCommittedPublication && !unchangedProvisionalSnapshot) {
+            if (previous.some(value => value.finality === 'official')) {
+              const official = previous.find(value => value.finality === 'official')!;
+              const adjustment = buildAdjustment(
+                obligation,
+                official,
+                result.response.manifest,
+                manifest,
+                rows,
+                adjustments
+              );
+              const committed = await options.store.commitAdjustment(adjustment, lease);
+              if (committed.inserted) counts.revisionsCommitted += 1;
+              if (committed.inserted) committedPublicationCount += 1;
+            } else {
+              const revision = buildRevision(obligation, result.response.manifest, manifest, rows, previous);
+              const committed = await options.store.commitRevision(revision, lease);
+              if (committed.inserted) counts.revisionsCommitted += 1;
+              if (committed.inserted) committedPublicationCount += 1;
+            }
           }
-          const nextAt = nextPublicationAt(obligation, publicationCount + 1);
+          const completedAfterRead = completedPublicationReads + 1;
+          const nextAt = nextPublicationAt(obligation, completedAfterRead);
           obligation.state = nextAt ? 'pending' : 'terminal';
           obligation.nextAttemptAt = nextAt ?? nowValue.toISOString();
+          if (obligation.publicationOffsets.length > 0) {
+            obligation.publicationReadCount = completedAfterRead;
+            obligation.committedPublicationCountAtLastRead = committedPublicationCount;
+            obligation.lastSourceRead = {
+              sourcePublicationId: manifest.publication.publicationId,
+              sourceContentFingerprint: manifest.publication.contentFingerprint,
+              observedAt: manifest.period.observedAt,
+              dataThrough: manifest.period.dataThrough,
+              sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
+            };
+          }
           obligation.attemptCount += 1;
           await options.store.updateObligation(obligation, lease);
           await options.store.resolveIssue(sourceExecutionIssueId(obligation), nowValue.toISOString());
@@ -830,7 +1011,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           await options.store.releaseObligationLease(lease);
         }
       }
-      if (!workerOptions.retryConfigurationId) {
+      if (!workerOptions.retryConfigurationId && !workerOptions.omitLifecycleSweeps) {
         await retryReportingStatusNotificationsV1({
           store: options.store,
           // A fallback, not a pin: a database-backed store uses its own clock,
@@ -856,6 +1037,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       };
     },
   };
+  return producer;
 }
 
 function sourceExecutionIssue(
@@ -959,7 +1141,11 @@ function normalizeConfigurationHistory(
     // matching offsets at the two endpoints do not rule out an interior DST change.
     const previousFirst = configuration.historyStartOrdinal ?? Math.max(0, schedule.ceil(previousStart));
     for (let selected = ordinal; selected < previousFirst; selected += 1) schedule.period(selected);
-  } else if (configuration.schedule.alignment && configuration.schedule.alignment !== 'billing_cycle') {
+  } else if (
+    configuration.schedule.alignment &&
+    configuration.schedule.alignment !== 'billing_cycle' &&
+    !isElapsedSubdaySchedule(configuration.schedule)
+  ) {
     // A fixed-width generation may have passed today's offset check but differ in the newly owned past.
     if (reportingUtcOffsetChangesV1(configuration.sourceTimezone, start, Math.max(now, start))) {
       throw new Error('Reporting history crosses a timezone offset change; install a calendar-day generation');
@@ -1333,9 +1519,13 @@ function sourceRequest(
   offering: ReportingSourceOfferingV1,
   previous: readonly ReportingLedgerRevisionMetadataV1[],
   adjustments: readonly ReportingLedgerAdjustmentMetadataV1[],
+  completedPublicationReads: number,
   now: Date
 ): ReportingSourceSliceRequestV1 {
   const latest = adjustments.at(-1) ?? previous.at(-1);
+  const scheduledReadAt =
+    completedPublicationReads === 0 ? obligation.expectedAt : nextPublicationAt(obligation, completedPublicationReads);
+  const retriesPublicationRead = scheduledReadAt !== undefined && obligation.nextAttemptAt !== scheduledReadAt;
   const revisionKind =
     offering.publicationClass === 'AUTHORITATIVE' ? (latest ? 'correction' : 'authoritative') : 'snapshot';
   const periodEnd = instant(obligation.period.end, 'period.end');
@@ -1347,7 +1537,7 @@ function sourceRequest(
   return {
     contractVersion: REPORTING_SOURCE_CONTRACT_VERSION_V1,
     identity: {
-      sourceExecutionKey: `execute:${obligation.reporting_obligation_id}:${previous.length + adjustments.length + 1}`,
+      sourceExecutionKey: `execute:${obligation.reporting_obligation_id}:${completedPublicationReads + 1}`,
       logicalSliceFingerprint: obligation.semanticFingerprint,
     },
     sourceScope: structuredClone(obligation.sourceScope),
@@ -1376,7 +1566,7 @@ function sourceRequest(
         ? { revisionKind, supersedesPublicationId: latest!.sourcePublicationId }
         : { revisionKind },
     trigger: {
-      kind: obligation.attemptCount ? 'retry' : obligation.history ? 'backfill' : 'scheduled_poll',
+      kind: retriesPublicationRead ? 'retry' : obligation.history ? 'backfill' : 'scheduled_poll',
       id: `trigger-${obligation.attemptCount}`,
     },
     sourceRequest: { groupIds: [] },
@@ -1493,6 +1683,88 @@ function settleAfterAbort<T>(operation: Promise<T>, signal: AbortSignal, graceMi
   });
 }
 
+interface RevisionPublication {
+  manifest: ReportingLedgerRevisionV1['manifest'];
+  namespace: string;
+  publicationId: string;
+  sourceContentFingerprint?: string;
+  finality: ReportingFinalityV1;
+  finalityBasis?: 'source_final' | 'contractual_cutoff';
+  finalizedAt?: string;
+  observedAt: string;
+  dataThrough: string | null;
+  dataThroughPrecision?: ReportingLedgerRevisionV1['dataThroughPrecision'];
+  sourceReadCutoffAt: string;
+}
+
+function isZeroBuyOfficialObligation(obligation: ReportingLedgerObligationV1): boolean {
+  return (
+    obligation.requiredFinality === 'official' &&
+    obligation.mediaBuyIds.length === 0 &&
+    obligation.constituents.length === 0 &&
+    obligation.coverage.status === 'full' &&
+    obligation.coverage.mediaBuyIds.length === 0
+  );
+}
+
+function zeroBuyOfficialReadyAt(obligation: ReportingLedgerObligationV1): number {
+  const policy = obligation.finalityPolicy;
+  if (!policy) throw new Error('Official reporting requires a pinned finality policy');
+  const periodEnd = instant(obligation.period.end, 'period.end');
+  if (policy.basis === 'source_final') return periodEnd;
+  if (policy.basis === 'contractual_cutoff') return periodEnd + policy.durationAfterPeriodEndMilliseconds;
+  throw new Error('The reporting producer supports only source_final and contractual_cutoff finality policies');
+}
+
+function buildZeroBuyOfficialRevision(
+  obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
+  previous: readonly ReportingLedgerRevisionMetadataV1[],
+  readyAt: number
+): ReportingLedgerRevisionV1 {
+  const policy = obligation.finalityPolicy!;
+  const finalizedAt = new Date(readyAt).toISOString();
+  const publicationId = `ledger-zero-buy-${digest([
+    'zero-buy-official-v1',
+    obligation.reporting_obligation_id,
+    policy,
+    finalizedAt,
+  ]).slice(0, 40)}`;
+  const manifestBytes = Buffer.from(
+    canonicalize({
+      contractVersion: REPORTING_SOURCE_CONTRACT_VERSION_V1,
+      kind: 'ledger_zero_buy_official_v1',
+      reportingObligationId: obligation.reporting_obligation_id,
+      finalityPolicy: policy,
+      finalizedAt,
+    }),
+    'utf8'
+  );
+  return buildLedgerRevision(
+    obligation,
+    {
+      manifest: {
+        stagedCommitRef: publicationId,
+        manifestSha256: createHash('sha256').update(manifestBytes).digest('hex'),
+        byteCount: manifestBytes.byteLength,
+        encoding: 'canonical_json_utf8_v1',
+        level: 'basic',
+      },
+      namespace: offering.publicationNamespace,
+      publicationId,
+      finality: 'official',
+      finalityBasis: policy.basis,
+      finalizedAt,
+      observedAt: finalizedAt,
+      dataThrough: obligation.period.end,
+      dataThroughPrecision: 'exact',
+      sourceReadCutoffAt: obligation.period.end,
+    },
+    [],
+    previous
+  );
+}
+
 function buildRevision(
   obligation: ReportingLedgerObligationV1,
   manifestReference: ReportingLedgerRevisionV1['manifest'],
@@ -1500,11 +1772,40 @@ function buildRevision(
   rows: Record<string, unknown>[],
   previous: readonly ReportingLedgerRevisionMetadataV1[]
 ): ReportingLedgerRevisionV1 {
+  const finality = manifest.publication.publicationClass === 'AUTHORITATIVE' ? 'official' : 'snapshot';
+  return buildLedgerRevision(
+    obligation,
+    {
+      manifest: manifestReference,
+      namespace: manifest.publication.namespace,
+      publicationId: manifest.publication.publicationId,
+      sourceContentFingerprint: manifest.publication.contentFingerprint,
+      finality,
+      finalityBasis: finalityBasisForManifest(manifest),
+      ...(finality === 'official' ? { finalizedAt: manifest.finality.evidence.observedAt } : {}),
+      observedAt: manifest.period.observedAt,
+      dataThrough: manifest.period.dataThrough,
+      ...(manifest.period.dataThroughPrecision === undefined
+        ? {}
+        : { dataThroughPrecision: manifest.period.dataThroughPrecision }),
+      sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
+    },
+    rows,
+    previous
+  );
+}
+
+function buildLedgerRevision(
+  obligation: ReportingLedgerObligationV1,
+  publication: RevisionPublication,
+  rows: Record<string, unknown>[],
+  previous: readonly ReportingLedgerRevisionMetadataV1[]
+): ReportingLedgerRevisionV1 {
   const revisionNumber = previous.length + 1;
   const revisionId = `rrev_${digest([
     obligation.reporting_obligation_id,
-    manifest.publication.namespace,
-    manifest.publication.publicationId,
+    publication.namespace,
+    publication.publicationId,
   ]).slice(0, 32)}`;
   const controlTotals = reportingControlTotals(rows, obligation.requestedMetrics);
   const contentBytes = Buffer.from(
@@ -1518,9 +1819,8 @@ function buildRevision(
   );
   const sha256 = createHash('sha256').update(contentBytes).digest('hex');
   const createdAt = new Date().toISOString();
-  const finality = manifest.publication.publicationClass === 'AUTHORITATIVE' ? 'official' : 'snapshot';
+  const finality = publication.finality;
   const kind = finality;
-  const finalityBasis = finalityBasisForManifest(manifest);
   const wireRevision = ReportingRevisionSchema.parse({
     reporting_revision_id: revisionId,
     revision_content_sha256: sha256,
@@ -1544,14 +1844,14 @@ function buildRevision(
     finality,
     ...(finality === 'official'
       ? {
-          finality_basis: finalityBasis,
+          finality_basis: publication.finalityBasis,
           finality_policy_id: obligation.finalityPolicy!.policyId,
-          finalized_at: manifest.finality.evidence.observedAt,
+          finalized_at: publication.finalizedAt,
         }
       : {}),
-    observed_at: manifest.period.observedAt,
-    data_through: manifest.period.dataThrough,
-    data_through_precision: manifest.period.dataThroughPrecision ?? 'exact',
+    observed_at: publication.observedAt,
+    data_through: publication.dataThrough,
+    data_through_precision: publication.dataThroughPrecision ?? 'exact',
     ...(previous.at(-1) ? { supersedes_reporting_revision_id: previous.at(-1)!.reporting_revision_id } : {}),
     row_count: rows.length,
     control_totals: controlTotals,
@@ -1575,8 +1875,11 @@ function buildRevision(
     finality,
     kind,
     ...(previous.at(-1) ? { supersedes_reporting_revision_id: previous.at(-1)!.reporting_revision_id } : {}),
-    manifest: structuredClone(manifestReference),
-    sourcePublicationId: manifest.publication.publicationId,
+    manifest: structuredClone(publication.manifest),
+    sourcePublicationId: publication.publicationId,
+    ...(publication.sourceContentFingerprint === undefined
+      ? {}
+      : { sourceContentFingerprint: publication.sourceContentFingerprint }),
     binding: {
       algorithm: 'rfc8785_jcs_v1',
       sha256,
@@ -1584,12 +1887,12 @@ function buildRevision(
       rowCount: rows.length,
     },
     rows: structuredClone(rows),
-    observedAt: manifest.period.observedAt,
-    dataThrough: manifest.period.dataThrough,
-    ...(manifest.period.dataThroughPrecision === undefined
+    observedAt: publication.observedAt,
+    dataThrough: publication.dataThrough,
+    ...(publication.dataThroughPrecision === undefined
       ? {}
-      : { dataThroughPrecision: manifest.period.dataThroughPrecision }),
-    sourceReadCutoffAt: manifest.period.sourceReadCutoffAt,
+      : { dataThroughPrecision: publication.dataThroughPrecision }),
+    sourceReadCutoffAt: publication.sourceReadCutoffAt,
     createdAt: (wireRevision as unknown as { created_at: string }).created_at,
     wireRevision,
   };
@@ -1731,6 +2034,7 @@ function buildAdjustment(
     adjustmentNumber,
     manifest: structuredClone(manifestReference),
     sourcePublicationId: manifest.publication.publicationId,
+    sourceContentFingerprint: manifest.publication.contentFingerprint,
     binding: { algorithm: 'rfc8785_jcs_v1', sha256, byteCount: bytes.byteLength, rowCount: rows.length },
     rows: structuredClone(rows),
     observedAt: manifest.period.observedAt,
@@ -1879,7 +2183,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function assertPublicationProgress(
-  previous: ReportingLedgerRevisionMetadataV1 | ReportingLedgerAdjustmentMetadataV1 | undefined,
+  previous:
+    | Pick<
+        ReportingLedgerRevisionMetadataV1,
+        'sourcePublicationId' | 'observedAt' | 'dataThrough' | 'sourceReadCutoffAt'
+      >
+    | undefined,
   manifest: ReportingSourceManifestV1
 ): void {
   if (!previous) return;
@@ -1898,6 +2207,41 @@ function assertPublicationProgress(
   if (Date.parse(manifest.period.sourceReadCutoffAt) < Date.parse(previous.sourceReadCutoffAt)) {
     throw new Error('Reporting source read cutoff cannot regress');
   }
+}
+
+function sameSourcePublication(
+  previous: Pick<ReportingLedgerRevisionMetadataV1, 'sourcePublicationId' | 'sourceContentFingerprint'> | undefined,
+  manifest: ReportingSourceManifestV1
+): boolean {
+  if (previous?.sourcePublicationId !== manifest.publication.publicationId) return false;
+  if (
+    previous.sourceContentFingerprint !== undefined &&
+    previous.sourceContentFingerprint !== manifest.publication.contentFingerprint
+  ) {
+    throw new Error('Reporting source publication identity changed content');
+  }
+  return true;
+}
+
+function latestSourceRead(
+  recorded: ReportingLedgerObligationV1['lastSourceRead'],
+  committed: ReportingLedgerRevisionMetadataV1 | ReportingLedgerAdjustmentMetadataV1 | undefined,
+  recoveredCommittedRead: boolean
+):
+  | ReportingLedgerObligationV1['lastSourceRead']
+  | ReportingLedgerRevisionMetadataV1
+  | ReportingLedgerAdjustmentMetadataV1
+  | undefined {
+  if (!recorded) return committed;
+  if (!committed) return recorded;
+  if (recoveredCommittedRead) return committed;
+  const observedDifference =
+    instant(committed.observedAt, 'committed.observedAt') - instant(recorded.observedAt, 'recorded.observedAt');
+  if (observedDifference !== 0) return observedDifference > 0 ? committed : recorded;
+  return instant(committed.sourceReadCutoffAt, 'committed.sourceReadCutoffAt') >
+    instant(recorded.sourceReadCutoffAt, 'recorded.sourceReadCutoffAt')
+    ? committed
+    : recorded;
 }
 
 function nextPublicationAt(obligation: ReportingLedgerObligationV1, completed: number): string | undefined {
@@ -2017,10 +2361,9 @@ function boundedDiagnostic(value: unknown): string {
     .slice(0, 64);
 }
 
-/** Periods the planner will generate before a configuration is revisited. */
-const OFFSET_HORIZON_MILLISECONDS = 400 * 86_400_000;
+const OFFSET_HORIZON_MILLISECONDS = 400 * DAY_MILLISECONDS;
 /** Bounds the probe; a century of 10-day samples is a few milliseconds. */
-const MAX_OFFSET_SCAN_MILLISECONDS = 100 * 365 * 86_400_000;
+const MAX_OFFSET_SCAN_MILLISECONDS = 100 * 365 * DAY_MILLISECONDS;
 
 /** Unparseable is simply "does not describe": a calendar duration such as P1M
  * has no fixed millisecond width, so it can never match these boundaries. */
@@ -2040,7 +2383,8 @@ function identityDurationMilliseconds(value: string): number | undefined {
  */
 function assertScheduleIdentityMatchesBoundaries(
   schedule: ReportingLedgerConfigurationV1['schedule'],
-  sourceTimezone: string
+  sourceTimezone: string,
+  now: number
 ): void {
   if (schedule.periodDuration !== undefined) {
     if (identityDurationMilliseconds(schedule.periodDuration) !== schedule.periodMilliseconds) {
@@ -2085,6 +2429,13 @@ function assertScheduleIdentityMatchesBoundaries(
     return;
   }
   const anchorMs = instant(schedule.anchor, 'schedule.anchor');
+  if (isReportingLocalSubday(schedule, sourceTimezone)) {
+    assertReportingLocalSubdaySchedule(schedule, sourceTimezone);
+    return;
+  }
+  if (schedule.alignment === 'utc' && isElapsedSubdaySchedule(schedule)) {
+    assertReportingUtcAlignedSourceTimezone(sourceTimezone, now);
+  }
   const originMs = reportingScheduleOriginV1(schedule.alignment, sourceTimezone);
   const offset = anchorMs - originMs;
   const phase = ((offset % schedule.periodMilliseconds) + schedule.periodMilliseconds) % schedule.periodMilliseconds;
@@ -2093,6 +2444,7 @@ function assertScheduleIdentityMatchesBoundaries(
       `Reporting ${schedule.alignment} anchor is not on a period boundary derived from its protocol origin`
     );
   }
+  if (isElapsedSubdaySchedule(schedule)) return;
   // Boundaries here advance by fixed milliseconds, while the spec advances
   // calendar durations through local civil time. They agree only while the
   // zone holds one offset: a P1D America/New_York generation anchored at
@@ -2109,7 +2461,6 @@ function assertScheduleIdentityMatchesBoundaries(
   // identical schedule at a recent anchor was accepted. Scan the operational
   // window instead, anchored forward for a future-dated generation so it is
   // still probed.
-  const now = Date.now();
   const scanStartMs = Math.max(Math.min(anchorMs, now), now - OFFSET_HORIZON_MILLISECONDS);
   const scanEndMs = Math.max(anchorMs, now) + OFFSET_HORIZON_MILLISECONDS;
   if (scanEndMs - scanStartMs > MAX_OFFSET_SCAN_MILLISECONDS) {
@@ -2120,10 +2471,18 @@ function assertScheduleIdentityMatchesBoundaries(
   }
 }
 
+function isElapsedSubdaySchedule(schedule: ReportingLedgerConfigurationV1['schedule']): boolean {
+  return (
+    schedule.periodMilliseconds < DAY_MILLISECONDS &&
+    (schedule.periodDuration === undefined || /^PT/.test(schedule.periodDuration))
+  );
+}
+
 function validateConfigurationAgainstOffering(
   configuration: Omit<ReportingLedgerConfigurationV1, 'configurationId' | 'installedAt' | 'semanticFingerprint'>,
   offering: ReportingSourceOfferingV1,
-  ownership: 'grid' | 'owed_set' = 'grid'
+  ownership: 'grid' | 'owed_set' = 'grid',
+  now = Date.now()
 ): void {
   // Refuse the reserved capability before any other validation so the buyer
   // gets UNSUPPORTED_FEATURE rather than an incidental complaint about a
@@ -2196,9 +2555,9 @@ function validateConfigurationAgainstOffering(
     }
     instant(configuration.schedule.anchor, 'schedule.anchor');
   } else {
-    assertScheduleIdentityMatchesBoundaries(configuration.schedule, configuration.sourceTimezone);
+    assertScheduleIdentityMatchesBoundaries(configuration.schedule, configuration.sourceTimezone, now);
     if (isReportingCalendarDay(configuration.schedule, configuration.sourceTimezone)) {
-      assertReportingCalendarDaySource(configuration.schedule, configuration.sourceTimezone, offering, Date.now());
+      assertReportingCalendarDaySource(configuration.schedule, configuration.sourceTimezone, offering, now);
     }
     const anchor = instant(configuration.schedule.anchor, 'schedule.anchor');
     if (configuration.supersededAt && instant(configuration.supersededAt, 'supersededAt') <= anchor) {
@@ -2208,6 +2567,12 @@ function validateConfigurationAgainstOffering(
   if (configuration.requiredFinality === 'official') {
     if (!configuration.finalityPolicy || !/^[A-Za-z0-9_.:-]{1,255}$/.test(configuration.finalityPolicy.policyId)) {
       throw new Error('Official reporting requires a pinned finality policy');
+    }
+    if (
+      configuration.finalityPolicy.basis !== 'source_final' &&
+      configuration.finalityPolicy.basis !== 'contractual_cutoff'
+    ) {
+      throw new Error('The reporting producer supports only source_final and contractual_cutoff finality policies');
     }
     if (
       configuration.finalityPolicy.basis === 'source_final' &&
