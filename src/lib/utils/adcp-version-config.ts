@@ -108,7 +108,10 @@ function bundledVersionHint(): string {
 
 /** Whether a value is the ambiguous moving family alias for the pinned preview. */
 export function isMovingAdcpPrereleaseFamilyAlias(version: string): boolean {
-  if (!/^3\.(?:2|3)\.0-/.test(ADCP_VERSION)) return false;
+  // Every primary preview from 3.2 on, in any major, is an exact pin: `4.0-beta`
+  // is as ambiguous under a 4.0.0-beta.N pin as `3.3-beta` was under 3.3.
+  const preview = /^(\d+)\.(\d+)\.0-/.exec(ADCP_VERSION);
+  if (!preview || Number(preview[1]) < 3 || (Number(preview[1]) === 3 && Number(preview[2]) < 2)) return false;
   return prereleaseFamilyAlias(toReleasePrecisionWire(ADCP_VERSION)) === version;
 }
 

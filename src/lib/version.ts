@@ -14,9 +14,17 @@ export const ADCP_VERSION = '3.3.0';
 /**
  * AdCP major version sent with every request (adcp_major_version field).
  * Sellers validate this against their supported versions and return
- * VERSION_UNSUPPORTED if the version is not in range.
+ * VERSION_UNSUPPORTED if the version is not in range. Derived from
+ * `ADCP_VERSION`; a per-instance pin sends its own major instead.
  */
 export const ADCP_MAJOR_VERSION = 3;
+
+/**
+ * The final minor of each closed AdCP major: AdCP 3 ends at 3.3, and the next
+ * release is 4.0. Version gates never accept a minor above it, and
+ * cross-major projection steps from the newer major down to it.
+ */
+export const ADCP_FINAL_MINOR_BY_MAJOR: Readonly<Record<number, number>> = Object.freeze({ 3: 3 });
 
 /**
  * AdCP versions this library maintains backward compatibility with.
@@ -117,7 +125,7 @@ export const VERSION_INFO = {
   library: '17.2.0',
   adcp: '3.3.0',
   compatibleVersions: COMPATIBLE_ADCP_VERSIONS,
-  generatedAt: '2026-12-07T15:10:16.294Z',
+  generatedAt: '2026-12-09T00:42:04.376Z',
 } as const;
 
 /**

@@ -95,7 +95,7 @@ async function withCandidateSchema(fn) {
   }
 }
 
-test('proposal refinement accepts same-major release pins from 3.2 and rejects older, malformed or patch wire pins', () => {
+test('proposal refinement accepts release pins from 3.2 and rejects older, malformed, patch or past-3.3 wire pins', () => {
   for (const adcp_version of ['3.2', '3.2-beta.1', '3.3-beta.1', '3.3-rc.2', '3.3']) {
     const built = buildRefineProposalsRequest({ adcp_version, refinements: [refinement] });
     assert.equal(built.adcp_version, adcp_version);
@@ -109,7 +109,6 @@ test('proposal refinement accepts same-major release pins from 3.2 and rejects o
     '3.0',
     '3.1',
     '3.1-rc.2',
-    '4.0',
     '3.03',
     '3.3.0',
     BUNDLE_VERSION,
@@ -124,7 +123,10 @@ test('proposal refinement accepts same-major release pins from 3.2 and rejects o
     '3.4',
     '3.10',
   ]) {
-    assert.throws(() => buildRefineProposalsRequest({ adcp_version, refinements: [refinement] }), /AdCP 3.2 or 3.3/);
+    assert.throws(
+      () => buildRefineProposalsRequest({ adcp_version, refinements: [refinement] }),
+      /on an AdCP release that defines it \(3\.2, 3\.3 or a later major\)/
+    );
   }
 });
 

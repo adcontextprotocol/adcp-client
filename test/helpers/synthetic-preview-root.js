@@ -33,9 +33,14 @@ const SYNTHETIC_PREVIEW_PIN = '3.3.0-rc.3';
  * Copy the pinned schema source to a temporary directory, relabel it as
  * `version`, and register it as that version's external schema root.
  *
+ * `options.mutate(root, editSchema)` runs before registration so a test can
+ * give the synthetic release a schema difference of its own (a field the
+ * pinned release does not define, or one it drops). `editSchema(relative, fn)`
+ * parses `root/relative`, passes it to `fn` and writes the result back.
+ *
  * @returns {() => void} cleanup that unregisters the root and deletes the copy
  */
-function registerSyntheticPreviewRoot(version = SYNTHETIC_PREVIEW_PIN) {
+function registerSyntheticPreviewRoot(version = SYNTHETIC_PREVIEW_PIN, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adcp-synthetic-preview-'));
   fs.cpSync(SOURCE_ROOT, root, {
     recursive: true,
@@ -52,6 +57,14 @@ function registerSyntheticPreviewRoot(version = SYNTHETIC_PREVIEW_PIN) {
         .replaceAll(`"published_version": "${SOURCE_VERSION}"`, `"published_version": "${version}"`);
     }
     if (next !== text) fs.writeFileSync(filename, next);
+  }
+  if (options.mutate) {
+    const editSchema = (relative, fn) => {
+      const filename = path.join(root, relative);
+      const schema = JSON.parse(fs.readFileSync(filename, 'utf8'));
+      fs.writeFileSync(filename, JSON.stringify(fn(schema) ?? schema));
+    };
+    options.mutate(root, editSchema);
   }
   registerExternalSchemaRoot(version, root);
   return () => {

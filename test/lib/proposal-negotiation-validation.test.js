@@ -638,7 +638,7 @@ test('canonical request validation requires both 3.2 envelope fields and accepts
   assert.doesNotThrow(() => validateRefineProposalsRequest({ ...canonical, adcp_version: '3.2-beta.5' }));
   assert.throws(
     () => validateRefineProposalsRequest({ ...canonical, adcp_version: undefined }),
-    /adcp_version on AdCP 3\.2 or 3\.3/
+    /adcp_version on an AdCP release that defines it \(3\.2, 3\.3 or a later major\)/
   );
   assert.throws(
     () => validateRefineProposalsRequest({ ...canonical, adcp_major_version: undefined }),
@@ -650,7 +650,7 @@ test('response validation rejects malformed 3.2 prerelease pins', () => {
   for (const adcp_version of ['3.2-.', '3.2-rc.', '3.2--rc', '3.2-rc..1']) {
     const result = validateRefineProposalsResponseShape({ ...response(), adcp_version });
     assert.equal(result.ok, false);
-    assert.match(result.issues[0].message, /adcp_version must be release-precision AdCP 3\.2 or 3\.3/);
+    assert.match(result.issues[0].message, /adcp_version must be release-precision AdCP 3\.2, 3\.3 or a later release/);
   }
   for (const adcp_version of ['3.2']) {
     assert.equal(
@@ -956,7 +956,17 @@ test('response verifier accepts only the 3.2 response release line and reports r
     );
   }
 
-  for (const adcp_version of ['3.1', '4.0', 'not-a-version']) {
+  // A later major is a refinement release, but not the selected 3.x schema.
+  const later = validateRefineProposalsResponseShape({ ...response(), adcp_version: '4.0' });
+  assert.equal(later.ok, false);
+  assert.equal(
+    later.issues.some(
+      issue => issue.path === 'adcp_version' && issue.message.includes('must match selected served schema')
+    ),
+    true
+  );
+
+  for (const adcp_version of ['3.1', '3.4', 'not-a-version']) {
     const result = validateRefineProposalsResponseShape({
       ...response(),
       adcp_version,
