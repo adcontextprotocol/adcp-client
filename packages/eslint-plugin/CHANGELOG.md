@@ -1,5 +1,15 @@
 # @adcp/eslint-plugin
 
+## 0.1.12-beta.0
+
+### Patch Changes
+
+- Updated dependencies [9e8ae24]
+- Updated dependencies [6efc48c]
+- Updated dependencies [c3c3f37]
+- Updated dependencies [7938de1]
+  - @adcp/sdk@18.0.0-beta.0
+
 ## 0.1.11
 
 ### Patch Changes

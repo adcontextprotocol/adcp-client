@@ -1,5 +1,29 @@
 # Changelog
 
+## 18.0.0-beta.0
+
+### Major Changes
+
+- 7938de1: Begin the SDK 18 beta line on the `next` branch. SDK 18 is the SDK for AdCP 4.x: it serves AdCP 4.x releases and prereleases next to AdCP 3.3, and projects between majors, so one seller can answer a 3.x buyer and a 4.x buyer from the same handlers (adcontextprotocol/adcp#9223). SDK 18 previews publish as `18.0.0-beta.N` under the npm `beta` dist-tag; `latest` stays on SDK 17 and AdCP 3.3 until 18.0.0 GA. SDK 18 also collects the breaking changes held for this major on the 18.0 milestone. Each one lands with its own changeset and migration note.
+
+### Minor Changes
+
+- 9e8ae24: Project between AdCP 4.x and 3.x (adcontextprotocol/adcp#9223).
+  - `translationSteps()` crosses majors. A 4.x release steps down to the final AdCP 3 minor, 3.3, and on through 3.2 and 3.1, so every converter (`convertRequest`, `convertResponse`, `upgradeRequest`, `downgradeResponse`, `projectResponseForRelease`) works across the major. A seller pinned to 4.x answers a 3.1 buyer with a 3.1-shaped response instead of leaking 3.2+ and 4.x fields such as `overlay_support`.
+  - `negotiateAdcpRelease()` and the creative format wire mode let a 4.x client negotiate the highest 3.x line a 3.x-only seller lists, or its served 3.x echo. The request goes out at that release with `adcp_major_version: 3`, and the response is converted back to the client's shape.
+  - New rename hook: `registerReleaseRenameMap()` / `unregisterReleaseRenameMap()` from `@adcp/sdk/adapters/version` register declarative field renames for a step (`4.0` to `3.3`, say). The chain applies them before the schema projection on the way down and undoes them on the way up, and reports each move as `version_fields_renamed` drift. The SDK registers no renames; the hook is for the spec's planned machine-readable rename map.
+
+- 6efc48c: Accept AdCP 4.x pins at the `refine_proposals` and version gates (adcontextprotocol/adcp#9344).
+  - `refine_proposals` accepts any release-precision `adcp_version` from AdCP 3.2 on. AdCP 3 is closed at 3.3, so `3.4` is still refused. A later major is accepted when its schema bundle defines `refine_proposals`, or when the SDK has no bundle for it and the seller's schema decides. Finalize, revise and the hold actions now work on a `4.0-beta.0` pin, for buyers, the server framework and the response verifier.
+  - `adcp_major_version` on a refinement request is the major of its `adcp_version`: 4 for a 4.x release, 3 for a 3.x one. The builder sets it, and a request whose two fields disagree is refused, as a seller refuses it with `VERSION_UNSUPPORTED`.
+  - `extend_hold`, `installment_changes` and `include_collections` are allowed on 3.3 and on a later release whose bundle still defines them.
+  - `scripts/sync-version.ts` handles AdCP 4.x prereleases and the 4.0 GA line. A `4.0.0-beta.N` pin keeps every 3.x GA release through 3.3 and advertises only its exact preview. `ADCP_MAJOR_VERSION` is now the major of the `ADCP_VERSION` pin, and the new `ADCP_FINAL_MINOR_BY_MAJOR` records that AdCP 3 ends at 3.3.
+  - New exported types: `Adcp4Version` and `ProposalRefinementMajorVersion`. `RefineProposalsRequest.adcp_major_version` widens from `3` to `3 | 4`.
+
+### Patch Changes
+
+- c3c3f37: Carry the AdCP 3.3 bundle beside an AdCP 4.x pin. The maintained side bundles (3.0.25, 3.1.31, 3.2.8 and 3.3.0) now live in one list, `scripts/lib/maintained-protocol-bundles.mjs`. The schema cache guard, `sync-schemas:all` and the publish-artifact check carry every entry on an older line than `ADCP_VERSION`, so moving the pin to `4.0.0-beta.N` keeps 3.3 schemas and compliance in the package with no other list to update. On a 3.3 pin nothing changes. Under a 4.x pin, the identity 3.3 schema scope reads the maintained 3.3 bundle instead of the 4.x pin.
+
 ## 17.5.0
 
 ### Minor Changes
