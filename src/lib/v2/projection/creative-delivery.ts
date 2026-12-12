@@ -4145,13 +4145,14 @@ function mutuallyServedRelease(
     // omission must not turn a 3.2 buyer pin into a false canonical guarantee.
     return requested.major < 3 || (requested.major === 3 && requested.minor === 0) ? requested : undefined;
   }
+  // An older major is served too: a 4.x buyer reaches a 3.x seller through the
+  // cross-major translation chain, so its highest line on or below the pin wins.
   const mutuallyServed = advertised
     .filter(
       candidate =>
-        candidate.major === requested.major &&
-        (candidate.minor < requested.minor || candidate.minor === requested.minor)
+        candidate.major < requested.major || (candidate.major === requested.major && candidate.minor <= requested.minor)
     )
-    .sort((left, right) => right.minor - left.minor)[0];
+    .sort((left, right) => right.major - left.major || right.minor - left.minor)[0];
   if (!mutuallyServed) {
     const supported = [...new Set(advertised.map(candidate => candidate.label))].join(', ');
     throw new CreativeFormatCapabilityError(
