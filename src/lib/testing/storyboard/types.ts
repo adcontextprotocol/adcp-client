@@ -2391,6 +2391,22 @@ export interface StoryboardRunOptions extends TestOptions {
     required_tag?: string;
   };
   /**
+   * Cap, in seconds, on every webhook observation window in this run. Each
+   * `expect_webhook*` step waits `min(step window, cap)`, where the step
+   * window is its `timeout_seconds` or the task default. Intended for local
+   * and CI runs against agents that deliver within seconds, where windows
+   * sized for certification leave the runner idle.
+   *
+   * Default: no cap; every step keeps its storyboard window. Must be a
+   * positive, finite number; any other value throws `ConfigurationError`
+   * before the agent is contacted. A capped run is not a full-window result:
+   * `StoryboardResult.max_webhook_window_seconds` records the cap, each
+   * shortened step carries `webhook_window_capped`, and `comply()` omits
+   * `bundle_results` so the run cannot stand in for hosted grading or
+   * certification, which keep the full windows.
+   */
+  maxWebhookWindowSeconds?: number;
+  /**
    * Cancel the run when this signal aborts. Threaded down to the per-phase
    * and per-step loops inside `executeStoryboardPass` so an abort fires
    * between any two steps, not only between storyboards. Without it,
@@ -2995,6 +3011,14 @@ export interface StoryboardStepPreview {
   sample_request?: Record<string, unknown>;
 }
 
+/** A webhook observation window shortened by `StoryboardRunOptions.maxWebhookWindowSeconds`. */
+export interface WebhookWindowCap {
+  /** The step's own window: `timeout_seconds`, or the task default, after the runner's clamp. */
+  declared_seconds: number;
+  /** The window the runner observed: `min(declared_seconds, maxWebhookWindowSeconds)`. */
+  applied_seconds: number;
+}
+
 export interface StoryboardStepResult {
   /** Storyboard that produced this step result. */
   storyboard_id?: string;
@@ -3090,6 +3114,11 @@ export interface StoryboardStepResult {
   fixture_resolutions?: FixtureResolutionRecord[];
   /** Historical producer evidence; excluded from consumer grading and JUnit counts. */
   fixture_preparation?: StoryboardPhaseResult;
+  /**
+   * Present only on a webhook-assertion step whose observation window the
+   * run's `maxWebhookWindowSeconds` cap shortened.
+   */
+  webhook_window_capped?: WebhookWindowCap;
   /** Exact request the runner sent (contract-required on failures). */
   request?: RunnerRequestRecord;
   /** Exact response observed, including transport, status, headers. */
@@ -3639,6 +3668,12 @@ export interface StoryboardResult {
   validations_not_applicable?: number;
   /** Semver capability used to evaluate advisory validation expiry gates. */
   runner_capability_version?: string;
+  /**
+   * The `maxWebhookWindowSeconds` cap this run applied. Present whenever the
+   * caller set one, so a capped result is never read as a full-window
+   * result. Steps the cap shortened carry `webhook_window_capped`.
+   */
+  max_webhook_window_seconds?: number;
   tested_at: string;
   /**
    * Schemas applied during this run. Per the runner-output contract, runners
