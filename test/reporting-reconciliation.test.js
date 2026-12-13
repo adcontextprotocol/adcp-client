@@ -342,7 +342,9 @@ const reportingNow = new Date('2026-09-03T00:00:00Z');
 test('matches staging-sized reporting histories with bounded period comparisons', () => {
   const periodCount = 2_000;
   let periodStartReads = 0;
+  let consumerStatusPeriodStartReads = 0;
   const obligations = [];
+  const consumerStatuses = [];
   const expectedPeriods = [];
   for (let index = 0; index < periodCount; index += 1) {
     const periodStart = new Date(Date.UTC(2025, 0, 1, 0, index * 5)).toISOString();
@@ -355,15 +357,34 @@ test('matches staging-sized reporting histories with bounded period comparisons'
         return periodStart;
       },
     });
+    const reportingStatusId = `reporting-status-${index}`;
     obligations.push({
       ...obligation(`obligation-${index}`),
       destination_ref: 'destination-ledger',
       period: obligationPeriod,
+      current_consumer_status_id: reportingStatusId,
       scope_resolved_at: periodEnd,
       expected_at: periodEnd,
       revision_count: 0,
       materialization_count: 0,
       successful_materialization_count: 0,
+    });
+    const consumerStatusPeriod = { end: periodEnd, source_timezone: 'UTC' };
+    Object.defineProperty(consumerStatusPeriod, 'start', {
+      enumerable: true,
+      get() {
+        consumerStatusPeriodStartReads += 1;
+        return periodStart;
+      },
+    });
+    consumerStatuses.push({
+      reporting_status_id: reportingStatusId,
+      delivery_config_id: 'billing-feed',
+      delivery_config_version: 1,
+      report_definition_id: 'billing-v1',
+      period: consumerStatusPeriod,
+      consumer_status: 'revision_missing',
+      status_as_of: periodEnd,
     });
     expectedPeriods.push(
       expectedPeriod({
@@ -379,6 +400,7 @@ test('matches staging-sized reporting histories with bounded period comparisons'
     obligations,
     revisions: [],
     materializations: [],
+    consumerStatuses,
   };
 
   const result = evaluateReportingLedger(ledger, expectedPeriods, reportingNow);
@@ -389,6 +411,66 @@ test('matches staging-sized reporting histories with bounded period comparisons'
     periodStartReads <= periodCount * 20,
     `expected at most ${periodCount * 20} period-start reads, got ${periodStartReads}`
   );
+  assert.ok(
+    consumerStatusPeriodStartReads <= periodCount * 10,
+    `expected at most ${periodCount * 10} consumer-status period-start reads, got ${consumerStatusPeriodStartReads}`
+  );
+});
+
+test('preserves declared and inferred consumer-status leaf semantics', () => {
+  const statement = (id, overrides = {}) => ({
+    reporting_status_id: id,
+    delivery_config_id: 'billing-feed',
+    delivery_config_version: 1,
+    report_definition_id: 'billing-v1',
+    period: structuredClone(period),
+    consumer_status: 'unreadable',
+    failure_code: 'resource_unavailable',
+    status_as_of: '2026-09-02T00:00:00Z',
+    ...overrides,
+  });
+  const first = statement('status-first');
+  const second = statement('status-second', { supersedes_reporting_status_id: first.reporting_status_id });
+  const fork = statement('status-fork');
+  const cases = [
+    {
+      name: 'declared leaf',
+      declaredLeafId: first.reporting_status_id,
+      consumerStatuses: [first, second],
+      expectedSupersedes: first.reporting_status_id,
+    },
+    {
+      name: 'missing declared leaf',
+      declaredLeafId: 'status-undisclosed',
+      consumerStatuses: [first],
+      expectedSupersedes: 'status-undisclosed',
+      expectedSuppression: 'leaf_undisclosed',
+    },
+    {
+      name: 'single inferred leaf',
+      consumerStatuses: [first, second],
+      expectedSupersedes: second.reporting_status_id,
+    },
+    {
+      name: 'fork',
+      consumerStatuses: [first, fork],
+      expectedSuppression: 'leaf_undisclosed',
+    },
+  ];
+
+  for (const leafCase of cases) {
+    const raw = response([]);
+    if (leafCase.declaredLeafId) raw.periods[0].current_consumer_status_id = leafCase.declaredLeafId;
+    const result = evaluateReportingLedger(
+      { ...asLedger(raw), consumerStatuses: leafCase.consumerStatuses },
+      [expectedPeriod({ automatedRecoveryWindowSeconds: 3_600 })],
+      reportingNow
+    );
+    const plan = result.consumerStatuses[0];
+
+    assert.equal(plan.supersedesReportingStatusId, leafCase.expectedSupersedes, leafCase.name);
+    assert.equal(plan.suppressed, leafCase.expectedSuppression, leafCase.name);
+  }
 });
 
 async function evaluateBothWithoutEffects(raw, expected) {
