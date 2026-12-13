@@ -206,6 +206,57 @@ async function withdrawnHistoryBudgetFixture(t) {
 }
 
 describe('seller reporting ledger', () => {
+  test('caps summary issues by severity and recency', async () => {
+    const store = new MemoryLedgerStore();
+    const first = healthObligation();
+    const day = 86_400_000;
+    const anchor = Date.parse(first.schedule.anchor);
+    const ledgerAsOf = new Date(anchor + 102 * day).toISOString();
+    store.ledgerAsOf = ledgerAsOf;
+    store.configurations.set(first.configurationId, {
+      ...first,
+      installedAt: new Date(anchor).toISOString(),
+    });
+    for (let ordinal = 0; ordinal < 102; ordinal += 1) {
+      const start = new Date(anchor + ordinal * day).toISOString();
+      const end = new Date(anchor + (ordinal + 1) * day).toISOString();
+      const reportingObligationId = `obligation-issue-cap-${ordinal.toString().padStart(3, '0')}`;
+      store.obligations.set(reportingObligationId, {
+        ...first,
+        reporting_obligation_id: reportingObligationId,
+        periodOrdinal: ordinal,
+        period: { start, end, sourceTimezone: 'UTC' },
+        scopeResolvedAt: end,
+        expectedAt: end,
+        recoveryDeadlineAt:
+          ordinal < 2
+            ? new Date(Date.parse(end) + day).toISOString()
+            : new Date(Date.parse(ledgerAsOf) + day).toISOString(),
+        createdAt: end,
+      });
+    }
+
+    const summary = await createReportingStatusHandler(store)(
+      { account: first.account, view: 'summary' },
+      { account: { account_id: first.account.account_id } }
+    );
+
+    assert.equal(summary.obligation_counts.total, 102, 'the issue cap does not change aggregate counts');
+    assert.equal(summary.issues.length, 100);
+    assert.equal(GetReportingStatusResponseSchema.safeParse(summary).success, true);
+    assert.deepEqual(
+      summary.issues.map(issue => issue.reporting_obligation_id),
+      [
+        'obligation-issue-cap-001',
+        'obligation-issue-cap-000',
+        ...Array.from(
+          { length: 98 },
+          (_, index) => `obligation-issue-cap-${(101 - index).toString().padStart(3, '0')}`
+        ),
+      ]
+    );
+  });
+
   test('publishes an installed generation under its declared frozen contract', async t => {
     const installed = structuredClone(redactedReportingSourceOfferingV1);
     const current = structuredClone(installed);
