@@ -1,5 +1,11 @@
 # @adcp/reporting-storage
 
+## 0.5.0
+
+### Minor Changes
+
+- 90b0c98: Allow managed-delivery runtimes to retain a larger internal offering registry while advertising a bounded buyer-visible subset.
+
 ## 0.4.4
 
 ### Patch Changes
