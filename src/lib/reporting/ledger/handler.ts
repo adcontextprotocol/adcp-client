@@ -52,6 +52,9 @@ import type {
   ReportingStatusHandlerV1,
 } from './types';
 
+const REPORTING_STATUS_ISSUE_LIMIT = 100;
+const REPORTING_STATUS_ISSUE_SEVERITY_PRIORITY = { action_required: 0, delayed: 1 } as const;
+
 export interface ReportingStatusConsumerScopeOptionsV1<TContext = unknown> {
   resolveConsumerId(context: TContext): string | Promise<string>;
   /**
@@ -664,7 +667,7 @@ export function createReportingStatusHandler<TContext = unknown>(
           // It overlaps the health counts rather than partitioning them.
           consumerId !== undefined ? selected.filter(value => value.consumerStatusPending).length : undefined
         ),
-        issues: issues.map(wireIssue),
+        issues: wireSummaryIssues(issues),
       } as never;
     } catch (error) {
       if (isReportingLedgerErrorNamed(error, 'ReportingLedgerIssueIntegrityError')) return operationalUnavailable(view);
@@ -1435,6 +1438,19 @@ function wireIssue(issue: ReportingLedgerIssueV1) {
     ...(issue.reporting_revision_id ? { reporting_revision_id: issue.reporting_revision_id } : {}),
     ...(issue.reporting_obligation_id === 'scope' ? {} : { reporting_obligation_id: issue.reporting_obligation_id }),
   };
+}
+
+function wireSummaryIssues(issues: ReportingLedgerIssueV1[]) {
+  return [...issues]
+    .sort(
+      (left, right) =>
+        REPORTING_STATUS_ISSUE_SEVERITY_PRIORITY[left.severity] -
+          REPORTING_STATUS_ISSUE_SEVERITY_PRIORITY[right.severity] ||
+        compareReportingInstants(right.openedAt, left.openedAt) ||
+        left.issueId.localeCompare(right.issueId)
+    )
+    .slice(0, REPORTING_STATUS_ISSUE_LIMIT)
+    .map(wireIssue);
 }
 
 export function aggregateReportingCoverageV1(values: ReportingLedgerCoverageV1[], asOf: string) {
