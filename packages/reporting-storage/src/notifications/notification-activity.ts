@@ -1218,10 +1218,20 @@ export function createPostgresReportingNotificationActivityRuntime(
       };
       // Claim one row at a time. Pre-claiming a batch would let later leases
       // expire while an earlier subscriber fanout is still running.
+      const attemptedTransitionIds = new Set<string>();
       let emptyTenantClaims = 0;
       while (metrics.claimed < limit && emptyTenantClaims < 8) {
         recoveryOptions.signal?.throwIfAborted();
-        const [claim] = await claimPending(options.db, table, cursorTable, namespace, ownerToken, leaseMs, 1);
+        const [claim] = await claimPending(
+          options.db,
+          table,
+          cursorTable,
+          namespace,
+          ownerToken,
+          leaseMs,
+          1,
+          attemptedTransitionIds
+        );
         if (!claim) {
           // The cursor tenant may be wholly peer-locked. Advancing the cursor
           // and trying a bounded number of peers preserves cross-process
@@ -1230,6 +1240,7 @@ export function createPostgresReportingNotificationActivityRuntime(
           continue;
         }
         emptyTenantClaims = 0;
+        attemptedTransitionIds.add(claim.transitionId);
         metrics.claimed += 1;
         let leaseLost = false;
         let renewing = false;
@@ -1704,7 +1715,8 @@ async function claimPending(
   namespace: string,
   ownerToken: string,
   leaseMs: number,
-  limit: number
+  limit: number,
+  attemptedTransitionIds: ReadonlySet<string>
 ): Promise<ClaimedActivity[]> {
   const result = await reportingActivityDatabaseOperation('Reporting notification recovery claim failed', () =>
     db.query<
@@ -1723,7 +1735,8 @@ async function claimPending(
          $1,
          (SELECT MIN(tenant_scope) FROM ${table}
            WHERE namespace = $1 AND state = 'pending' AND next_attempt_at <= clock_timestamp()
-             AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp()))
+             AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp())
+             AND NOT (transition_id = ANY($5::text[])))
        )
        ON CONFLICT (namespace) DO UPDATE SET
          tenant_scope = COALESCE(
@@ -1731,11 +1744,13 @@ async function claimPending(
              WHERE candidate.namespace = $1 AND candidate.state = 'pending'
                AND candidate.next_attempt_at <= clock_timestamp()
                AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at < clock_timestamp())
+               AND NOT (candidate.transition_id = ANY($5::text[]))
                AND candidate.tenant_scope > ${cursorTable}.tenant_scope),
            (SELECT MIN(candidate.tenant_scope) FROM ${table} candidate
              WHERE candidate.namespace = $1 AND candidate.state = 'pending'
                AND candidate.next_attempt_at <= clock_timestamp()
-               AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at < clock_timestamp()))
+               AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at < clock_timestamp())
+               AND NOT (candidate.transition_id = ANY($5::text[])))
          ),
          changed_at = clock_timestamp()
        RETURNING tenant_scope
@@ -1746,6 +1761,7 @@ async function claimPending(
           AND activity.tenant_scope = selected.tenant_scope
           AND activity.next_attempt_at <= clock_timestamp()
           AND (activity.lease_expires_at IS NULL OR activity.lease_expires_at < clock_timestamp())
+          AND NOT (activity.transition_id = ANY($5::text[]))
         ORDER BY activity.next_attempt_at, activity.activity_sequence
         FOR UPDATE OF activity SKIP LOCKED LIMIT $4
      )
@@ -1758,7 +1774,7 @@ async function claimPending(
      WHERE target.namespace = candidates.namespace AND target.transition_id = candidates.transition_id
      RETURNING target.transition_id, target.tenant_scope, target.account_id,
                target.activity, target.lease_version::text, target.attempt_count`,
-      [namespace, ownerToken, leaseMs, limit]
+      [namespace, ownerToken, leaseMs, limit, [...attemptedTransitionIds]]
     )
   );
   return result.rows.map(row => ({

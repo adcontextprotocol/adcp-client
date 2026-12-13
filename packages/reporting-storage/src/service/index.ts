@@ -217,7 +217,7 @@ export interface PostgresReliableReportingProductionServiceV1<TCtxMeta = Record<
     core: Awaited<ReturnType<ReliableReportingServiceV1<TCtxMeta>['runCycle']>>;
     managed: Awaited<ReturnType<ReportingManagedDeliveryRuntimeV1['runWorker']>>;
   }>;
-  recoverOnce(options: { deploymentWide: true }): Promise<{
+  recoverOnce(options: { deploymentWide: true; limit?: number; signal?: AbortSignal }): Promise<{
     activity: Awaited<ReturnType<PostgresReportingNotificationActivityRuntime['recoverOnce']>>;
     webhookOutbox: Awaited<ReturnType<PostgresPersistentNotificationRuntime['recoverOnce']>>;
   }>;
@@ -714,8 +714,13 @@ export async function createPostgresReliableReportingProductionService<TCtxMeta 
       if (recoveryOptions?.deploymentWide !== true) {
         throw new TypeError('Reliable Reporting production recovery requires deploymentWide: true');
       }
-      const activityResult = await notificationActivity.recoverOnce();
-      const webhookOutbox = await notifications.recoverOnce();
+      const passOptions = {
+        ...(recoveryOptions.limit !== undefined ? { limit: recoveryOptions.limit } : {}),
+        ...(recoveryOptions.signal !== undefined ? { signal: recoveryOptions.signal } : {}),
+      };
+      const activityResult = await notificationActivity.recoverOnce(passOptions);
+      recoveryOptions.signal?.throwIfAborted();
+      const webhookOutbox = await notifications.recoverOnce(passOptions);
       return { activity: activityResult, webhookOutbox };
     },
     start(scheduler) {

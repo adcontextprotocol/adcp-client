@@ -2671,6 +2671,51 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     return { pass, errors };
   }
 
+  test('claims each undeliverable activity at most once in one recovery pass', async () => {
+    const recovery = isolatedActivity('single-pass-undeliverable', {
+      notifications: retryableNotificationPort('single-pass-undeliverable', 503),
+    });
+    const transitionIds = [];
+    for (let index = 1; index <= 3; index += 1) {
+      const obligation = await putObligation(
+        `single-pass-undeliverable-${index}`,
+        `account-single-pass-${index}`,
+        recovery.store
+      );
+      const transition = {
+        transitionId: `rst_single_pass_undeliverable_${index}`,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+        previousHealth: 'waiting',
+        health: 'delayed',
+        previousFinality: 'none',
+        finality: 'none',
+        issueIds: [`issue-single-pass-${index}`],
+        occurredAt: '2026-12-13T00:00:00.000Z',
+      };
+      await recordActivityIntent(recovery.activity, obligation, transition);
+      transitionIds.push(transition.transitionId);
+    }
+
+    const pass = await recovery.activity.recoverOnce({
+      ownerToken: 'single-pass-undeliverable-worker',
+      limit: 10,
+      retryAfterMs: 1,
+    });
+
+    assert.equal(pass.claimed, transitionIds.length);
+    assert.equal(pass.retried, transitionIds.length);
+    const attempts = await pool.query(
+      `SELECT transition_id, attempt_count FROM adcp_reporting_notification_activity
+        WHERE namespace = $1 AND transition_id = ANY($2::text[])
+        ORDER BY transition_id`,
+      [recovery.namespace, transitionIds]
+    );
+    assert.deepEqual(
+      attempts.rows,
+      transitionIds.sort().map(transitionId => ({ transition_id: transitionId, attempt_count: 1 }))
+    );
+  });
+
   test('reports a retryable 503 result as a typed unsettled error without the subscriber URL', async () => {
     const url = 'https://buyer.example/unsettled-503-secret-path';
     const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-503', url, {
