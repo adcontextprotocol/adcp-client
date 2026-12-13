@@ -764,15 +764,19 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         );
       }
       if (accounts.get(accountKey) === account) {
-        await revisionReadStateStore.put(
-          key,
-          {
-            ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
-              ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
-              : {}),
-          },
-          lease
-        );
+        try {
+          await revisionReadStateStore.put(
+            key,
+            {
+              ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
+                ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
+                : {}),
+            },
+            lease
+          );
+        } catch (error) {
+          await reportError(error, context);
+        }
       }
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
