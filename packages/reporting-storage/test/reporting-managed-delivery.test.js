@@ -334,6 +334,17 @@ describe('seller managed reporting runtime', () => {
     assert.equal(reconciled.reportingDeliveryCapabilities.reconciled_billing, true);
     assert.equal(reconciled.reportingDeliveryCapabilities.receipt_task, 'sync_reporting_receipts');
     assert.equal(typeof reconciled.syncReportingReceipts, 'function');
+
+    const hiddenReconciled = await ledger.createReportingManagedDeliveryRuntime({
+      ...common,
+      resolveConsumerId: () => 'buyer-1',
+      adapter: { ...common.adapter, verificationProfiles: ['canonical_digest'] },
+      offerings: [offering(), offering('consumer_receipt')],
+      advertisedOfferingIds: [offering().offering_id],
+    });
+    assert.equal(hiddenReconciled.reportingDeliveryCapabilities.reconciled_billing, undefined);
+    assert.equal(hiddenReconciled.reportingDeliveryCapabilities.receipt_task, undefined);
+    assert.equal(typeof hiddenReconciled.syncReportingReceipts, 'function');
   });
 
   test('refuses capability publication without atomic durable policy adoption', async () => {

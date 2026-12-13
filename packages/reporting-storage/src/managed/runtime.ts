@@ -609,7 +609,8 @@ export async function createReportingManagedDeliveryRuntime<
       'This Managed Delivery adapter admits bindings at install, but the store cannot enforce an install-time admission'
     );
   }
-  const reconciledBilling = advertisedReconciledOfferings.length > 0;
+  const supportsReceiptIngest = reconciledOfferings.length > 0;
+  const advertisesReconciledBilling = advertisedReconciledOfferings.length > 0;
   for (const offering of reconciledOfferings) {
     const profile = offering.reporting_profile;
     if (!profile.canonicalization_id || !profile.canonicalization_uri || !profile.canonicalization_sha256) {
@@ -641,7 +642,7 @@ export async function createReportingManagedDeliveryRuntime<
         }
       : {}),
   });
-  const syncReportingReceipts = reconciledBilling
+  const syncReportingReceipts = supportsReceiptIngest
     ? options.resolveSubscriptionPrincipal
       ? createSyncReportingReceiptsHandler<TContext>(options.store, options.resolveConsumerId!, undefined, {
           resolveSubscriptionPrincipal: options.resolveSubscriptionPrincipal,
@@ -652,7 +653,9 @@ export async function createReportingManagedDeliveryRuntime<
     supported: true,
     reliable_reporting_version: '1.0',
     managed_delivery: true,
-    ...(reconciledBilling ? { reconciled_billing: true, receipt_task: 'sync_reporting_receipts' as const } : {}),
+    ...(advertisesReconciledBilling
+      ? { reconciled_billing: true, receipt_task: 'sync_reporting_receipts' as const }
+      : {}),
     configuration_task: 'sync_accounts',
     status_task: 'get_reporting_status',
     revision_content_task: 'get_media_buy_delivery',
