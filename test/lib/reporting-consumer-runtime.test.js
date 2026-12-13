@@ -955,6 +955,52 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
+  test('advances the changes checkpoint when revision-read state persistence fails', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const persistenceError = new Error('revision-read state unavailable');
+    let putAttempts = 0;
+    persistence.revisionReadStateStore.put = async () => {
+      putAttempts += 1;
+      if (putAttempts === 1) throw persistenceError;
+    };
+    const errors = [];
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [
+        account({
+          async getReportingStatus() {
+            return page({ checkpoint: 'checkpoint-after-reconciliation' });
+          },
+          async syncReportingReceipts() {
+            return { status: 'completed', results: [] };
+          },
+        }),
+      ],
+      persistence,
+      ownerToken: 'buyer-worker-revision-state-failure',
+      runOnStart: false,
+      onError(error, accountId, context) {
+        errors.push({ error, accountId, context });
+      },
+    });
+    try {
+      const result = await consumer.runAccount(ACCOUNT_ID);
+      assert.equal(result.state, 'reconciled');
+      assert.equal(result.changesCheckpoint, 'checkpoint-after-reconciliation');
+      assert.deepEqual(
+        [...persistence.cursors.values()],
+        [{ checkpoint: 'checkpoint-after-reconciliation', generation: 1 }]
+      );
+      assert.equal(putAttempts, 1);
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0].error, persistenceError);
+      assert.equal(errors[0].accountId, ACCOUNT_ID);
+      assert.equal(errors[0].context.consumerScope, AUTHENTICATION.consumerScope);
+    } finally {
+      await consumer.stop();
+    }
+  });
+
   test('rejects a natural-key response outside the leased account before reconciliation side effects', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();
