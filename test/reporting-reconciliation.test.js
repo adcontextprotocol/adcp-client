@@ -339,6 +339,58 @@ function asLedger(raw) {
 
 const reportingNow = new Date('2026-09-03T00:00:00Z');
 
+test('matches staging-sized reporting histories with bounded period comparisons', () => {
+  const periodCount = 2_000;
+  let periodStartReads = 0;
+  const obligations = [];
+  const expectedPeriods = [];
+  for (let index = 0; index < periodCount; index += 1) {
+    const periodStart = new Date(Date.UTC(2025, 0, 1, 0, index * 5)).toISOString();
+    const periodEnd = new Date(Date.UTC(2025, 0, 1, 0, (index + 1) * 5)).toISOString();
+    const obligationPeriod = { end: periodEnd, source_timezone: 'UTC' };
+    Object.defineProperty(obligationPeriod, 'start', {
+      enumerable: true,
+      get() {
+        periodStartReads += 1;
+        return periodStart;
+      },
+    });
+    obligations.push({
+      ...obligation(`obligation-${index}`),
+      destination_ref: 'destination-ledger',
+      period: obligationPeriod,
+      scope_resolved_at: periodEnd,
+      expected_at: periodEnd,
+      revision_count: 0,
+      materialization_count: 0,
+      successful_materialization_count: 0,
+    });
+    expectedPeriods.push(
+      expectedPeriod({
+        destinationRef: 'destination-ledger',
+        periodStart,
+        periodEnd,
+      })
+    );
+  }
+  const raw = response([]);
+  const ledger = {
+    ...asLedger(raw),
+    obligations,
+    revisions: [],
+    materializations: [],
+  };
+
+  const result = evaluateReportingLedger(ledger, expectedPeriods, reportingNow);
+
+  assert.equal(result.missingExpectedPeriods.length, 0);
+  assert.equal(result.consumerStatuses.length, periodCount);
+  assert.ok(
+    periodStartReads <= periodCount * 20,
+    `expected at most ${periodCount * 20} period-start reads, got ${periodStartReads}`
+  );
+});
+
 async function evaluateBothWithoutEffects(raw, expected) {
   const before = structuredClone(raw);
   const expectedBefore = structuredClone(expected);
@@ -2461,6 +2513,13 @@ function fixtureExpectedPeriod() {
     },
   });
 }
+
+test('ledger evaluation stays byte-identical for the reporting reconciliation fixture', () => {
+  const evaluated = evaluateReportingLedger(asLedger(fixtureLedgerResponse()), [fixtureExpectedPeriod()], reportingNow);
+  const outputDigest = crypto.createHash('sha256').update(JSON.stringify(evaluated)).digest('hex');
+
+  assert.equal(outputDigest, 'c724bf6cc95badc722530624e6fcb6b73ac0b95f76fd20d910118bebcb76e0aa');
+});
 
 test('rejects file-transfer manifests without immutable manifest pins', () => {
   const raw = fixtureLedgerResponse();
