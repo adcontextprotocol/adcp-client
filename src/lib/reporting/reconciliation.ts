@@ -2377,6 +2377,7 @@ function planReportingConsumerStatuses(
   matchingObligations: ReadonlyMap<ExpectedReportingPeriod, ManagedReportingObligation>,
   missingExpectedPeriods: readonly ExpectedReportingPeriod[],
   unansweredExpectedPeriods: readonly ExpectedReportingPeriod[],
+  consumerStatusChains: ConsumerStatusChainIndex,
   now: Date
 ): ReportingConsumerStatusPlanV1[] {
   const missing = new Set(missingExpectedPeriods);
@@ -2448,7 +2449,7 @@ function planReportingConsumerStatuses(
         ? { declared: expectedAt, pinned: pinnedExpectation }
         : undefined;
     const leaf = currentConsumerLeaf(
-      ledger,
+      consumerStatusChains,
       base,
       (obligationForPeriod as { current_consumer_status_id?: unknown } | undefined)?.current_consumer_status_id
     );
@@ -2662,6 +2663,78 @@ interface ConsumerStatusLeaf {
   undisclosed: boolean;
 }
 
+interface ConsumerStatusChain {
+  statementsById: ReadonlyMap<string, ReportingConsumerStatus>;
+  inferredLeaf: ConsumerStatusLeaf;
+}
+
+type ConsumerStatusChainIndex = ReadonlyMap<string, ConsumerStatusChain>;
+
+function consumerStatusChainKey(key: {
+  deliveryConfigId: string;
+  deliveryConfigVersion: number;
+  reportDefinitionId: string;
+  period: { start: string; end: string };
+}): string {
+  return canonical([
+    key.deliveryConfigId,
+    key.deliveryConfigVersion,
+    key.reportDefinitionId,
+    key.period.start,
+    key.period.end,
+  ]);
+}
+
+function indexConsumerStatusChains(statuses: readonly ReportingConsumerStatus[]): ConsumerStatusChainIndex {
+  const statementsByChain = new Map<string, ReportingConsumerStatus[]>();
+  for (const statement of statuses) {
+    if (
+      typeof statement.delivery_config_id !== 'string' ||
+      !Number.isFinite(statement.delivery_config_version) ||
+      typeof statement.report_definition_id !== 'string' ||
+      !isReportingPeriodShape(statement.period)
+    ) {
+      continue;
+    }
+    const key = consumerStatusChainKey({
+      deliveryConfigId: statement.delivery_config_id,
+      deliveryConfigVersion: statement.delivery_config_version,
+      reportDefinitionId: statement.report_definition_id,
+      period: statement.period,
+    });
+    const chain = statementsByChain.get(key);
+    if (chain) chain.push(statement);
+    else statementsByChain.set(key, [statement]);
+  }
+
+  const chains = new Map<string, ConsumerStatusChain>();
+  for (const [key, statements] of statementsByChain) {
+    const statementsById = new Map<string, ReportingConsumerStatus>();
+    const superseded = new Set<string>();
+    for (const statement of statements) {
+      if (!statementsById.has(statement.reporting_status_id)) {
+        statementsById.set(statement.reporting_status_id, statement);
+      }
+      if (typeof statement.supersedes_reporting_status_id === 'string') {
+        superseded.add(statement.supersedes_reporting_status_id);
+      }
+    }
+    const leaves = statements.filter(statement => !superseded.has(statement.reporting_status_id));
+    // More than one unsuperseded statement means the chain already forked, which
+    // only the seller can resolve. Appending to either branch would deepen it.
+    const inferredLeaf: ConsumerStatusLeaf =
+      leaves.length === 1
+        ? {
+            statusId: leaves[0]!.reporting_status_id,
+            statement: leaves[0]!,
+            undisclosed: false,
+          }
+        : { undisclosed: leaves.length > 1 };
+    chains.set(key, { statementsById, inferredLeaf });
+  }
+  return chains;
+}
+
 /**
  * Attach the chain discipline every statement needs: name the exact current
  * leaf, never date a statement before the one it supersedes, and say nothing
@@ -2839,7 +2912,7 @@ function sameOptionalSha256(left: string | undefined, right: string | undefined)
  * obligation exists and the seller attaches them afterwards.
  */
 function currentConsumerLeaf(
-  ledger: ReportingLedger,
+  consumerStatusChains: ConsumerStatusChainIndex,
   key: {
     deliveryConfigId: string;
     deliveryConfigVersion: number;
@@ -2849,31 +2922,14 @@ function currentConsumerLeaf(
   declaredLeafId?: unknown
 ): ConsumerStatusLeaf {
   const declared = typeof declaredLeafId === 'string' ? declaredLeafId : undefined;
-  const chain = (ledger.consumerStatuses ?? []).filter(
-    statement =>
-      statement.delivery_config_id === key.deliveryConfigId &&
-      statement.delivery_config_version === key.deliveryConfigVersion &&
-      statement.report_definition_id === key.reportDefinitionId &&
-      statement.period?.start === key.period.start &&
-      statement.period?.end === key.period.end
-  );
+  const chain = consumerStatusChains.get(consumerStatusChainKey(key));
   if (declared) {
-    const statement = chain.find(candidate => candidate.reporting_status_id === declared);
+    const statement = chain?.statementsById.get(declared);
     return statement
       ? { statusId: declared, statement, undisclosed: false }
       : { statusId: declared, undisclosed: true };
   }
-  const superseded = new Set(
-    chain
-      .map(statement => statement.supersedes_reporting_status_id)
-      .filter((value): value is string => typeof value === 'string')
-  );
-  const leaves = chain.filter(statement => !superseded.has(statement.reporting_status_id));
-  // More than one unsuperseded statement means the chain already forked, which
-  // only the seller can resolve. Appending to either branch would deepen it.
-  if (leaves.length !== 1) return { undisclosed: leaves.length > 1 };
-  const statement = leaves[0]!;
-  return { statusId: statement.reporting_status_id, statement, undisclosed: false };
+  return chain?.inferredLeaf ?? { undisclosed: false };
 }
 
 /**
@@ -3612,6 +3668,22 @@ export function evaluateReportingLedger(
    */
   operationsContact?: { url?: string; email?: string }
 ): Omit<ReportingReconciliationResult, 'submittedReceipts' | 'submittedAdjustmentReceipts'> {
+  return evaluateReportingLedgerWithConsumerStatusIndex(
+    ledger,
+    expectedPeriods,
+    now,
+    operationsContact,
+    indexConsumerStatusChains(ledger.consumerStatuses ?? [])
+  );
+}
+
+function evaluateReportingLedgerWithConsumerStatusIndex(
+  ledger: ReportingLedger,
+  expectedPeriods: ExpectedReportingPeriod[] | undefined,
+  now: Date,
+  operationsContact: { url?: string; email?: string } | undefined,
+  consumerStatusChains: ConsumerStatusChainIndex
+): Omit<ReportingReconciliationResult, 'submittedReceipts' | 'submittedAdjustmentReceipts'> {
   assertExpectedMemberships(expectedPeriods);
   assertDirectReportingLedgerGraph(ledger);
   const obligationResults: ObligationReconciliation[] = [];
@@ -3753,6 +3825,7 @@ export function evaluateReportingLedger(
     matchingObligations,
     missingExpectedPeriods,
     unansweredExpectedPeriods,
+    consumerStatusChains,
     now
   );
   const escalations = collectReportingEscalations(ledger, { ...(operationsContact ? { operationsContact } : {}) });
@@ -4284,7 +4357,14 @@ export async function reconcileReporting<TCredential = unknown>(
   // One clock for the whole run: planning, attestation and every timestamp the
   // buyer puts its name to come from here.
   const now = options.now ?? new Date();
-  const evaluated = evaluateReportingLedger(ledger, options.expectedPeriods, now, options.operationsContact);
+  const consumerStatusChains = indexConsumerStatusChains(ledger.consumerStatuses ?? []);
+  const evaluated = evaluateReportingLedgerWithConsumerStatusIndex(
+    ledger,
+    options.expectedPeriods,
+    now,
+    options.operationsContact,
+    consumerStatusChains
+  );
 
   // rc.3 buyer duty: a current status is owed by `expected_at` plus the
   // seller's advertised recovery window — not merely before the scope closes.
@@ -4363,7 +4443,7 @@ export async function reconcileReporting<TCredential = unknown>(
         : plan;
       continue;
     }
-    const next = await attestConsumerStatusPlan(plan, ledger, options, readDeadline, now);
+    const next = await attestConsumerStatusPlan(plan, ledger, consumerStatusChains, options, readDeadline, now);
     if (
       options.revisionReadPriorityOnly === true &&
       plan.reportingRevisionId === options.revisionReadPriority &&
@@ -4604,6 +4684,7 @@ interface ExhaustedReportingReadBudgetV1 {
 async function attestConsumerStatusPlan(
   plan: ReportingConsumerStatusPlanV1,
   ledger: ReportingLedger,
+  consumerStatusChains: ConsumerStatusChainIndex,
   options: ReconcileReportingOptions,
   deadline: number,
   now: Date
@@ -4630,7 +4711,7 @@ async function attestConsumerStatusPlan(
     deadline,
     now
   );
-  const leaf = currentConsumerLeaf(ledger, plan, plan.supersedesReportingStatusId);
+  const leaf = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
 
   if ('budgetExhausted' in outcome) {
     return {
