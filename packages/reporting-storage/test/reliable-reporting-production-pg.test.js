@@ -64,6 +64,10 @@ describe(
           format: 'jsonl',
         },
       };
+      const secondSourceOffering = structuredClone(sourceOffering);
+      secondSourceOffering.offeringId = `${sourceOffering.offeringId}-second`;
+      const secondDeliveryOffering = structuredClone(deliveryOffering);
+      secondDeliveryOffering.offering_id = secondSourceOffering.offeringId;
       const { privateKey } = generateKeyPairSync('ed25519');
       const signerKey = {
         keyid: 'reporting-production-test',
@@ -86,6 +90,15 @@ describe(
           fixture: {
             sourceOffering,
             deliveryOffering,
+            fetchSlice: request => ({
+              reporting_period: { start: request.start_date, end: request.end_date },
+              currency: 'USD',
+              reporting_rows: [],
+            }),
+          },
+          secondFixture: {
+            sourceOffering: secondSourceOffering,
+            deliveryOffering: secondDeliveryOffering,
             fetchSlice: request => ({
               reporting_period: { start: request.start_date, end: request.end_date },
               currency: 'USD',
@@ -122,6 +135,7 @@ describe(
           };
         },
         managedDelivery: {
+          advertisedOfferingIds: [deliveryOffering.offering_id],
           resourceRetentionDays: 90,
           authorizationRevocationSeconds: 60,
           store: { evidenceRetentionDays: 90 },
@@ -158,6 +172,11 @@ describe(
       assert.equal(service.capabilities.readiness_notification, 'reporting.delivery_ready');
       assert.equal(service.capabilities.supports_webhook_activity, true);
       assert.equal(service.platform.capabilities, service.capabilities);
+      assert.equal(service.core.capabilities.offerings.length, 2);
+      assert.deepEqual(
+        service.capabilities.offerings.map(offering => offering.offering_id),
+        [service.core.capabilities.offerings[0].offering_id]
+      );
       await service.recoverOnce({ deploymentWide: true });
       await assert.rejects(() => service.recoverOnce({ deploymentWide: false }), /deploymentWide: true/);
       assert.throws(

@@ -77,9 +77,9 @@ function outcome() {
   };
 }
 
-function offering(reconciliationMode = 'delivery_only') {
+function offering(reconciliationMode = 'delivery_only', offeringId = `managed-${reconciliationMode}`) {
   return {
-    offering_id: `managed-${reconciliationMode}`,
+    offering_id: offeringId,
     feed_purpose: reconciliationMode === 'consumer_receipt' ? 'billing' : 'analytics',
     report_definition_id: 'report-definition-v1',
     report_definition_uri: 'https://schemas.fixture.example/report-definition.json',
@@ -120,6 +120,69 @@ function offering(reconciliationMode = 'delivery_only') {
 describe('seller managed reporting runtime', () => {
   test('does not let a delayed consumer mismatch hide an action-required managed failure', () => {
     assert.equal(ledger.moreSevereReportingHealthV1('action_required', 'delayed'), 'action_required');
+  });
+
+  test('keeps the internal registry available while advertising a bounded subset', async () => {
+    const offerings = Array.from({ length: 66 }, (_, index) => offering('delivery_only', `managed-${index}`));
+    const advertisedOfferingIds = offerings.slice(0, 54).map(entry => entry.offering_id);
+    const admittedMethods = [];
+
+    const runtime = await ledger.createReportingManagedDeliveryRuntime({
+      coreStore: {},
+      store: {
+        probe: async () => true,
+        adoptAdvertisedPolicies: async policy => policy,
+      },
+      adapter: {
+        verificationProfiles: ['native_commit'],
+        revocationFencesDeliveryGenerations: true,
+        deliver: async () => {},
+        read: async () => new Uint8Array(),
+        revoke: async () => {},
+        admitOffering: input => admittedMethods.push(input),
+      },
+      offerings,
+      advertisedOfferingIds,
+      automatedRecoveryWindowSeconds: 0,
+      statusRetentionDays: 30,
+      resourceRetentionDays: 30,
+      authorizationRevocationSeconds: 0,
+    });
+
+    assert.deepEqual(
+      runtime.reportingDeliveryCapabilities.offerings.map(entry => entry.offering_id),
+      advertisedOfferingIds
+    );
+    assert.equal(admittedMethods.length, 66, 'all internal offerings remain admitted for retained obligations');
+  });
+
+  test('reports the observed count when the advertised subset exceeds the protocol limit', async () => {
+    const offerings = Array.from({ length: 66 }, (_, index) => offering('delivery_only', `managed-${index}`));
+
+    await assert.rejects(
+      () =>
+        ledger.createReportingManagedDeliveryRuntime({
+          coreStore: {},
+          store: {
+            probe: async () => true,
+            adoptAdvertisedPolicies: async policy => policy,
+          },
+          adapter: {
+            verificationProfiles: ['native_commit'],
+            revocationFencesDeliveryGenerations: true,
+            deliver: async () => {},
+            read: async () => new Uint8Array(),
+            revoke: async () => {},
+          },
+          offerings,
+          advertisedOfferingIds: offerings.slice(0, 65).map(entry => entry.offering_id),
+          automatedRecoveryWindowSeconds: 0,
+          statusRetentionDays: 30,
+          resourceRetentionDays: 30,
+          authorizationRevocationSeconds: 0,
+        }),
+      /65 advertised offerings.*<=64/
+    );
   });
 
   test('fails wiring closed instead of advertising an unavailable tier', async () => {
