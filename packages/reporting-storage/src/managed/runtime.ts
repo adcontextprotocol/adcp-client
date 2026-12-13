@@ -505,6 +505,8 @@ export interface CreateReportingManagedDeliveryRuntimeOptionsV1<
   store: ReportingManagedDeliveryStore & Required<Pick<ReportingManagedDeliveryStore, 'adoptAdvertisedPolicies'>>;
   adapter: ReportingManagedDeliveryAdapterV1;
   offerings: ReportingDeliveryCapabilities['offerings'];
+  /** Buyer-visible offering IDs. Defaults to every installed offering. */
+  advertisedOfferingIds?: readonly string[];
   automatedRecoveryWindowSeconds: number;
   statusRetentionDays: number;
   resourceRetentionDays: number;
@@ -573,10 +575,14 @@ export async function createReportingManagedDeliveryRuntime<
     );
   }
   assertManagedOfferings(options.offerings);
-  if (!options.offerings.length || !options.offerings.some(offering => offering.method !== undefined)) {
+  const advertisedOfferings = selectAdvertisedOfferings(options.offerings, options.advertisedOfferingIds);
+  if (!advertisedOfferings.length || !advertisedOfferings.some(offering => offering.method !== undefined)) {
     throw new Error('Managed Delivery requires at least one atomic managed offering');
   }
   const reconciledOfferings = options.offerings.filter(offering => offering.reconciliation_mode === 'consumer_receipt');
+  const advertisedReconciledOfferings = advertisedOfferings.filter(
+    offering => offering.reconciliation_mode === 'consumer_receipt'
+  );
   if (!options.adapter.verificationProfiles.length) {
     throw new Error('Managed Delivery requires an installed verification profile');
   }
@@ -603,7 +609,8 @@ export async function createReportingManagedDeliveryRuntime<
       'This Managed Delivery adapter admits bindings at install, but the store cannot enforce an install-time admission'
     );
   }
-  const reconciledBilling = reconciledOfferings.length > 0;
+  const supportsReceiptIngest = reconciledOfferings.length > 0;
+  const advertisesReconciledBilling = advertisedReconciledOfferings.length > 0;
   for (const offering of reconciledOfferings) {
     const profile = offering.reporting_profile;
     if (!profile.canonicalization_id || !profile.canonicalization_uri || !profile.canonicalization_sha256) {
@@ -635,7 +642,7 @@ export async function createReportingManagedDeliveryRuntime<
         }
       : {}),
   });
-  const syncReportingReceipts = reconciledBilling
+  const syncReportingReceipts = supportsReceiptIngest
     ? options.resolveSubscriptionPrincipal
       ? createSyncReportingReceiptsHandler<TContext>(options.store, options.resolveConsumerId!, undefined, {
           resolveSubscriptionPrincipal: options.resolveSubscriptionPrincipal,
@@ -646,11 +653,13 @@ export async function createReportingManagedDeliveryRuntime<
     supported: true,
     reliable_reporting_version: '1.0',
     managed_delivery: true,
-    ...(reconciledBilling ? { reconciled_billing: true, receipt_task: 'sync_reporting_receipts' as const } : {}),
+    ...(advertisesReconciledBilling
+      ? { reconciled_billing: true, receipt_task: 'sync_reporting_receipts' as const }
+      : {}),
     configuration_task: 'sync_accounts',
     status_task: 'get_reporting_status',
     revision_content_task: 'get_media_buy_delivery',
-    offerings: [...options.offerings] as ReportingDeliveryCapabilities['offerings'],
+    offerings: [...advertisedOfferings] as ReportingDeliveryCapabilities['offerings'],
     automated_recovery_window_seconds: options.automatedRecoveryWindowSeconds,
     status_retention_days: options.statusRetentionDays,
     resource_retention_days: options.resourceRetentionDays,
@@ -659,7 +668,7 @@ export async function createReportingManagedDeliveryRuntime<
   const parsedCapabilities = ReportingDeliveryCapabilitiesSchema.safeParse(reportingDeliveryCapabilities);
   if (!parsedCapabilities.success) {
     throw new Error(
-      `Managed Delivery capability wiring is invalid: ${parsedCapabilities.error.issues[0]?.message ?? 'invalid'}`
+      `Managed Delivery capability wiring is invalid for ${advertisedOfferings.length} advertised offerings: ${parsedCapabilities.error.issues[0]?.message ?? 'invalid'}`
     );
   }
   // `automated_recovery_window_seconds` is published once per agent, in one
@@ -1398,6 +1407,24 @@ function positiveInteger(value: number, name: string): void {
 
 function nonnegativeInteger(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${name} must be a non-negative safe integer`);
+}
+
+function selectAdvertisedOfferings(
+  offerings: ReportingDeliveryCapabilities['offerings'],
+  advertisedOfferingIds: readonly string[] | undefined
+): ReportingDeliveryCapabilities['offerings'] {
+  if (advertisedOfferingIds === undefined) return offerings;
+  const selectedIds = new Set(advertisedOfferingIds);
+  if (selectedIds.size !== advertisedOfferingIds.length) {
+    throw new Error('Managed Delivery advertised offering IDs must be unique');
+  }
+  const installedIds = new Set(offerings.map(offering => offering.offering_id));
+  for (const offeringId of selectedIds) {
+    if (!installedIds.has(offeringId)) {
+      throw new Error(`Managed Delivery advertised offering is not installed: ${offeringId}`);
+    }
+  }
+  return offerings.filter(offering => selectedIds.has(offering.offering_id));
 }
 
 function assertManagedOfferings(offerings: ReportingDeliveryCapabilities['offerings']): void {

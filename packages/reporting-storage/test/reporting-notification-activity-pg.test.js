@@ -3977,6 +3977,51 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.deepEqual([projectedA, projectedB], [1, 1]);
   });
 
+  test('claims each undeliverable activity at most once in one recovery pass', async () => {
+    const recovery = isolatedActivity('single-pass-undeliverable', {
+      notifications: retryableNotificationPort('single-pass-undeliverable', 503),
+    });
+    const transitionIds = [];
+    for (let index = 1; index <= 3; index += 1) {
+      const obligation = await putObligation(
+        `single-pass-undeliverable-${index}`,
+        `account-single-pass-${index}`,
+        recovery.store
+      );
+      const transition = {
+        transitionId: `rst_single_pass_undeliverable_${index}`,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+        previousHealth: 'waiting',
+        health: 'delayed',
+        previousFinality: 'none',
+        finality: 'none',
+        issueIds: [`issue-single-pass-${index}`],
+        occurredAt: '2026-12-13T00:00:00.000Z',
+      };
+      await recordActivityIntent(recovery.activity, obligation, transition);
+      transitionIds.push(transition.transitionId);
+    }
+
+    const pass = await recovery.activity.recoverOnce({
+      ownerToken: 'single-pass-undeliverable-worker',
+      limit: 10,
+      retryAfterMs: 1,
+    });
+
+    assert.equal(pass.claimed, transitionIds.length);
+    assert.equal(pass.retried, transitionIds.length);
+    const attempts = await pool.query(
+      `SELECT transition_id, attempt_count FROM adcp_reporting_notification_activity
+        WHERE namespace = $1 AND transition_id = ANY($2::text[])
+        ORDER BY transition_id`,
+      [recovery.namespace, transitionIds]
+    );
+    assert.deepEqual(
+      attempts.rows,
+      transitionIds.sort().map(transitionId => ({ transition_id: transitionId, attempt_count: 1 }))
+    );
+  });
+
   async function installSubscription(tenantId, principalId, accountId, url, extra = {}) {
     const result = await notifications.replace({ kind: 'account', tenantId, principalId, accountId }, [
       { subscriber_id: `${accountId}-subscriber`, url, event_types: ['reporting.status_changed'], ...extra },
@@ -4067,6 +4112,48 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
         acknowledgeIsolatedDatabase: true,
         notificationActivityPort: isolated.port,
       }),
+    };
+  }
+
+  function retryableNotificationPort(suffix, finalStatus) {
+    return {
+      hasDeliveryAttemptCheckpoint: true,
+      deliveryAttemptCheckpoint: attemptCheckpoint,
+      async emit(event) {
+        const [recipient] = await event.freezeRecipients([
+          {
+            scope: {
+              kind: 'account',
+              tenantId: event.tenantId,
+              principalId: `principal-${suffix}`,
+              accountId: event.accountId,
+            },
+            subscriberId: `sub-${suffix}`,
+            destinationGeneration: `destination-${suffix}`,
+          },
+        ]);
+        return {
+          notificationId: event.notificationId,
+          emissionId: event.emissionId,
+          matched: 1,
+          deliveries: [
+            {
+              scope: recipient.scope,
+              subscriberId: recipient.subscriberId,
+              destinationGeneration: recipient.destinationGeneration,
+              result: {
+                delivery_id: `delivery-${suffix}`,
+                idempotency_key: `idempotency-${suffix}`,
+                attempts: 1,
+                delivered: false,
+                terminal: false,
+                ...(finalStatus === undefined ? {} : { final_status: finalStatus }),
+                errors: ['retryable delivery failure'],
+              },
+            },
+          ],
+        };
+      },
     };
   }
 

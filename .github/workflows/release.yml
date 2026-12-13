@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - 16.x
+      - reporting-storage-0.3.x
 
 permissions:
   contents: read
@@ -27,6 +28,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ADCP_REQUIRE_SIGNATURE: '1'
+      # Maintenance releases must not move npm's latest tag back from the
+      # current reporting-storage line.
+      ADCP_NPM_TAG: ${{ github.ref_name == 'reporting-storage-0.3.x' && 'reporting-storage-0.3' || '' }}
     permissions:
       contents: write
       pull-requests: write

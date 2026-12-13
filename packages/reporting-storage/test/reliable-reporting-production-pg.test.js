@@ -64,6 +64,10 @@ describe(
           format: 'jsonl',
         },
       };
+      const secondSourceOffering = structuredClone(sourceOffering);
+      secondSourceOffering.offeringId = `${sourceOffering.offeringId}-second`;
+      const secondDeliveryOffering = structuredClone(deliveryOffering);
+      secondDeliveryOffering.offering_id = secondSourceOffering.offeringId;
       const { privateKey } = generateKeyPairSync('ed25519');
       const signerKey = {
         keyid: 'reporting-production-test',
@@ -86,6 +90,15 @@ describe(
           fixture: {
             sourceOffering,
             deliveryOffering,
+            fetchSlice: request => ({
+              reporting_period: { start: request.start_date, end: request.end_date },
+              currency: 'USD',
+              reporting_rows: [],
+            }),
+          },
+          secondFixture: {
+            sourceOffering: secondSourceOffering,
+            deliveryOffering: secondDeliveryOffering,
             fetchSlice: request => ({
               reporting_period: { start: request.start_date, end: request.end_date },
               currency: 'USD',
@@ -122,6 +135,7 @@ describe(
           };
         },
         managedDelivery: {
+          advertisedOfferingIds: [deliveryOffering.offering_id],
           resourceRetentionDays: 90,
           authorizationRevocationSeconds: 60,
           store: { evidenceRetentionDays: 90 },
@@ -158,12 +172,94 @@ describe(
       assert.equal(service.capabilities.readiness_notification, 'reporting.delivery_ready');
       assert.equal(service.capabilities.supports_webhook_activity, true);
       assert.equal(service.platform.capabilities, service.capabilities);
+      assert.equal(service.core.capabilities.offerings.length, 2);
+      assert.deepEqual(
+        service.capabilities.offerings.map(offering => offering.offering_id),
+        [service.core.capabilities.offerings[0].offering_id]
+      );
       await service.recoverOnce({ deploymentWide: true });
       await assert.rejects(() => service.recoverOnce({ deploymentWide: false }), /deploymentWide: true/);
       assert.throws(
         () => service.start({ intervalMilliseconds: 1_000, accountIds: ['account-1'] }),
         /deploymentWide: true/
       );
+    });
+
+    test('stops production recovery when its signal is already aborted', async () => {
+      const controller = new AbortController();
+      const reason = new Error('stop production recovery');
+      controller.abort(reason);
+
+      await assert.rejects(
+        () => service.recoverOnce({ deploymentWide: true, signal: controller.signal }),
+        error => error === reason
+      );
+    });
+
+    test('caps production notification activity claims at the requested limit', async () => {
+      const transitionIds = ['rst_production_limit_a', 'rst_production_limit_b'];
+      const accountId = 'account-recovery-limit';
+      const tenantId = `tenant:${accountId}`;
+      try {
+        for (const [index, transitionId] of transitionIds.entries()) {
+          const activity = {
+            activityId: `ract_production_limit_${index}`,
+            transitionId,
+            activityType: 'reporting.lifecycle_changed',
+            notificationType: 'reporting.status_changed',
+            tenantId,
+            accountId,
+            reporting_obligation_id: `robl_production_limit_${index}`,
+            previousHealth: 'waiting',
+            health: 'delayed',
+            previousFinality: 'none',
+            finality: 'none',
+            issueIds: [`issue-production-limit-${index}`],
+            occurredAt: '2026-12-13T00:00:00.000Z',
+            correlation: {
+              delivery_config_id: 'delivery-production-limit',
+              delivery_config_version: 1,
+              report_definition_id: 'report-production-limit',
+              feed_purpose: 'analytics',
+              period: {
+                start: '2026-12-12T00:00:00.000Z',
+                end: '2026-12-13T00:00:00.000Z',
+              },
+            },
+          };
+          await pool.query(
+            `INSERT INTO adcp_reporting_notification_activity
+               (namespace, transition_id, tenant_scope, account_id, obligation_id,
+                activity, intent_fingerprint, notification_required)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, true)`,
+            [
+              'reporting-production-test',
+              transitionId,
+              tenantId,
+              accountId,
+              activity.reporting_obligation_id,
+              JSON.stringify(activity),
+              String(index + 1).repeat(64),
+            ]
+          );
+        }
+
+        const result = await service.recoverOnce({ deploymentWide: true, limit: 1 });
+
+        assert.equal(result.activity.claimed, 1);
+        const pending = await pool.query(
+          `SELECT transition_id FROM adcp_reporting_notification_activity
+            WHERE namespace = $1 AND transition_id = ANY($2::text[]) AND state = 'pending'`,
+          ['reporting-production-test', transitionIds]
+        );
+        assert.equal(pending.rowCount, 1);
+      } finally {
+        await pool.query(
+          `DELETE FROM adcp_reporting_notification_activity
+            WHERE namespace = $1 AND transition_id = ANY($2::text[])`,
+          ['reporting-production-test', transitionIds]
+        );
+      }
     });
 
     test('projects webhook activity only through the trusted production hook', async () => {
