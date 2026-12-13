@@ -1,5 +1,11 @@
 # @adcp/reporting-storage
 
+## 0.4.4
+
+### Patch Changes
+
+- 6514aaa: Bound Reliable Reporting notification recovery passes to the requested limit and abort signal, with at most one claim per activity in each pass.
+
 ## 0.4.3
 
 ### Patch Changes
