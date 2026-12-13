@@ -2374,6 +2374,7 @@ function countMismatch(declared: number | undefined, observed: number, required:
 function planReportingConsumerStatuses(
   ledger: ReportingLedger,
   expectedPeriods: readonly ExpectedReportingPeriod[],
+  matchingObligations: ReadonlyMap<ExpectedReportingPeriod, ManagedReportingObligation>,
   missingExpectedPeriods: readonly ExpectedReportingPeriod[],
   unansweredExpectedPeriods: readonly ExpectedReportingPeriod[],
   now: Date
@@ -2381,9 +2382,7 @@ function planReportingConsumerStatuses(
   const missing = new Set(missingExpectedPeriods);
   const unanswered = new Set(unansweredExpectedPeriods);
   return expectedPeriods.map(expected => {
-    const obligationForPeriod = ledger.obligations.find(candidate =>
-      expectedPeriodMatches(expected, candidate, ledger)
-    );
+    const obligationForPeriod = matchingObligations.get(expected);
     // `source_timezone` is part of the consumer-status chain's logical key, so
     // a wrong value forks the chain rather than failing loudly. The buyer's own
     // pin comes first: the value lands in the durable statement, the
@@ -3460,7 +3459,7 @@ function isReportingPeriodShape(value: unknown): value is { start: string; end: 
 function expectedPeriodMatches(
   expected: ExpectedReportingPeriod,
   obligation: ManagedReportingObligation,
-  ledger: ReportingLedger
+  attempts: readonly ReportingMaterialization[]
 ): boolean {
   // A period-less obligation cannot match any expected period, and reaching
   // this after receipts have synced used to throw out of `reconcileReporting`
@@ -3492,9 +3491,6 @@ function expectedPeriodMatches(
   ) {
     return false;
   }
-  const attempts = ledger.materializations.filter(
-    materialization => materialization.reporting_obligation_id === obligation.reporting_obligation_id
-  );
   return (
     attempts.length === 0 ||
     (attempts.every(materialization => materialization.method === expected.deliveryMethod) &&
@@ -3535,18 +3531,74 @@ function buildExpectedIdentityIndex(
 ): {
   expectedByIdentity: Map<string, ExpectedReportingPeriod[]>;
   obligationCounts: Map<string, number>;
+  obligationsByIdentity: Map<string, ManagedReportingObligation[]>;
+  identityByExpected: Map<ExpectedReportingPeriod, string>;
+  identityByObligation: Map<ManagedReportingObligation, string>;
 } {
   const expectedByIdentity = new Map<string, ExpectedReportingPeriod[]>();
   const obligationCounts = new Map<string, number>();
+  const obligationsByIdentity = new Map<string, ManagedReportingObligation[]>();
+  const identityByExpected = new Map<ExpectedReportingPeriod, string>();
+  const identityByObligation = new Map<ManagedReportingObligation, string>();
   for (const expected of expectedPeriods) {
     const key = expectedIdentityKey(expected);
-    expectedByIdentity.set(key, [...(expectedByIdentity.get(key) ?? []), expected]);
+    identityByExpected.set(expected, key);
+    const matchingExpected = expectedByIdentity.get(key);
+    if (matchingExpected) matchingExpected.push(expected);
+    else expectedByIdentity.set(key, [expected]);
   }
   for (const obligation of obligations) {
     const key = expectedIdentityKey(obligation);
+    identityByObligation.set(obligation, key);
     obligationCounts.set(key, (obligationCounts.get(key) ?? 0) + 1);
+    const matchingObligations = obligationsByIdentity.get(key);
+    if (matchingObligations) matchingObligations.push(obligation);
+    else obligationsByIdentity.set(key, [obligation]);
   }
-  return { expectedByIdentity, obligationCounts };
+  return {
+    expectedByIdentity,
+    obligationCounts,
+    obligationsByIdentity,
+    identityByExpected,
+    identityByObligation,
+  };
+}
+
+function indexMaterializationsByObligation(
+  materializations: readonly ReportingMaterialization[]
+): Map<string, ReportingMaterialization[]> {
+  const byObligation = new Map<string, ReportingMaterialization[]>();
+  for (const materialization of materializations) {
+    const obligationId = materialization.reporting_obligation_id;
+    const attempts = byObligation.get(obligationId);
+    if (attempts) attempts.push(materialization);
+    else byObligation.set(obligationId, [materialization]);
+  }
+  return byObligation;
+}
+
+function matchExpectedPeriods(
+  expectedPeriods: readonly ExpectedReportingPeriod[],
+  identityByExpected: ReadonlyMap<ExpectedReportingPeriod, string>,
+  obligationsByIdentity: ReadonlyMap<string, readonly ManagedReportingObligation[]>,
+  materializationsByObligation: ReadonlyMap<string, readonly ReportingMaterialization[]>
+): Map<ExpectedReportingPeriod, ManagedReportingObligation> {
+  const matchingObligations = new Map<ExpectedReportingPeriod, ManagedReportingObligation>();
+  for (const expected of expectedPeriods) {
+    const identity = identityByExpected.get(expected);
+    if (identity === undefined) continue;
+    const obligation = obligationsByIdentity
+      .get(identity)
+      ?.find(candidate =>
+        expectedPeriodMatches(
+          expected,
+          candidate,
+          materializationsByObligation.get(candidate.reporting_obligation_id) ?? []
+        )
+      );
+    if (obligation) matchingObligations.set(expected, obligation);
+  }
+  return matchingObligations;
 }
 
 export function evaluateReportingLedger(
@@ -3565,9 +3617,15 @@ export function evaluateReportingLedger(
   const obligationResults: ObligationReconciliation[] = [];
   const uniqueRevisions = new Map<string, ManagedReportingRevision>();
   const revisionsById = new Map(ledger.revisions.map(item => [item.reporting_revision_id, item]));
-  const { expectedByIdentity, obligationCounts } = buildExpectedIdentityIndex(
-    ledger.obligations,
-    expectedPeriods ?? []
+  const expected = expectedPeriods ?? [];
+  const { expectedByIdentity, obligationCounts, obligationsByIdentity, identityByExpected, identityByObligation } =
+    buildExpectedIdentityIndex(ledger.obligations, expected);
+  const materializationsByObligation = indexMaterializationsByObligation(ledger.materializations);
+  const matchingObligations = matchExpectedPeriods(
+    expected,
+    identityByExpected,
+    obligationsByIdentity,
+    materializationsByObligation
   );
   const adjustmentsByRevision = new Map<string, ReportingAdjustment[]>();
   for (const adjustment of ledger.adjustments ?? []) {
@@ -3606,7 +3664,7 @@ export function evaluateReportingLedger(
   }
 
   for (const obligation of ledger.obligations) {
-    const identity = expectedIdentityKey(obligation);
+    const identity = identityByObligation.get(obligation)!;
     const matchingExpected = expectedByIdentity.get(identity) ?? [];
     const bijective = matchingExpected.length === 1 && obligationCounts.get(identity) === 1;
     const expected = bijective ? matchingExpected[0] : undefined;
@@ -3680,9 +3738,7 @@ export function evaluateReportingLedger(
     });
   }
 
-  const absentExpectedPeriods = (expectedPeriods ?? []).filter(
-    expected => !ledger.obligations.some(obligation => expectedPeriodMatches(expected, obligation, ledger))
-  );
+  const absentExpectedPeriods = expected.filter(period => !matchingObligations.has(period));
   // An absent period the seller's answer does not cover is not yet known, so it
   // is neither reported missing nor allowed to make the result definitive.
   const unansweredExpectedPeriods = absentExpectedPeriods.filter(
@@ -3693,7 +3749,8 @@ export function evaluateReportingLedger(
   );
   const consumerStatuses = planReportingConsumerStatuses(
     ledger,
-    expectedPeriods ?? [],
+    expected,
+    matchingObligations,
     missingExpectedPeriods,
     unansweredExpectedPeriods,
     now
