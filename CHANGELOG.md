@@ -1,5 +1,13 @@
 # Changelog
 
+## 17.5.2
+
+### Patch Changes
+
+- be9bd33: Index reporting obligations and materialisations before matching expected periods, keeping large ledger reconciliation from blocking the Node.js event loop.
+- 53eb501: Cap Reliable Reporting summary issues at the protocol's 100-item response limit, retaining the most severe and most recent issues deterministically.
+- 000bbc5: Keep completed Reliable Reporting reconciliations successful when revision-read state persistence fails, while reporting the storage error and advancing the changes checkpoint.
+
 ## 17.5.1
 
 ### Patch Changes
