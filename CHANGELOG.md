@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.1
+
+### Patch Changes
+
+- 9cd5600: Cap durable webhook HTTP posts at `maxAttempts` across recovery passes and process restarts.
+
 ## 17.5.0
 
 ### Minor Changes
