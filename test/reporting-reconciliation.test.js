@@ -1176,6 +1176,60 @@ test('runtime response validation requires the current reporting evidence overla
   );
 });
 
+for (const failure of [
+  {
+    failure_kind: 'operational',
+    errors: [{ code: 'HISTORY_UNAVAILABLE', message: 'Reporting history is temporarily unavailable.' }],
+  },
+  {
+    failure_kind: 'lookup_unavailable',
+    errors: [{ code: 'NOT_FOUND', message: 'Reporting status resource is unavailable.' }],
+  },
+]) {
+  test(`preserves ${failure.failure_kind} status failure details during reconciliation`, async () => {
+    let reads = 0;
+    await assert.rejects(
+      loadReportingLedger(
+        {
+          async getReportingStatus() {
+            reads += 1;
+            return { status: 'failed', view: 'periods', ...failure };
+          },
+        },
+        { account: { account_id: 'account-1' } }
+      ),
+      error => {
+        assert.equal(error.code, 'STATUS_READ_FAILED');
+        assert.equal(error.failure_kind, failure.failure_kind);
+        assert.deepEqual(error.errors, failure.errors);
+        assert.equal(error.retryable, true);
+        return true;
+      }
+    );
+    assert.equal(reads, 1);
+  });
+}
+
+test('keeps a completed non-periods status response as a generic status read failure', async () => {
+  await assert.rejects(
+    loadReportingLedger(
+      {
+        async getReportingStatus() {
+          return { status: 'completed', view: 'summary' };
+        },
+      },
+      { account: { account_id: 'account-1' } }
+    ),
+    error => {
+      assert.equal(error.code, 'STATUS_READ_FAILED');
+      assert.equal(error.failure_kind, undefined);
+      assert.equal(error.errors, undefined);
+      assert.equal(error.retryable, undefined);
+      return true;
+    }
+  );
+});
+
 test('rejects out-of-scope and orphan records before evaluating ledger completeness', async () => {
   const variants = [
     raw => {

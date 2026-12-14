@@ -1030,13 +1030,25 @@ export type ReconcileReportingOptions<TCredential = unknown> = ReconcileReportin
       }
   );
 
+type ReportingStatusFailure = Extract<GetReportingStatusResponse, { status: 'failed' }>;
+
 export class ReportingReconciliationError extends Error {
+  declare readonly failure_kind?: ReportingStatusFailure['failure_kind'];
+  declare readonly errors?: ReportingStatusFailure['errors'];
+  declare readonly retryable?: true;
+
   constructor(
     readonly code: string,
-    message: string
+    message: string,
+    failure?: Pick<ReportingStatusFailure, 'failure_kind' | 'errors'>
   ) {
     super(message);
     this.name = 'ReportingReconciliationError';
+    if (failure) {
+      this.failure_kind = failure.failure_kind;
+      this.errors = failure.errors;
+      this.retryable = true;
+    }
   }
 }
 
@@ -1639,7 +1651,10 @@ export async function loadReportingLedger(
         if (response.status !== 'completed' || response.view !== 'periods') {
           throw new ReportingReconciliationError(
             'STATUS_READ_FAILED',
-            'get_reporting_status did not return a completed periods view'
+            'get_reporting_status did not return a completed periods view',
+            response.status === 'failed' && 'failure_kind' in response && 'errors' in response
+              ? { failure_kind: response.failure_kind, errors: response.errors }
+              : undefined
           );
         }
         if (!response.ledger_snapshot_id || !response.ledger_as_of || !response.account_id || !response.scope) {
