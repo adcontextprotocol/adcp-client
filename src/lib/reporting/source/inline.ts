@@ -73,10 +73,19 @@ type InlineReportingUnavailableMetricEvidenceV1 = Readonly<{
   data_through?: string;
 }>;
 
+type InlineReportingNotOwedMetricEvidenceV1 = Readonly<{
+  constituent_id: string;
+  metric: string;
+  status: 'not_owed';
+  reason: 'outside_flight';
+  data_through?: never;
+}>;
+
 /** One bounded availability claim for an exact requested constituent-metric cell. */
 export type InlineReportingMetricEvidenceV1 =
   | InlineReportingAvailableMetricEvidenceV1
-  | InlineReportingUnavailableMetricEvidenceV1;
+  | InlineReportingUnavailableMetricEvidenceV1
+  | InlineReportingNotOwedMetricEvidenceV1;
 
 /**
  * Versioned inline evidence envelope. When supplied, cells must cover the exact
@@ -291,7 +300,7 @@ const INLINE_UNAVAILABLE_ROW_STATUSES_V1 = [
   'unavailable',
   'error',
 ];
-const INLINE_UNAVAILABLE_CELL_STATUSES_V1 = ['unsupported', 'delayed', 'missing'];
+const INLINE_UNAVAILABLE_CELL_STATUSES_V1 = ['unsupported', 'delayed', 'missing', 'not_owed'];
 const INLINE_MAX_PROTOTYPE_CHAIN_DEPTH_V1 = 64;
 const INLINE_MAX_DECIMAL_EXPONENT_V1 = 400;
 
@@ -309,6 +318,13 @@ const InlineReportingMetricEvidenceV1Schema = z.discriminatedUnion('status', [
     status: z.enum(['unsupported', 'delayed', 'partial', 'stale', 'missing']),
     reason: ReportingEvidenceReasonV1Schema,
     data_through: z.string().trim().min(1).max(64).optional(),
+  }),
+  z.strictObject({
+    constituent_id: ReportingExternalIdV1Schema,
+    metric: ReportingMetricOrDimensionNameV1Schema,
+    status: z.literal('not_owed'),
+    reason: z.literal('outside_flight'),
+    data_through: z.never().optional(),
   }),
 ]);
 
@@ -1275,6 +1291,7 @@ async function executeAndSeal(
     projectedAvailability.metricAvailability.some(
       cell =>
         !(cell.status === 'unsupported' && conditionalMetrics.has(cell.metric)) &&
+        cell.status !== 'not_owed' &&
         (!['present', 'explicit_zero'].includes(cell.status) || Date.parse(cell.dataThrough ?? '') !== endMs)
     )
   ) {
@@ -2183,16 +2200,22 @@ function projectInlineAvailabilityEvidence(
       ...(reason && !['present', 'explicit_zero'].includes(status) ? { reason } : {}),
     } satisfies InlineCoverageConstituent;
   });
+  if (coverageConstituents.some(item => item.status === 'not_owed' && constituentIdsWithRows.has(item.constituentId))) {
+    throw new TypeError('Not-owed constituents cannot have reporting rows');
+  }
   const allCellsExplicitZero = metricAvailability.every(cell => cell.status === 'explicit_zero');
+  const allCellsSettledWithoutRows = metricAvailability.every(cell =>
+    ['explicit_zero', 'not_owed'].includes(cell.status)
+  );
   if (
     rowCount === 0 &&
     metricAvailability.some(cell => ['present', 'explicit_zero'].includes(cell.status)) &&
-    !allCellsExplicitZero
+    !allCellsSettledWithoutRows
   ) {
     throw new TypeError('Zero-row evidence has contradictory available cells');
   }
   const fullyCovered = coverageConstituents.filter(constituent =>
-    ['present', 'explicit_zero'].includes(constituent.status)
+    ['present', 'explicit_zero', 'not_owed'].includes(constituent.status)
   ).length;
   const someCoverage = fullyCovered > 0 || coverageConstituents.some(constituent => constituent.status === 'partial');
   return {
@@ -2242,6 +2265,7 @@ function rollUpInlineConstituentStatus(
   conditionalMetrics: ReadonlySet<string>
 ): InlineCoverageConstituent['status'] {
   const statuses = cells.map(cell => cell.status);
+  if (statuses.length > 0 && statuses.every(status => status === 'not_owed')) return 'not_owed';
   if (statuses.every(status => status === 'explicit_zero')) return 'explicit_zero';
   if (statuses.every(status => status === 'present' || status === 'explicit_zero')) return 'present';
   // Zero applicable metrics is no coverage evidence, not a vacuously complete measurement.

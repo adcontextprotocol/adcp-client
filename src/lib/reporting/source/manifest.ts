@@ -183,7 +183,16 @@ export const ReportingCoverageConstituentIdentityV1Schema = z.discriminatedUnion
   ConstituentIdentityVariants
 );
 
-const availability = z.enum(['present', 'explicit_zero', 'unsupported', 'delayed', 'partial', 'stale', 'missing']);
+const availability = z.enum([
+  'present',
+  'explicit_zero',
+  'not_owed',
+  'unsupported',
+  'delayed',
+  'partial',
+  'stale',
+  'missing',
+]);
 
 export const ReportingCoverageConstituentV1Schema = z.discriminatedUnion('constituentKind', [
   ConstituentIdentityVariants[0].extend({
@@ -572,7 +581,7 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
   )
     issue(['coverage', 'constituents'], 'A constituent without applicable metrics must be unsupported');
   const fullyCovered = manifest.coverage.constituents.filter((item: any) =>
-    ['present', 'explicit_zero'].includes(item.status)
+    ['present', 'explicit_zero', 'not_owed'].includes(item.status)
   ).length;
   const someCoverage =
     fullyCovered > 0 || manifest.coverage.constituents.some((item: any) => item.status === 'partial');
@@ -586,6 +595,8 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
   )
     issue(['coverage', 'status'], 'Partial coverage must be truthful');
   for (const [index, item] of manifest.coverage.constituents.entries()) {
+    if (item.status === 'not_owed' && (item.reason !== 'outside_flight' || item.dataThrough !== undefined))
+      issue(['coverage', 'constituents', index], 'Not-owed constituents require outside_flight and no dataThrough');
     const available = ['present', 'explicit_zero'].includes(item.status);
     if (!available && !item.reason)
       issue(['coverage', 'constituents', index, 'reason'], 'Unavailable constituents require a reason');
@@ -605,6 +616,8 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
       );
   }
   for (const [index, item] of manifest.metricAvailability.entries()) {
+    if (item.status === 'not_owed' && (item.reason !== 'outside_flight' || item.dataThrough !== undefined))
+      issue(['metricAvailability', index], 'Not-owed metrics require outside_flight and no dataThrough');
     const available = ['present', 'explicit_zero'].includes(item.status);
     if (!available && !item.reason)
       issue(['metricAvailability', index, 'reason'], 'Unavailable metrics require a reason');
@@ -652,17 +665,29 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
       issue(['explicitZero'], 'Explicit zero must cover every cell');
   } else if (manifest.rowCount === 0) {
     const unavailable =
-      manifest.coverage.status !== 'full' &&
       manifest.coverage.constituents.every(
         (item: any) => item.status !== 'present' && item.status !== 'explicit_zero'
       ) &&
       manifest.metricAvailability.every((item: any) => item.status !== 'present' && item.status !== 'explicit_zero');
-    if (!unavailable) issue(['explicitZero'], 'A completed zero-row available batch must be explicit zero');
+    const mixedSettled =
+      manifest.coverage.constituents.some((item: any) => item.status === 'not_owed') &&
+      manifest.coverage.constituents.every((item: any) => ['not_owed', 'explicit_zero'].includes(item.status)) &&
+      manifest.metricAvailability.every((item: any) => ['not_owed', 'explicit_zero'].includes(item.status));
+    if (!unavailable && !mixedSettled)
+      issue(['explicitZero'], 'A completed zero-row measured batch must be explicit zero');
     if (manifest.eventTimeRange) issue(['eventTimeRange'], 'A zero-row unavailable batch has no event-time range');
     if (manifest.controlTotals.some((item: any) => !/^-?0(?:\.0+)?$/.test(item.value)))
       issue(['controlTotals'], 'A zero-row unavailable batch cannot declare nonzero control totals');
   } else if (manifest.rowCount > 0 && !manifest.eventTimeRange) {
     issue(['eventTimeRange'], 'Nonzero rows require an event range');
+  }
+  if (
+    manifest.coverage.constituents.length > 0 &&
+    manifest.coverage.constituents.every((item: any) => item.status === 'not_owed')
+  ) {
+    if (manifest.rowCount > 0) issue(['rowCount'], 'A wholly not-owed batch cannot contain rows');
+    if (manifest.controlTotals.length > 0)
+      issue(['controlTotals'], 'A wholly not-owed batch cannot declare control totals');
   }
   if (manifest.eventTimeRange) {
     const eventStart = Date.parse(manifest.eventTimeRange.start);
@@ -1255,6 +1280,8 @@ function constituentAllowsMetricStatus(constituent: string, metric: string) {
       return metric === 'present' || metric === 'explicit_zero' || metric === 'unsupported';
     case 'explicit_zero':
       return metric === 'explicit_zero';
+    case 'not_owed':
+      return metric === 'not_owed';
     case 'unsupported':
       return metric === 'unsupported';
     case 'delayed':

@@ -1685,6 +1685,7 @@ function settleAfterAbort<T>(operation: Promise<T>, signal: AbortSignal, graceMi
 
 interface RevisionPublication {
   manifest: ReportingLedgerRevisionV1['manifest'];
+  coverageManifest?: ReportingSourceManifestV1;
   namespace: string;
   publicationId: string;
   sourceContentFingerprint?: string;
@@ -1777,6 +1778,7 @@ function buildRevision(
     obligation,
     {
       manifest: manifestReference,
+      coverageManifest: manifest,
       namespace: manifest.publication.namespace,
       publicationId: manifest.publication.publicationId,
       sourceContentFingerprint: manifest.publication.contentFingerprint,
@@ -1835,7 +1837,7 @@ function buildLedgerRevision(
     schema_ref_policy: obligation.contract.schemaRefPolicy,
     account_id: obligation.account.account_id,
     media_buy_ids: obligation.mediaBuyIds,
-    coverage: wireCoverage(obligation),
+    coverage: wireRevisionCoverage(obligation, publication.coverageManifest),
     period: {
       start: obligation.period.start,
       end: obligation.period.end,
@@ -2266,6 +2268,41 @@ function wireCoverage(obligation: ReportingLedgerObligationV1) {
     unsupported_package_ids: obligation.coverage.unsupportedPackageIds ?? [],
     unknown_package_ids: obligation.coverage.unknownPackageIds ?? [],
     limitations: [],
+  };
+}
+
+function wireRevisionCoverage(
+  obligation: ReportingLedgerObligationV1,
+  manifest: ReportingSourceManifestV1 | undefined
+) {
+  const frozen = wireCoverage(obligation);
+  if (!manifest) return frozen;
+  const statusByConstituent = new Map(manifest.coverage.constituents.map(item => [item.constituentId, item.status]));
+  const mediaBuyByPackageConstituent = new Map(
+    (obligation.packageBindings ?? []).map(item => [item.constituentId, item.mediaBuyId])
+  );
+  const mediaBuyFor = (constituent: ReportingLedgerObligationV1['constituents'][number]) =>
+    constituent.mediaBuyId ?? mediaBuyByPackageConstituent.get(constituent.constituentId);
+  const notOwedBuys = obligation.mediaBuyIds.filter(mediaBuyId => {
+    const constituents = obligation.constituents.filter(item => mediaBuyFor(item) === mediaBuyId);
+    return (
+      constituents.length > 0 && constituents.every(item => statusByConstituent.get(item.constituentId) === 'not_owed')
+    );
+  });
+  const notOwedPackages = (obligation.coverage.packageIds ?? []).filter(packageId => {
+    const constituents = obligation.constituents.filter(item => item.packageId === packageId);
+    return (
+      constituents.length > 0 && constituents.every(item => statusByConstituent.get(item.constituentId) === 'not_owed')
+    );
+  });
+  if (notOwedBuys.length === 0 && notOwedPackages.length === 0) return frozen;
+  return {
+    ...frozen,
+    evaluated_at: manifest.period.observedAt,
+    fully_covered_media_buy_ids: frozen.fully_covered_media_buy_ids.filter(id => !notOwedBuys.includes(id)),
+    covered_package_ids: frozen.covered_package_ids.filter(id => !notOwedPackages.includes(id)),
+    ...(notOwedBuys.length > 0 ? { not_owed_media_buy_ids: notOwedBuys } : {}),
+    ...(notOwedPackages.length > 0 ? { not_owed_package_ids: notOwedPackages } : {}),
   };
 }
 

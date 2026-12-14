@@ -90,6 +90,26 @@ describe('detectReportingContentMismatch', () => {
     assert.equal(result.mismatchCode, 'coverage_short');
   });
 
+  test('not-owed constituents remain in the denominator without requiring rows or measured packages', () => {
+    const notOwed = revision({
+      coverage: {
+        status: 'full',
+        covered_package_ids: ['pkg-1'],
+        not_owed_package_ids: ['pkg-2'],
+        not_owed_media_buy_ids: ['mb-2'],
+      },
+    });
+    assert.equal(
+      detectReportingContentMismatch(facts(), notOwed, rows({ representedMediaBuyIds: ['mb-1'] })),
+      undefined
+    );
+    assert.equal(
+      detectReportingContentMismatch(facts(), revision({ coverage: { ...notOwed.coverage, not_owed_package_ids: [] } }))
+        ?.mismatchCode,
+      'coverage_short'
+    );
+  });
+
   test('period_mismatch is decided from row time-dimension values, not the envelope', () => {
     const result = detectReportingContentMismatch(
       facts(),
