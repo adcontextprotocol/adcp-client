@@ -670,7 +670,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     let lastRevisionRead: string | undefined;
     let interruptedRevisionRead: string | undefined;
     const persistInterruptedRevisionRead = async (): Promise<void> => {
-      if (!interruptedRevisionRead || accounts.get(accountKey) !== account || leaseLost) return;
+      if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
       await revisionReadStateStore.put(
         key,
         {
@@ -763,7 +763,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           'reporting reconciliation returned a different resolved account than the configured durable partition'
         );
       }
-      if (accounts.get(accountKey) === account) {
+      if (accounts.has(accountKey)) {
         try {
           await revisionReadStateStore.put(
             key,
