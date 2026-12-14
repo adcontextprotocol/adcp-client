@@ -3721,6 +3721,36 @@ function subdayProducerFixture({
 }
 
 describe('latest closed sub-day production', () => {
+  test('makes the current obligation durable before its period closes', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+
+    const beforeBoundary = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:04:59.000Z'),
+    });
+
+    assert.equal(beforeBoundary.planned, 1);
+    assert.equal(beforeBoundary.claimed, 0);
+    assert.equal(fixture.calls.length, 0, 'the source is not executed before the period boundary');
+    const [obligation] = await fixture.store.listObligations();
+    assert.equal(obligation.period.end, '2026-01-01T00:05:00.000Z');
+    fixture.store.ledgerAsOf = '2026-01-01T00:05:00.001Z';
+    const response = await createReportingStatusHandler(fixture.store)(
+      {
+        account: configuration.account,
+        view: 'summary',
+        period: {
+          start: '2026-01-01T00:00:00.000Z',
+          end: '2026-01-01T00:05:00.000Z',
+        },
+      },
+      { account: configuration.account }
+    );
+
+    assert.equal(response.failure_kind, undefined, 'the just-closed period has continuous obligation coverage');
+  });
+
   test('reads only the target period instead of obligation or tombstone history', async () => {
     const fixture = subdayProducerFixture();
     const configuration = await fixture.install();
@@ -3754,9 +3784,11 @@ describe('latest closed sub-day production', () => {
     });
     assert.deepEqual(
       { planned: first.planned, claimed: first.claimed, revisionsCommitted: first.revisionsCommitted },
-      { planned: 1, claimed: 1, revisionsCommitted: 1 }
+      { planned: 2, claimed: 1, revisionsCommitted: 1 }
     );
-    const [obligation] = await fixture.store.listObligations();
+    const obligations = await fixture.store.listObligations();
+    assert.equal(obligations.length, 2, 'the current period is durable without being published');
+    const obligation = obligations.find(value => value.period.end === '2026-01-01T03:15:00.000Z');
     assert.deepEqual(obligation.period, {
       start: '2026-01-01T03:10:00.000Z',
       end: '2026-01-01T03:15:00.000Z',
@@ -3771,7 +3803,7 @@ describe('latest closed sub-day production', () => {
     });
     assert.equal(replay.revisionsCommitted, 0, 'the latest-period runner never publishes a correction');
     assert.equal(fixture.calls.length, 1);
-    assert.equal((await fixture.store.listObligations()).length, 1);
+    assert.equal((await fixture.store.listObligations()).length, 2);
   });
 
   test('selects the period immediately before an exact UTC boundary', async () => {
@@ -3837,12 +3869,12 @@ describe('latest closed sub-day production', () => {
       now: nextNow,
     });
     assert.equal(failed.failed, 1);
-    assert.equal((await fixture.store.listObligations()).length, 2);
+    assert.equal((await fixture.store.listObligations()).length, 3);
     const retry = await fixture.producer.runLatestClosedPeriod({
       configurationId: configuration.configurationId,
       now: new Date('2026-01-01T00:10:31.000Z'),
     });
     assert.equal(retry.revisionsCommitted, 1);
-    assert.equal((await fixture.store.listObligations()).length, 2, 'a failed attempt retries the same period');
+    assert.equal((await fixture.store.listObligations()).length, 3, 'a failed attempt retries the same period');
   });
 });

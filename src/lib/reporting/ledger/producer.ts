@@ -424,7 +424,8 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         throw new TypeError('Latest-period production requires a sub-day reporting configuration');
       }
       const schedule = reportingPeriodSchedule(configuration);
-      const periodOrdinal = schedule.floor(nowMs) - 1;
+      const currentPeriodOrdinal = schedule.floor(nowMs);
+      const periodOrdinal = currentPeriodOrdinal - 1;
       const liveFirst = Math.max(0, schedule.ceil(instant(configuration.installedAt, 'installedAt')));
       const empty = {
         planned: 0,
@@ -434,48 +435,51 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         failed: 0,
         reconcilesDeferred: 0,
       };
-      if (periodOrdinal < liveFirst) return empty;
-      const period = schedule.period(periodOrdinal);
-      if (
-        !relevantReportingLedgerConfigurations(
+      const configurationOwnsPeriod = (ordinal: number) => {
+        const period = schedule.period(ordinal);
+        return relevantReportingLedgerConfigurations(
           configurations,
           new Date(period.start).toISOString(),
           new Date(period.end).toISOString()
-        ).some(value => value.configurationId === configuration.configurationId)
-      ) {
-        return empty;
-      }
-      const plannedObligation = planObligation(configuration, periodOrdinal, input.now.toISOString());
-      const existing = options.store.findObligationByOrdinal
-        ? await options.store.findObligationByOrdinal({
-            account_id: configuration.account.account_id,
-            configurationId: configuration.configurationId,
-            periodOrdinal,
-          })
-        : await options.store.getObligation(
-            plannedObligation.reporting_obligation_id,
-            configuration.account.account_id
-          );
-      let obligation = existing;
-      let planned = 0;
-      if (!obligation) {
-        let written: { inserted: boolean; value: ReportingLedgerObligationV1 };
+        ).some(value => value.configurationId === configuration.configurationId);
+      };
+      const ensureObligation = async (ordinal: number) => {
+        const plannedObligation = planObligation(configuration, ordinal, input.now.toISOString());
+        const existing = options.store.findObligationByOrdinal
+          ? await options.store.findObligationByOrdinal({
+              account_id: configuration.account.account_id,
+              configurationId: configuration.configurationId,
+              periodOrdinal: ordinal,
+            })
+          : await options.store.getObligation(
+              plannedObligation.reporting_obligation_id,
+              configuration.account.account_id
+            );
+        if (existing) return { inserted: false, value: existing };
         try {
-          written = await options.store.putObligation(plannedObligation);
+          return await options.store.putObligation(plannedObligation);
         } catch (error) {
-          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPeriodRetiredError')) return empty;
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPeriodRetiredError')) return undefined;
           throw error;
         }
-        obligation = written.value;
-        if (written.inserted) {
-          planned = 1;
-          await reconcileReportingStatusLifecycleV1({
-            store: options.store,
-            reporting_obligation_id: obligation.reporting_obligation_id,
-            now: () => new Date(nowMs),
-            subscribers: options.subscribers,
-          });
-        }
+      };
+      let planned = 0;
+      if (currentPeriodOrdinal >= liveFirst && configurationOwnsPeriod(currentPeriodOrdinal)) {
+        const current = await ensureObligation(currentPeriodOrdinal);
+        if (current?.inserted) planned += 1;
+      }
+      if (periodOrdinal < liveFirst || !configurationOwnsPeriod(periodOrdinal)) return { ...empty, planned };
+      const elapsed = await ensureObligation(periodOrdinal);
+      if (!elapsed) return { ...empty, planned };
+      const obligation = elapsed.value;
+      if (elapsed.inserted) {
+        planned += 1;
+        await reconcileReportingStatusLifecycleV1({
+          store: options.store,
+          reporting_obligation_id: obligation.reporting_obligation_id,
+          now: () => new Date(nowMs),
+          subscribers: options.subscribers,
+        });
       }
       const result = await producer.runWorker({
         now: () => new Date(nowMs),
