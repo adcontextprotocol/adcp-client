@@ -670,7 +670,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     let lastRevisionRead: string | undefined;
     let interruptedRevisionRead: string | undefined;
     const persistInterruptedRevisionRead = async (): Promise<void> => {
-      if (!interruptedRevisionRead || accounts.get(accountKey) !== account || leaseLost) return;
+      if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
       await revisionReadStateStore.put(
         key,
         {
@@ -763,7 +763,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           'reporting reconciliation returned a different resolved account than the configured durable partition'
         );
       }
-      if (accounts.get(accountKey) === account) {
+      if (accounts.has(accountKey)) {
         try {
           await revisionReadStateStore.put(
             key,
@@ -778,9 +778,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           await reportError(error, context);
         }
       }
+      const revisionReadsDeferred = reconciliation.consumerStatuses.some(
+        status => status.suppressed === 'local_budget_exhausted'
+      );
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
-      if (checkpoint) {
+      if (checkpoint && !revisionReadsDeferred) {
         try {
           await advanceCheckpoint(
             options.persistence.changesCheckpointStore,
@@ -794,7 +797,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         } catch (error) {
           await reportError(error, context);
         }
-      } else if (previous && options.persistence.changesCheckpointStore.clear) {
+      } else if (
+        !checkpoint &&
+        !revisionReadsDeferred &&
+        previous &&
+        options.persistence.changesCheckpointStore.clear
+      ) {
         try {
           assertLeaseCurrent();
           await options.persistence.changesCheckpointStore.clear(key, previous.checkpoint, lease);

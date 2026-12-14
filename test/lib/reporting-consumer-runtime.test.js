@@ -530,6 +530,95 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
+  test('preserves deferred revision rotation when the account generation is replaced', async () => {
+    const {
+      ReportingRevisionReadDeferredError,
+      createReliableReportingConsumerV1,
+    } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork().slice(0, 2);
+    const persistence = memoryPersistence();
+    const firstReadStarted = deferred();
+    const releaseFirstRead = deferred();
+    const reads = [];
+    let run = 1;
+    const client = {
+      async getReportingStatus() {
+        return revisionLedgerPage(work);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }) {
+        reads.push({ run, reportingRevisionId: reporting_revision_id });
+        if (run === 1) {
+          firstReadStarted.resolve();
+          await releaseFirstRead.promise;
+        }
+        if (reporting_revision_id === work[0].revision.reporting_revision_id) {
+          throw new ReportingRevisionReadDeferredError();
+        }
+        return exactRevisionResponse(work[1].revision);
+      },
+    };
+    const original = {
+      ...account(client),
+      accountGenerationToken: 'generation-1',
+      reconciliation: {
+        ...account(client).reconciliation,
+        expectedPeriods: work.map(item => item.expected),
+      },
+    };
+    await persistence.revisionReadStateStore.put(
+      { consumerScope: AUTHENTICATION.consumerScope, accountId: ACCOUNT_ID },
+      { retryRevisionId: work[0].revision.reporting_revision_id }
+    );
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [original],
+      persistence,
+      ownerToken: 'buyer-worker-generation-replacement-rotation',
+      runOnStart: false,
+    });
+
+    try {
+      const firstRun = consumer.runAccount(ACCOUNT_ID);
+      await firstReadStarted.promise;
+      consumer.replaceAccounts([{ ...original, accountGenerationToken: 'generation-2' }]);
+      releaseFirstRead.resolve();
+      await firstRun;
+
+      assert.deepEqual(
+        [...persistence.revisionReads.values()],
+        [{ revisionReadAfter: work[0].revision.reporting_revision_id }]
+      );
+      assert.equal(persistence.cursors.size, 0, 'the change cursor stays behind a deferred exact read');
+
+      run = 2;
+      await consumer.runAccount(ACCOUNT_ID);
+      assert.deepEqual(
+        reads.map(read => read.reportingRevisionId),
+        [
+          work[0].revision.reporting_revision_id,
+          work[1].revision.reporting_revision_id,
+          work[0].revision.reporting_revision_id,
+        ],
+        'the next generation continues after the deferred read, then rotates back to retry it'
+      );
+      assert.equal(persistence.cursors.size, 0, 'the change cursor stays behind while an exact read remains deferred');
+    } finally {
+      releaseFirstRead.resolve();
+      await consumer.stop();
+    }
+  });
+
   test('does not restore a removed account revision cursor from in-flight work', async () => {
     const {
       ReportingRevisionReadDeferredError,
