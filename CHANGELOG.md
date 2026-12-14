@@ -1,5 +1,12 @@
 # Changelog
 
+## 17.5.3
+
+### Patch Changes
+
+- 1df2e04: Index reporting consumer-status chains once per reconciliation so large ledgers do not rescan every status for every expected period.
+- d376632: Preserve reporting status failure kind and structured errors on reconciliation errors so buyers can distinguish retryable operational and lookup failures.
+
 ## 17.5.2
 
 ### Patch Changes
