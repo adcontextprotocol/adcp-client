@@ -778,12 +778,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           await reportError(error, context);
         }
       }
-      const revisionReadsDeferred = reconciliation.consumerStatuses.some(
-        status => status.suppressed === 'local_budget_exhausted'
-      );
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
-      if (checkpoint && !revisionReadsDeferred) {
+      if (checkpoint) {
         try {
           await advanceCheckpoint(
             options.persistence.changesCheckpointStore,
@@ -797,12 +794,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         } catch (error) {
           await reportError(error, context);
         }
-      } else if (
-        !checkpoint &&
-        !revisionReadsDeferred &&
-        previous &&
-        options.persistence.changesCheckpointStore.clear
-      ) {
+      } else if (previous && options.persistence.changesCheckpointStore.clear) {
         try {
           assertLeaseCurrent();
           await options.persistence.changesCheckpointStore.clear(key, previous.checkpoint, lease);
