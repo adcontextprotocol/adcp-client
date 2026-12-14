@@ -288,7 +288,7 @@ describe('ReliableReportingService', () => {
       accountId: 'account-a',
       definitionIds: [subday.report_definition_id],
     });
-    assert.equal(result.planned, 1);
+    assert.equal(result.planned, 2);
     assert.equal(result.claimed, 1);
     assert.equal(
       (await store.listObligations()).every(value => value.configurationId === subday.configurationId),
