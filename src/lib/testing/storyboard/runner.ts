@@ -1283,7 +1283,8 @@ function resolveBranchSets(storyboard: Storyboard): Map<string, BranchSetSpec> {
  * correctly"). These stand: re-grading them would paper over the exact
  * invariants the hard-failure paths exist to enforce. The post-pass only
  * relabels swallowed optional-phase failures, which by construction are not
- * in `countedAsFailed`.
+ * in `countedAsFailed`, and the `prerequisite_failed` cascade skips such a
+ * failure caused inside the same moot peer (adcp-client#3942).
  */
 function applyBranchSetGrading(
   phases: StoryboardPhase[],
@@ -1308,7 +1309,15 @@ function applyBranchSetGrading(
     const detail = `${flag} contributed by ${source.phaseId}.${source.stepId} — ${phaseDef.id} is moot`;
     let regraded = false;
     for (const step of phaseResult.steps) {
-      if (step.passed || step.skipped) continue;
+      if (step.passed) continue;
+      // A step cascade-skipped as `prerequisite_failed` after a failure this
+      // pass re-grades in the same moot peer is moot too: its prerequisite
+      // belongs to the branch the peer made unnecessary. Left as is,
+      // compliance reads the skip as a coverage gap and grades a conformant
+      // agent `partial` (adcp-client#3942). A cascade from anywhere else, and
+      // every other skip, keeps its own grade.
+      const cascadeSkipped = step.skipped === true && step.skip_reason === 'prerequisite_failed';
+      if (step.skipped && !(cascadeSkipped && regraded)) continue;
       if (countedAsFailed.has(step)) continue;
       step.passed = true;
       step.skipped = true;
@@ -1317,7 +1326,8 @@ function applyBranchSetGrading(
       delete step.error;
       delete step.adcp_error;
       delete step.counts_toward_failure;
-      skippedDelta++;
+      // A cascade skip was already counted as skipped by the phase loop.
+      if (!cascadeSkipped) skippedDelta++;
       regraded = true;
     }
     if (regraded) {

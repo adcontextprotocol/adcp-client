@@ -789,4 +789,95 @@ phases:
       server.close();
     }
   });
+
+  it('re-grades a moot peer step that was cascade-skipped as prerequisite_failed, so the storyboard is not left partial', async () => {
+    // Regression for adcontextprotocol/adcp-client#3942. Mirrors
+    // account_requests for a seller that resolves the request itself: the
+    // sign-up peer (declared FIRST) has two stateful steps; its first step
+    // fails, so its second step is cascade-skipped with `prerequisite_failed`.
+    // The resolve-directly peer (declared SECOND) passes and contributes.
+    // The first step was re-graded `peer_branch_taken`, but the second kept
+    // `prerequisite_failed`: the post-pass skipped every step already marked
+    // skipped, and compliance reads `prerequisite_failed` as a coverage gap,
+    // so the storyboard graded `partial` for a conformant seller.
+    const { server, url } = await startStub(500, {});
+    try {
+      const step = (id, expectedStatus, contributes = true) => ({
+        id,
+        title: id,
+        task: 'list_creatives',
+        auth: 'none',
+        expect_error: true,
+        stateful: true,
+        ...(contributes && { contributes_to: 'sign_up_outcome' }),
+        validations: [{ check: 'http_status', value: expectedStatus, description: '' }],
+      });
+      const storyboard = {
+        id: 'moot_peer_cascade_sb',
+        version: '1.0.0',
+        title: 'Moot peer with a stateful cascade',
+        category: 'test',
+        summary: '',
+        narrative: '',
+        agent: { interaction_model: '*', capabilities: [] },
+        caller: { role: 'buyer_agent' },
+        phases: [
+          {
+            id: 'buyer_sign_up',
+            title: 'buyer_sign_up',
+            optional: true,
+            branch_set: { id: 'sign_up_outcome', semantics: 'any_of' },
+            // The first step fails vs the 500 stub; the second is cascade-skipped.
+            steps: [step('open_needing_sign_up', 200, false), step('complete_sign_up', 200)],
+          },
+          {
+            id: 'open_resolves_directly',
+            title: 'open_resolves_directly',
+            optional: true,
+            branch_set: { id: 'sign_up_outcome', semantics: 'any_of' },
+            steps: [step('open_without_sign_up', 500)],
+          },
+          {
+            id: 'sign_up_assert',
+            title: 'sign_up_assert',
+            steps: [
+              {
+                id: 'assert_sign_up_outcome',
+                title: 'assert',
+                task: 'assert_contribution',
+                validations: [{ check: 'any_of', allowed_values: ['sign_up_outcome'], description: '' }],
+              },
+            ],
+          },
+        ],
+      };
+      const result = await runStoryboard(url, storyboard, runOpts);
+      const [openNeeding, completeSignUp] = result.phases[0].steps;
+      const openWithout = result.phases[1].steps[0];
+
+      assert.strictEqual(openWithout.passed, true, 'the resolve-directly peer contributes');
+      assert.strictEqual(openNeeding.skip_reason, 'peer_branch_taken');
+
+      // The cascade-skipped step is moot for the same reason as its failed
+      // predecessor: a peer took the flag.
+      assert.strictEqual(completeSignUp.skipped, true);
+      assert.strictEqual(completeSignUp.passed, true);
+      assert.strictEqual(completeSignUp.skip_reason, 'peer_branch_taken');
+      assert.strictEqual(completeSignUp.skip.reason, 'peer_branch_taken');
+      assert.strictEqual(
+        completeSignUp.skip.detail,
+        'sign_up_outcome contributed by open_resolves_directly.open_without_sign_up — buyer_sign_up is moot'
+      );
+      assert.strictEqual(completeSignUp.error, undefined, 'residual prerequisite error cleared on re-grade');
+
+      assert.strictEqual(result.phases[0].passed, true, 'moot peer phase grades passed');
+      assert.strictEqual(result.overall_passed, true);
+      assert.strictEqual(result.failed_count, 0);
+      // Both moot steps count once as skipped: re-grading an already-skipped
+      // step must not count it twice.
+      assert.strictEqual(result.skipped_count, 2);
+    } finally {
+      server.close();
+    }
+  });
 });
