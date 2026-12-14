@@ -20,6 +20,7 @@ const { MemoryLedgerStore } = require('../helpers/memory-reporting-ledger-store.
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
+const FIVE_MINUTES = 300_000;
 const SLA_SECONDS = 3_600;
 const RECOVERY_SECONDS = 3_600;
 
@@ -37,15 +38,27 @@ async function harness({
   rows = [{ media_buy_id: 'fixture-media-buy', impressions: 3, spend: '1.2500' }],
   recoverySeconds = RECOVERY_SECONDS,
   restatementMilliseconds,
+  periodMilliseconds = DAY,
+  feedPurpose = 'analytics',
 } = {}) {
   const store = new MemoryLedgerStore();
   const request = redactedReportingSourceRequestV1();
   let currentRows = rows;
-  const source = createInlineReportingSourceExecutor(() => currentRows, redactedReportingSourceOfferingV1);
+  const offering = structuredClone(redactedReportingSourceOfferingV1);
+  if (periodMilliseconds < DAY) {
+    offering.offeringId = `fixture-subday-${periodMilliseconds}`;
+    offering.windowing.minimumWindow = 'PT5M';
+    offering.windowing.maximumWindow = 'PT5M';
+    offering.cadence.fastestSafeCadence = 'PT5M';
+  }
+  const fetchRows = () => currentRows;
+  const source = createInlineReportingSourceExecutor(fetchRows, offering, {
+    ...(periodMilliseconds < DAY ? { windowDeliveryFetch: fetchRows, replayRetention: { evictSettled: true } } : {}),
+  });
   const producer = createReportingProducer({
     store,
     source,
-    offerings: [redactedReportingSourceOfferingV1],
+    offerings: [offering],
     contact: { name: 'Reporting operations' },
   });
   const anchor = Date.parse(request.period.start);
@@ -54,9 +67,9 @@ async function harness({
     sourceScope: request.sourceScope,
     delivery_config_id: request.delivery_config_id,
     delivery_config_version: request.delivery_config_version,
-    offeringId: request.offeringId,
+    offeringId: offering.offeringId,
     report_definition_id: request.report_definition_id,
-    feedPurpose: 'analytics',
+    feedPurpose,
     requiredFinality: 'snapshot',
     requestedMetrics: request.requestedMetrics,
     requestedDimensions: request.requestedDimensions,
@@ -65,7 +78,7 @@ async function harness({
     sourceTimezone: 'UTC',
     schedule: {
       anchor: request.period.start,
-      periodMilliseconds: DAY,
+      periodMilliseconds,
       deliverySlaMilliseconds: SLA_SECONDS * 1_000,
       recoveryWindowMilliseconds: recoverySeconds * 1_000,
       ...(restatementMilliseconds ? { restatementMilliseconds } : {}),
@@ -3034,6 +3047,113 @@ describe('the buyer reads a revision when the seller lists it, not at the consum
       second.consumerStatuses.find(plan => plan.period.start === expected[2].periodStart).suppressed,
       'local_budget_exhausted',
       'the bounded second run leaves the newest incomplete revision for a later run'
+    );
+  });
+
+  test('bounded PT5M runs reserve the newest interval while historical backlog advances', async () => {
+    const seller = await harness({ periodMilliseconds: FIVE_MINUTES, feedPurpose: 'pacing' });
+    const initialPeriodCount = 24 * 12;
+    let periodCount = initialPeriodCount;
+    const expected = Array.from({ length: periodCount }, (_unused, index) =>
+      expectedPeriod(seller.request, seller.anchor + index * FIVE_MINUTES, {
+        feedPurpose: 'pacing',
+        periodEnd: new Date(seller.anchor + (index + 1) * FIVE_MINUTES).toISOString(),
+      })
+    );
+    let historicalRevisionsCommitted = 0;
+    while (historicalRevisionsCommitted < initialPeriodCount) {
+      const planned = await seller.producer.planObligations(
+        new Date(seller.anchor + periodCount * FIVE_MINUTES).toISOString()
+      );
+      assert.ok(planned.length > 0, 'the fixture fills the historical horizon in bounded planning passes');
+      const historical = await seller.producer.runWorker({
+        now: () => new Date(seller.anchor + periodCount * FIVE_MINUTES + HOUR),
+        maxIterations: 1_000,
+      });
+      historicalRevisionsCommitted += historical.revisionsCommitted;
+    }
+    assert.equal(historicalRevisionsCommitted, initialPeriodCount);
+
+    const revisionByPeriodStart = async () => {
+      const revisions = new Map();
+      for (const obligation of seller.store.obligations.values()) {
+        const [revision] = await seller.store.listRevisions(obligation.reporting_obligation_id);
+        revisions.set(obligation.period.start, revision.reporting_revision_id);
+      }
+      return revisions;
+    };
+    const initialOldestPeriod = expected[0].periodStart;
+    const reads = [];
+    const read = seller.client.getMediaBuyDelivery;
+    const systemNow = Date.now;
+    let wallClock = systemNow();
+    let readsRemaining = 0;
+    let nextHistoricalPeriod = 0;
+    seller.client.getMediaBuyDelivery = async params => {
+      reads.push(params.reporting_revision_id);
+      const response = await read(params);
+      readsRemaining -= 1;
+      wallClock += readsRemaining === 0 ? 201 : 1;
+      return response;
+    };
+
+    try {
+      Date.now = () => wallClock;
+      for (const hourlyReadCapacity of [10, 13]) {
+        const firstNewPeriod = periodCount;
+        periodCount += 12;
+        for (let index = firstNewPeriod; index < periodCount; index += 1) {
+          expected.push(
+            expectedPeriod(seller.request, seller.anchor + index * FIVE_MINUTES, {
+              feedPurpose: 'pacing',
+              periodEnd: new Date(seller.anchor + (index + 1) * FIVE_MINUTES).toISOString(),
+            })
+          );
+        }
+        await seller.producer.planObligations(new Date(seller.anchor + periodCount * FIVE_MINUTES).toISOString());
+        const current = await seller.producer.runWorker({
+          now: () => new Date(seller.anchor + periodCount * FIVE_MINUTES + HOUR),
+          maxIterations: 24,
+        });
+        assert.equal(current.revisionsCommitted, 12);
+
+        const revisions = await revisionByPeriodStart();
+        const latestPeriod = expected.at(-1);
+        const latestRevisionId = revisions.get(latestPeriod.periodStart);
+        const firstRead = reads.length;
+        readsRemaining = hourlyReadCapacity;
+        const at = seller.anchor + periodCount * FIVE_MINUTES + 3 * HOUR;
+        seller.observeAt(at);
+        const result = await seller.reconcile(at, [...expected].reverse(), {
+          request: {
+            account: seller.request.account,
+            period: { start: expected[0].periodStart, end: latestPeriod.periodEnd },
+          },
+          ledgerLimits: { maxLoadMs: 200 },
+        });
+        const runReads = reads.slice(firstRead);
+
+        assert.equal(runReads.length, hourlyReadCapacity);
+        assert.equal(runReads[0], latestRevisionId, 'the newest PT5M revision owns the reserved read');
+        assert.equal(
+          runReads[1],
+          revisions.get(expected[nextHistoricalPeriod].periodStart),
+          'the oldest pending revision follows the reserved read'
+        );
+        nextHistoricalPeriod += hourlyReadCapacity - 1;
+        assert.ok(
+          result.postedConsumerStatuses.some(status => status.reportingRevisionId === latestRevisionId),
+          'the newest PT5M revision is committed during its current hour'
+        );
+      }
+    } finally {
+      Date.now = systemNow;
+    }
+
+    const revisions = await revisionByPeriodStart();
+    assert.ok(
+      reads.includes(revisions.get(initialOldestPeriod)),
+      'the historical backlog advances after the reserved current read'
     );
   });
 
