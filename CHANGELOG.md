@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.4
+
+### Patch Changes
+
+- 28d82d8: Keep current sub-day pacing reports moving while Reliable Reporting consumers drain historical revisions.
+
 ## 17.5.3
 
 ### Patch Changes
