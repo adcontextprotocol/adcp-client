@@ -34,6 +34,7 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
+const DAY_MILLISECONDS = 86_400_000;
 
 /**
  * Ceiling on the accumulated rows of one revision read, in approximate bytes.
@@ -4396,11 +4397,12 @@ export async function reconcileReporting<TCredential = unknown>(
   const readDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
   const plans = evaluated.consumerStatuses;
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
-  // Overdue periods read first. Within that class, unfinished chains precede
-  // checks against an existing leaf, then the earliest deadline and period.
-  // A bounded run therefore advances the oldest incomplete work instead of
-  // spending every pass re-reading a leaf that is likely unchanged. Results
-  // still keep the planned order.
+  // The newest pending sub-day pacing period leads ordinary scheduled reads.
+  // The remaining work keeps overdue periods first; within that class,
+  // unfinished chains precede checks against an existing leaf, then the
+  // earliest deadline and period. A bounded run therefore keeps current
+  // pacing visible while advancing the oldest incomplete work. Results still
+  // keep the planned order.
   let readOrder = [...plans.keys()].sort((left, right) => {
     const leftPlan = plans[left]!;
     const rightPlan = plans[right]!;
@@ -4420,6 +4422,30 @@ export async function reconcileReporting<TCredential = unknown>(
     if (cursorIndex >= 0) {
       readOrder = [...readOrder.slice(cursorIndex + 1), ...readOrder.slice(0, cursorIndex + 1)];
     }
+  }
+  const newestPendingSubdayPosition = readOrder.reduce((newestPosition, planIndex, position) => {
+    const plan = plans[planIndex]!;
+    const expected = options.expectedPeriods?.[planIndex];
+    if (
+      plan.requiresConsumption !== true ||
+      plan.suppressed !== undefined ||
+      (!plan.overdue && !readEarly) ||
+      expected?.feedPurpose !== 'pacing'
+    ) {
+      return newestPosition;
+    }
+    const periodDuration = Date.parse(expected.periodEnd) - Date.parse(expected.periodStart);
+    if (!(periodDuration > 0 && periodDuration < DAY_MILLISECONDS)) return newestPosition;
+    if (newestPosition === -1) return position;
+    const newestPlan = plans[readOrder[newestPosition]!]!;
+    return plan.period.end.localeCompare(newestPlan.period.end) > 0 ? position : newestPosition;
+  }, -1);
+  if (newestPendingSubdayPosition > 0) {
+    readOrder = [
+      readOrder[newestPendingSubdayPosition]!,
+      ...readOrder.slice(0, newestPendingSubdayPosition),
+      ...readOrder.slice(newestPendingSubdayPosition + 1),
+    ];
   }
   if (options.revisionReadPriority !== undefined) {
     const priorityIndex = readOrder.findIndex(
