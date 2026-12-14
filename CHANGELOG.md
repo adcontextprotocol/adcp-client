@@ -1,5 +1,13 @@
 # Changelog
 
+## 17.5.5
+
+### Patch Changes
+
+- a6fde2c: The reporting manifest inspector accepts report definitions whose `calendar.timezone_basis` is `schedule_timezone`, as AdCP 3.3 allows. Before, it refused them, and every manifest pinning one, with `REPORT_DEFINITION_INVALID`. A `timezone` beside `schedule_timezone` is still refused.
+- dbd25e2: Persist sub-day reporting obligations before their periods close so status reads remain continuous at period boundaries.
+- 0643d7b: Preserve Reliable Reporting exact-read rotation across account generation replacement so bounded later passes retry deferred revisions without replaying consumed ledger checkpoints.
+
 ## 17.5.4
 
 ### Patch Changes
