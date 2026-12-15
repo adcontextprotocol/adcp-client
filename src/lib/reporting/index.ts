@@ -107,6 +107,8 @@ export type {
   ReportingCoverageLimitation,
   ReportingInspectionContext,
   ReportingLedger,
+  ReportingLedgerWalkCheckpointV1,
+  ReportingLedgerWalkPersistenceV1,
   ReportingLedgerLimits,
   ReportingObservation,
   ReportingConsumerStatusPlanV1,

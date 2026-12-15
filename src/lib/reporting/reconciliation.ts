@@ -242,6 +242,37 @@ export interface ReportingLedger {
   consumerStatuses?: ReportingConsumerStatus[];
 }
 
+/** Durable partial state for one snapshot-consistent reporting ledger walk. */
+export interface ReportingLedgerWalkCheckpointV1 {
+  /** SHA-256 of the account and period request this walk belongs to. */
+  requestSha256: string;
+  /** Cursor that requests the first page not represented in this checkpoint. */
+  cursor: string;
+  ledgerSnapshotId: string;
+  ledgerAsOf: string;
+  changesCheckpoint?: string;
+  changesCheckpointPresent: boolean;
+  accountId: string;
+  scope: NonNullable<GetReportingStatusResponse['scope']>;
+  totalCount?: number;
+  totalCountPresent: boolean;
+  pageCount: number;
+  seenCursors: string[];
+  obligations: ReportingObligation[];
+  revisions: ReportingRevision[];
+  materializations: ReportingMaterialization[];
+  receipts: ReportingReceipt[];
+  adjustments: ReportingAdjustment[];
+  adjustmentReceipts: ReportingAdjustmentReceipt[];
+  consumerStatuses: ReportingConsumerStatus[];
+}
+
+/** Persistence hook used by a durable consumer to resume a bounded ledger walk. */
+export interface ReportingLedgerWalkPersistenceV1 {
+  checkpoint?: ReportingLedgerWalkCheckpointV1;
+  save(checkpoint: ReportingLedgerWalkCheckpointV1 | undefined): Promise<void>;
+}
+
 export interface ReportingLedgerLimits {
   /** Cursor pages per read. Bounds the ledger walk and each revision row read. */
   maxPages?: number;
@@ -814,6 +845,9 @@ export interface ReportingConsumerStatusPlanV1 {
    * - `local_budget_exhausted` — the buyer's own read budget ran out before it
    *   could consume the revision. Self-inflicted, so it is silence rather than
    *   an `unreadable` claim against a seller that did nothing wrong.
+   * - `deferred` — the runtime deliberately limited this pass to a priority
+   *   revision. The later revision remains eligible for another pass without
+   *   claiming that any wall-clock budget expired.
    * - `deadline_unknown` — no posting deadline could be derived, so this period
    *   will never post. Two causes, both named in `reason`: a pin the buyer has
    *   to supply is missing, or the seller's own `obligation.expected_at` is
@@ -835,6 +869,7 @@ export interface ReportingConsumerStatusPlanV1 {
     | 'leaf_undisclosed'
     | 'consumption_unavailable'
     | 'local_budget_exhausted'
+    | 'deferred'
     | 'deadline_unknown'
     | 'chain_indeterminate'
     | 'posting_unavailable'
@@ -942,6 +977,8 @@ interface ReconcileReportingBaseOptions {
   maxInspectionAttempts?: number;
   inspectionRetryBaseDelayMs?: number;
   ledgerLimits?: ReportingLedgerLimits;
+  /** Durable partial snapshot used when a ledger walk spans consumer runs. */
+  ledgerWalk?: ReportingLedgerWalkPersistenceV1;
   now?: Date;
   /**
    * The seller's advertised `operations_contact`, recorded by the buyer from
@@ -1577,11 +1614,25 @@ function addImmutable<T>(map: Map<string, T>, id: string, value: T, kind: string
   map.set(id, value);
 }
 
+function ledgerWalkRequestSha256(request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>): string {
+  return createHash('sha256').update(canonicalize(request)).digest('hex');
+}
+
+function isCursorSnapshotMismatch(response: GetReportingStatusResponse): boolean {
+  return (
+    response.status === 'failed' &&
+    'errors' in response &&
+    Array.isArray(response.errors) &&
+    response.errors.some(error => error && typeof error === 'object' && error.code === 'CURSOR_SNAPSHOT_MISMATCH')
+  );
+}
+
 export async function loadReportingLedger(
   client: ReportingReconciliationClient,
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
   maxSnapshotRestarts = 2,
-  limits: ReportingLedgerLimits = {}
+  limits: ReportingLedgerLimits = {},
+  walk?: ReportingLedgerWalkPersistenceV1
 ): Promise<ReportingLedger> {
   if (!Number.isSafeInteger(maxSnapshotRestarts) || maxSnapshotRestarts < 0 || maxSnapshotRestarts > 10) {
     throw new ReportingReconciliationError(
@@ -1608,6 +1659,14 @@ export async function loadReportingLedger(
       'maxLoadMs must be an integer from 1 through 3600000'
     );
   }
+  const requestSha256 = ledgerWalkRequestSha256(request);
+  let resumed = walk?.checkpoint;
+  let persistedWalk = resumed !== undefined;
+  if (resumed && resumed.requestSha256 !== requestSha256) {
+    await walk?.save(undefined);
+    resumed = undefined;
+    persistedWalk = false;
+  }
   const deadline = Date.now() + maxLoadMs;
   for (let restart = 0; restart <= maxSnapshotRestarts; restart += 1) {
     try {
@@ -1618,17 +1677,31 @@ export async function loadReportingLedger(
       const adjustments = new Map<string, ReportingAdjustment>();
       const adjustmentReceipts = new Map<string, ReportingAdjustmentReceipt>();
       const consumerStatuses = new Map<string, ReportingConsumerStatus>();
-      const seenCursors = new Set<string>();
-      let cursor: string | undefined;
-      let snapshotId: string | undefined;
-      let ledgerAsOf: string | undefined;
-      let changesCheckpoint: string | undefined;
-      let checkpointPresence: boolean | undefined;
-      let accountId: string | undefined;
-      let scope: NonNullable<GetReportingStatusResponse['scope']> | undefined;
-      let totalCount: number | undefined;
-      let totalCountPresence: boolean | undefined;
-      let pageCount = 0;
+      const checkpoint = restart === 0 ? resumed : undefined;
+      for (const item of checkpoint?.obligations ?? [])
+        addImmutable(obligations, item.reporting_obligation_id, item, 'obligation');
+      for (const item of checkpoint?.revisions ?? [])
+        addImmutable(revisions, item.reporting_revision_id, item, 'revision');
+      for (const item of checkpoint?.materializations ?? [])
+        addImmutable(materializations, item.reporting_materialization_id, item, 'materialization');
+      for (const item of checkpoint?.receipts ?? []) addImmutable(receipts, item.reporting_receipt_id, item, 'receipt');
+      for (const item of checkpoint?.adjustments ?? [])
+        addImmutable(adjustments, item.reporting_adjustment_id, item, 'adjustment');
+      for (const item of checkpoint?.adjustmentReceipts ?? [])
+        addImmutable(adjustmentReceipts, item.reporting_receipt_id, item, 'adjustment receipt');
+      for (const item of checkpoint?.consumerStatuses ?? [])
+        addImmutable(consumerStatuses, item.reporting_status_id, item, 'consumer status');
+      const seenCursors = new Set(checkpoint?.seenCursors ?? []);
+      let cursor: string | undefined = checkpoint?.cursor;
+      let snapshotId: string | undefined = checkpoint?.ledgerSnapshotId;
+      let ledgerAsOf: string | undefined = checkpoint?.ledgerAsOf;
+      let changesCheckpoint: string | undefined = checkpoint?.changesCheckpoint;
+      let checkpointPresence: boolean | undefined = checkpoint?.changesCheckpointPresent;
+      let accountId: string | undefined = checkpoint?.accountId;
+      let scope: NonNullable<GetReportingStatusResponse['scope']> | undefined = checkpoint?.scope;
+      let totalCount: number | undefined = checkpoint?.totalCount;
+      let totalCountPresence: boolean | undefined = checkpoint?.totalCountPresent;
+      let pageCount = checkpoint?.pageCount ?? 0;
 
       do {
         pageCount += 1;
@@ -1649,6 +1722,9 @@ export async function loadReportingLedger(
           'LEDGER_LIMIT_EXCEEDED',
           'get_reporting_status exceeded the reporting ledger load deadline'
         );
+        if (cursor && isCursorSnapshotMismatch(response)) {
+          throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'seller rejected the saved snapshot cursor');
+        }
         if (response.status !== 'completed' || response.view !== 'periods') {
           throw new ReportingReconciliationError(
             'STATUS_READ_FAILED',
@@ -1770,6 +1846,28 @@ export async function loadReportingLedger(
           }
           seenCursors.add(pagination.cursor);
           cursor = pagination.cursor;
+          await walk?.save({
+            requestSha256,
+            cursor,
+            ledgerSnapshotId: snapshotId,
+            ledgerAsOf,
+            ...(changesCheckpoint ? { changesCheckpoint } : {}),
+            changesCheckpointPresent: checkpointPresence,
+            accountId,
+            scope,
+            ...(totalCount !== undefined ? { totalCount } : {}),
+            totalCountPresent: totalCountPresence,
+            pageCount,
+            seenCursors: [...seenCursors],
+            obligations: [...obligations.values()],
+            revisions: [...revisions.values()],
+            materializations: [...materializations.values()],
+            receipts: [...receipts.values()],
+            adjustments: [...adjustments.values()],
+            adjustmentReceipts: [...adjustmentReceipts.values()],
+            consumerStatuses: [...consumerStatuses.values()],
+          });
+          persistedWalk = true;
         } else {
           cursor = undefined;
         }
@@ -1793,6 +1891,7 @@ export async function loadReportingLedger(
         adjustments,
         adjustmentReceipts
       );
+      if (persistedWalk) await walk?.save(undefined);
       return {
         ledgerSnapshotId: snapshotId,
         ledgerAsOf,
@@ -1808,13 +1907,13 @@ export async function loadReportingLedger(
         adjustmentReceipts: [...adjustmentReceipts.values()],
       };
     } catch (error) {
-      if (
-        !(error instanceof ReportingReconciliationError) ||
-        error.code !== 'SNAPSHOT_CHANGED' ||
-        restart === maxSnapshotRestarts
-      ) {
+      if (!(error instanceof ReportingReconciliationError) || error.code !== 'SNAPSHOT_CHANGED') {
         throw error;
       }
+      if (persistedWalk) await walk?.save(undefined);
+      resumed = undefined;
+      persistedWalk = false;
+      if (restart === maxSnapshotRestarts) throw error;
     }
   }
   throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'ledger never stabilized');
@@ -2862,6 +2961,8 @@ function suppressionReason(
       return "not posted: the seller's period.source_timezone is not a recognized IANA zone, and that value is part of the chain's logical key — record ExpectedReportingPeriod.periodSourceTimezone, or have the seller correct it";
     case 'local_budget_exhausted':
       return "not posted: the buyer's own ledgerLimits read budget ran out before the revision could be consumed";
+    case 'deferred':
+      return 'not posted: this revision was deferred while the runtime recovered a priority revision';
     case 'chain_indeterminate':
       // The draft already says which defect it was, and the two differ: a fork
       // leaves no head at all, a missing predecessor leaves one the buyer
@@ -4139,11 +4240,25 @@ export async function reconcileReporting<TCredential = unknown>(
     );
   }
   assertExpectedMemberships(options.expectedPeriods);
+  const configuredLedgerWalk = options.ledgerWalk;
+  let ledgerWalk: ReportingLedgerWalkPersistenceV1 | undefined;
+  if (configuredLedgerWalk) {
+    const activeWalk: ReportingLedgerWalkPersistenceV1 = {
+      ...(configuredLedgerWalk.checkpoint ? { checkpoint: configuredLedgerWalk.checkpoint } : {}),
+      save: async checkpoint => {
+        if (checkpoint) activeWalk.checkpoint = checkpoint;
+        else delete activeWalk.checkpoint;
+        await configuredLedgerWalk.save(checkpoint);
+      },
+    };
+    ledgerWalk = activeWalk;
+  }
   let ledger = await loadReportingLedger(
     options.client,
     options.request,
     options.maxSnapshotRestarts,
-    options.ledgerLimits
+    options.ledgerLimits,
+    ledgerWalk
   );
   const newReceipts: ReportingReceipt[] = [];
   const newAdjustmentReceipts: ReportingAdjustmentReceipt[] = [];
@@ -4366,7 +4481,8 @@ export async function reconcileReporting<TCredential = unknown>(
       options.client,
       options.request,
       options.maxSnapshotRestarts,
-      options.ledgerLimits
+      options.ledgerLimits,
+      ledgerWalk
     );
   }
 
@@ -4470,11 +4586,15 @@ export async function reconcileReporting<TCredential = unknown>(
     // attestation — that comparison includes the recomputed digest, which is
     // how a revision rewritten under a stable id gets caught.
     if (plan.suppressed !== undefined) continue;
-    if (
-      budgetExhausted ||
-      (priorityRead && plan.requiresConsumption) ||
-      (plan.requiresConsumption && Date.now() >= readDeadline)
-    ) {
+    if (priorityRead && plan.requiresConsumption) {
+      attested[index] = {
+        ...plan,
+        suppressed: 'deferred',
+        reason: suppressionReason('deferred', plan.reason),
+      };
+      continue;
+    }
+    if (budgetExhausted || (plan.requiresConsumption && Date.now() >= readDeadline)) {
       attested[index] = plan.requiresConsumption
         ? {
             ...plan,

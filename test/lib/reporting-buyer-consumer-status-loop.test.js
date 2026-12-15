@@ -798,6 +798,35 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
     assert.equal(result.postedConsumerStatuses.length, 1);
   });
 
+  test('priority-only recovery defers later revisions without claiming the read budget expired', async () => {
+    const seller = await harness();
+    await seller.producer.planObligations(new Date(seller.anchor + 2 * DAY).toISOString());
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + 2 * DAY + HOUR), maxIterations: 4 });
+    const obligations = [...seller.store.obligations.values()].sort((left, right) =>
+      left.period.start.localeCompare(right.period.start)
+    );
+    const revisions = await Promise.all(
+      obligations.map(async value => (await seller.store.listRevisions(value.reporting_obligation_id))[0])
+    );
+    assert.ok(revisions[0] && revisions[1], 'both periods published');
+    const at = seller.anchor + 2 * DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const expected = [
+      expectedPeriod(seller.request, seller.anchor),
+      expectedPeriod(seller.request, seller.anchor + DAY),
+    ];
+
+    const result = await seller.reconcile(at, expected, {
+      revisionReadPriority: revisions[0].reporting_revision_id,
+      revisionReadPriorityOnly: true,
+    });
+    const byPeriod = new Map(result.consumerStatuses.map(plan => [plan.period.start, plan]));
+
+    assert.equal(byPeriod.get(new Date(seller.anchor).toISOString()).consumerStatus, 'received');
+    assert.equal(byPeriod.get(new Date(seller.anchor + DAY).toISOString()).suppressed, 'deferred');
+    assert.notEqual(byPeriod.get(new Date(seller.anchor + DAY).toISOString()).suppressed, 'local_budget_exhausted');
+  });
+
   test('a revision-read cursor rotates a bounded run past its last attempted revision', async () => {
     const seller = await harness();
     await seller.producer.planObligations(new Date(seller.anchor + 3 * DAY).toISOString());
