@@ -1,4 +1,5 @@
 export { detectReportingContentMismatch } from './content-mismatch';
+export type { ReportingAdjustmentWithMediaBuyDeltas, ReportingMediaBuyDelta } from './adjustment-breakdown';
 export type {
   ReportingConsumedRevisionV1,
   ReportingContentMismatchV1,
