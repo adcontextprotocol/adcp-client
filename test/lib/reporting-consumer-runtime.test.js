@@ -734,13 +734,16 @@ describe('Reliable Reporting buyer runtime', () => {
       const completed = await consumer.runAccount(ACCOUNT_ID);
 
       assert.equal(completed.state, 'reconciled');
-      assert.deepEqual(calls.find(call => call.run === 2), {
-        run: 2,
-        currentPage: 2,
-        period: initialPeriod,
-        view: 'periods',
-        changesAfter: undefined,
-      });
+      assert.deepEqual(
+        calls.find(call => call.run === 2),
+        {
+          run: 2,
+          currentPage: 2,
+          period: initialPeriod,
+          view: 'periods',
+          changesAfter: undefined,
+        }
+      );
       assert.deepEqual(
         calls.filter(call => call.run === 2 && call.view === 'periods').map(call => call.currentPage),
         Array.from({ length: pageCount - 1 }, (_, index) => index + 2)
