@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.11
+
+### Patch Changes
+
+- 3f435bd: Give unread daily reports a turn after retries and current pacing reads so routine integrity checks cannot use up the entire Reliable Reporting read budget.
+
 ## 17.5.10
 
 ### Patch Changes
