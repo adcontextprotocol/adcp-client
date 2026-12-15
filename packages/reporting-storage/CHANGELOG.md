@@ -1,5 +1,14 @@
 # @adcp/reporting-storage
 
+## 0.5.2
+
+### Patch Changes
+
+- 07a1148: Bound the expanded size of compact reporting status snapshots before storing or reading them.
+- bd4e6c9: Reserve a bounded share of reporting producer claims for overdue history so continuous live pacing work cannot starve backfills.
+- Updated dependencies [bd4e6c9]
+  - @adcp/sdk@17.5.8
+
 ## 0.5.1
 
 ### Patch Changes

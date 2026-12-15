@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.8
+
+### Patch Changes
+
+- bd4e6c9: Reserve a bounded share of reporting producer claims for overdue history so continuous live pacing work cannot starve backfills.
+
 ## 17.5.7
 
 ### Patch Changes
