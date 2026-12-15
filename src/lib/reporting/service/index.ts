@@ -67,6 +67,7 @@ import {
   assertReportingCalendarDaySource,
   assertReportingLocalSubdaySchedule,
   assertReportingUtcAlignedSourceTimezone,
+  isReportingCalendarDay,
   reportingCalendarDayOrigin,
 } from '../ledger/schedule';
 import {
@@ -2034,10 +2035,6 @@ function validateDeliveryOffering(
   // every install, because only the official branch parsed the SLA.
   const advertisedSla = parseAdvertisedDuration(delivery.schedule.delivery_sla, 'delivery_sla');
   const advertisedPeriod = parseAdvertisedDuration(delivery.schedule.period_duration, 'period_duration');
-  const calendarDay =
-    delivery.schedule.period_duration === 'P1D' &&
-    delivery.schedule.alignment === 'source_timezone' &&
-    /^PT/.test(delivery.schedule.delivery_sla);
   if (delivery.supported_finality.includes('official') && source.publicationClass !== 'AUTHORITATIVE') {
     throw new TypeError('Official delivery finality requires an authoritative source offering');
   }
@@ -2088,22 +2085,20 @@ function validateDeliveryOffering(
     delivery.schedule.period_timezone_policy === 'fixed'
       ? delivery.schedule.period_timezone
       : source.sourceTimezone.ianaTimezone;
-  if (pinnedTimezone && calendarDay) {
-    assertReportingCalendarDaySource(
-      {
+  const pinnedSchedule = pinnedTimezone
+    ? {
         anchor: new Date(reportingCalendarDayOrigin(pinnedTimezone)).toISOString(),
-        periodMilliseconds: DAY_MILLISECONDS,
+        periodMilliseconds: advertisedPeriod,
         deliverySlaMilliseconds: advertisedSla,
         recoveryWindowMilliseconds: DAY_MILLISECONDS,
-        periodDuration: 'P1D',
-        alignment: 'source_timezone',
+        periodDuration: delivery.schedule.period_duration,
+        alignment: delivery.schedule.alignment,
         periodTimezone: pinnedTimezone,
         deliverySlaDuration: delivery.schedule.delivery_sla,
-      },
-      pinnedTimezone,
-      source,
-      Date.now()
-    );
+      }
+    : undefined;
+  if (pinnedTimezone && pinnedSchedule && isReportingCalendarDay(pinnedSchedule, pinnedTimezone)) {
+    assertReportingCalendarDaySource(pinnedSchedule, pinnedTimezone, source, Date.now());
   } else if (pinnedTimezone) {
     const now = Date.now();
     if (delivery.schedule.alignment === 'utc') assertReportingUtcAlignedSourceTimezone(pinnedTimezone, now);
@@ -2441,23 +2436,15 @@ function assertSupportedScheduleSemantics(
   const anchorMs = Date.parse(schedule.anchor);
   if (!Number.isFinite(anchorMs)) throw new TypeError('Reporting configuration anchor must be a valid instant');
 
-  if (
-    alignment === 'source_timezone' &&
-    offering.schedule.period_duration === 'P1D' &&
-    /^PT/.test(offering.schedule.delivery_sla)
-  ) {
-    assertReportingCalendarDaySource(
-      {
-        ...schedule,
-        periodDuration: 'P1D',
-        alignment,
-        periodTimezone: sourceTimezone,
-        deliverySlaDuration: offering.schedule.delivery_sla,
-      },
-      sourceTimezone,
-      sourceOffering,
-      Date.now()
-    );
+  const calendarDaySchedule = {
+    ...schedule,
+    periodDuration: offering.schedule.period_duration,
+    alignment,
+    periodTimezone: sourceTimezone,
+    deliverySlaDuration: offering.schedule.delivery_sla,
+  };
+  if (isReportingCalendarDay(calendarDaySchedule, sourceTimezone)) {
+    assertReportingCalendarDaySource(calendarDaySchedule, sourceTimezone, sourceOffering, Date.now());
     return;
   }
 
