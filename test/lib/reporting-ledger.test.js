@@ -2431,7 +2431,7 @@ describe('seller reporting ledger', () => {
       contract: request.contract,
     });
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
-    const [obligation] = await producer.planObligations(new Date(anchor + period).toISOString());
+    const [obligation] = await producer.planObligations(new Date(anchor + period - 1).toISOString());
 
     const initial = await producer.runWorker({ now: () => new Date(anchor + period + 1), maxIterations: 1 });
     assert.equal(initial.revisionsCommitted, 1, 'the first zero-row snapshot is a committed revision');
@@ -2544,7 +2544,7 @@ describe('seller reporting ledger', () => {
       contract: request.contract,
     });
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
-    const [obligation] = await producer.planObligations(new Date(anchor + period).toISOString());
+    const [obligation] = await producer.planObligations(new Date(anchor + period - 1).toISOString());
     await producer.runWorker({ now: () => new Date(anchor + period + 1), maxIterations: 1 });
 
     const commitRevision = store.commitRevision.bind(store);
@@ -2634,7 +2634,7 @@ describe('seller reporting ledger', () => {
       contract: request.contract,
     });
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
-    const [obligation] = await producer.planObligations(new Date(anchor + hour).toISOString());
+    const [obligation] = await producer.planObligations(new Date(anchor + hour - 1).toISOString());
     const obligationId = obligation.reporting_obligation_id;
 
     const initial = await producer.runWorker({ now: () => new Date(anchor + hour + 1), maxIterations: 1 });
@@ -3719,6 +3719,47 @@ function subdayProducerFixture({
   };
   return { calls, install, producer, store };
 }
+
+test('planning before a PT5M boundary keeps the periods view continuous after close', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+
+  await fixture.producer.planObligations('2026-01-01T00:04:59.000Z');
+  assert.equal(fixture.calls.length, 0, 'the source is not executed before the period closes');
+  const obligations = await fixture.store.listObligations();
+  assert.equal(obligations.length, 1);
+  assert.equal(obligations[0].period.end, '2026-01-01T00:05:00.000Z');
+  assert.equal(obligations[0].nextAttemptAt, '2026-01-01T00:05:00.000Z');
+
+  fixture.store.ledgerAsOf = '2026-01-01T00:05:00.001Z';
+  const response = await createReportingStatusHandler(fixture.store)(
+    {
+      account: configuration.account,
+      view: 'periods',
+      period: {
+        start: '2026-01-01T00:00:00.000Z',
+        end: '2026-01-01T00:05:00.000Z',
+      },
+    },
+    { account: configuration.account }
+  );
+  assert.equal(response.status, 'completed');
+});
+
+test('scheduled planning reserves the open PT5M period before an elapsed backlog', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+
+  const planned = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z', {
+    maxObligations: 1,
+  });
+
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].configurationId, configuration.configurationId);
+  assert.equal(planned[0].period.start, '2026-01-01T00:15:00.000Z');
+  assert.equal(planned[0].period.end, '2026-01-01T00:20:00.000Z');
+  assert.equal(fixture.calls.length, 0);
+});
 
 describe('latest closed sub-day production', () => {
   test('makes the current obligation durable before its period closes', async () => {

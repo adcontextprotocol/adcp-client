@@ -273,6 +273,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       nonnegativeInteger(maxHistory, 'maxHistoryObligationsPerSource');
       const historyBySource = new Map<string, number>();
       const created: ReportingLedgerObligationV1[] = [];
+      const openCreated: ReportingLedgerObligationV1[] = [];
       let attempted = 0;
       // Owed-set (subscription) generations own exactly the obligations written into them by
       // planSubscriptionObligations and are never grid-filled here.
@@ -286,8 +287,9 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         );
       const obligationsByAccount = new Map<string, ReportingLedgerObligationV1[]>();
       const retiredByAccount = new Map<string, { configurationId: string; periodOrdinal: number }[]>();
-      // Complete the live pass across all configurations before filling history budgets.
-      for (const historyPass of [false, true]) {
+      // Reserve open sub-day periods before planning elapsed periods and history.
+      for (const planningPass of ['open', 'live', 'history'] as const) {
+        const historyPass = planningPass === 'history';
         for (const configuration of configurations) {
           if (planOptions.configurationId && configuration.configurationId !== planOptions.configurationId) continue;
           const successor = reportingLedgerSuccessor(configuration, configurations);
@@ -364,12 +366,21 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               .map(value => value.periodOrdinal),
           ];
           const historyRemaining = maxHistory - (historyBySource.get(configuration.offeringId) ?? 0);
-          const candidates = missingOrdinals(
-            first,
-            last,
-            existingOrdinals,
-            Math.min(maxObligations - attempted, historyPass ? historyRemaining : maxObligations)
-          );
+          const currentOrdinal = schedule.floor(nowMs);
+          const candidates =
+            planningPass === 'open'
+              ? configuration.schedule.periodMilliseconds < DAY_MILLISECONDS &&
+                currentOrdinal >= first &&
+                currentOrdinal <= ownershipLast &&
+                !existingOrdinals.includes(currentOrdinal)
+                ? [currentOrdinal]
+                : []
+              : missingOrdinals(
+                  first,
+                  last,
+                  existingOrdinals,
+                  Math.min(maxObligations - attempted, historyPass ? historyRemaining : maxObligations)
+                );
           for (const ordinal of candidates) {
             attempted += 1;
             if (historyPass)
@@ -385,26 +396,30 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               throw error;
             }
             if (written.inserted) {
-              created.push(written.value);
-              await reconcileReportingStatusLifecycleV1({
-                store: options.store,
-                reporting_obligation_id: written.value.reporting_obligation_id,
-                // A fallback clock, never a pinned cutoff. `now` is this host's
-                // instant: a host running fast pinned a cutoff ahead of the
-                // database, the watermark was stamped with it, and every
-                // database-timestamped change inside that skew — a revocation,
-                // a receipt — landed behind the watermark and never made the
-                // obligation due again, so a `complete` transition and its
-                // webhook stood over state that had already contradicted it.
-                now: () => new Date(now),
-                subscribers: options.subscribers,
-              });
+              if (planningPass === 'open') {
+                openCreated.push(written.value);
+              } else {
+                created.push(written.value);
+                await reconcileReportingStatusLifecycleV1({
+                  store: options.store,
+                  reporting_obligation_id: written.value.reporting_obligation_id,
+                  // A fallback clock, never a pinned cutoff. `now` is this host's
+                  // instant: a host running fast pinned a cutoff ahead of the
+                  // database, the watermark was stamped with it, and every
+                  // database-timestamped change inside that skew — a revocation,
+                  // a receipt — landed behind the watermark and never made the
+                  // obligation due again, so a `complete` transition and its
+                  // webhook stood over state that had already contradicted it.
+                  now: () => new Date(now),
+                  subscribers: options.subscribers,
+                });
+              }
             }
-            if (attempted >= maxObligations) return created;
+            if (attempted >= maxObligations) return [...created, ...openCreated];
           }
         }
       }
-      return created;
+      return [...created, ...openCreated];
     },
 
     async runLatestClosedPeriod(input) {

@@ -3078,7 +3078,7 @@ describe('the buyer reads a revision when the seller lists it, not at the consum
       const revisions = new Map();
       for (const obligation of seller.store.obligations.values()) {
         const [revision] = await seller.store.listRevisions(obligation.reporting_obligation_id);
-        revisions.set(obligation.period.start, revision.reporting_revision_id);
+        if (revision) revisions.set(obligation.period.start, revision.reporting_revision_id);
       }
       return revisions;
     };
