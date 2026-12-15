@@ -535,12 +535,14 @@ describe('Reliable Reporting buyer runtime', () => {
     const work = revisionWork(1);
     const persistence = memoryPersistence();
     const cursors = [];
+    const changeProbes = [];
     const exactReads = [];
     let run = 1;
     const client = {
       async getReportingStatus(params, { signal }) {
         const cursor = params.pagination?.cursor;
         if (params.view === 'periods') cursors.push({ run, cursor });
+        if (params.changes_after) changeProbes.push(params.changes_after);
         if (run === 1 && cursor === 'walk-2') {
           return await new Promise((_resolve, reject) => {
             signal.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -605,12 +607,16 @@ describe('Reliable Reporting buyer runtime', () => {
 
     await assert.rejects(first.runAccount(ACCOUNT_ID), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
     await first.stop();
+    persistence.cursors.set(`${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`, {
+      checkpoint: 'checkpoint-before-saved-walk',
+      generation: 1,
+    });
     run = 2;
     const restarted = createReliableReportingConsumerV1({
       ...consumerOptions,
       ownerToken: 'buyer-worker-ledger-walk-resumed',
     });
-    const completed = await restarted.runAccount(ACCOUNT_ID);
+    const completed = await restarted.runAccount(ACCOUNT_ID, 'poll');
 
     assert.equal(completed.state, 'reconciled');
     assert.deepEqual(cursors, [
@@ -621,6 +627,7 @@ describe('Reliable Reporting buyer runtime', () => {
       { run: 2, cursor: 'walk-2' },
     ]);
     assert.deepEqual(exactReads, [work[0].revision.reporting_revision_id]);
+    assert.deepEqual(changeProbes, [], 'a saved walk resumes without an incremental probe');
     assert.equal([...persistence.revisionReads.values()][0].ledgerWalk, undefined);
     await restarted.stop();
   });
@@ -817,7 +824,8 @@ describe('Reliable Reporting buyer runtime', () => {
     let run = 0;
     let readsThisRun = 0;
     const client = {
-      async getReportingStatus() {
+      async getReportingStatus(params) {
+        if (params.changes_after) return page({ checkpoint: 'runtime-revision-checkpoint' });
         return {
           ...revisionLedgerPage(work),
           consumer_statuses: [...consumerStatuses.values()],
@@ -864,7 +872,7 @@ describe('Reliable Reporting buyer runtime', () => {
     try {
       for (run = 1; run <= 2; run += 1) {
         readsThisRun = 0;
-        const result = await consumer.runAccount(ACCOUNT_ID);
+        const result = await consumer.runAccount(ACCOUNT_ID, run === 1 ? 'manual' : 'poll');
         assert.equal(result.changesCheckpoint, 'runtime-revision-checkpoint');
         assert.deepEqual(
           [...persistence.revisionReads.values()],
@@ -874,7 +882,7 @@ describe('Reliable Reporting buyer runtime', () => {
 
       run = 3;
       readsThisRun = 0;
-      const completed = await consumer.runAccount(ACCOUNT_ID);
+      const completed = await consumer.runAccount(ACCOUNT_ID, 'poll');
 
       assert.deepEqual(
         reads.map(read => [read.run, read.reportingRevisionId]),
@@ -1150,6 +1158,61 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.equal(calls.length, beforeStatus + 1, 'a processed transport retry performs no ledger read');
     assert.equal(await consumer.handleAuthenticatedNotification({ notification_type: 'unrelated' }), null);
     await consumer.stop();
+  });
+
+  test('polls a completed ledger by changes_after and opens a full walk only when records change', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const calls = [];
+    let checkpoint = 'checkpoint-1';
+    let changed = false;
+    let failFull = false;
+    const client = {
+      async getReportingStatus(params) {
+        calls.push(params);
+        if (params.changes_after) return page({ checkpoint, total: changed ? 1 : 0 });
+        if (failFull) throw new Error('full status read failed');
+        return page({ checkpoint });
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [account(client)],
+      persistence,
+      ownerToken: 'buyer-worker-completed-poll',
+      runOnStart: false,
+    });
+    try {
+      assert.equal((await consumer.runAccount(ACCOUNT_ID)).state, 'reconciled');
+      assert.equal((await consumer.runAccount(ACCOUNT_ID, 'poll')).state, 'unchanged');
+      checkpoint = 'opaque-checkpoint-2';
+      assert.equal((await consumer.runAccount(ACCOUNT_ID, 'poll')).state, 'unchanged');
+      assert.deepEqual(
+        calls.map(call => call.changes_after),
+        [undefined, 'checkpoint-1', 'checkpoint-1']
+      );
+      assert.equal([...persistence.cursors.values()][0].checkpoint, 'opaque-checkpoint-2');
+      checkpoint = 'checkpoint-3';
+      changed = true;
+      assert.equal((await consumer.runAccount(ACCOUNT_ID, 'poll')).state, 'reconciled');
+      assert.deepEqual(
+        calls.slice(-2).map(call => call.changes_after),
+        ['opaque-checkpoint-2', undefined]
+      );
+      failFull = true;
+      await assert.rejects(consumer.runAccount(ACCOUNT_ID), /full status read failed/);
+      failFull = false;
+      await consumer.runAccount(ACCOUNT_ID, 'poll');
+      assert.equal(calls.at(-1).changes_after, undefined, 'a failed full read is retried by the next poll');
+      changed = false;
+      consumer.replaceAccounts([{ ...account(client), accountGenerationToken: 'next-generation' }]);
+      await consumer.runAccount(ACCOUNT_ID, 'poll');
+      assert.equal(calls.at(-1).changes_after, undefined, 'a replaced account starts with a full walk');
+    } finally {
+      await consumer.stop();
+    }
   });
 
   test('shares the account concurrency limit across manual runs and authenticated notifications', async () => {
