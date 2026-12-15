@@ -1,5 +1,12 @@
 # Changelog
 
+## 17.5.7
+
+### Patch Changes
+
+- adc12e4: Honor calendar-day delivery SLAs in the reporting producer so deadlines retain their local wall time across daylight-saving transitions.
+- 02a5649: Resume bounded buyer ledger walks across runs and distinguish deferred revision reads from exhausted budgets.
+
 ## 17.5.6
 
 ### Patch Changes
