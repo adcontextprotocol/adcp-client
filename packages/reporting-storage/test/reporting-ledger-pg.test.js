@@ -170,8 +170,10 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     const deliveryConfigId = 'snapshot-compaction-pt5m';
     const periodMilliseconds = 5 * 60 * 1000;
     const periodCount = 300;
+    const firstGenerationPeriods = 50;
     const finalPeriodEnd = Date.now() - 60_000;
     const firstPeriodStart = finalPeriodEnd - periodCount * periodMilliseconds;
+    const generationBoundary = firstPeriodStart + firstGenerationPeriods * periodMilliseconds;
     const mediaBuyIds = Array.from({ length: 13 }, (_, index) => `mb_snapshot_compaction_${index}`);
     const constituents = Array.from({ length: 26 }, (_, index) => ({
       ...request.coverage.constituents[0],
@@ -219,18 +221,34 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       contract: { ...request.contract, frozenContract: 'k'.repeat(500) },
       packageBindings,
       installedAt: schedule.anchor,
+      supersededAt: new Date(generationBoundary).toISOString(),
       semanticFingerprint: 'sha256:snapshot-compaction-configuration',
     };
+    const secondaryConfiguration = {
+      ...configuration,
+      configurationId: `${configurationId}-secondary`,
+      delivery_config_id: `${deliveryConfigId}-secondary`,
+      sourceScope: { ...sourceScope, frozenScope: 't'.repeat(4_500) },
+      constituents: constituents.map(constituent => ({
+        ...constituent,
+        constituentId: `${constituent.constituentId}-secondary`,
+      })),
+      installedAt: new Date(generationBoundary).toISOString(),
+      supersededAt: undefined,
+      semanticFingerprint: 'sha256:snapshot-compaction-secondary-configuration',
+    };
     await store.putConfiguration(configuration);
+    await store.putConfiguration(secondaryConfiguration);
     const obligations = Array.from({ length: periodCount }, (_, periodOrdinal) => {
       const start = firstPeriodStart + periodOrdinal * periodMilliseconds;
       const end = start + periodMilliseconds;
+      const frozenConfiguration = periodOrdinal < firstGenerationPeriods ? configuration : secondaryConfiguration;
       return {
         reporting_obligation_id: `robl_snapshot_compaction_${String(periodOrdinal).padStart(3, '0')}`,
-        configurationId,
-        account: configuration.account,
-        sourceScope,
-        delivery_config_id: deliveryConfigId,
+        configurationId: frozenConfiguration.configurationId,
+        account: frozenConfiguration.account,
+        sourceScope: frozenConfiguration.sourceScope,
+        delivery_config_id: frozenConfiguration.delivery_config_id,
         delivery_config_version: 1,
         periodOrdinal,
         offeringId: request.offeringId,
@@ -255,10 +273,10 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
         },
         requestedMetrics: request.requestedMetrics,
         requestedDimensions: request.requestedDimensions,
-        constituents,
+        constituents: frozenConfiguration.constituents,
         mediaBuyIds,
         sourceSettings: request.sourceSettings,
-        contract: configuration.contract,
+        contract: frozenConfiguration.contract,
         packageBindings,
         expectedAt: new Date(end + schedule.deliverySlaMilliseconds).toISOString(),
         recoveryDeadlineAt: new Date(end + schedule.recoveryWindowMilliseconds).toISOString(),
@@ -285,7 +303,9 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
     assert.ok(expandedBytes > 8 * 1024 * 1024, 'the expanded snapshot reproduces the former hard failure');
     const stored = await pool.query(
-      `SELECT byte_count, data->>'storageFormat' AS storage_format
+      `SELECT byte_count,
+              data->>'storageFormat' AS storage_format,
+              jsonb_array_length(data->'obligationTemplates') AS template_count
          FROM adcp_reporting_snapshots WHERE snapshot_id = $1`,
       [snapshot.snapshotId]
     );
@@ -296,6 +316,7 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
         `conservative 8 MiB capacity: ${estimatedObligationCapacity} obligations`
     );
     assert.equal(stored.rows[0].storage_format, 'reporting-ledger-obligation-templates-v1');
+    assert.equal(stored.rows[0].template_count, 2);
     assert.ok(compactBytes < 4 * 1024 * 1024, 'the 8784-shaped snapshot keeps at least 4 MiB headroom');
 
     const fixedStore = new Proxy(store, {
@@ -310,7 +331,7 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       account: configuration.account,
       view: 'periods',
       period,
-      pagination: { max_results: 10 },
+      pagination: { max_results: firstGenerationPeriods + 1 },
     };
     const context = { account: configuration.account };
     const compactPage = await handler(statusRequest, context);
