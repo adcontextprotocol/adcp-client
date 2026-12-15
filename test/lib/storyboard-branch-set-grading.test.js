@@ -790,3 +790,128 @@ phases:
     }
   });
 });
+
+describe('branch_set any_of: within-phase cascade in a moot branch (adcp-client#3942)', () => {
+  function mootCascadeStoryboard({ rejectOptional = true } = {}) {
+    const statusStep = (id, expected, extra = {}) => ({
+      id,
+      title: id,
+      task: 'list_creatives',
+      auth: 'none',
+      expect_error: true,
+      stateful: true,
+      validations: [{ check: 'http_status', value: expected, description: `${id} expects ${expected}` }],
+      ...extra,
+    });
+    return {
+      id: 'moot_cascade_sb',
+      version: '1.0.0',
+      title: 'Moot branch cascade',
+      category: 'test',
+      summary: '',
+      narrative: '',
+      agent: { interaction_model: '*', capabilities: [] },
+      caller: { role: 'buyer_agent' },
+      phases: [
+        {
+          id: 'resolves_directly',
+          title: 'Taken branch',
+          optional: true,
+          branch_set: { id: 'outcome', semantics: 'any_of' },
+          steps: [statusStep('open_direct', 500, { contributes_to: 'outcome' })],
+        },
+        {
+          id: 'needs_sign_up',
+          title: 'Moot branch',
+          optional: rejectOptional,
+          branch_set: { id: 'outcome', semantics: 'any_of' },
+          steps: [
+            // Head step fails against the 500 stub, then cascades onto the
+            // later stateful step of the same phase.
+            statusStep('open_needing_sign_up', 200, { contributes_to: 'outcome' }),
+            statusStep('complete_sign_up', 200),
+          ],
+        },
+        {
+          id: 'gate',
+          title: 'gate',
+          steps: [
+            {
+              id: 'assert',
+              title: 'assert',
+              task: 'assert_contribution',
+              validations: [{ check: 'any_of', allowed_values: ['outcome'], description: '' }],
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  it('regrades the prerequisite_failed cascade after the moot head step as peer_branch_taken', async () => {
+    const { server, url } = await startStub(500, {});
+    try {
+      const result = await runStoryboard(url, mootCascadeStoryboard(), runOpts);
+      const [head, cascaded] = result.phases[1].steps;
+      const detail = 'outcome contributed by resolves_directly.open_direct — needs_sign_up is moot';
+
+      assert.strictEqual(head.skip_reason, 'peer_branch_taken');
+      assert.strictEqual(cascaded.step_id, 'complete_sign_up');
+      assert.strictEqual(cascaded.skipped, true);
+      assert.strictEqual(cascaded.passed, true, 'moot cascade is not a coverage gap');
+      assert.strictEqual(cascaded.skip_reason, 'peer_branch_taken');
+      assert.deepStrictEqual(cascaded.skip, { reason: 'peer_branch_taken', detail });
+      assert.strictEqual(cascaded.error, undefined, 'cascade error string cleared on re-grade');
+
+      assert.strictEqual(result.phases[1].passed, true);
+      assert.strictEqual(result.overall_passed, true);
+      assert.strictEqual(result.failed_count, 0);
+      const prerequisiteFailed = result.phases
+        .flatMap(p => p.steps)
+        .filter(s => s.skip_reason === 'prerequisite_failed');
+      assert.deepStrictEqual(prerequisiteFailed, [], 'no prerequisite_failed step left to read as a coverage gap');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('keeps a cascade that reached the moot branch from an earlier failed phase', async () => {
+    const { server, url } = await startStub(500, {});
+    try {
+      const storyboard = mootCascadeStoryboard();
+      // A required stateful setup step fails before either branch runs. The
+      // taken branch is not stateful, so it still runs and contributes.
+      storyboard.phases.unshift({
+        id: 'setup',
+        title: 'setup',
+        steps: [
+          {
+            id: 'setup_step',
+            title: 'setup',
+            task: 'list_creatives',
+            auth: 'none',
+            expect_error: true,
+            stateful: true,
+            validations: [{ check: 'http_status', value: 200, description: 'setup expects 200' }],
+          },
+        ],
+      });
+      storyboard.phases[1].steps[0].stateful = false;
+      const result = await runStoryboard(url, storyboard, runOpts);
+      const mootSteps = result.phases[2].steps;
+
+      assert.strictEqual(result.phases[0].steps[0].passed, false, 'setup failure stands');
+      assert.strictEqual(result.phases[1].steps[0].passed, true, 'taken branch contributes');
+      for (const step of mootSteps) {
+        assert.strictEqual(
+          step.skip_reason,
+          'prerequisite_failed',
+          `${step.step_id}: a cascade from another phase is not part of the moot branch`
+        );
+      }
+      assert.strictEqual(result.overall_passed, false);
+    } finally {
+      server.close();
+    }
+  });
+});

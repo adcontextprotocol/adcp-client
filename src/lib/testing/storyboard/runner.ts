@@ -1307,9 +1307,31 @@ function applyBranchSetGrading(
     if (!source || source.phaseId === phaseDef.id) continue;
     const detail = `${flag} contributed by ${source.phaseId}.${source.stepId} — ${phaseDef.id} is moot`;
     let regraded = false;
+    // A failed stateful step in the moot branch cascades `prerequisite_failed`
+    // onto the later steps of the same phase. Those skips are part of the
+    // branch the agent did not take, so they regrade with it (adcp-client#3942).
+    // Skips before the first regraded stateful failure came from an earlier
+    // phase, and skips after a standing failure (`countedAsFailed`) may be its
+    // cascade; both keep their grade.
+    const statefulStepIds = new Set(phaseDef.steps.filter(s => s.stateful).map(s => s.id));
+    let mootCascade = false;
     for (const step of phaseResult.steps) {
+      if (countedAsFailed.has(step)) {
+        mootCascade = false;
+        continue;
+      }
+      if (step.skipped && step.skip_reason === 'prerequisite_failed' && !step.passed && mootCascade) {
+        step.passed = true;
+        step.skip_reason = 'peer_branch_taken';
+        step.skip = { reason: 'peer_branch_taken', detail };
+        delete step.error;
+        delete step.adcp_error;
+        delete step.counts_toward_failure;
+        regraded = true;
+        continue;
+      }
       if (step.passed || step.skipped) continue;
-      if (countedAsFailed.has(step)) continue;
+      if (statefulStepIds.has(step.step_id)) mootCascade = true;
       step.passed = true;
       step.skipped = true;
       step.skip_reason = 'peer_branch_taken';
