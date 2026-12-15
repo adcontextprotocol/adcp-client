@@ -122,11 +122,11 @@ function account(client) {
   };
 }
 
-function revisionWork(count = 3) {
+function revisionWork(count = 3, periodMs = 86_400_000) {
   const start = Date.parse('2026-09-01T00:00:00.000Z');
   const periods = Array.from({ length: count }, (_, index) => {
-    const periodStart = new Date(start + index * 86_400_000).toISOString();
-    const periodEnd = new Date(start + (index + 1) * 86_400_000).toISOString();
+    const periodStart = new Date(start + index * periodMs).toISOString();
+    const periodEnd = new Date(start + (index + 1) * periodMs).toISOString();
     const coverage = {
       status: 'full',
       media_buy_ids: ['runtime-buy-0001'],
@@ -949,6 +949,75 @@ describe('Reliable Reporting buyer runtime', () => {
       releaseFirstRead.resolve();
       await consumer.stop();
     }
+  });
+
+  test('a cursor in hourly rechecks gives pacing and both daily revisions a turn before resuming checks', async t => {
+    const { reconcileReporting } = require('../../dist/lib/reporting/reconciliation.js');
+    function feed(version, count, duration, periodMs, purpose = 'analytics') {
+      return revisionWork(count, periodMs).map(({ obligation, revision, expected }, index) => {
+        obligation.delivery_config_version = expected.deliveryConfigVersion = version;
+        obligation.feed_purpose = expected.feedPurpose = purpose;
+        obligation.schedule.period_duration = duration;
+        obligation.schedule.alignment = 'utc';
+        delete obligation.schedule.period_anchor;
+        const definition = 'runtime-delivery-v' + version;
+        obligation.report_definition_id = revision.report_definition_id = expected.reportDefinitionId = definition;
+        obligation.reporting_obligation_id += '-' + version;
+        revision.reporting_revision_id = 'revision-' + version + '-' + index;
+        return { obligation, revision, expected };
+      });
+    }
+    const hourly = feed(5, 8, 'PT1H', 3_600_000);
+    const creative = feed(1, 1, 'P1D');
+    const packages = feed(7, 1, 'P1D');
+    const pacing = feed(8, 1, 'PT5M', 300_000, 'pacing');
+    const work = [...hourly, ...pacing, ...creative, ...packages];
+    const ledger = revisionLedgerPage(work);
+    ledger.scope.feed_purposes.push('pacing');
+    ledger.scope.delivery_config_generations = [hourly, creative, packages, pacing].map(([{ obligation }]) => ({
+      delivery_config_id: obligation.delivery_config_id,
+      delivery_config_version: obligation.delivery_config_version,
+      feed_purpose: obligation.feed_purpose,
+    }));
+    const responses = new Map(
+      work.map(({ revision }) => [revision.reporting_revision_id, exactRevisionResponse(revision)])
+    );
+    const reads = [];
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    const client = {
+      getReportingStatus: async () => ledger,
+      getMediaBuyDelivery: async ({ reporting_revision_id }) => {
+        reads.push(reporting_revision_id);
+        clock += 100;
+        return responses.get(reporting_revision_id);
+      },
+      syncReportingReceipts: async () => ({ status: 'completed', results: [] }),
+      syncReportingStatus: async ({ statuses }) => {
+        ledger.consumer_statuses.push(...statuses);
+        return {
+          status: 'completed',
+          results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
+        };
+      },
+    };
+    const reconcile = (items, revisionReadAfter, maxLoadMs) =>
+      reconcileReporting({
+        ...account(client).reconciliation,
+        expectedPeriods: items.map(item => item.expected),
+        now: new Date('2026-09-02T01:30:00Z'),
+        ledgerLimits: { maxLoadMs },
+        revisionReadAfter,
+      });
+
+    await reconcile(hourly.slice(0, 6), undefined, 1000);
+    assert.equal(ledger.consumer_statuses.length, 6);
+    reads.length = 0;
+    const first = await reconcile(work, 'revision-5-1', 400);
+    assert.deepEqual(reads, ['revision-8-0', 'revision-1-0', 'revision-7-0', 'revision-5-2']);
+    assert.equal(first.postedConsumerStatuses.length, 3);
+    await reconcile(work, reads.at(-1), 400);
+    assert.deepEqual(reads.slice(4), ['revision-8-0', 'revision-5-6', 'revision-5-7', 'revision-5-3']);
   });
 
   test('advances the change checkpoint while bounded passes drain deferred revisions', async () => {

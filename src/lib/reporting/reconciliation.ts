@@ -34,6 +34,8 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
+// Leave the cursor rotation intact after a pair of first reads.
+const RESERVED_REVISION_READS = 2;
 const DAY_MILLISECONDS = 86_400_000;
 
 /**
@@ -4528,12 +4530,9 @@ export async function reconcileReporting<TCredential = unknown>(
   const readDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
   const plans = evaluated.consumerStatuses;
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
-  // The newest pending sub-day pacing period leads ordinary scheduled reads.
-  // The remaining work keeps overdue periods first; within that class,
-  // unfinished chains precede checks against an existing leaf, then the
-  // earliest deadline and period. A bounded run therefore keeps current
-  // pacing visible while advancing the oldest incomplete work. Results still
-  // keep the planned order.
+  // Rotate the full backlog before reserving reads so each group follows
+  // the cursor. The remaining work keeps overdue periods and unfinished
+  // chains first within the rotation. Results keep the planned order.
   let readOrder = [...plans.keys()].sort((left, right) => {
     const leftPlan = plans[left]!;
     const rightPlan = plans[right]!;
@@ -4554,42 +4553,63 @@ export async function reconcileReporting<TCredential = unknown>(
       readOrder = [...readOrder.slice(cursorIndex + 1), ...readOrder.slice(0, cursorIndex + 1)];
     }
   }
-  const newestPendingSubdayPosition = readOrder.reduce((newestPosition, planIndex, position) => {
-    const plan = plans[planIndex]!;
-    const expected = options.expectedPeriods?.[planIndex];
-    if (
-      plan.requiresConsumption !== true ||
-      plan.suppressed !== undefined ||
-      (!plan.overdue && !readEarly) ||
-      expected?.feedPurpose !== 'pacing'
-    ) {
-      return newestPosition;
-    }
-    const periodDuration = Date.parse(expected.periodEnd) - Date.parse(expected.periodStart);
-    if (!(periodDuration > 0 && periodDuration < DAY_MILLISECONDS)) return newestPosition;
-    if (newestPosition === -1) return position;
-    const newestPlan = plans[readOrder[newestPosition]!]!;
-    return plan.period.end.localeCompare(newestPlan.period.end) > 0 ? position : newestPosition;
-  }, -1);
-  if (newestPendingSubdayPosition > 0) {
-    readOrder = [
-      readOrder[newestPendingSubdayPosition]!,
-      ...readOrder.slice(0, newestPendingSubdayPosition),
-      ...readOrder.slice(newestPendingSubdayPosition + 1),
-    ];
-  }
+  const priority = new Set<number>();
   if (options.revisionReadPriority !== undefined) {
-    const priorityIndex = readOrder.findIndex(
-      index => plans[index]?.reportingRevisionId === options.revisionReadPriority
-    );
-    if (priorityIndex > 0) {
-      readOrder = [
-        readOrder[priorityIndex]!,
-        ...readOrder.slice(0, priorityIndex),
-        ...readOrder.slice(priorityIndex + 1),
-      ];
+    const retry = readOrder.find(index => plans[index]!.reportingRevisionId === options.revisionReadPriority);
+    if (retry !== undefined) priority.add(retry);
+  }
+  const readable = readOrder.filter(index => {
+    const plan = plans[index]!;
+    return plan.requiresConsumption && plan.suppressed === undefined && (plan.overdue || readEarly);
+  });
+  let newestPacing: number | undefined;
+  for (const index of readable) {
+    const expected = options.expectedPeriods?.[index];
+    if (expected?.feedPurpose !== 'pacing') continue;
+    const duration = Date.parse(expected.periodEnd) - Date.parse(expected.periodStart);
+    if (!(duration > 0 && duration < DAY_MILLISECONDS)) continue;
+    if (newestPacing === undefined || plans[index]!.period.end > plans[newestPacing]!.period.end) {
+      newestPacing = index;
     }
   }
+  if (newestPacing !== undefined) priority.add(newestPacing);
+
+  // A prior statement can concern a different revision or a failed read.
+  // Only an attestation for these bytes puts the plan in the recheck queue.
+  // Cap the promotion so overdue work and integrity checks retain their turn.
+  // A local calendar day can be shorter or longer than 24 hours.
+  const dailyObligations = new Set(
+    ledger.obligations
+      .filter(obligation => obligation.schedule?.period_duration === 'P1D')
+      .map(obligation => obligation.reporting_obligation_id)
+  );
+  const daily: number[] = [];
+  const other: number[] = [];
+  for (const index of readable) {
+    if (priority.has(index)) continue;
+    const plan = plans[index]!;
+    const { statement } = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
+    if (
+      statement &&
+      statement.reporting_revision_id === plan.reportingRevisionId &&
+      (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
+      statement.observed_revision_content_sha256
+    ) {
+      continue;
+    }
+    const duration = Date.parse(plan.period.end) - Date.parse(plan.period.start);
+    if (
+      duration === DAY_MILLISECONDS ||
+      (plan.reportingObligationId && dailyObligations.has(plan.reportingObligationId))
+    ) {
+      daily.push(index);
+    } else if (other.length < RESERVED_REVISION_READS) {
+      other.push(index);
+    }
+    if (daily.length === RESERVED_REVISION_READS) break;
+  }
+  for (const index of [...daily, ...other].slice(0, RESERVED_REVISION_READS)) priority.add(index);
+  readOrder = [...priority, ...readOrder.filter(index => !priority.has(index))];
   let budgetExhausted = false;
   let priorityRead = false;
   for (const index of readOrder) {
