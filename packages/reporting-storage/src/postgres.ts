@@ -538,6 +538,7 @@ const MAX_SNAPSHOT_ITEMS = 10_000;
 // never be a hard error.
 const MAX_LIFECYCLE_RECEIPT_LEAVES = 100_000;
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_EXPANDED_SNAPSHOT_BYTES = 128 * 1024 * 1024;
 const MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT = 32;
 const MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT = 128 * 1024 * 1024;
 const MAX_CONSUMER_STATUS_BATCHES = 10_000;
@@ -6220,6 +6221,10 @@ ${managedDueArm}       )
 
 function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): StoredReportingLedgerSnapshotV1 {
   if (snapshot.obligations.length < 2) return snapshot;
+  const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+  if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+  }
   const indexesByConfiguration = new Map<string, number[]>();
   for (const [index, obligation] of snapshot.obligations.entries()) {
     const indexes = indexesByConfiguration.get(obligation.configurationId) ?? [];
@@ -6264,9 +6269,7 @@ function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): St
     obligationTemplates,
     obligations,
   };
-  return Buffer.byteLength(JSON.stringify(compact), 'utf8') < Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
-    ? compact
-    : snapshot;
+  return Buffer.byteLength(JSON.stringify(compact), 'utf8') < expandedBytes ? compact : snapshot;
 }
 
 function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1): ReportingLedgerSnapshotV1 {
@@ -6283,7 +6286,9 @@ function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1):
   }
   const templates = stored.obligationTemplates;
   if (templates.some(template => !isRecord(template))) throw new ReportingLedgerSnapshotUnavailableError();
-  const obligations = stored.obligations.map(entry => {
+  const templateBytes = templates.map(template => Buffer.byteLength(JSON.stringify(template), 'utf8'));
+  let expandedBytes = Buffer.byteLength(JSON.stringify(stored.snapshot), 'utf8') + 17;
+  const obligations = stored.obligations.map((entry, index) => {
     if (
       !isRecord(entry) ||
       !Number.isSafeInteger(entry.templateIndex) ||
@@ -6297,6 +6302,10 @@ function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1):
     if (Object.keys(entry.fields).some(key => Object.hasOwn(template, key))) {
       throw new ReportingLedgerSnapshotUnavailableError();
     }
+    const fieldsBytes = Buffer.byteLength(JSON.stringify(entry.fields), 'utf8');
+    const commonBytes = templateBytes[entry.templateIndex as number]!;
+    expandedBytes += commonBytes + fieldsBytes - 2 + (commonBytes > 2 && fieldsBytes > 2 ? 1 : 0) + (index > 0 ? 1 : 0);
+    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) throw new ReportingLedgerSnapshotUnavailableError();
     return { ...template, ...entry.fields } as unknown as ReportingLedgerObligationV1;
   });
   return { ...(stored.snapshot as Omit<ReportingLedgerSnapshotV1, 'obligations'>), obligations };

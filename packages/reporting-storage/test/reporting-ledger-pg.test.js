@@ -241,6 +241,30 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     assert.equal(JSON.stringify(compactCursorPage), JSON.stringify(legacyCursorPage));
   });
 
+  test('refuses a compact snapshot whose expanded obligations exceed the read capacity', async () => {
+    const accountId = 'snapshot-expanded-capacity';
+    const snapshot = await store.createSnapshot({ account_id: accountId, view: 'periods' });
+    const { obligations: _obligations, ...snapshotMetadata } = snapshot;
+    const compact = {
+      storageFormat: 'reporting-ledger-obligation-templates-v1',
+      snapshot: snapshotMetadata,
+      obligationTemplates: [{ frozenScope: 'x'.repeat(1024 * 1024) }],
+      obligations: Array.from({ length: 129 }, () => ({ templateIndex: 0, fields: {} })),
+    };
+    const storedJson = JSON.stringify(compact);
+    assert.ok(Buffer.byteLength(storedJson, 'utf8') < 8 * 1024 * 1024);
+    await pool.query(
+      `UPDATE adcp_reporting_snapshots
+          SET data = $2::jsonb, byte_count = $3
+        WHERE snapshot_id = $1`,
+      [snapshot.snapshotId, storedJson, Buffer.byteLength(storedJson, 'utf8')]
+    );
+    await assert.rejects(
+      () => store.readSnapshotPage(snapshot.snapshotId, accountId, undefined, 1),
+      error => error.name === 'ReportingLedgerSnapshotUnavailableError'
+    );
+  });
+
   test('unreadable issues participate in PostgreSQL health-filtered snapshots', async t => {
     const ledger = require('./helpers/ledger.js');
     const source = require('@adcp/sdk/reporting/source');
