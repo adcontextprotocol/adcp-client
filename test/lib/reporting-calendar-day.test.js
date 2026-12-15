@@ -471,6 +471,21 @@ test('calendar delivery SLAs keep local-day meaning across daylight-saving chang
   );
 });
 
+test('fixed-offset daily service keeps elapsed day SLAs on the numeric schedule', async t => {
+  const calendar = {
+    ...calendars.at(-1),
+    sla: 'P2D',
+    slaMs: 2 * 86_400_000,
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
+  const { reporting, input, context } = fixture(calendar, { service: true });
+
+  const installed = await reporting.installConfiguration(serviceInput(input), context);
+
+  assert.equal(installed.schedule.deliverySlaDuration, 'P2D');
+  assert.equal(installed.schedule.calendarRules, undefined);
+});
+
 test('calendar generation ownership uses civil boundaries and trusted accounts', async t => {
   const calendar = calendars[0];
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-03-07T12:00:00.000Z') });
