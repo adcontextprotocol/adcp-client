@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.6
+
+### Patch Changes
+
+- 180cc15: Persist open sub-day reporting obligations during scheduled planning so elapsed periods have a complete obligation history at the next boundary.
+
 ## 17.5.5
 
 ### Patch Changes
