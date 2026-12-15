@@ -24,6 +24,7 @@ import {
   type ReportingRowEvidenceV1,
 } from './content-mismatch';
 import { isReportingControlTotals, isReportingReceiptEvidence, isReportingVerificationEvidence } from './evidence';
+import { validReportingMediaBuyDeltas, type ReportingAdjustmentWithMediaBuyDeltas } from './adjustment-breakdown';
 import {
   createReportingManifestInspector,
   ReportingInspectionError,
@@ -230,7 +231,7 @@ export interface ReportingLedger {
   materializations: ReportingMaterialization[];
   receipts: ReportingReceipt[];
   /** Immutable post-official billing corrections visible in this snapshot. */
-  adjustments?: ReportingAdjustment[];
+  adjustments?: ReportingAdjustmentWithMediaBuyDeltas[];
   /** This authenticated consumer's append-only acknowledgement history for corrections. */
   adjustmentReceipts?: ReportingAdjustmentReceipt[];
   /**
@@ -262,7 +263,7 @@ export interface ReportingLedgerWalkCheckpointV1 {
   revisions: ReportingRevision[];
   materializations: ReportingMaterialization[];
   receipts: ReportingReceipt[];
-  adjustments: ReportingAdjustment[];
+  adjustments: ReportingAdjustmentWithMediaBuyDeltas[];
   adjustmentReceipts: ReportingAdjustmentReceipt[];
   consumerStatuses: ReportingConsumerStatus[];
 }
@@ -992,7 +993,7 @@ interface ReconcileReportingBaseOptions {
    * A rejection sends a receipt with ADJUSTMENT_POLICY_REJECTED.
    */
   evaluateAdjustment?: (input: {
-    adjustment: ReportingAdjustment;
+    adjustment: ReportingAdjustmentWithMediaBuyDeltas;
     revision: ReportingRevision;
     signal: AbortSignal;
   }) => 'accept' | 'reject' | 'defer' | Promise<'accept' | 'reject' | 'defer'>;
@@ -1581,6 +1582,10 @@ function adjustmentValidationCodes(adjustment: ReportingAdjustment, revision: Re
         break;
       }
     }
+  }
+
+  if (!validReportingMediaBuyDeltas(adjustment, revision)) {
+    rejectionCodes.push('MEDIA_BUY_DELTA_MISMATCH');
   }
 
   const periodStart = Date.parse(adjustment.accounting_period.start);
