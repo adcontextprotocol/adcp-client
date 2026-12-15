@@ -1,5 +1,13 @@
 # @adcp/reporting-storage
 
+## 0.5.1
+
+### Patch Changes
+
+- e23a42b: Compact repeated obligation fields in durable reporting status snapshots while retaining compatibility with existing snapshots.
+- Updated dependencies [180cc15]
+  - @adcp/sdk@17.5.6
+
 ## 0.5.0
 
 ### Minor Changes
