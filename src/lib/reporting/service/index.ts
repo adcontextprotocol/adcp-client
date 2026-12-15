@@ -2034,9 +2034,7 @@ function validateDeliveryOffering(
   // every install, because only the official branch parsed the SLA.
   const advertisedSla = parseAdvertisedDuration(delivery.schedule.delivery_sla, 'delivery_sla');
   const advertisedPeriod = parseAdvertisedDuration(delivery.schedule.period_duration, 'period_duration');
-  const calendarDay =
-    delivery.schedule.period_duration === 'P1D' &&
-    delivery.schedule.alignment === 'source_timezone';
+  const calendarDay = delivery.schedule.period_duration === 'P1D' && delivery.schedule.alignment === 'source_timezone';
   if (delivery.supported_finality.includes('official') && source.publicationClass !== 'AUTHORITATIVE') {
     throw new TypeError('Official delivery finality requires an authoritative source offering');
   }
@@ -2440,10 +2438,7 @@ function assertSupportedScheduleSemantics(
   const anchorMs = Date.parse(schedule.anchor);
   if (!Number.isFinite(anchorMs)) throw new TypeError('Reporting configuration anchor must be a valid instant');
 
-  if (
-    alignment === 'source_timezone' &&
-    offering.schedule.period_duration === 'P1D'
-  ) {
+  if (alignment === 'source_timezone' && offering.schedule.period_duration === 'P1D') {
     assertReportingCalendarDaySource(
       {
         ...schedule,

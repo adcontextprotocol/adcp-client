@@ -469,7 +469,6 @@ test('calendar delivery SLAs keep local-day meaning across daylight-saving chang
     ['2026-03-16T04:00:00.000Z', '2026-03-17T04:00:00.000Z'],
     'P8D preserves the local midnight deadline instead of adding 192 elapsed hours'
   );
-
 });
 
 test('calendar generation ownership uses civil boundaries and trusted accounts', async t => {
