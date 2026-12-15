@@ -5,6 +5,7 @@ import type {
   ReportingCheckpoint,
   ReportingCheckpointKey,
   ReportingCheckpointStore,
+  ReportingLedgerWalkCheckpointV1,
   ReportingPendingConsumerStatus,
   ReportingPendingConsumerStatusKey,
   ReportingPendingConsumerStatusStore,
@@ -13,6 +14,7 @@ import type {
 
 const DEFAULT_PREFIX = 'adcp_reporting_consumer';
 const MAX_JSON_BYTES = 256 * 1024;
+const MAX_LEDGER_WALK_STATE_BYTES = 32 * 1024 * 1024;
 const MAX_CHECKPOINT_BYTES = 16 * 1024;
 const RETRYABLE_POSTGRES_CODES = new Set([
   '08001', // SQL client unable to establish a connection
@@ -54,6 +56,7 @@ export interface ReportingChangesCheckpointV1 {
 export interface ReportingRevisionReadStateV1 {
   revisionReadAfter?: string;
   retryRevisionId?: string;
+  ledgerWalk?: ReportingLedgerWalkCheckpointV1;
 }
 
 export interface ReportingRevisionReadStateStoreV1 {
@@ -760,12 +763,18 @@ function revisionReadStateKey(key: ReportingChangesCheckpointKeyV1): string {
 }
 
 function revisionReadState(value: ReportingRevisionReadStateV1): ReportingRevisionReadStateV1 {
-  const state = jsonObject(value, 'revision read state');
+  const state = jsonObject(value, 'revision read state', MAX_LEDGER_WALK_STATE_BYTES);
   if (state.revisionReadAfter !== undefined) {
     assertBoundedString(state.revisionReadAfter, 'revisionReadAfter', 512);
   }
   if (state.retryRevisionId !== undefined) {
     assertBoundedString(state.retryRevisionId, 'retryRevisionId', 512);
+  }
+  if (state.ledgerWalk !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(state.ledgerWalk.requestSha256)) {
+      throw new TypeError('ledgerWalk.requestSha256 is invalid');
+    }
+    assertBoundedString(state.ledgerWalk.cursor, 'ledgerWalk.cursor', MAX_CHECKPOINT_BYTES);
   }
   return structuredClone(state);
 }
@@ -780,15 +789,15 @@ function accountKey(accountId: string): string {
   return accountId;
 }
 
-function jsonObject<T extends object>(value: T, name: string): T {
+function jsonObject<T extends object>(value: T, name: string, maxBytes = MAX_JSON_BYTES): T {
   let encoded: string;
   try {
     encoded = JSON.stringify(value);
   } catch {
     throw new TypeError(`${name} must be JSON serializable`);
   }
-  if (encoded === undefined || Buffer.byteLength(encoded, 'utf8') > MAX_JSON_BYTES) {
-    throw new RangeError(`${name} exceeds ${MAX_JSON_BYTES} bytes`);
+  if (encoded === undefined || Buffer.byteLength(encoded, 'utf8') > maxBytes) {
+    throw new RangeError(`${name} exceeds ${maxBytes} bytes`);
   }
   const parsed = JSON.parse(encoded) as unknown;
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {

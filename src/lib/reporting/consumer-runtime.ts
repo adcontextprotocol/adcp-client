@@ -669,16 +669,17 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     let revisionReadState: ReportingRevisionReadStateV1 | undefined;
     let lastRevisionRead: string | undefined;
     let interruptedRevisionRead: string | undefined;
+    const persistRevisionReadState = async (state: ReportingRevisionReadStateV1): Promise<void> => {
+      revisionReadState = state;
+      await revisionReadStateStore.put(key, state, lease);
+    };
     const persistInterruptedRevisionRead = async (): Promise<void> => {
       if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
-      await revisionReadStateStore.put(
-        key,
-        {
-          ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
-          retryRevisionId: interruptedRevisionRead,
-        },
-        lease
-      );
+      await persistRevisionReadState({
+        ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
+        retryRevisionId: interruptedRevisionRead,
+        ...(revisionReadState?.ledgerWalk ? { ledgerWalk: revisionReadState.ledgerWalk } : {}),
+      });
     };
 
     try {
@@ -742,6 +743,19 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         revisionReadAfter: revisionReadState?.revisionReadAfter,
         revisionReadPriority: revisionReadState?.retryRevisionId,
         revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
+        ledgerWalk: {
+          checkpoint: revisionReadState?.ledgerWalk,
+          save: async checkpoint => {
+            if (!accounts.has(accountKey) || leaseLost) return;
+            await persistRevisionReadState({
+              ...(revisionReadState?.revisionReadAfter
+                ? { revisionReadAfter: revisionReadState.revisionReadAfter }
+                : {}),
+              ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
+              ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
+            });
+          },
+        },
         request: withoutChangesAfter(account.reconciliation.request),
         checkpointStore: leaseGuardedCheckpointStore(options.persistence.checkpointStore, assertLeaseCurrent),
         checkpointScope: account.consumerScope,
@@ -765,15 +779,11 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       }
       if (accounts.has(accountKey)) {
         try {
-          await revisionReadStateStore.put(
-            key,
-            {
-              ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
-                ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
-                : {}),
-            },
-            lease
-          );
+          await persistRevisionReadState({
+            ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
+              ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
+              : {}),
+          });
         } catch (error) {
           await reportError(error, context);
         }

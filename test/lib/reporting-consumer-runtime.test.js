@@ -530,6 +530,192 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
+  test('resumes a paginated ledger walk across bounded account runs', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork(1);
+    const persistence = memoryPersistence();
+    const cursors = [];
+    const exactReads = [];
+    let run = 1;
+    const client = {
+      async getReportingStatus(params, { signal }) {
+        const cursor = params.pagination?.cursor;
+        if (params.view === 'periods') cursors.push({ run, cursor });
+        if (run === 1 && cursor === 'walk-2') {
+          return await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        if (cursor === undefined) {
+          return {
+            ...revisionLedgerPage(work),
+            periods: work.map(item => item.obligation),
+            revisions: work.map(item => item.revision),
+            pagination: { total_count: 2, has_more: true, cursor: 'walk-1' },
+          };
+        }
+        if (cursor === 'walk-1') {
+          return {
+            ...revisionLedgerPage(work),
+            periods: [],
+            revisions: [],
+            pagination: { total_count: 2, has_more: true, cursor: 'walk-2' },
+          };
+        }
+        return {
+          ...revisionLedgerPage(work),
+          periods: [],
+          revisions: [],
+          pagination: { total_count: 2, has_more: false },
+        };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }) {
+        exactReads.push(reporting_revision_id);
+        return exactRevisionResponse(work[0].revision);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+    };
+    const consumerOptions = {
+      accounts: [
+        {
+          ...account(client),
+          reconciliation: {
+            ...account(client).reconciliation,
+            expectedPeriods: work.map(item => item.expected),
+            ledgerLimits: { maxLoadMs: 20 },
+          },
+        },
+      ],
+      persistence,
+      ownerToken: 'buyer-worker-ledger-walk-resume',
+      runOnStart: false,
+    };
+    const first = createReliableReportingConsumerV1(consumerOptions);
+
+    await assert.rejects(first.runAccount(ACCOUNT_ID), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
+    await first.stop();
+    run = 2;
+    const restarted = createReliableReportingConsumerV1({
+      ...consumerOptions,
+      ownerToken: 'buyer-worker-ledger-walk-resumed',
+    });
+    const completed = await restarted.runAccount(ACCOUNT_ID);
+
+    assert.equal(completed.state, 'reconciled');
+    assert.deepEqual(cursors, [
+      { run: 1, cursor: undefined },
+      { run: 1, cursor: 'walk-1' },
+      { run: 1, cursor: 'walk-2' },
+      { run: 2, cursor: 'walk-1' },
+      { run: 2, cursor: 'walk-2' },
+    ]);
+    assert.deepEqual(exactReads, [work[0].revision.reporting_revision_id]);
+    assert.equal([...persistence.revisionReads.values()][0].ledgerWalk, undefined);
+    await restarted.stop();
+  });
+
+  test('restarts a resumed ledger walk when the seller rejects its snapshot cursor', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const calls = [];
+    let run = 1;
+    const client = {
+      async getReportingStatus(params, { signal }) {
+        const cursor = params.pagination?.cursor;
+        calls.push({ run, cursor });
+        if (run === 1 && cursor === 'snapshot-cursor') {
+          return await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        if (run === 1) {
+          return {
+            ...page({ checkpoint: 'checkpoint-a', total: 0, cursor: 'snapshot-cursor', hasMore: true }),
+            ledger_snapshot_id: 'snapshot-a',
+          };
+        }
+        if (cursor === 'snapshot-cursor') {
+          return {
+            status: 'failed',
+            view: 'periods',
+            failure_kind: 'operational',
+            errors: [{ code: 'CURSOR_SNAPSHOT_MISMATCH', message: 'Snapshot changed.' }],
+          };
+        }
+        return { ...page({ checkpoint: 'checkpoint-b' }), ledger_snapshot_id: 'snapshot-b' };
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [
+        {
+          ...account(client),
+          reconciliation: { ...account(client).reconciliation, ledgerLimits: { maxLoadMs: 20 } },
+        },
+      ],
+      persistence,
+      ownerToken: 'buyer-worker-ledger-walk-snapshot-change',
+      runOnStart: false,
+    });
+
+    await assert.rejects(consumer.runAccount(ACCOUNT_ID), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
+    run = 2;
+    const completed = await consumer.runAccount(ACCOUNT_ID);
+
+    assert.equal(completed.reconciliation.ledger.ledgerSnapshotId, 'snapshot-b');
+    assert.deepEqual(calls.slice(-2), [
+      { run: 2, cursor: 'snapshot-cursor' },
+      { run: 2, cursor: undefined },
+    ]);
+    await consumer.stop();
+  });
+
+  test('bounds durable writes while walking a large reporting ledger', async () => {
+    const { loadReportingLedger } = require('../../dist/lib/reporting/index.js');
+    const savedPageCounts = [];
+    const pageCount = 130;
+    const client = {
+      async getReportingStatus(params) {
+        const currentPage = params.pagination?.cursor ? Number(params.pagination.cursor.slice('page-'.length)) : 1;
+        const hasMore = currentPage < pageCount;
+        return page({
+          checkpoint: 'bounded-write-checkpoint',
+          total: 0,
+          cursor: hasMore ? `page-${currentPage + 1}` : undefined,
+          hasMore,
+          snapshot: 'bounded-write-snapshot',
+        });
+      },
+    };
+
+    await loadReportingLedger(
+      client,
+      account(client).reconciliation.request,
+      2,
+      { maxPages: 200 },
+      {
+        async save(checkpoint) {
+          savedPageCounts.push(checkpoint?.pageCount);
+        },
+      }
+    );
+
+    assert.deepEqual(savedPageCounts, [1, 64, 128, undefined]);
+  });
+
   test('preserves deferred revision rotation when the account generation is replaced', async () => {
     const {
       ReportingRevisionReadDeferredError,
