@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.9
+
+### Patch Changes
+
+- 5895f01: Poll completed buyer reporting ledgers through their changes checkpoint and avoid a full status walk when no seller records changed.
+
 ## 17.5.8
 
 ### Patch Changes
