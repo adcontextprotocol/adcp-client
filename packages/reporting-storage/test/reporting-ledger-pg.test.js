@@ -161,6 +161,199 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     }
   });
 
+  test('compacts repeated PT5M obligation scope without changing status page bytes', async t => {
+    const ledger = require('./helpers/ledger.js');
+    const source = require('@adcp/sdk/reporting/source');
+    const request = source.redactedReportingSourceRequestV1();
+    const accountId = 'snapshot-compaction-pt5m';
+    const configurationId = 'rcfg_snapshot_compaction_pt5m';
+    const deliveryConfigId = 'snapshot-compaction-pt5m';
+    const periodMilliseconds = 5 * 60 * 1000;
+    const periodCount = 300;
+    const firstGenerationPeriods = 50;
+    const finalPeriodEnd = Date.now() - 60_000;
+    const firstPeriodStart = finalPeriodEnd - periodCount * periodMilliseconds;
+    const generationBoundary = firstPeriodStart + firstGenerationPeriods * periodMilliseconds;
+    const mediaBuyIds = Array.from({ length: 13 }, (_, index) => `mb_snapshot_compaction_${index}`);
+    const constituents = Array.from({ length: 26 }, (_, index) => ({
+      ...request.coverage.constituents[0],
+      constituentId: `snapshot-constituent-${index}`,
+      productId: `snapshot-product-${index}`,
+      mediaBuyId: mediaBuyIds[index % mediaBuyIds.length],
+      productBinding: {
+        ...request.coverage.constituents[0].productBinding,
+        bindingId: `snapshot-binding-${index}`,
+        productId: `snapshot-product-${index}`,
+        mediaBuyId: mediaBuyIds[index % mediaBuyIds.length],
+      },
+      frozenEvidence: 'c'.repeat(480),
+    }));
+    const sourceScope = { ...request.sourceScope, frozenScope: 's'.repeat(4_500) };
+    const packageBindings = mediaBuyIds.map((mediaBuyId, index) => ({
+      packageId: `package-${index}`,
+      mediaBuyId,
+      frozenBinding: 'p'.repeat(70),
+    }));
+    const schedule = {
+      anchor: new Date(firstPeriodStart).toISOString(),
+      alignment: 'source_timezone',
+      periodMilliseconds,
+      deliverySlaMilliseconds: 20 * 60 * 1000,
+      recoveryWindowMilliseconds: 24 * 60 * 60 * 1000,
+    };
+    const configuration = {
+      configurationId,
+      account: { account_id: accountId },
+      sourceScope,
+      delivery_config_id: deliveryConfigId,
+      delivery_config_version: 1,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'pacing',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents,
+      mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule,
+      sourceSettings: request.sourceSettings,
+      contract: { ...request.contract, frozenContract: 'k'.repeat(500) },
+      packageBindings,
+      installedAt: schedule.anchor,
+      supersededAt: new Date(generationBoundary).toISOString(),
+      semanticFingerprint: 'sha256:snapshot-compaction-configuration',
+    };
+    const secondaryConfiguration = {
+      ...configuration,
+      configurationId: `${configurationId}-secondary`,
+      delivery_config_id: `${deliveryConfigId}-secondary`,
+      sourceScope: { ...sourceScope, frozenScope: 't'.repeat(4_500) },
+      constituents: constituents.map(constituent => ({
+        ...constituent,
+        constituentId: `${constituent.constituentId}-secondary`,
+      })),
+      installedAt: new Date(generationBoundary).toISOString(),
+      supersededAt: undefined,
+      semanticFingerprint: 'sha256:snapshot-compaction-secondary-configuration',
+    };
+    await store.putConfiguration(configuration);
+    await store.putConfiguration(secondaryConfiguration);
+    const obligations = Array.from({ length: periodCount }, (_, periodOrdinal) => {
+      const start = firstPeriodStart + periodOrdinal * periodMilliseconds;
+      const end = start + periodMilliseconds;
+      const frozenConfiguration = periodOrdinal < firstGenerationPeriods ? configuration : secondaryConfiguration;
+      return {
+        reporting_obligation_id: `robl_snapshot_compaction_${String(periodOrdinal).padStart(3, '0')}`,
+        configurationId: frozenConfiguration.configurationId,
+        account: frozenConfiguration.account,
+        sourceScope: frozenConfiguration.sourceScope,
+        delivery_config_id: frozenConfiguration.delivery_config_id,
+        delivery_config_version: 1,
+        periodOrdinal,
+        offeringId: request.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'pacing',
+        requiredFinality: 'snapshot',
+        period: {
+          start: new Date(start).toISOString(),
+          end: new Date(end).toISOString(),
+          sourceTimezone: 'UTC',
+        },
+        schedule,
+        scopeResolvedAt: new Date(end).toISOString(),
+        coverage: {
+          status: 'full',
+          evaluatedAt: new Date(end).toISOString(),
+          mediaBuyIds,
+          fullyCoveredMediaBuyIds: mediaBuyIds,
+          partiallyCoveredMediaBuyIds: [],
+          unsupportedMediaBuyIds: [],
+          unknownMediaBuyIds: [],
+        },
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: frozenConfiguration.constituents,
+        mediaBuyIds,
+        sourceSettings: request.sourceSettings,
+        contract: frozenConfiguration.contract,
+        packageBindings,
+        expectedAt: new Date(end + schedule.deliverySlaMilliseconds).toISOString(),
+        recoveryDeadlineAt: new Date(end + schedule.recoveryWindowMilliseconds).toISOString(),
+        publicationOffsets: [],
+        state: 'pending',
+        nextAttemptAt: '2099-01-01T00:00:00.000Z',
+        attemptCount: 0,
+        semanticFingerprint: `sha256:snapshot-compaction-${periodOrdinal}`,
+        createdAt: new Date(end).toISOString(),
+      };
+    });
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(obligations[0]), 'utf8') >= 23 * 1024,
+      'the fixture matches the per-period size seen on advertiser 8784'
+    );
+    for (const obligation of obligations) await store.putObligation(obligation);
+
+    const period = {
+      start: new Date(firstPeriodStart).toISOString(),
+      end: new Date(finalPeriodEnd).toISOString(),
+    };
+    const query = { account_id: accountId, view: 'periods', period };
+    const snapshot = await store.createSnapshot(query);
+    const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+    assert.ok(expandedBytes > 8 * 1024 * 1024, 'the expanded snapshot reproduces the former hard failure');
+    const stored = await pool.query(
+      `SELECT byte_count,
+              data->>'storageFormat' AS storage_format,
+              jsonb_array_length(data->'obligationTemplates') AS template_count
+         FROM adcp_reporting_snapshots WHERE snapshot_id = $1`,
+      [snapshot.snapshotId]
+    );
+    const compactBytes = Number(stored.rows[0].byte_count);
+    const estimatedObligationCapacity = Math.floor((periodCount * 8 * 1024 * 1024) / compactBytes);
+    t.diagnostic(
+      `300-obligation compact snapshot: ${compactBytes} bytes; expanded: ${expandedBytes} bytes; ` +
+        `conservative 8 MiB capacity: ${estimatedObligationCapacity} obligations`
+    );
+    assert.equal(stored.rows[0].storage_format, 'reporting-ledger-obligation-templates-v1');
+    assert.equal(stored.rows[0].template_count, 2);
+    assert.ok(compactBytes < 4 * 1024 * 1024, 'the 8784-shaped snapshot keeps at least 4 MiB headroom');
+
+    const fixedStore = new Proxy(store, {
+      get(target, property) {
+        if (property === 'createSnapshot') return async () => snapshot;
+        const value = target[property];
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const handler = ledger.createReportingStatusHandler(fixedStore);
+    const statusRequest = {
+      account: configuration.account,
+      view: 'periods',
+      period,
+      pagination: { max_results: firstGenerationPeriods + 1 },
+    };
+    const context = { account: configuration.account };
+    const compactPage = await handler(statusRequest, context);
+    const compactCursorPage = await handler(
+      { ...statusRequest, pagination: { max_results: 10, cursor: compactPage.pagination.cursor } },
+      context
+    );
+    await pool.query(
+      `UPDATE adcp_reporting_snapshots
+          SET data = $2::jsonb, byte_count = $3
+        WHERE snapshot_id = $1`,
+      [snapshot.snapshotId, JSON.stringify(snapshot), expandedBytes]
+    );
+    const legacyPage = await handler(statusRequest, context);
+    const legacyCursorPage = await handler(
+      { ...statusRequest, pagination: { max_results: 10, cursor: legacyPage.pagination.cursor } },
+      context
+    );
+    assert.equal(JSON.stringify(compactPage), JSON.stringify(legacyPage));
+    assert.equal(JSON.stringify(compactCursorPage), JSON.stringify(legacyCursorPage));
+  });
+
   test('period snapshot projection releases the publication lock before reading account rows', async () => {
     const accountId = 'period-projection-lock-independence';
     const ledger = require('./helpers/ledger.js');
