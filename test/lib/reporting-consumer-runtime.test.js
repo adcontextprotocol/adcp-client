@@ -632,6 +632,139 @@ describe('Reliable Reporting buyer runtime', () => {
     await restarted.stop();
   });
 
+  test('finishes a large saved ledger snapshot when a replacement advances the period window', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork(1);
+    const persistence = memoryPersistence();
+    const calls = [];
+    const exactReads = [];
+    const pageCount = 66;
+    const initialPeriod = {
+      start: '2026-09-01T00:00:00.000Z',
+      end: '2026-09-02T00:00:00.000Z',
+    };
+    const advancedPeriod = {
+      ...initialPeriod,
+      end: '2026-09-02T00:05:00.000Z',
+    };
+    let run = 1;
+    const client = {
+      async getReportingStatus(params, { signal }) {
+        const currentPage = params.pagination?.cursor ? Number(params.pagination.cursor.slice('page-'.length)) : 1;
+        calls.push({
+          run,
+          currentPage,
+          period: params.period,
+          view: params.view,
+          changesAfter: params.changes_after,
+        });
+        if (run === 1 && currentPage === 2) {
+          return await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        const hasMore = currentPage < pageCount;
+        const ledgerPage = currentPage === 1 ? revisionLedgerPage(work) : page({ checkpoint: 'window-checkpoint' });
+        return {
+          ...ledgerPage,
+          ledger_snapshot_id: 'snapshot-window-walk',
+          ledger_as_of: '2026-09-02T00:10:00.000Z',
+          changes_checkpoint: 'window-checkpoint',
+          scope: {
+            period_start: params.period.start,
+            period_end: params.period.end,
+            all_accessible_media_buys: true,
+            delivery_config_generations: [
+              {
+                delivery_config_id: 'runtime-delivery-config',
+                delivery_config_version: 1,
+                feed_purpose: 'analytics',
+              },
+            ],
+            feed_purposes: ['analytics'],
+            finality: ['snapshot'],
+            scope_closed: true,
+            coverage_complete: true,
+          },
+          pagination: {
+            total_count: 6_543,
+            has_more: hasMore,
+            ...(hasMore ? { cursor: `page-${currentPage + 1}` } : {}),
+          },
+        };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }) {
+        exactReads.push(reporting_revision_id);
+        return exactRevisionResponse(work[0].revision);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+    };
+    const configuredAccount = (generation, period) => ({
+      ...account(client),
+      accountGenerationToken: generation,
+      reconciliation: {
+        ...account(client).reconciliation,
+        request: { account: { account_id: ACCOUNT_ID }, period },
+        expectedPeriods: work.map(item => item.expected),
+        ledgerLimits: { maxLoadMs: generation === 'generation-1' ? 20 : 2_000 },
+      },
+    });
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [configuredAccount('generation-1', initialPeriod)],
+      persistence,
+      ownerToken: 'buyer-worker-window-advance',
+      runOnStart: false,
+    });
+
+    try {
+      await assert.rejects(consumer.runAccount(ACCOUNT_ID), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
+      consumer.replaceAccounts([configuredAccount('generation-2', advancedPeriod)]);
+      run = 2;
+      const completed = await consumer.runAccount(ACCOUNT_ID);
+
+      assert.equal(completed.state, 'reconciled');
+      assert.deepEqual(calls.find(call => call.run === 2), {
+        run: 2,
+        currentPage: 2,
+        period: initialPeriod,
+        view: 'periods',
+        changesAfter: undefined,
+      });
+      assert.deepEqual(
+        calls.filter(call => call.run === 2 && call.view === 'periods').map(call => call.currentPage),
+        Array.from({ length: pageCount - 1 }, (_, index) => index + 2)
+      );
+      assert.deepEqual(exactReads, [work[0].revision.reporting_revision_id]);
+      assert.equal([...persistence.revisionReads.values()][0].ledgerWalk, undefined);
+
+      run = 3;
+      await consumer.runAccount(ACCOUNT_ID);
+      assert.deepEqual(
+        calls.find(call => call.run === 3 && call.view === 'periods'),
+        {
+          run: 3,
+          currentPage: 1,
+          period: advancedPeriod,
+          view: 'periods',
+          changesAfter: undefined,
+        }
+      );
+    } finally {
+      await consumer.stop();
+    }
+  });
+
   test('restarts a resumed ledger walk when the seller rejects its snapshot cursor', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();
