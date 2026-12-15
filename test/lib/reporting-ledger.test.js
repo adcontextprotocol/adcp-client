@@ -87,6 +87,45 @@ test('history extension preserves an existing daily-to-hourly straddling handoff
   assert.deepEqual(await store.listObligations(), []);
 });
 
+test('reserves every fifth claim for overdue history across single-iteration worker passes', async () => {
+  const store = new MemoryLedgerStore();
+  const producer = createReportingProducer({
+    store,
+    source: createInlineReportingSourceExecutor(() => [], redactedReportingSourceOfferingV1),
+    offerings: [redactedReportingSourceOfferingV1],
+    contact: { name: 'Reporting operations' },
+  });
+  const now = new Date('2026-12-15T12:00:00.000Z');
+  const base = healthObligation();
+  await store.putObligation({
+    ...base,
+    reporting_obligation_id: 'obligation-starved-history',
+    history: true,
+    semanticFingerprint: 'sha256:starved-history',
+  });
+  for (let index = 0; index < 5; index += 1) {
+    await store.putObligation({
+      ...base,
+      reporting_obligation_id: `obligation-continuous-live-${index}`,
+      periodOrdinal: index + 1,
+      semanticFingerprint: `sha256:continuous-live-${index}`,
+    });
+  }
+
+  for (let pass = 0; pass < 5; pass += 1) {
+    const result = await producer.runWorker({ now: () => now, maxIterations: 1, omitLifecycleSweeps: true });
+    assert.equal(result.claimed, 1);
+  }
+
+  const history = await store.getObligation('obligation-starved-history');
+  assert.equal(history.state, 'terminal', 'the reserved claim must drain history despite continuing live work');
+  assert.equal(
+    (await store.listObligations()).filter(obligation => !obligation.history && obligation.state === 'pending').length,
+    1,
+    'fresh work retains the other four claims'
+  );
+});
+
 function sha(value) {
   return createHash('sha256').update(canonicalJsonV1(value)).digest('hex');
 }

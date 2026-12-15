@@ -1190,6 +1190,8 @@ export interface ReportingLedgerStore {
     /** Restrict the lease to one exact reporting period. */
     reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
+    /** Prefer eligible history for this claim; falls back to live work when none is ready. */
+    preferHistory?: boolean;
     /** Claim live work first; omit history for these source offering IDs once their cycle budget is spent. */
     excludeHistoryOfferingIds?: string[];
   }): Promise<ReportingLedgerLeaseV1 | null>;

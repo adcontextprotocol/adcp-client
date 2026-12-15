@@ -250,6 +250,7 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     reporting_obligation_id,
     excludeConfigurationIds = [],
     excludeHistoryOfferingIds = [],
+    preferHistory = false,
   }: {
     owner: string;
     now: string;
@@ -259,12 +260,18 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
     excludeHistoryOfferingIds?: string[];
+    preferHistory?: boolean;
   }): Promise<Row | null> {
     const revisedObligationIds = new Set(
       [...this.revisions.values()].map(revision => revision.reporting_obligation_id)
     );
     const value = [...this.obligations.values()]
-      .sort((a, b) => Number(!!a.history) - Number(!!b.history))
+      .sort(
+        (a, b) =>
+          (preferHistory ? Number(!a.history) - Number(!b.history) : Number(!!a.history) - Number(!!b.history)) ||
+          Date.parse(a.nextAttemptAt) - Date.parse(b.nextAttemptAt) ||
+          a.reporting_obligation_id.localeCompare(b.reporting_obligation_id)
+      )
       .find(
         item =>
           (!item.history || !excludeHistoryOfferingIds.includes(item.offeringId)) &&
