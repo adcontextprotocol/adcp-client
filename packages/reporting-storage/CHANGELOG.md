@@ -1,5 +1,11 @@
 # @adcp/reporting-storage
 
+## 0.3.3
+
+### Patch Changes
+
+- c987a5c: Honor reserved history claims so continuous live pacing work cannot starve overdue backfills.
+
 ## 0.3.2
 
 ### Patch Changes
