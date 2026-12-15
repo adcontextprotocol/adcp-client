@@ -1627,6 +1627,8 @@ function isCursorSnapshotMismatch(response: GetReportingStatusResponse): boolean
   );
 }
 
+const LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL = 64;
+
 export async function loadReportingLedger(
   client: ReportingReconciliationClient,
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
@@ -1678,6 +1680,7 @@ export async function loadReportingLedger(
       const adjustmentReceipts = new Map<string, ReportingAdjustmentReceipt>();
       const consumerStatuses = new Map<string, ReportingConsumerStatus>();
       const checkpoint = restart === 0 ? resumed : undefined;
+      const checkpointPageCount = checkpoint?.pageCount ?? 0;
       for (const item of checkpoint?.obligations ?? [])
         addImmutable(obligations, item.reporting_obligation_id, item, 'obligation');
       for (const item of checkpoint?.revisions ?? [])
@@ -1846,28 +1849,37 @@ export async function loadReportingLedger(
           }
           seenCursors.add(pagination.cursor);
           cursor = pagination.cursor;
-          await walk?.save({
-            requestSha256,
-            cursor,
-            ledgerSnapshotId: snapshotId,
-            ledgerAsOf,
-            ...(changesCheckpoint ? { changesCheckpoint } : {}),
-            changesCheckpointPresent: checkpointPresence,
-            accountId,
-            scope,
-            ...(totalCount !== undefined ? { totalCount } : {}),
-            totalCountPresent: totalCountPresence,
-            pageCount,
-            seenCursors: [...seenCursors],
-            obligations: [...obligations.values()],
-            revisions: [...revisions.values()],
-            materializations: [...materializations.values()],
-            receipts: [...receipts.values()],
-            adjustments: [...adjustments.values()],
-            adjustmentReceipts: [...adjustmentReceipts.values()],
-            consumerStatuses: [...consumerStatuses.values()],
-          });
-          persistedWalk = true;
+          // The checkpoint contains every deduplicated record needed to finish
+          // this snapshot. Saving every growing page would make persistence
+          // quadratic; the first new page guarantees progress, and fixed-size
+          // intervals bound replay while limiting writes to one per 64 pages.
+          if (
+            walk &&
+            (pageCount === checkpointPageCount + 1 || pageCount % LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL === 0)
+          ) {
+            await walk.save({
+              requestSha256,
+              cursor,
+              ledgerSnapshotId: snapshotId,
+              ledgerAsOf,
+              ...(changesCheckpoint ? { changesCheckpoint } : {}),
+              changesCheckpointPresent: checkpointPresence,
+              accountId,
+              scope,
+              ...(totalCount !== undefined ? { totalCount } : {}),
+              totalCountPresent: totalCountPresence,
+              pageCount,
+              seenCursors: [...seenCursors],
+              obligations: [...obligations.values()],
+              revisions: [...revisions.values()],
+              materializations: [...materializations.values()],
+              receipts: [...receipts.values()],
+              adjustments: [...adjustments.values()],
+              adjustmentReceipts: [...adjustmentReceipts.values()],
+              consumerStatuses: [...consumerStatuses.values()],
+            });
+            persistedWalk = true;
+          }
         } else {
           cursor = undefined;
         }

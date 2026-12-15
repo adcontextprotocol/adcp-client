@@ -617,6 +617,7 @@ describe('Reliable Reporting buyer runtime', () => {
       { run: 1, cursor: undefined },
       { run: 1, cursor: 'walk-1' },
       { run: 1, cursor: 'walk-2' },
+      { run: 2, cursor: 'walk-1' },
       { run: 2, cursor: 'walk-2' },
     ]);
     assert.deepEqual(exactReads, [work[0].revision.reporting_revision_id]);
@@ -680,6 +681,39 @@ describe('Reliable Reporting buyer runtime', () => {
       { run: 2, cursor: undefined },
     ]);
     await consumer.stop();
+  });
+
+  test('bounds durable writes while walking a large reporting ledger', async () => {
+    const { loadReportingLedger } = require('../../dist/lib/reporting/index.js');
+    const savedPageCounts = [];
+    const pageCount = 130;
+    const client = {
+      async getReportingStatus(params) {
+        const currentPage = params.pagination?.cursor ? Number(params.pagination.cursor.slice('page-'.length)) : 1;
+        const hasMore = currentPage < pageCount;
+        return page({
+          checkpoint: 'bounded-write-checkpoint',
+          total: 0,
+          cursor: hasMore ? `page-${currentPage + 1}` : undefined,
+          hasMore,
+          snapshot: 'bounded-write-snapshot',
+        });
+      },
+    };
+
+    await loadReportingLedger(
+      client,
+      account(client).reconciliation.request,
+      2,
+      { maxPages: 200 },
+      {
+        async save(checkpoint) {
+          savedPageCounts.push(checkpoint?.pageCount);
+        },
+      }
+    );
+
+    assert.deepEqual(savedPageCounts, [1, 64, 128, undefined]);
   });
 
   test('preserves deferred revision rotation when the account generation is replaced', async () => {
