@@ -397,6 +397,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const accounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
+  const completedWalkKeys = new Set<string>();
   const localRevisionReadStates = new Map<string, ReportingRevisionReadStateV1>();
   const revisionReadStateStore: ReportingRevisionReadStateStoreV1 = options.persistence.revisionReadStateStore ?? {
     async get(key) {
@@ -449,6 +450,14 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       }
       const key = runtimeAccountKey(account.consumerScope, account.accountId);
       if (nextAccounts.has(key)) throw new TypeError(`duplicate reporting consumer account ${account.accountId}`);
+      const prior = accounts.get(key);
+      if (
+        !prior ||
+        prior.accountGenerationToken !== account.accountGenerationToken ||
+        (account.accountGenerationToken === undefined && prior !== account)
+      ) {
+        completedWalkKeys.delete(key);
+      }
       nextAccounts.set(key, account);
       const sameId = nextById.get(account.accountId) ?? [];
       sameId.push(account);
@@ -462,6 +471,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     for (const [accountId, candidates] of nextById) accountsById.set(accountId, candidates);
     for (const key of localRevisionReadStates.keys()) {
       if (!nextAccounts.has(key)) localRevisionReadStates.delete(key);
+    }
+    for (const key of completedWalkKeys) {
+      if (!nextAccounts.has(key)) completedWalkKeys.delete(key);
     }
     for (const token of nextTokens) {
       if (token !== undefined) retiredGenerations.delete(token);
@@ -685,7 +697,14 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     try {
       const previous = await options.persistence.changesCheckpointStore.get(key);
       revisionReadState = await revisionReadStateStore.get(key);
-      const incremental = reason === 'reporting.delivery_ready' || reason === 'reporting.ledger_changed';
+      const incremental =
+        reason === 'reporting.delivery_ready' ||
+        reason === 'reporting.ledger_changed' ||
+        (reason === 'poll' &&
+          completedWalkKeys.has(accountKey) &&
+          !revisionReadState?.ledgerWalk &&
+          !revisionReadState?.retryRevisionId &&
+          !account.subscriptionExpectations);
       let cursorRecovered = false;
       if (incremental && previous) {
         try {
@@ -819,9 +838,26 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         cursorRecovered,
         reconciliation,
       };
+      if (accounts.get(accountKey) === account) {
+        if (
+          reconciliation.failedConsumerStatuses.length > 0 ||
+          reconciliation.consumerStatuses.some(
+            status =>
+              status.requiresConsumption ||
+              status.failureCode ||
+              status.suppressed === 'local_budget_exhausted' ||
+              status.suppressed === 'deferred'
+          )
+        ) {
+          completedWalkKeys.delete(accountKey);
+        } else {
+          completedWalkKeys.add(accountKey);
+        }
+      }
       await invokeHook(completed);
       return completed;
     } catch (error) {
+      if (accounts.get(accountKey) === account) completedWalkKeys.delete(accountKey);
       if (shutdownAbort.signal.aborted) {
         await persistInterruptedRevisionRead().catch(persistenceError => reportError(persistenceError, context));
         return { ...context, state: 'stopping' };
