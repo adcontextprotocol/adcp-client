@@ -545,8 +545,16 @@ const MAX_CONSUMER_STATUS_STATEMENTS = 100_000;
 const SNAPSHOT_RETENTION_MS = 15 * 60 * 1000;
 const CHECKPOINT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const COMPACT_SNAPSHOT_FORMAT = 'reporting-ledger-obligation-templates-v1';
 
 type JsonRow<T> = QueryResultRow & { data: T };
+type CompactReportingLedgerSnapshotV1 = {
+  storageFormat: typeof COMPACT_SNAPSHOT_FORMAT;
+  snapshot: Omit<ReportingLedgerSnapshotV1, 'obligations'>;
+  obligationTemplates: Array<Record<string, unknown>>;
+  obligations: Array<{ templateIndex: number; fields: Record<string, unknown> }>;
+};
+type StoredReportingLedgerSnapshotV1 = ReportingLedgerSnapshotV1 | CompactReportingLedgerSnapshotV1;
 type StoredConsumerStatusBatchResult = {
   kind: 'recorded' | 'unchanged' | 'failed';
   id: string;
@@ -4902,7 +4910,7 @@ ${managedDueArm}       )
           consumerStatusProjection,
           issues,
         };
-        const snapshotJson = JSON.stringify(snapshot);
+        const snapshotJson = JSON.stringify(compactReportingLedgerSnapshot(snapshot));
         const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
         if (snapshotBytes > MAX_SNAPSHOT_BYTES) {
           throw new Error('Reporting ledger snapshot exceeds the byte limit');
@@ -4958,12 +4966,13 @@ ${managedDueArm}       )
     positiveInteger(limit, 'limit');
     if (limit > 500) throw new RangeError('limit must not exceed 500');
     if (!UUID_PATTERN.test(snapshotId)) throw new ReportingLedgerSnapshotUnavailableError();
-    const snapshot = await this.one<ReportingLedgerSnapshotV1>(
+    const storedSnapshot = await this.one<StoredReportingLedgerSnapshotV1>(
       `SELECT data FROM adcp_reporting_snapshots
         WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
       [snapshotId, account_id]
     );
-    if (!snapshot) throw new ReportingLedgerSnapshotUnavailableError();
+    if (!storedSnapshot) throw new ReportingLedgerSnapshotUnavailableError();
+    const snapshot = expandReportingLedgerSnapshot(storedSnapshot);
     const offset = cursor ? decodeCursor(cursor, snapshot) : 0;
     const items = snapshotItems(snapshot);
     const selected = items.slice(offset, offset + limit);
@@ -6207,6 +6216,90 @@ ${managedDueArm}       )
       throw new Error('PostgresReportingLedgerStore database operation failed', { cause });
     }
   }
+}
+
+function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): StoredReportingLedgerSnapshotV1 {
+  if (snapshot.obligations.length < 2) return snapshot;
+  const indexesByConfiguration = new Map<string, number[]>();
+  for (const [index, obligation] of snapshot.obligations.entries()) {
+    const indexes = indexesByConfiguration.get(obligation.configurationId) ?? [];
+    indexes.push(index);
+    indexesByConfiguration.set(obligation.configurationId, indexes);
+  }
+  const obligationTemplates: Array<Record<string, unknown>> = [];
+  const templateIndexes = new Array<number>(snapshot.obligations.length);
+  for (const indexes of indexesByConfiguration.values()) {
+    const first = snapshot.obligations[indexes[0]!] as unknown as Record<string, unknown>;
+    const template: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(first)) {
+      const serialized = JSON.stringify(value);
+      if (
+        indexes.every(index => {
+          const obligation = snapshot.obligations[index] as unknown as Record<string, unknown>;
+          return Object.hasOwn(obligation, key) && JSON.stringify(obligation[key]) === serialized;
+        })
+      ) {
+        template[key] = value;
+      }
+    }
+    const templateIndex = obligationTemplates.push(template) - 1;
+    for (const index of indexes) templateIndexes[index] = templateIndex;
+  }
+  const obligations = snapshot.obligations.map((obligation, index) => {
+    const templateIndex = templateIndexes[index]!;
+    const template = obligationTemplates[templateIndex]!;
+    return {
+      templateIndex,
+      fields: Object.fromEntries(
+        Object.entries(obligation as unknown as Record<string, unknown>).filter(
+          ([key]) => !Object.hasOwn(template, key)
+        )
+      ),
+    };
+  });
+  const { obligations: _obligations, ...snapshotWithoutObligations } = snapshot;
+  const compact: CompactReportingLedgerSnapshotV1 = {
+    storageFormat: COMPACT_SNAPSHOT_FORMAT,
+    snapshot: snapshotWithoutObligations,
+    obligationTemplates,
+    obligations,
+  };
+  return Buffer.byteLength(JSON.stringify(compact), 'utf8') < Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
+    ? compact
+    : snapshot;
+}
+
+function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1): ReportingLedgerSnapshotV1 {
+  if (!isRecord(stored) || !Object.hasOwn(stored, 'storageFormat')) {
+    return clone(stored as ReportingLedgerSnapshotV1);
+  }
+  if (
+    stored.storageFormat !== COMPACT_SNAPSHOT_FORMAT ||
+    !isRecord(stored.snapshot) ||
+    !Array.isArray(stored.obligationTemplates) ||
+    !Array.isArray(stored.obligations)
+  ) {
+    throw new ReportingLedgerSnapshotUnavailableError();
+  }
+  const templates = stored.obligationTemplates;
+  if (templates.some(template => !isRecord(template))) throw new ReportingLedgerSnapshotUnavailableError();
+  const obligations = stored.obligations.map(entry => {
+    if (
+      !isRecord(entry) ||
+      !Number.isSafeInteger(entry.templateIndex) ||
+      (entry.templateIndex as number) < 0 ||
+      (entry.templateIndex as number) >= templates.length ||
+      !isRecord(entry.fields)
+    ) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    const template = templates[entry.templateIndex as number]!;
+    if (Object.keys(entry.fields).some(key => Object.hasOwn(template, key))) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    return { ...template, ...entry.fields } as unknown as ReportingLedgerObligationV1;
+  });
+  return { ...(stored.snapshot as Omit<ReportingLedgerSnapshotV1, 'obligations'>), obligations };
 }
 
 function snapshotItems(snapshot: ReportingLedgerSnapshotV1) {
