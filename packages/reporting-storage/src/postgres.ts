@@ -1292,9 +1292,13 @@ ${managedDueArm}       )
     leaseMilliseconds: number;
     account_id?: string;
     excludeHistoryOfferingIds?: string[];
+    preferHistory?: boolean;
   }): Promise<ReportingLedgerLeaseV1 | null> {
     positiveInteger(input.leaseMilliseconds, 'leaseMilliseconds');
     if (!Number.isFinite(Date.parse(input.now))) throw new TypeError('now must be an RFC 3339 instant');
+    const claimOrder = input.preferHistory
+      ? `(COALESCE(data->>'history', 'false') = 'true') DESC, next_attempt_at, obligation_id`
+      : `(COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id`;
     const result = await this.query<
       QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
     >(
@@ -1305,7 +1309,7 @@ ${managedDueArm}       )
             AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
             AND (COALESCE(data->>'history', 'false') <> 'true'
               OR NOT (data->>'offeringId' = ANY($5::text[])))
-          ORDER BY (COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id
+          ORDER BY ${claimOrder}
           FOR UPDATE SKIP LOCKED LIMIT 1
        )
        UPDATE adcp_reporting_obligations obligation
