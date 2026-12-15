@@ -246,6 +246,8 @@ export interface ReportingLedger {
 export interface ReportingLedgerWalkCheckpointV1 {
   /** SHA-256 of the account and period request this walk belongs to. */
   requestSha256: string;
+  /** Request pinned to the snapshot cursor until this walk completes. */
+  request?: Omit<GetReportingStatusRequest, 'view' | 'pagination'>;
   /** Cursor that requests the first page not represented in this checkpoint. */
   cursor: string;
   ledgerSnapshotId: string;
@@ -1859,6 +1861,7 @@ export async function loadReportingLedger(
           ) {
             await walk.save({
               requestSha256,
+              request,
               cursor,
               ledgerSnapshotId: snapshotId,
               ledgerAsOf,

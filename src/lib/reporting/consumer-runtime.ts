@@ -746,6 +746,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const subscriptionExpected = account.subscriptionExpectations
         ? await subscriptionExpectedPeriods(account, runSignal)
         : undefined;
+      const request = revisionReadState?.ledgerWalk?.request ?? withoutChangesAfter(account.reconciliation.request);
       const reconciliation = await reconcileReporting({
         ...account.reconciliation,
         ...(subscriptionExpected
@@ -775,7 +776,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             });
           },
         },
-        request: withoutChangesAfter(account.reconciliation.request),
+        request,
         checkpointStore: leaseGuardedCheckpointStore(options.persistence.checkpointStore, assertLeaseCurrent),
         checkpointScope: account.consumerScope,
         pendingConsumerStatusStore: leaseGuardedPendingStatusStore(
