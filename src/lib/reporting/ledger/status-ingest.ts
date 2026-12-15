@@ -23,7 +23,12 @@ import {
   resolveReportingSubscriptionPrincipalV1,
   type ReportingSubscriptionPrincipalResolverV1,
 } from './handler';
-import { isReportingCalendarDay, reportingPeriodSchedule } from './schedule';
+import {
+  hasReportingCalendarDeliverySla,
+  isReportingCalendarDay,
+  reportingDeliveryExpectedAt,
+  reportingPeriodSchedule,
+} from './schedule';
 import {
   canonicalReportingInstant,
   compareReportingInstantToOffset,
@@ -448,9 +453,21 @@ async function validateStatus(
   // Consumer absence is legal only at or after the protocol expected_at,
   // which is period.end + delivery_sla for every finality.
   const expectedOffset = configuration.schedule.deliverySlaMilliseconds;
+  const missingPrecedesExpectedAt = hasReportingCalendarDeliverySla(configuration.schedule)
+    ? compareReportingInstants(
+        status.status_as_of,
+        new Date(
+          reportingDeliveryExpectedAt(
+            configuration.schedule,
+            configuration.sourceTimezone,
+            Date.parse(status.period.end)
+          )
+        ).toISOString()
+      ) < 0
+    : compareReportingInstantToOffset(status.status_as_of, status.period.end, expectedOffset) < 0;
   if (
     (status.consumer_status === 'obligation_missing' || status.consumer_status === 'revision_missing') &&
-    compareReportingInstantToOffset(status.status_as_of, status.period.end, expectedOffset) < 0
+    missingPrecedesExpectedAt
   ) {
     throw new ReportingStatusValidationError('missing status precedes expected_at');
   }

@@ -39,6 +39,7 @@ import {
   reportingCalendarDayFingerprint,
   reportingCalendarDayRules,
   reportingCalendarDaySchedule,
+  reportingDeliveryExpectedAt,
   reportingPeriodSchedule,
 } from './schedule';
 import {
@@ -1184,7 +1185,7 @@ function planObligation(
   // delivery_sla. `officialAfterMilliseconds` is a private source-finality
   // boundary and must not move the public obligation due time.
   const expectedOffset = configuration.schedule.deliverySlaMilliseconds;
-  const expectedAt = end + expectedOffset;
+  const expectedAt = reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, end);
   const recoveryDeadlineAt = expectedAt + configuration.schedule.recoveryWindowMilliseconds;
   const semantic = {
     configurationId: configuration.configurationId,
@@ -1402,7 +1403,7 @@ function planOwedSetObligation(
   // `reporting-schedule.json`: expected_at is period.end + delivery_sla, and the offering is
   // authoritative for timing.
   const expectedOffset = configuration.schedule.deliverySlaMilliseconds;
-  const expectedAt = end + expectedOffset;
+  const expectedAt = reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, end);
   const recoveryDeadlineAt = expectedAt + configuration.schedule.recoveryWindowMilliseconds;
   const semantic = {
     configurationId: configuration.configurationId,

@@ -2036,8 +2036,7 @@ function validateDeliveryOffering(
   const advertisedPeriod = parseAdvertisedDuration(delivery.schedule.period_duration, 'period_duration');
   const calendarDay =
     delivery.schedule.period_duration === 'P1D' &&
-    delivery.schedule.alignment === 'source_timezone' &&
-    /^PT/.test(delivery.schedule.delivery_sla);
+    delivery.schedule.alignment === 'source_timezone';
   if (delivery.supported_finality.includes('official') && source.publicationClass !== 'AUTHORITATIVE') {
     throw new TypeError('Official delivery finality requires an authoritative source offering');
   }
@@ -2443,8 +2442,7 @@ function assertSupportedScheduleSemantics(
 
   if (
     alignment === 'source_timezone' &&
-    offering.schedule.period_duration === 'P1D' &&
-    /^PT/.test(offering.schedule.delivery_sla)
+    offering.schedule.period_duration === 'P1D'
   ) {
     assertReportingCalendarDaySource(
       {

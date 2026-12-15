@@ -414,6 +414,64 @@ test('calendar origin, close boundary, bounded planning and next deadline agree'
   );
 });
 
+test('calendar delivery SLAs keep local-day meaning across daylight-saving changes', async t => {
+  const calendar = {
+    ...calendars[0],
+    sla: 'P8D',
+    slaMs: 8 * 86_400_000,
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
+  const { store, reporting, input, context } = fixture(calendar, { service: true });
+
+  await reporting.installConfiguration(serviceInput(input), context);
+  const summary = await createReportingStatusHandler(store)(
+    {
+      account: input.account,
+      view: 'summary',
+      period: { start: calendar.boundaries[0], end: calendar.boundaries[2] },
+    },
+    context
+  );
+  assert.equal(summary.next_expected_at, '2026-03-16T04:00:00.000Z');
+
+  const statusAsOf = '2026-03-16T04:00:01.000Z';
+  const status = await createSyncReportingStatusHandler(store, {
+    resolveConsumerId: current => current.consumer,
+    now: () => new Date(statusAsOf),
+  })(
+    {
+      account: input.account,
+      idempotency_key: 'calendar-delivery-sla-status',
+      statuses: [
+        {
+          reporting_status_id: 'calendar-delivery-sla-status-0001',
+          delivery_config_id: input.delivery_config_id,
+          delivery_config_version: input.delivery_config_version,
+          report_definition_id: input.report_definition_id,
+          period: {
+            start: calendar.boundaries[0],
+            end: calendar.boundaries[1],
+            source_timezone: calendar.zone,
+          },
+          consumer_status: 'obligation_missing',
+          status_as_of: statusAsOf,
+        },
+      ],
+    },
+    context
+  );
+  assert.equal(status.results[0].result, 'recorded');
+
+  const planned = await reporting.producer.planObligations(calendar.boundaries[2]);
+
+  assert.deepEqual(
+    planned.map(item => item.expectedAt),
+    ['2026-03-16T04:00:00.000Z', '2026-03-17T04:00:00.000Z'],
+    'P8D preserves the local midnight deadline instead of adding 192 elapsed hours'
+  );
+
+});
+
 test('calendar generation ownership uses civil boundaries and trusted accounts', async t => {
   const calendar = calendars[0];
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-03-07T12:00:00.000Z') });
@@ -538,7 +596,7 @@ test('legacy variable-offset labels require a new generation instead of reinterp
   assert.deepEqual((await store.listConfigurations())[0], legacy);
 });
 
-test('rejects unsupported elapsed grids, calendar SLAs and incompatible source windows', async t => {
+test('rejects unsupported elapsed grids, mismatched SLAs and incompatible source windows', async t => {
   const calendar = calendars[0];
   t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
   const { producer, input } = fixture(calendar);
@@ -548,7 +606,7 @@ test('rejects unsupported elapsed grids, calendar SLAs and incompatible source w
     [{ periodDuration: 'P1M' }, /periodDuration does not describe/],
     [{ alignment: 'account_timezone', periodTimezone: undefined }, /not schedulable/],
     [{ periodTimezone: 'UTC' }, /does not match/],
-    [{ deliverySlaDuration: 'P1D', deliverySlaMilliseconds: 86_400_000 }, /changes its UTC offset/],
+    [{ deliverySlaDuration: 'P2D', deliverySlaMilliseconds: 86_400_000 }, /does not describe/],
   ]) {
     const schedule = { ...input.schedule, ...change };
     for (const key of Object.keys(schedule)) if (schedule[key] === undefined) delete schedule[key];

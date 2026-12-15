@@ -28,13 +28,16 @@ interface PeriodSchedule {
 
 /** Only this explicit identity opts into civil days. Numeric schedules stay numeric. */
 export function isReportingCalendarDay(schedule: Schedule, sourceTimezone: string): boolean {
+  const anchor = Date.parse(schedule.anchor);
   return (
     typeof sourceTimezone === 'string' &&
     sourceTimezone.length > 0 &&
     schedule.periodDuration === 'P1D' &&
     schedule.alignment === 'source_timezone' &&
     schedule.periodTimezone === sourceTimezone &&
-    (schedule.deliverySlaDuration === undefined || /^PT/.test(schedule.deliverySlaDuration))
+    (schedule.deliverySlaDuration === undefined ||
+      /^PT/.test(schedule.deliverySlaDuration) ||
+      (Number.isFinite(anchor) && reportingUtcOffsetChangesV1(sourceTimezone, anchor - HORIZON, anchor + HORIZON)))
   );
 }
 
@@ -215,6 +218,30 @@ function civilBoundary(civilOrdinal: number, timeZone: string, timeOfDay = 0): n
 
 export function reportingCalendarDayOrigin(timeZone: string): number {
   return civilBoundary(0, timeZone);
+}
+
+/** `period.end + delivery_sla`, preserving calendar days in the schedule timezone. */
+export function reportingDeliveryExpectedAt(schedule: Schedule, sourceTimezone: string, periodEnd: number): number {
+  const duration = schedule.deliverySlaDuration;
+  const calendarDays = duration === undefined ? 0 : Number(/^P(?:(\d+)D)?/.exec(duration)?.[1] ?? 0);
+  if (calendarDays === 0 || schedule.alignment === 'utc') {
+    return periodEnd + schedule.deliverySlaMilliseconds;
+  }
+  const timeZone = schedule.periodTimezone ?? sourceTimezone;
+  const wall = wallTime(periodEnd, timeZone);
+  const localDay = Math.floor(wall / DAY);
+  const timeOfDay = ((wall % DAY) + DAY) % DAY;
+  const elapsedRemainder = schedule.deliverySlaMilliseconds - calendarDays * DAY;
+  return civilBoundary(localDay + calendarDays, timeZone, timeOfDay) + elapsedRemainder;
+}
+
+/** Whether delivery_sla includes civil days whose UTC width can vary. */
+export function hasReportingCalendarDeliverySla(schedule: Schedule): boolean {
+  return (
+    schedule.alignment !== 'utc' &&
+    schedule.deliverySlaDuration !== undefined &&
+    Number(/^P(?:(\d+)D)?/.exec(schedule.deliverySlaDuration)?.[1] ?? 0) > 0
+  );
 }
 
 export function reportingCalendarDaySchedule(schedule: Schedule, sourceTimezone: string): PeriodSchedule {
@@ -577,7 +604,10 @@ export function assertReportingCalendarDayPeriod(
       sourceTimezone,
       (hour! * 3_600 + minute! * 60 + second) * 1_000
     );
-    if (ready + reportingIsoDurationMillisecondsV1(worstCaseAvailabilityLag) > end + schedule.deliverySlaMilliseconds) {
+    if (
+      ready + reportingIsoDurationMillisecondsV1(worstCaseAvailabilityLag) >
+      reportingDeliveryExpectedAt(schedule, sourceTimezone, end)
+    ) {
       throw new TypeError(
         'Official reporting delivery SLA is shorter than the source calendar finalization and availability lag'
       );

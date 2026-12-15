@@ -31,7 +31,7 @@ import {
 import { canonicalReportingInstant, compareReportingInstants } from './instant';
 import { getRevisionMetadataFromStore, readRevisionRowsFromStore } from './revision-metadata';
 import { isReportingRowStoreError } from './row-storage-errors';
-import { reportingPeriodSchedule } from './schedule';
+import { reportingDeliveryExpectedAt, reportingPeriodSchedule } from './schedule';
 import { isReportingLedgerErrorNamed } from './types';
 import type {
   ReportingConsumerMismatchEscalationV1,
@@ -1608,7 +1608,11 @@ function nextObligationDue(
   if (first > last) return [];
   const periodStartAt = schedule.boundary(first);
   if (periodStartAt >= ownershipEnd) return [];
-  return [new Date(schedule.period(first).end + expectedOffset).toISOString()];
+  return [
+    new Date(
+      reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, schedule.period(first).end)
+    ).toISOString(),
+  ];
 }
 
 function reportingLedgerConfigurationOwnershipEnd(
