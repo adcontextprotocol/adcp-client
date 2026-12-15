@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.10
+
+### Patch Changes
+
+- 95b77c2: Resume a bounded reporting ledger walk across account generations so advancing reporting windows cannot starve published revisions.
+
 ## 17.5.9
 
 ### Patch Changes
