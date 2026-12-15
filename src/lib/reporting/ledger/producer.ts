@@ -70,6 +70,7 @@ const DAY_MILLISECONDS = 86_400_000;
 const EXECUTION_DEADLINE_MS = 240_000;
 const DEFAULT_SETTLEMENT_GRACE_MS = 10_000;
 const MAX_SETTLEMENT_GRACE_MS = 30_000;
+const LIVE_CLAIMS_PER_HISTORY_CLAIM = 4;
 const MAX_REVISION_OBJECTS = 10_000;
 const MAX_REVISION_BYTES = 64 * 1024 * 1024;
 const MAX_REVISION_ROWS = 1_000_000;
@@ -77,6 +78,7 @@ const MAX_REVISION_ROWS = 1_000_000;
 class ReportingSourceConfigurationError extends Error {}
 
 export function createReportingProducer(options: CreateReportingProducerOptionsV1): ReportingProducerV1 {
+  const claimPositionByAccount = new Map<string, number>();
   const offeringById = new Map(options.offerings.map(offering => [offering.offeringId, offering]));
   if (offeringById.size !== options.offerings.length) throw new TypeError('Reporting offering IDs must be unique');
   const installedOfferings = new Map<string, ReportingSourceOfferingV1>();
@@ -747,10 +749,14 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       for (let iteration = 0; iteration < maxIterations; iteration += 1) {
         workerOptions.signal?.throwIfAborted();
         const nowValue = now();
+        const claimScope = workerOptions.account_id ?? '';
+        const claimPosition = claimPositionByAccount.get(claimScope) ?? 0;
+        claimPositionByAccount.set(claimScope, (claimPosition + 1) % (LIVE_CLAIMS_PER_HISTORY_CLAIM + 1));
         const lease = await options.store.claimObligation({
           owner,
           now: nowValue.toISOString(),
           leaseMilliseconds: DEFAULT_LEASE_MS,
+          preferHistory: claimPosition === LIVE_CLAIMS_PER_HISTORY_CLAIM,
           excludeHistoryOfferingIds: [...new Set([...historyOfferingIds, ...historyBySource.keys()])].filter(
             id => (historyBySource.get(id) ?? 0) >= maxHistory
           ),
