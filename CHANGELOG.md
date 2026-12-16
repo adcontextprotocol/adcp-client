@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.13
+
+### Patch Changes
+
+- 913b233: Report a fenced Reliable Reporting state-save conflict as lost work ownership so the next worker resumes from the durable checkpoint.
+
 ## 17.5.12
 
 ### Patch Changes
