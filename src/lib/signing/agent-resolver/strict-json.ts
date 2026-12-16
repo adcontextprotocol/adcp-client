@@ -143,15 +143,33 @@ function rejectDuplicateKeys(text: string): void {
   }
 }
 
+const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  '"': '"',
+  '\\': '\\',
+  '/': '/',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+};
+
 function readString(text: string, start: number): { value: string; end: number } {
   // text[start] is the opening quote.
+  //
+  // Unescaped runs are copied with one `slice` each and the pieces joined at
+  // the end. Appending one character at a time would make V8 build a rope with
+  // a link per character, which costs gigabytes on a signed body carrying a
+  // multi-megabyte string such as a base64 data URL (adcp-client#3981).
   let i = start + 1;
-  let out = '';
+  let runStart = i;
+  const pieces: string[] = [];
   const len = text.length;
   while (i < len) {
-    const ch = text[i]!;
-    if (ch === '"') {
-      return { value: out, end: i + 1 };
+    const code = text.charCodeAt(i);
+    if (code === 0x22) {
+      pieces.push(text.slice(runStart, i));
+      return { value: pieces.join(''), end: i + 1 };
     }
     // RFC 8259 §7: unescaped control characters (U+0000–U+001F) are forbidden
     // inside JSON strings. The platform `JSON.parse` would reject them; the
@@ -159,59 +177,35 @@ function readString(text: string, start: number): { value: string; end: number }
     // (otherwise an attacker who can inject a literal control char into a
     // brand.json key smuggles a key that the tokenizer dedupes but the
     // parser rejects, decoupling our two passes).
-    if (ch.charCodeAt(0) < 0x20) {
+    if (code < 0x20) {
       throw new StrictJsonError('invalid_json', `Unescaped control character at offset ${i} (RFC 8259 §7)`, {
         offset: i,
       });
     }
-    if (ch === '\\') {
-      const next = text[i + 1];
-      if (next === undefined) {
-        throw new StrictJsonError('invalid_json', `Unterminated escape at offset ${i}`, { offset: i });
+    if (code !== 0x5c) {
+      i++;
+      continue;
+    }
+    pieces.push(text.slice(runStart, i));
+    const next = text[i + 1];
+    if (next === undefined) {
+      throw new StrictJsonError('invalid_json', `Unterminated escape at offset ${i}`, { offset: i });
+    }
+    const simple = Object.prototype.hasOwnProperty.call(SIMPLE_ESCAPES, next) ? SIMPLE_ESCAPES[next] : undefined;
+    if (simple !== undefined) {
+      pieces.push(simple);
+      i += 2;
+    } else if (next === 'u') {
+      const hex = text.slice(i + 2, i + 6);
+      if (hex.length !== 4 || /[^0-9a-fA-F]/.test(hex)) {
+        throw new StrictJsonError('invalid_json', `Invalid unicode escape at offset ${i}`, { offset: i });
       }
-      if (next === '"' || next === '\\' || next === '/') {
-        out += next;
-        i += 2;
-        continue;
-      }
-      if (next === 'b') {
-        out += '\b';
-        i += 2;
-        continue;
-      }
-      if (next === 'f') {
-        out += '\f';
-        i += 2;
-        continue;
-      }
-      if (next === 'n') {
-        out += '\n';
-        i += 2;
-        continue;
-      }
-      if (next === 'r') {
-        out += '\r';
-        i += 2;
-        continue;
-      }
-      if (next === 't') {
-        out += '\t';
-        i += 2;
-        continue;
-      }
-      if (next === 'u') {
-        const hex = text.slice(i + 2, i + 6);
-        if (hex.length !== 4 || /[^0-9a-fA-F]/.test(hex)) {
-          throw new StrictJsonError('invalid_json', `Invalid unicode escape at offset ${i}`, { offset: i });
-        }
-        out += String.fromCharCode(parseInt(hex, 16));
-        i += 6;
-        continue;
-      }
+      pieces.push(String.fromCharCode(parseInt(hex, 16)));
+      i += 6;
+    } else {
       throw new StrictJsonError('invalid_json', `Invalid escape \\${next} at offset ${i}`, { offset: i });
     }
-    out += ch;
-    i++;
+    runStart = i;
   }
   throw new StrictJsonError('invalid_json', `Unterminated string starting at offset ${start}`, { offset: start });
 }
