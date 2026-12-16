@@ -4679,8 +4679,8 @@ export async function reconcileReporting<TCredential = unknown>(
   }
   if (newestPacing !== undefined) priority.add(newestPacing);
 
-  // A prior statement can concern a different revision or a failed read.
-  // Only an attestation for these bytes puts the plan in the recheck queue.
+  // A failed read of this revision still needs a retry, but it shares the
+  // recheck budget. A replacement revision gets a first read of its own.
   // A local calendar day can be shorter or longer than 24 hours.
   const dailyObligations = new Set(
     ledger.obligations
@@ -4697,8 +4697,9 @@ export async function reconcileReporting<TCredential = unknown>(
     if (
       statement &&
       statement.reporting_revision_id === plan.reportingRevisionId &&
-      (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
-      statement.observed_revision_content_sha256
+      (statement.consumer_status === 'unreadable' ||
+        ((statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
+          statement.observed_revision_content_sha256))
     ) {
       rechecks.push(index);
       continue;

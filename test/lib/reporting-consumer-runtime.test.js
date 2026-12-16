@@ -169,8 +169,7 @@ function account(client) {
   };
 }
 
-function revisionWork(count = 3, periodMs = 86_400_000) {
-  const start = Date.parse('2026-09-01T00:00:00.000Z');
+function revisionWork(count = 3, periodMs = 86_400_000, start = Date.parse('2026-09-01T00:00:00.000Z')) {
   const periods = Array.from({ length: count }, (_, index) => {
     const periodStart = new Date(start + index * periodMs).toISOString();
     const periodEnd = new Date(start + (index + 1) * periodMs).toISOString();
@@ -1167,30 +1166,28 @@ describe('Reliable Reporting buyer runtime', () => {
     }
   });
 
-  test('a cursor in hourly rechecks gives pacing and both daily revisions a turn before resuming checks', async t => {
+  function feed(version, count, duration, periodMs, purpose = 'analytics', start) {
+    return revisionWork(count, periodMs, start).map(({ obligation, revision, expected }, index) => {
+      obligation.delivery_config_version = expected.deliveryConfigVersion = version;
+      obligation.feed_purpose = expected.feedPurpose = purpose;
+      obligation.schedule.period_duration = duration;
+      obligation.schedule.alignment = 'utc';
+      delete obligation.schedule.period_anchor;
+      const definition = 'runtime-delivery-v' + version;
+      obligation.report_definition_id = revision.report_definition_id = expected.reportDefinitionId = definition;
+      obligation.reporting_obligation_id += '-' + version;
+      revision.reporting_revision_id = 'revision-' + version + '-' + index;
+      return { obligation, revision, expected };
+    });
+  }
+
+  function scheduledReads(t, feeds, now, refused = new Set()) {
     const { reconcileReporting } = require('../../dist/lib/reporting/reconciliation.js');
-    function feed(version, count, duration, periodMs, purpose = 'analytics') {
-      return revisionWork(count, periodMs).map(({ obligation, revision, expected }, index) => {
-        obligation.delivery_config_version = expected.deliveryConfigVersion = version;
-        obligation.feed_purpose = expected.feedPurpose = purpose;
-        obligation.schedule.period_duration = duration;
-        obligation.schedule.alignment = 'utc';
-        delete obligation.schedule.period_anchor;
-        const definition = 'runtime-delivery-v' + version;
-        obligation.report_definition_id = revision.report_definition_id = expected.reportDefinitionId = definition;
-        obligation.reporting_obligation_id += '-' + version;
-        revision.reporting_revision_id = 'revision-' + version + '-' + index;
-        return { obligation, revision, expected };
-      });
-    }
-    const hourly = feed(5, 8, 'PT1H', 3_600_000);
-    const creative = feed(1, 1, 'P1D');
-    const packages = feed(7, 1, 'P1D');
-    const pacing = feed(8, 1, 'PT5M', 300_000, 'pacing');
-    const work = [...hourly, ...pacing, ...creative, ...packages];
+    const work = feeds.flat();
     const ledger = revisionLedgerPage(work);
+    ledger.ledger_as_of = now.toISOString();
     ledger.scope.feed_purposes.push('pacing');
-    ledger.scope.delivery_config_generations = [hourly, creative, packages, pacing].map(([{ obligation }]) => ({
+    ledger.scope.delivery_config_generations = feeds.map(([{ obligation }]) => ({
       delivery_config_id: obligation.delivery_config_id,
       delivery_config_version: obligation.delivery_config_version,
       feed_purpose: obligation.feed_purpose,
@@ -1206,6 +1203,7 @@ describe('Reliable Reporting buyer runtime', () => {
       getMediaBuyDelivery: async ({ reporting_revision_id }) => {
         reads.push(reporting_revision_id);
         clock += 100;
+        if (refused.has(reporting_revision_id)) throw new Error('Report cannot be read');
         return responses.get(reporting_revision_id);
       },
       syncReportingReceipts: async () => ({ status: 'completed', results: [] }),
@@ -1221,11 +1219,25 @@ describe('Reliable Reporting buyer runtime', () => {
       reconcileReporting({
         ...account(client).reconciliation,
         expectedPeriods: items.map(item => item.expected),
-        now: new Date('2026-09-02T01:30:00Z'),
+        now,
         ledgerLimits: { maxLoadMs },
         revisionReadAfter,
       });
 
+    return { reads, reconcile, ledger, responses };
+  }
+
+  test('a cursor in hourly rechecks gives pacing and both daily revisions a turn before resuming checks', async t => {
+    const hourly = feed(5, 8, 'PT1H', 3_600_000);
+    const creative = feed(1, 1, 'P1D');
+    const packages = feed(7, 1, 'P1D');
+    const pacing = feed(8, 1, 'PT5M', 300_000, 'pacing');
+    const work = [...hourly, ...pacing, ...creative, ...packages];
+    const { reads, reconcile, ledger } = scheduledReads(
+      t,
+      [hourly, creative, packages, pacing],
+      new Date('2026-09-02T01:30:00Z')
+    );
     await reconcile(hourly.slice(0, 6), undefined, 1000);
     assert.equal(ledger.consumer_statuses.length, 6);
     reads.length = 0;
@@ -1234,6 +1246,53 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.equal(first.postedConsumerStatuses.length, 3);
     await reconcile(work, reads.at(-1), 400);
     assert.deepEqual(reads.slice(4), ['revision-8-0', 'revision-5-6', 'revision-5-7', 'revision-5-3']);
+  });
+
+  test('an advancing V8 cursor gives both new daily revisions priority over four unreadable days', async t => {
+    const start = Date.parse('2026-11-19T00:00:00Z');
+    const days = feed(1, 26, 'P1D', 86_400_000, 'analytics', start);
+    const refused = days.slice(0, 4);
+    const creative = days[25];
+    const packages = feed(7, 1, 'P1D', 86_400_000, 'analytics', Date.parse(creative.expected.periodStart));
+    const pacing = feed(8, 3, 'PT5M', 300_000, 'pacing', Date.parse('2026-12-15T00:00:00Z'));
+    const { reads, reconcile, ledger, responses } = scheduledReads(
+      t,
+      [[...refused, creative], packages, pacing],
+      new Date('2026-12-16T00:00:00Z'),
+      new Set(refused.map(item => item.revision.reporting_revision_id))
+    );
+    await reconcile(refused, undefined, 400);
+    assert.deepEqual(
+      ledger.consumer_statuses.map(status => status.consumer_status),
+      Array(4).fill('unreadable')
+    );
+
+    // Each pass has time for the newest pacing slot and two daily reads.
+    const work = [...refused, creative, ...packages, ...pacing];
+    for (const cursor of ['revision-8-0', 'revision-8-1']) {
+      reads.length = 0;
+      const result = await reconcile(work, cursor, 300);
+      assert.deepEqual(reads, ['revision-8-2', 'revision-1-25', 'revision-7-0']);
+      assert.equal(result.postedConsumerStatuses.length, 3);
+      assert.deepEqual(
+        ledger.consumer_statuses.slice(4).map(status => status.consumer_status),
+        Array(3).fill('received')
+      );
+      // Replay the same refusal evidence with the cursor one pacing slot later.
+      ledger.consumer_statuses.splice(4);
+    }
+    reads.length = 0;
+    await reconcile(work, 'revision-8-1', 400);
+    assert.deepEqual(reads, ['revision-8-2', 'revision-1-25', 'revision-7-0', 'revision-1-0']);
+
+    // A different revision for a refused period is a first read again.
+    const replacement = refused[1].revision;
+    replacement.reporting_revision_id = 'replacement';
+    responses.set('replacement', exactRevisionResponse(replacement));
+    reads.length = 0;
+    await reconcile(work, 'revision-8-1', 200);
+    assert.deepEqual(reads, ['revision-8-2', 'replacement']);
+    assert.equal(ledger.consumer_statuses.at(-1).consumer_status, 'received');
   });
 
   test('drains sustained arrivals while slow rechecks and missing seller acknowledgements compete for reads', async t => {
