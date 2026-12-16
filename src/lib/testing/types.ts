@@ -441,6 +441,8 @@ export interface TestStepResult {
   warnings?: string[];
   /** True when the step was skipped (including re-graded branch-set peers). */
   skipped?: boolean;
+  /** Seed scenario that blocked setup when skip_reason is fixture_seed_unsupported. */
+  unsupported_seed_scenario?: string;
   /** Canonical skip reason when `skipped` is true; maps to `RunnerSkipReason`. */
   skip_reason?: string;
   /**

@@ -2679,6 +2679,8 @@ export const DETAILED_SKIP_TO_CANONICAL: Record<RunnerDetailedSkipReason, Runner
 };
 
 export interface RunnerSkipResult {
+  /** Scenario that blocked the whole seed batch, including other skipped calls. */
+  unsupported_seed_scenario?: string;
   reason: RunnerSkipReason;
   detail: string;
   /**

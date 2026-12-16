@@ -2501,7 +2501,7 @@ function buildUnsupportedSeedResult(
     passed: true,
     skipped: true,
     skip_reason: 'fixture_seed_unsupported',
-    skip: { reason: 'not_applicable', detail: skipDetail },
+    skip: { reason: 'not_applicable', detail: skipDetail, unsupported_seed_scenario: scenario },
     duration_ms: 0,
     validations: [],
     context,
