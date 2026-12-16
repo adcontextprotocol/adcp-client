@@ -13,6 +13,8 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { listAllComplianceStoryboards } = require('../../dist/lib/testing/storyboard/index.js');
+const { VALIDATION_ONLY_TASK, normalizeValidationOnlyTasks } = require('../../dist/lib/testing/index.js');
+const { runStoryboard, runStoryboardStep } = require('../../dist/lib/testing/storyboard/runner.js');
 const { hasRequestBuilder } = require('../../dist/lib/testing/storyboard/request-builder.js');
 const { TASK_TO_METHOD } = require('../../dist/lib/testing/storyboard/task-map.js');
 const { TOOL_RESPONSE_SCHEMAS } = require('../../dist/lib/utils/response-schemas.js');
@@ -25,6 +27,7 @@ const storyboards = allStoryboards.filter(sb => Array.isArray(sb.phases) && sb.p
 
 // Tasks that are part of the test harness — not protocol tools
 const HARNESS_TASKS = new Set([
+  VALIDATION_ONLY_TASK,
   'comply_test_controller',
   // Synthetic tasks dispatched by the storyboard runner — no corresponding
   // AdCP tool or response schema. Raw HTTP probes and flag-accumulator steps.
@@ -131,7 +134,14 @@ describe('storyboard structural completeness', () => {
               it('has required fields', () => {
                 assert.ok(step.id, 'missing step id');
                 assert.ok(step.title, 'missing step title');
-                assert.ok(step.task, 'missing task');
+                if (step.task === VALIDATION_ONLY_TASK) {
+                  assert.ok(
+                    Array.isArray(step.validations) && step.validations.length > 0,
+                    'a validation-only step must have validations'
+                  );
+                } else {
+                  assert.ok(step.task, 'missing task');
+                }
               });
 
               it('has a request builder or sample_request', () => {
@@ -158,7 +168,7 @@ describe('response schema coverage', () => {
   for (const sb of storyboards) {
     for (const phase of sb.phases) {
       for (const step of phase.steps) {
-        allTasks.add(step.task);
+        if (typeof step.task === 'string') allTasks.add(step.task);
       }
     }
   }
@@ -180,7 +190,7 @@ describe('task execution coverage', () => {
   for (const sb of storyboards) {
     for (const phase of sb.phases) {
       for (const step of phase.steps) {
-        allTasks.add(step.task);
+        if (typeof step.task === 'string') allTasks.add(step.task);
       }
     }
   }
@@ -190,5 +200,95 @@ describe('task execution coverage', () => {
     const fallback = [...allTasks].filter(t => !(t in TASK_TO_METHOD));
     assert.ok(mapped.length > 0, 'should have at least some mapped tasks');
     assert.ok(mapped.length + fallback.length === allTasks.size);
+  });
+});
+
+describe('validation-only storyboard steps', () => {
+  it('exports the normalization contract from the public testing entrypoint', () => {
+    assert.equal(VALIDATION_ONLY_TASK, '__validation_only__');
+    assert.equal(typeof normalizeValidationOnlyTasks, 'function');
+  });
+
+  it('normalizes bundled task-less steps to the validation-only pseudo-task', () => {
+    const governance = allStoryboards.find(sb => sb.id === 'media_buy_seller/governance_denied_recovery');
+    assert.ok(governance, 'expected the bundled governance_denied_recovery scenario');
+    const step = governance.phases
+      .flatMap(phase => phase.steps)
+      .find(candidate => candidate.id === 'report_unavailable_fixed_rate_recovery');
+    assert.ok(step, 'expected the validation-only coverage marker step');
+    assert.equal(step.task, VALIDATION_ONLY_TASK);
+  });
+
+  it('reports a validation-only step as an unsupported runner coverage gap without dispatching', async () => {
+    let dispatches = 0;
+    const profile = { name: 'Test', tools: [] };
+    const storyboard = {
+      id: 'validation_only_test',
+      version: '1.0.0',
+      title: 'Validation-only test',
+      category: 'test',
+      phases: [
+        {
+          id: 'interpretation',
+          title: 'Interpretation',
+          steps: [
+            {
+              id: 'interpret',
+              title: 'Interpret',
+              validations: [{ check: 'field_present', path: 'candidates' }],
+            },
+          ],
+        },
+      ],
+    };
+    Object.freeze(storyboard.phases[0].steps[0]);
+    Object.freeze(storyboard.phases[0].steps);
+    Object.freeze(storyboard.phases[0]);
+    Object.freeze(storyboard.phases);
+    Object.freeze(storyboard);
+    const fakeClient = {
+      getAgentInfo: async () => profile,
+      callTool: async () => {
+        dispatches += 1;
+      },
+      executeTask: async () => {
+        dispatches += 1;
+        return { success: true, data: {} };
+      },
+    };
+    const result = await runStoryboardStep('https://seller.example/mcp', storyboard, 'interpret', {
+      protocol: 'mcp',
+      _profile: profile,
+      _client: fakeClient,
+    });
+    assert.equal(result.task, VALIDATION_ONLY_TASK);
+    assert.equal(storyboard.phases[0].steps[0].task, undefined);
+    assert.equal(result.skipped, true);
+    assert.equal(result.skip_reason, 'fixture_unavailable');
+    assert.equal(dispatches, 0);
+
+    const fullResult = await runStoryboard('https://seller.example/mcp', storyboard, {
+      protocol: 'mcp',
+      _profile: profile,
+      _client: fakeClient,
+    });
+    assert.equal(fullResult.phases[0].steps[0].skip_reason, 'fixture_unavailable');
+    assert.equal(fullResult.phases[0].steps[0].task, VALIDATION_ONLY_TASK);
+    assert.equal(dispatches, 0);
+  });
+
+  it('still rejects a step that has neither a task nor validations', () => {
+    const { validateStoryboardShape } = require('../../dist/lib/testing/storyboard/loader.js');
+    assert.throws(
+      () =>
+        validateStoryboardShape({
+          id: 'invalid_step',
+          version: '1.0.0',
+          title: 'Invalid',
+          category: 'test',
+          phases: [{ id: 'p', title: 'P', steps: [{ id: 's', title: 'S' }] }],
+        }),
+      /missing task and validations/
+    );
   });
 });
