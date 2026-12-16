@@ -1,7 +1,7 @@
 # Ad Context Protocol (AdCP)
 
-> Generated at: 2026-10-28
-> Library: @adcp/sdk v13.1.3
+> Generated at: 2026-12-16
+> Library: @adcp/sdk v13.1.4
 > AdCP major version: 3
 > Canonical URL: https://adcontextprotocol.github.io/adcp-client/llms.txt
 > Note: the `Library` stamp reflects the package.json version at doc-generation time. The narrative below describes the surface that lands on the next-published minor — including any 6.7 helpers documented here ahead of the release tag.
@@ -1005,7 +1005,7 @@ Flow: `get_adcp_capabilities → report_usage`
 Flow: `get_adcp_capabilities → build_creative`
 
 **Creative lifecycle webhooks** — Registers account-level creative lifecycle notifications, forces a seller-side status transition, observes creative.status_changed, and verifies list_creatives snapshot repair plus optional creative.purged coverage.
-Flow: `sync_accounts → sync_creatives → comply_test_controller → expect_webhook → list_creatives → comply_test_controller → expect_webhook → comply_test_controller → expect_webhook → list_creatives → comply_test_controller → expect_webhook → list_creatives`
+Flow: `list_creative_formats → sync_accounts → sync_creatives → comply_test_controller → expect_webhook → list_creatives → comply_test_controller → expect_webhook → comply_test_controller → expect_webhook → list_creatives → comply_test_controller → expect_webhook → list_creatives`
 
 **Creative evaluator authentication boundary** — Verifies that build_creative evaluator pointers use the verifier allowlist, keep credentials out of payloads, and invoke accepted evaluator agents through get_creative_features.
 Flow: `get_adcp_capabilities → build_creative → comply_test_controller → build_creative`
@@ -1051,7 +1051,7 @@ Flow: `get_adcp_capabilities → sync_plans → check_governance → create_medi
 ### Media Buy
 
 **Media buy seller agent** — Seller agent that receives briefs, returns products, accepts media buys, and reports delivery.
-Flow: `get_adcp_capabilities → sync_accounts → get_products → list_creative_formats → create_media_buy → get_media_buys → list_creative_formats → sync_creatives → get_media_buy_delivery`
+Flow: `get_adcp_capabilities → sync_accounts → get_products → list_creative_formats → create_media_buy → get_media_buys → get_media_buy_delivery → list_creative_formats → sync_creatives`
 
 **Seller fulfills a media buy with audience targeting from a synced CRM audience** — Verifies that a seller advertising audience_targeting can ingest a CRM audience via sync_audiences, accept a media buy whose targeting_overlay references the bound audience_id, reject malformed audience references, and report delivery for the audience-targeted buy. Sibling to media_buy_seller/performance_buy_flow on the audience side: the unbound-id rejection is the discriminating assertion.
 Flow: `sync_accounts → get_products → sync_audiences → create_media_buy → comply_test_controller → get_media_buy_delivery`
@@ -1072,13 +1072,13 @@ Flow: `comply_test_controller → create_media_buy`
 Flow: `get_products → list_creative_formats → create_media_buy → sync_creatives → list_creatives → update_media_buy → list_creatives → create_media_buy → sync_creatives`
 
 **Dependency impairment end-to-end — resource transition propagates to media buy health** — Forces a creative from approved → rejected on a non-terminal media buy, verifies the buy reflects health: impaired with a matching impairments[] entry, and recovers via assignment swap to a different creative (canonical recovery vector — re-approval of the same creative_id is uncommon in production).
-Flow: `get_products → create_media_buy → sync_creatives → update_media_buy → comply_test_controller → get_media_buys → comply_test_controller → list_creatives → get_media_buys → sync_creatives → comply_test_controller → update_media_buy → get_media_buys`
+Flow: `get_products → list_creative_formats → create_media_buy → sync_creatives → update_media_buy → comply_test_controller → get_media_buys → comply_test_controller → list_creatives → get_media_buys → sync_creatives → comply_test_controller → update_media_buy → get_media_buys`
 
 **Audience dependency impairment — suspension propagates to media buy health** — Syncs an audience, targets it from a package, forces ready → suspended, verifies an audience impairment, then restores ready and verifies recovery.
 Flow: `sync_audiences → comply_test_controller → create_media_buy → get_media_buys → comply_test_controller → get_media_buys → comply_test_controller → get_media_buys`
 
 **Dependency impairment cardinality — impairments[] tracks each offline resource independently** — Two creatives on two packages of the same buy. Rejects them sequentially and verifies impairments[] grows 0 → 1 → 2; recovers them sequentially via swap-assignment and verifies impairments[] shrinks 2 → 1 → 0. Pressure-tests the inverse rule under cardinality — a seller emitting any impairment entry rather than the right one fails.
-Flow: `get_products → create_media_buy → sync_creatives → update_media_buy → comply_test_controller → get_media_buys → comply_test_controller → list_creatives → get_media_buys → comply_test_controller → list_creatives → get_media_buys → sync_creatives → comply_test_controller → update_media_buy → get_media_buys → sync_creatives → comply_test_controller → update_media_buy → get_media_buys`
+Flow: `get_products → list_creative_formats → create_media_buy → sync_creatives → update_media_buy → comply_test_controller → get_media_buys → comply_test_controller → list_creatives → get_media_buys → comply_test_controller → list_creatives → get_media_buys → sync_creatives → comply_test_controller → update_media_buy → get_media_buys → sync_creatives → comply_test_controller → update_media_buy → get_media_buys`
 
 **Seller deduplicates the same event across multiple registered event sources** — Verifies that a seller advertising conversion_tracking.multi_source_event_dedup can register multiple event sources for the same buy and deduplicate inbound events by event_id so the same conversion from a pixel and a CAPI source counts once, not twice. Sibling to media_buy_seller/performance_buy_flow gated on the dedup sub-capability bit: sellers that don't advertise multi-source dedup grade not_applicable.
 Flow: `sync_accounts → get_products → sync_event_sources → create_media_buy → log_event → comply_test_controller → get_media_buy_delivery`
@@ -1099,7 +1099,7 @@ Flow: `sync_plans → sync_accounts → sync_governance → get_products → cre
 Flow: `sync_plans → sync_accounts → sync_governance → get_products → create_media_buy`
 
 **Seller accepts corrected buy after governance denial** — Verifies that a buyer can recover from GOVERNANCE_DENIED by shrinking the buy to within plan limits and retrying.
-Flow: `sync_plans → sync_accounts → sync_governance → get_products → create_media_buy`
+Flow: `sync_accounts → get_products → sync_plans → sync_governance → get_products → create_media_buy`
 
 **Inline media-buy creatives without sync_creatives** — Verifies that a seller advertising inline_creative_management accepts package creatives on create_media_buy and update_media_buy without requiring the Creative Protocol or sync_creatives.
 Flow: `get_adcp_capabilities → get_products → create_media_buy → update_media_buy → get_media_buys → create_media_buy → update_media_buy → get_media_buys → create_media_buy → update_media_buy → get_media_buys → get_products → create_media_buy → update_media_buy → get_media_buys`
@@ -1131,7 +1131,10 @@ Flow: `sync_accounts → get_products → sync_event_sources → create_media_bu
 **Seller fulfills a performance (event-kind goal) media buy with a ROAS target** — Verifies that a seller advertising conversion_tracking with per_ad_spend in supported_targets can accept a media buy whose event-kind optimization_goal carries a ROAS (per_ad_spend) target bound to an event source with value_field, reject ROAS goals that omit value_field on every event-source entry, ingest valued purchase events, and report conversion_value + roas alongside conversions and cost_per_acquisition. Sibling to media_buy_seller/performance_buy_flow gated on the supported_targets sub-capability: sellers that don't advertise per_ad_spend (most broadcast TV, upper-funnel video, signal-only) grade not_applicable.
 Flow: `sync_accounts → get_products → sync_event_sources → create_media_buy → log_event → comply_test_controller → get_media_buy_delivery`
 
-**Seller filters products by accepted pricing currencies** — Verifies that get_products filters.pricing_currencies returns only products buyable in the requested media pricing currency and prunes returned product pricing_options.
+**Seller filters products by accepted pricing currencies** — Verifies that get_products filters.pricing_currencies returns only products buyable in the
+Flow: `get_products`
+
+**Seller applies deterministic product filters in supported buying modes** — Verifies schema-valid get_products filters affect brief curation, wholesale feeds, and
 Flow: `get_products`
 
 **Seller exposes wholesale signal options and honors package-level signal_targeting_groups** — Verifies that a seller with wholesale products and wholesale get_signals can expose signal targeting eligibility, accept package-level signal_targeting_groups with pricing, reject unknown signals, and echo the applied grouped expression on readback.
@@ -1205,16 +1208,22 @@ Flow: `sync_accounts → create_media_buy → comply_test_controller → get_med
 **Seller returns valid delivery reporting** — Verifies that get_media_buy_delivery returns schema-compliant delivery data after simulated delivery via the test controller.
 Flow: `sync_accounts → get_products → create_media_buy → comply_test_controller → get_media_buy_delivery → create_media_buy → comply_test_controller → get_media_buy_delivery`
 
-**End-to-end metric accountability through the media buy lifecycle** — Buyer requires specific reporting metrics at discovery; seller filters products to those that can deliver; delivery report exposes any gaps via missing_metrics.
-Flow: `sync_accounts → get_products → create_media_buy → comply_test_controller → get_media_buy_delivery`
+**End-to-end metric accountability through the media buy lifecycle** — Buyer requires specific reporting metrics at discovery; seller filters products to those
+Flow: `comply_test_controller → sync_accounts → get_products → create_media_buy → comply_test_controller → get_media_buy_delivery`
 
-**End-to-end vendor-metric accountability: declaration → filter → emission** — Buyer discovers products that declare a vendor metric, creates a media buy, and verifies vendor-metric values appear in the delivery report.
-Flow: `sync_accounts → get_products → create_media_buy → comply_test_controller → get_media_buy_delivery`
+**End-to-end vendor-metric accountability: declaration → filter → emission** — Buyer discovers products that declare a vendor metric, creates a media buy, and verifies
+Flow: `comply_test_controller → sync_accounts → get_products → create_media_buy → comply_test_controller → get_media_buy_delivery`
 
 ### Products
 
-**Canonical formats producer scenarios** — Validates that get_products can expose seeded canonical-format products through dual, v1-only, v2-only, custom, experimental, and divergent declaration shapes.
-Flow: `get_products → create_media_buy`
+**Seller preserves custom canonical formats** — Verifies a seeded custom canonical formats declaration only after native catalog discovery
+Flow: `comply_test_controller → get_products`
+
+**Seller preserves experimental canonical image formats** — Verifies a seeded experimental canonical image formats declaration only after native
+Flow: `comply_test_controller → get_products`
+
+**Canonical formats and deprecated named-format compatibility** — Validates canonical product formats and the optional, explicitly deprecated named-format
+Flow: `comply_test_controller → get_products → sync_accounts → get_products → create_media_buy`
 
 ### Signals
 
@@ -1275,7 +1284,7 @@ Flow: `get_adcp_capabilities → create_collection_list → list_collection_list
 Flow: `get_adcp_capabilities → create_content_standards → list_content_standards`
 
 **Deterministic testing** — Uses comply_test_controller to force state transitions and simulate delivery/budget, verifying state machines and reporting.
-Flow: `get_adcp_capabilities → comply_test_controller → sync_accounts → list_accounts → comply_test_controller → create_media_buy → comply_test_controller → get_media_buys → comply_test_controller → sync_creatives → comply_test_controller → sync_creatives → comply_test_controller → si_initiate_session → comply_test_controller → si_send_message → create_media_buy → comply_test_controller → get_media_buy_delivery → create_media_buy → comply_test_controller`
+Flow: `get_adcp_capabilities → comply_test_controller → sync_accounts → list_accounts → comply_test_controller → create_media_buy → comply_test_controller → get_media_buys → comply_test_controller → list_creative_formats → sync_creatives → comply_test_controller → sync_creatives → comply_test_controller → si_initiate_session → comply_test_controller → si_send_message → create_media_buy → comply_test_controller → get_media_buy_delivery → create_media_buy → comply_test_controller`
 
 **Pagination shape — get_media_buys** — Validates that get_media_buys responses carry a well-formed pagination envelope honoring the cursor↔has_more invariant.
 Flow: `get_adcp_capabilities → get_media_buys`
@@ -1320,7 +1329,7 @@ Flow: `get_adcp_capabilities`
 Flow: `get_adcp_capabilities`
 
 **Webhook emission — outbound webhook conformance (operation ID + signing + idempotency + sync silence)** — Any agent that emits webhooks MUST echo the caller-supplied operation_id in every payload, carry a stable idempotency_key across retries, avoid duplicate webhook side effects on request replay, and — when the buyer has not opted into the deprecated HMAC fallback — MUST sign deliveries under the RFC 9421 webhook profile. Sellers MUST NOT emit task webhooks for inline terminal responses; any future sync-completion notification mode would be explicit and capability-advertised. Graded by a runner hosting a webhook receiver during storyboard execution.
-Flow: `get_adcp_capabilities → get_products → expect_webhook → get_products → expect_webhook_retry_keys_stable → fetch_brand_jwks → assert_jwks_purpose → expect_webhook_signature_valid`
+Flow: `get_adcp_capabilities → get_products → expect_no_webhook → expect_webhook → get_products → expect_webhook_retry_keys_stable → fetch_brand_jwks → assert_jwks_purpose → fetch_brand_jwks → assert_jwks_purpose → expect_webhook_signature_valid`
 
 **Webhook receiver envelope: inbound POST conformance** — Buyer webhook receivers MUST accept full MCP webhook envelopes, reject bare delivery-result payloads, preserve raw-body signature verification, and dedupe retries by a stable idempotency_key.
 Flow: `replay_webhook_vector`
@@ -1616,5 +1625,5 @@ JSON schemas (source of truth): `schemas/cache/latest/index.json` (local only)
 - npm: https://www.npmjs.com/package/@adcp/sdk
 - Spec: https://adcontextprotocol.org
 - CLI: `npx @adcp/sdk@adcp-3.1` for the maintained 13.x / AdCP 3.1 line
-- Bundled compliance caches: 3.0.12, 3.1.30, 3.1.0-beta.7, and the 3.2.0 preview bundle. For example `--compliance-version 3.1.30` works without external cache paths
+- Bundled compliance caches: 3.0.12, 3.1.34, 3.1.0-beta.7, and the 3.2.0 preview bundle. For example `--compliance-version 3.1.34` works without external cache paths
 - Historical patches: the npm package does not ship the 3.1.1 compliance cache; use matching external inputs such as `--compliance-version 3.1.1 --compliance-dir /path/to/adcp-3.1.1/compliance --schema-root /path/to/adcp-3.1.1/schemas` with the maintained runner; prerelease inputs remain exact

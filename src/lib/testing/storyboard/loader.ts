@@ -20,8 +20,12 @@ import { valid as validSemver } from 'semver';
  */
 export const BRANCH_SET_SEMANTICS = ['any_of'] as const;
 
+/** Internal runner task used for protocol-authored steps that grade an agent's own synthesized output. */
+export const VALIDATION_ONLY_TASK = '__validation_only__';
+
 const IDENTIFIER_PATH_SEGMENT = String.raw`[A-Za-z_][A-Za-z0-9_-]*(?:\[\*\])*`;
 const IDENTIFIER_PATH_PATTERN = new RegExp(`^${IDENTIFIER_PATH_SEGMENT}(?:\\.${IDENTIFIER_PATH_SEGMENT})*$`);
+const CAPABILITY_PATH_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*$/;
 
 /** Parse a YAML string into a Storyboard. Throws if required fields are missing. */
 export function parseStoryboard(yamlContent: string): Storyboard {
@@ -50,13 +54,37 @@ export function parseStoryboard(yamlContent: string): Storyboard {
       }
     }
   }
-  validateStoryboardShape(parsed);
-  return parsed;
+  const normalized = normalizeValidationOnlyTasks(parsed);
+  validateStoryboardShape(normalized);
+  return normalized;
 }
 
 /** Load and parse a single storyboard file. Useful for ad-hoc testing of in-development YAMLs. */
 export function loadStoryboardFile(filePath: string): Storyboard {
   return parseStoryboard(readFileSync(filePath, 'utf-8'));
+}
+
+/**
+ * Return a runner-ready storyboard without mutating validation-only source
+ * steps. This keeps programmatic and frozen inputs safe while retaining the
+ * internal pseudo-task expected by execution and result projection.
+ */
+export function normalizeValidationOnlyTasks(storyboard: Storyboard): Storyboard {
+  let changed = false;
+  const phases = storyboard.phases.map(phase => {
+    if (!phase.steps) return phase;
+    let stepsChanged = false;
+    const steps = phase.steps.map(step => {
+      const rawStep = step as unknown as { task?: unknown; validations?: unknown };
+      if (rawStep.task !== undefined) return step;
+      if (!Array.isArray(rawStep.validations) || rawStep.validations.length === 0) return step;
+      changed = true;
+      stepsChanged = true;
+      return { ...step, task: VALIDATION_ONLY_TASK };
+    });
+    return stepsChanged ? { ...phase, steps } : phase;
+  });
+  return changed ? { ...storyboard, phases } : storyboard;
 }
 
 /**
@@ -70,6 +98,7 @@ export function loadStoryboardFile(filePath: string): Storyboard {
  */
 export function validateStoryboardShape(storyboard: Storyboard): void {
   validateRequires(storyboard);
+  validateRequiresAllCapabilities(storyboard);
   validateFixtureResolutionDeclarations(storyboard);
   validateRequiredAnyOfTools(storyboard);
   validatePhaseDependsOn(storyboard);
@@ -77,6 +106,12 @@ export function validateStoryboardShape(storyboard: Storyboard): void {
     validateBranchSet(storyboard.id, phase);
     if (!phase.steps) continue;
     for (const step of phase.steps) {
+      const rawStep = step as unknown as { task?: unknown; validations?: unknown };
+      if (rawStep.task === undefined) {
+        if (!Array.isArray(rawStep.validations) || rawStep.validations.length === 0) {
+          throw new Error(`[${storyboard.id}] phase '${phase.id}' step '${step.id}': missing task and validations`);
+        }
+      }
       if (
         step.enrich_request !== undefined &&
         (step.enrich_request !== true || !step.expect_error || step.negative_path !== 'payload_well_formed')
@@ -95,6 +130,70 @@ export function validateStoryboardShape(storyboard: Storyboard): void {
       validatePeerSubstitutesFor(storyboard.id, phase, step);
     }
   }
+}
+
+function validateRequiresAllCapabilities(storyboard: Storyboard): void {
+  const predicates = storyboard.requires_all_capabilities;
+  if (predicates === undefined) return;
+  if (!Array.isArray(predicates) || predicates.length < 2) {
+    throw new Error(
+      `[${storyboard.id}] requires_all_capabilities: must list at least two predicates; use requires_capability for one`
+    );
+  }
+  for (let index = 0; index < predicates.length; index++) {
+    const raw = predicates[index] as unknown;
+    const prefix = `[${storyboard.id}] requires_all_capabilities[${index}]`;
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`${prefix}: must be a capability predicate object`);
+    }
+    const predicate = raw as Record<string, unknown>;
+    if (typeof predicate.path !== 'string' || predicate.path.trim().length === 0) {
+      throw new Error(`${prefix}.path: must be a non-empty string`);
+    }
+    if (!CAPABILITY_PATH_PATTERN.test(predicate.path)) {
+      throw new Error(`${prefix}.path: must be a canonical dotted capability path`);
+    }
+    const matcherKeys = ['equals', 'present', 'contains', 'not_contains'].filter(key =>
+      Object.prototype.hasOwnProperty.call(predicate, key)
+    );
+    if (matcherKeys.length !== 1) {
+      throw new Error(`${prefix}: must declare exactly one of equals, present, contains, or not_contains`);
+    }
+    const unknownKeys = Object.keys(predicate).filter(key => key !== 'path' && !matcherKeys.includes(key));
+    if (unknownKeys.length > 0) {
+      throw new Error(`${prefix}: unknown field${unknownKeys.length === 1 ? '' : 's'} ${unknownKeys.join(', ')}`);
+    }
+    if (matcherKeys[0] === 'present' && typeof predicate.present !== 'boolean') {
+      throw new Error(`${prefix}.present: must be a boolean`);
+    }
+    if (
+      matcherKeys[0] === 'equals' &&
+      predicate.equals !== null &&
+      !['boolean', 'string', 'number'].includes(typeof predicate.equals)
+    ) {
+      throw new Error(`${prefix}.equals: must be a boolean, string, number, or null`);
+    }
+    if (
+      (matcherKeys[0] === 'contains' || matcherKeys[0] === 'not_contains') &&
+      !isJsonCapabilityValue(predicate[matcherKeys[0]!])
+    ) {
+      throw new Error(`${prefix}.${matcherKeys[0]}: must be a JSON-compatible capability value`);
+    }
+  }
+}
+
+function isJsonCapabilityValue(value: unknown, seen = new Set<object>()): boolean {
+  if (value === null || ['boolean', 'string'].includes(typeof value)) return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  const valid = Array.isArray(value)
+    ? value.every(entry => isJsonCapabilityValue(entry, seen))
+    : Object.getPrototypeOf(value) === Object.prototype &&
+      Object.values(value as Record<string, unknown>).every(entry => isJsonCapabilityValue(entry, seen));
+  seen.delete(value);
+  return valid;
 }
 
 function validateAdvisoryDeclarations(

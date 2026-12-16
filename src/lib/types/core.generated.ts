@@ -1,5 +1,5 @@
-// Generated AdCP core types from official schemas v3.1.30
-// Generated at: 2026-10-28T16:15:43.914Z
+// Generated AdCP core types from official schemas v3.1.34
+// Generated at: 2026-12-16T00:35:22.378Z
 
 // MEDIA-BUY SCHEMA
 /**

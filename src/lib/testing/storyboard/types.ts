@@ -218,7 +218,7 @@ export interface Storyboard {
    * declarations. This is intentionally stricter than the compatibility
    * fallback retained for legacy singular gates.
    *
-   * Supported by @adcp/sdk starting in 14.0.0-beta.4.
+   * Supported by @adcp/sdk starting in 14.0.0-beta.4 and 13.1.5.
    */
   requires_all_capabilities?: RequiresCapabilityPredicate[];
   /** Scenario IDs that must pass alongside this storyboard (loaded from storyboards/scenarios/) */
@@ -534,10 +534,11 @@ export interface StoryboardPhase {
    */
   depends_on?: string[];
   /**
-   * Skip expression evaluated against the runtime context. Current grammar:
-   *   - `"!test_kit.auth.api_key"` — true when field is missing/falsy
-   *   - `"test_kit.auth.api_key"`  — true when field is present/truthy
-   * Other expressions are rejected (unknown → fail closed: phase runs).
+   * Skip expression evaluated at the phase boundary against accumulated
+   * `context.*` values and runner `test_kit.*` values. The closed grammar
+   * supports truthiness/`!`, `==`/`!=`, boolean or quoted string literals,
+   * and `||`. Expressions outside that grammar keep the historical 13.x
+   * behaviour: they are ignored and the phase runs.
    */
   skip_if?: string;
   /**
@@ -650,7 +651,9 @@ export interface StoryboardStep {
    * AdCP task name (snake_case), e.g. "sync_accounts", "get_products".
    * May reference a test-kit field with `"$test_kit.<path>"` — the runner
    * resolves to the value at that path, or to `task_default` when the kit
-   * doesn't supply the field.
+   * doesn't supply the field. Protocol YAML may omit `task` only for a step
+   * with validations that grade agent-synthesized output; the loader
+   * normalizes that form to the internal `__validation_only__` pseudo-task.
    */
   task: string;
   /** Fallback task name when `task` is a `$test_kit.*` reference that resolves to null/undefined. */

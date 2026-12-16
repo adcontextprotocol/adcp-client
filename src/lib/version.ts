@@ -9,7 +9,7 @@ export const LIBRARY_VERSION = '13.1.4';
 /**
  * AdCP specification version this library is built for
  */
-export const ADCP_VERSION = '3.1.30';
+export const ADCP_VERSION = '3.1.34';
 
 /**
  * AdCP major version sent with every request (adcp_major_version field).
@@ -80,6 +80,10 @@ export const COMPATIBLE_ADCP_VERSIONS = [
   '3.1.28',
   '3.1.29',
   '3.1.30',
+  '3.1.31',
+  '3.1.32',
+  '3.1.33',
+  '3.1.34',
 ] as const;
 
 /**
@@ -97,9 +101,9 @@ export type AdcpVersion = (typeof COMPATIBLE_ADCP_VERSIONS)[number];
  */
 export const VERSION_INFO = {
   library: '13.1.4',
-  adcp: '3.1.30',
+  adcp: '3.1.34',
   compatibleVersions: COMPATIBLE_ADCP_VERSIONS,
-  generatedAt: '2026-10-28T19:30:56.984Z',
+  generatedAt: '2026-12-16T00:34:47.210Z',
 } as const;
 
 /**
