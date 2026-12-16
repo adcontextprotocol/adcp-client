@@ -33,6 +33,8 @@ const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const PRINCIPAL_CHANGED_DEDUPE_WINDOW = 1_024;
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_MAX_CONCURRENCY = 4;
+// Give a slow snapshot up to three bounded turns before yielding to the rest of the roster.
+const MAX_LEDGER_CONTINUATIONS = 2;
 
 type ReportingNotificationV1 =
   | ReportingDeliveryReadyWebhook
@@ -494,7 +496,11 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   let tickPromise: Promise<void> | undefined;
   const active = new Map<
     string,
-    { account: ReliableReportingConsumerAccountV1<TCredential>; work: Promise<ReliableReportingConsumerRunResultV1> }
+    {
+      account: ReliableReportingConsumerAccountV1<TCredential>;
+      work: Promise<ReliableReportingConsumerRunResultV1>;
+      savedLedgerPage?: boolean;
+    }
   >();
   let activeSlots = 0;
   const slotWaiters: Array<() => void> = [];
@@ -594,7 +600,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           if (index >= queue.length) return;
           const queued = queue[index]!;
           if (accounts.get(runtimeAccountKey(queued.consumerScope, queued.accountId)) !== queued) continue;
-          await runSelectedAccountAndReportError(queued, reason);
+          await runSelectedAccountAndReportError(queued, reason, MAX_LEDGER_CONTINUATIONS);
         }
       })
     );
@@ -780,6 +786,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
               ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
               ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
             });
+            const run = active.get(accountKey);
+            if (run) run.savedLedgerPage = checkpoint !== undefined;
           },
         },
         request,
@@ -918,15 +926,33 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const runSelectedAccountAndReportError = async (
     account: ReliableReportingConsumerAccountV1<TCredential>,
-    reason: ReliableReportingConsumerRunReasonV1
+    reason: ReliableReportingConsumerRunReasonV1,
+    continuations = 0
   ): Promise<ReliableReportingConsumerRunResultV1 | undefined> => {
     const work = runSelectedAccount(account, reason);
-    const selected = active.get(runtimeAccountKey(account.consumerScope, account.accountId))?.account ?? account;
+    const key = runtimeAccountKey(account.consumerScope, account.accountId);
+    const run = active.get(key);
+    const selected = run?.account ?? account;
     const releaseGeneration = retainGeneration(selected);
     try {
       return await work;
     } catch (error) {
       await reportError(error, accountRunContext(selected, reason));
+      // A saved cursor may expire while the roster drains. Resume under a fresh
+      // lease with the current account generation. Hard page and record limits
+      // share the deadline's error code but cannot benefit from another turn.
+      const current = accounts.get(key);
+      if (
+        continuations > 0 &&
+        !stopped &&
+        current &&
+        run?.savedLedgerPage &&
+        error instanceof ReportingReconciliationError &&
+        error.code === 'LEDGER_LIMIT_EXCEEDED' &&
+        error.message === 'get_reporting_status exceeded the reporting ledger load deadline'
+      ) {
+        return runSelectedAccountAndReportError(current, reason, continuations - 1);
+      }
       return undefined;
     } finally {
       releaseGeneration();

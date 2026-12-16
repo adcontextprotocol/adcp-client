@@ -878,6 +878,170 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
+  test('finishes a scheduled ledger walk after three seller conflicts across deadlines and a roster refresh', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const work = revisionWork(1, 300_000);
+    const [{ obligation, revision, expected }] = work;
+    obligation.delivery_config_version = expected.deliveryConfigVersion = 8;
+    obligation.feed_purpose = expected.feedPurpose = 'pacing';
+    obligation.schedule = { ...obligation.schedule, period_duration: 'PT5M', alignment: 'utc' };
+    delete obligation.schedule.period_anchor;
+    const response = exactRevisionResponse(revision);
+    const posted = [];
+    const nextAccount = deferred();
+    const calls = [];
+    const reads = [];
+    const errors = [];
+    let snapshot = 0;
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const client = {
+      async getReportingStatus({ account, pagination }) {
+        if (account.account_id !== ACCOUNT_ID) {
+          nextAccount.resolve();
+          return { ...page({ checkpoint: 'other' }), account_id: account.account_id };
+        }
+        const cursor = pagination.cursor;
+        calls.push(cursor);
+        const ledger = revisionLedgerPage(work);
+        ledger.scope.feed_purposes = ['pacing'];
+        ledger.scope.delivery_config_generations = [
+          { delivery_config_id: obligation.delivery_config_id, delivery_config_version: 8, feed_purpose: 'pacing' },
+        ];
+        if (!cursor) {
+          snapshot++;
+          // The third cursor is rejected on resume. The fourth must be used
+          // before waiting for the rest of the roster and the next poll.
+          if (snapshot >= 3) now += 180_000;
+          return {
+            ...ledger,
+            ledger_snapshot_id: `ledger-${snapshot}`,
+            changes_checkpoint: `change-${snapshot}`,
+            revisions: [],
+            pagination: { total_count: 2, has_more: true, cursor: `page-${snapshot}` },
+          };
+        }
+        if (snapshot <= 3) {
+          return {
+            status: 'failed',
+            view: 'periods',
+            failure_kind: 'operational',
+            errors: [{ code: 'CURSOR_SNAPSHOT_MISMATCH', message: 'Snapshot changed.' }],
+          };
+        }
+        return { ...ledger, ledger_snapshot_id: 'ledger-4', changes_checkpoint: 'change-4', periods: [] };
+      },
+      async getMediaBuyDelivery({ reporting_revision_id }) {
+        reads.push(reporting_revision_id);
+        return response;
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus({ statuses }) {
+        posted.push(...statuses);
+        return {
+          status: 'completed',
+          results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
+        };
+      },
+    };
+    const seller = account(client);
+    const key = `${seller.consumerScope}|${ACCOUNT_ID}`;
+    const revisionReadAfter = work[0].revision.reporting_revision_id;
+    persistence.revisionReads.set(key, { revisionReadAfter });
+    const saved = [];
+    seller.reconciliation.expectedPeriods = work.map(item => item.expected);
+    seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+    const other = account(client);
+    other.accountId = 'other-account';
+    other.reconciliation.request = { account: { account_id: other.accountId } };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller, other],
+      maxConcurrentAccounts: 1,
+      persistence,
+      ownerToken: 'buyer-worker-continue-ledger',
+      onError(error) {
+        errors.push(error.code);
+        const state = persistence.revisionReads.get(key);
+        saved.push([state?.revisionReadAfter, state?.ledgerWalk?.cursor, persistence.cursors.has(key)]);
+        consumer.replaceAccounts([{ ...seller, accountGenerationToken: 'refreshed' }, other]);
+      },
+    });
+    consumer.start();
+    await nextAccount.promise;
+    await consumer.stop();
+
+    assert.deepEqual(errors, ['LEDGER_LIMIT_EXCEEDED', 'LEDGER_LIMIT_EXCEEDED']);
+    assert.deepEqual(saved, [
+      [revisionReadAfter, 'page-3', false],
+      [revisionReadAfter, 'page-4', false],
+    ]);
+    assert.deepEqual(calls, [undefined, 'page-1', undefined, 'page-2', undefined, 'page-3', undefined, 'page-4']);
+    assert.deepEqual(reads, [revisionReadAfter]);
+    assert.deepEqual(
+      posted.map(status => status.consumer_status),
+      ['received']
+    );
+    assert.deepEqual(persistence.cursors.get(key), {
+      checkpoint: 'change-4',
+      generation: 1,
+    });
+  });
+
+  for (const { description, maxPages, expectedCursors } of [
+    { description: 'after two continuations', maxPages: 10, expectedCursors: [undefined, 'page-1', 'page-2'] },
+    { description: 'at a hard page limit', maxPages: 1, expectedCursors: [undefined] },
+  ]) {
+    test(`yields a scheduled ledger to the next account ${description}`, async t => {
+      const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+      const persistence = memoryPersistence();
+      const nextAccount = deferred();
+      const cursors = [];
+      const errors = [];
+      let now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+      const seller = account({
+        async getReportingStatus({ pagination }) {
+          cursors.push(pagination.cursor);
+          now += 180_000;
+          return page({ checkpoint: 'slow', cursor: `page-${cursors.length}`, hasMore: true });
+        },
+      });
+      seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000, maxPages };
+      const other = account({
+        async getReportingStatus() {
+          nextAccount.resolve();
+          return { ...page({ checkpoint: 'other' }), account_id: 'other-account' };
+        },
+      });
+      other.accountId = 'other-account';
+      other.reconciliation.request = { account: { account_id: other.accountId } };
+      const consumer = createReliableReportingConsumerV1({
+        accounts: [seller, other],
+        maxConcurrentAccounts: 1,
+        persistence,
+        ownerToken: 'buyer-worker-bound-continuations',
+        onError(error) {
+          errors.push(error.code);
+        },
+      });
+      consumer.start();
+      await nextAccount.promise;
+      await consumer.stop();
+
+      assert.deepEqual(cursors, expectedCursors);
+      assert.deepEqual(
+        errors,
+        expectedCursors.map(() => 'LEDGER_LIMIT_EXCEEDED')
+      );
+      const key = `${seller.consumerScope}|${ACCOUNT_ID}`;
+      assert.equal(persistence.revisionReads.get(key).ledgerWalk.cursor, `page-${expectedCursors.length}`);
+      assert.equal(persistence.cursors.has(key), false);
+    });
+  }
+
   test('bounds durable writes while walking a large reporting ledger', async () => {
     const { loadReportingLedger } = require('../../dist/lib/reporting/index.js');
     const savedPageCounts = [];
