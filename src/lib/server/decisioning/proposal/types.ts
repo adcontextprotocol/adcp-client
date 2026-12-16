@@ -36,13 +36,15 @@ import type { GetProductsResponse } from '../../../types/tools.generated';
 import type { CanonicalCreativeResponse, CanonicalGetProductsRequest } from '../../../v2/projection/creative-delivery';
 import type { RequireCacheScopeWhenProducts, ServerPayload } from '../../../types/server-payload';
 import type { TaskHandoff } from '../async-outcome';
-import type { GetProductsProjectionInput } from '../specialisms/sales';
+import type { GetProductsInputRequired, GetProductsProjectionInput } from '../specialisms/sales';
 
-export type ProposalGetProductsPayload = RequireCacheScopeWhenProducts<
-  Omit<ServerPayload<CanonicalCreativeResponse<GetProductsResponse>>, 'products'> & {
-    products?: GetProductsProjectionInput[];
-  }
->;
+export type ProposalGetProductsPayload =
+  | RequireCacheScopeWhenProducts<
+      Omit<ServerPayload<CanonicalCreativeResponse<GetProductsResponse>>, 'products'> & {
+        products?: GetProductsProjectionInput[];
+      }
+    >
+  | GetProductsInputRequired;
 export type LegacyProposalGetProductsPayload = RequireCacheScopeWhenProducts<ServerPayload<GetProductsResponse>>;
 
 // ---------------------------------------------------------------------------

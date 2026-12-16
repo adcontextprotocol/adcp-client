@@ -121,7 +121,13 @@ export type GetProductsProjectionInput = (CanonicalProduct | V1ProductInput) & {
 type CanonicalGetProductsPayload = Omit<ServerPayload<CanonicalCreativeResponse<GetProductsResponse>>, 'products'> & {
   products?: GetProductsProjectionInput[];
 };
-export type GetProductsPayload = RequireCacheScopeWhenProducts<CanonicalGetProductsPayload>;
+/** A seller may pause discovery without sending a cacheable catalog. */
+export type GetProductsInputRequired = Pick<
+  import('../../../types/core.generated').GetProductsAsyncInputRequired,
+  'status' | 'reason' | 'message' | 'suggestions' | 'context' | 'ext'
+> & { partial_results?: CanonicalProduct[]; products?: never; unchanged?: never };
+
+export type GetProductsPayload = RequireCacheScopeWhenProducts<CanonicalGetProductsPayload> | GetProductsInputRequired;
 type CreateMediaBuySuccessPayload = LegacyMediaBuyStatusInput<
   ServerPayload<CanonicalCreativeResponse<CreateMediaBuySuccess>>
 >;
