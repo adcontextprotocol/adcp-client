@@ -3643,6 +3643,7 @@ test('lock contention defers only its generation while another generation publis
 function subdayProducerFixture({
   anchor = '2026-01-01T00:00:00.000Z',
   periodMilliseconds = 300_000,
+  deliverySlaMilliseconds = 0,
   sourceTimezone = 'UTC',
   beforeExecute,
 } = {}) {
@@ -3650,7 +3651,8 @@ function subdayProducerFixture({
   const request = redactedReportingSourceRequestV1();
   const offering = structuredClone(redactedReportingSourceOfferingV1);
   offering.offeringId = `fixture-subday-${periodMilliseconds}`;
-  offering.windowing.minimumWindow = periodMilliseconds === 300_000 ? 'PT5M' : 'PT1H';
+  offering.windowing.minimumWindow =
+    periodMilliseconds === 300_000 ? 'PT5M' : periodMilliseconds === 86_400_000 ? 'P1D' : 'PT1H';
   offering.windowing.maximumWindow = offering.windowing.minimumWindow;
   offering.cadence.fastestSafeCadence = offering.windowing.minimumWindow;
   offering.sourceTimezone.ianaTimezone = sourceTimezone;
@@ -3744,7 +3746,7 @@ function subdayProducerFixture({
         schedule: {
           anchor,
           periodMilliseconds,
-          deliverySlaMilliseconds: 0,
+          deliverySlaMilliseconds,
           recoveryWindowMilliseconds: 86_400_000,
           ...(restatementMilliseconds ? { restatementMilliseconds } : {}),
         },
@@ -3801,6 +3803,72 @@ test('scheduled planning reserves the open PT5M period before an elapsed backlog
 });
 
 describe('latest closed sub-day production', () => {
+  test('publishes the period containing an observation only when its 20-minute SLA is due', async () => {
+    const fixture = subdayProducerFixture({ deliverySlaMilliseconds: 1_200_000 });
+    const configuration = await fixture.install();
+    const older = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:02:00.000Z'),
+      now: new Date('2026-01-01T00:24:59.999Z'),
+    });
+    assert.equal(older.planned, 1);
+    assert.equal(older.claimed, 0);
+
+    const early = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:07:00.000Z'),
+      now: new Date('2026-01-01T00:29:59.999Z'),
+    });
+
+    assert.deepEqual(
+      { planned: early.planned, claimed: early.claimed, revisionsCommitted: early.revisionsCommitted },
+      { planned: 1, claimed: 0, revisionsCommitted: 0 }
+    );
+    assert.equal(fixture.calls.length, 0, 'the source remains untouched before period_end plus delivery_sla');
+    const obligation = (await fixture.store.listObligations()).find(
+      value => value.period.start === '2026-01-01T00:05:00.000Z'
+    );
+    assert.deepEqual(obligation.period, {
+      start: '2026-01-01T00:05:00.000Z',
+      end: '2026-01-01T00:10:00.000Z',
+      sourceTimezone: 'UTC',
+    });
+    assert.equal(obligation.nextAttemptAt, '2026-01-01T00:30:00.000Z');
+
+    const due = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:07:00.000Z'),
+      now: new Date('2026-01-01T00:30:00.000Z'),
+    });
+
+    assert.equal(due.claimed, 1);
+    assert.equal(due.revisionsCommitted, 1);
+    assert.deepEqual(
+      fixture.calls.map(call => [call.period.start, call.period.end]),
+      [['2026-01-01T00:05:00.000Z', '2026-01-01T00:10:00.000Z']]
+    );
+    assert.equal(
+      (await fixture.store.listObligations()).length,
+      2,
+      'the older due obligation remains pending while the selected period publishes'
+    );
+  });
+
+  test('does not run daily configurations through the exact sub-day path', async () => {
+    const fixture = subdayProducerFixture({ periodMilliseconds: 86_400_000 });
+    const configuration = await fixture.install();
+
+    await assert.rejects(
+      fixture.producer.runSubdayPeriod({
+        configurationId: configuration.configurationId,
+        periodContaining: new Date('2026-01-01T12:00:00.000Z'),
+        now: new Date('2026-01-02T00:00:00.000Z'),
+      }),
+      /requires a sub-day reporting configuration/
+    );
+    assert.equal(fixture.calls.length, 0);
+  });
+
   test('makes the current obligation durable before its period closes', async () => {
     const fixture = subdayProducerFixture();
     const configuration = await fixture.install();

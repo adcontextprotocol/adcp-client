@@ -1545,6 +1545,20 @@ export interface ReportingProducerV1 {
     reconcilesDeferred: number;
     lockContendedConfigurationIds?: string[];
   }>;
+  /**
+   * Publish at most the sub-day period containing one host-selected instant.
+   * The ledger's due-time predicate remains authoritative, so this never
+   * claims the obligation before period end plus delivery SLA.
+   */
+  runSubdayPeriod(input: { configurationId: string; periodContaining: Date; now: Date }): Promise<{
+    planned: number;
+    claimed: number;
+    revisionsCommitted: number;
+    notReady: number;
+    failed: number;
+    reconcilesDeferred: number;
+    lockContendedConfigurationIds?: string[];
+  }>;
   runWorker(options?: {
     signal?: AbortSignal;
     now?: () => Date;
