@@ -1,5 +1,5 @@
 // Generated Zod v4 schemas from TypeScript types
-// Generated at: 2026-12-04T10:17:47.958Z
+// Generated at: 2026-12-16T01:52:31.234Z
 // Sources:
 //   - core.generated.ts (core types)
 //   - tools.generated.ts (tool types)
@@ -16195,7 +16195,15 @@ export const InstallmentDeliveryMetricsSchema = /* @__PURE__ */ (() => (Delivery
     scheduled_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     installment_status: InstallmentStatusSchema.optional(),
     publication: InstallmentPublicationSchema.optional()
-}).passthrough())))();
+}).passthrough()).superRefine((row, ctx) => {
+        if (row.spend === undefined) {
+            ctx.addIssue({ code: "custom", path: ["spend"], message: "Installment spend is required" });
+        }
+        if (row.publication !== undefined && row.installment_status !== undefined &&
+            ["scheduled","tentative","postponed","cancelled","live"].includes(row.installment_status)) {
+            ctx.addIssue({ code: "custom", path: ["publication"], message: "Publication is not allowed for this installment status" });
+        }
+    })))();
 
 export const InstallmentPropertyDeliveryMetricsSchema = /* @__PURE__ */ (() => (DeliveryMetricsSchema.merge(z.object({
     installment_ref: InstallmentReferenceSchema,
