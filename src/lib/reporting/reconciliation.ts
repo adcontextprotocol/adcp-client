@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { withMCPConnectionScope } from '../protocols/mcp-scope';
 import type {
   GetReportingStatusRequest,
   GetReportingStatusResponse,
@@ -1638,6 +1639,20 @@ export async function loadReportingLedger(
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
   maxSnapshotRestarts = 2,
   limits: ReportingLedgerLimits = {},
+  walk?: ReportingLedgerWalkPersistenceV1
+): Promise<ReportingLedger> {
+  // Share discovery across pages and snapshot restarts, even when a caller groups multiple accounts in one scope.
+  return withMCPConnectionScope(() => walkReportingLedger(client, request, maxSnapshotRestarts, limits, walk), {
+    isolate: true,
+    preserveOnInterruption: true,
+  });
+}
+
+async function walkReportingLedger(
+  client: ReportingReconciliationClient,
+  request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
+  maxSnapshotRestarts: number,
+  limits: ReportingLedgerLimits,
   walk?: ReportingLedgerWalkPersistenceV1
 ): Promise<ReportingLedger> {
   if (!Number.isSafeInteger(maxSnapshotRestarts) || maxSnapshotRestarts < 0 || maxSnapshotRestarts > 10) {
