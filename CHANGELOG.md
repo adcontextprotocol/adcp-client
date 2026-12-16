@@ -1,5 +1,13 @@
 # Changelog
 
+## 13.1.5
+
+### Patch Changes
+
+- a73adaf: Patch audited dependencies on the 13.x line. The runtime `ws` range moves from `^8.21.0` to `^8.23.0` to pick up the fix for GHSA-37g9-w4hg-h9qr (memory exhaustion via unbounded automatic pong responses). The lockfile picks up patched in-range releases of `cross-spawn` 7.1.2 (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, reached through `@modelcontextprotocol/client`), `semver` 7.8.6, `hono` 4.13.27 and `@hono/node-server` 1.19.20. Development-only tooling moves too: the `minimatch` override goes from `^10.2.1` to `^11.0.8` and `tar` from `^7.5.21` to `^7.5.24`. No public API changes.
+- b79f1c5: Bundle the AdCP 3.1.34 compliance cache (was 3.1.30) so the `adcp-3.1` line ships the current 3.1 storyboards (#3941). Backports the storyboard-runner support those storyboards need: protocol-authored validation-only steps (no `task`) load and report a `fixture_unavailable` coverage gap without dispatching, root `requires_all_capabilities` gates are enforced (AND-composed with `requires_capability`, fail-closed without a raw capabilities payload), and phase `skip_if` guards evaluate accumulated `context.*` values at the phase boundary. Expressions outside the closed `skip_if` grammar keep the previous behavior (the phase runs).
+- 175be9b: `canonicalJsonSha256`, `hashPayload` and the strict brand.json parser now take time and memory proportional to the payload when it holds one long string. They used to build strings one character at a time, which V8 stores as a chain with one link per character. A 40-million-character `data:` URL took about 1.4 GB and 5.5 seconds to hash with `canonicalJsonSha256` or `hashPayload`, and could crash the process. It now takes about 150 MB and 0.25 seconds. Every canonical form and hash is byte-identical to before, including for strings with lone surrogates. Backport of #3985.
+
 ## 13.1.4
 
 ### Patch Changes
