@@ -225,6 +225,42 @@ describe('PostgreSQL reporting history ownership', { skip: !databaseUrl && 'Post
     );
   });
 
+  test('claims an exact obligation even when an older period of the same configuration is due', async () => {
+    const account_id = 'exact-obligation';
+    const configuration = input(account_id);
+    await producer.installConfiguration(configuration, { historyStart: iso(2) });
+    const now = new Date(boundary + configuration.schedule.deliverySlaMilliseconds).toISOString();
+    const claim = { owner: 'exact-worker', account_id, now, leaseMilliseconds: 60_000 };
+    const planned = await producer.planObligations(claim.now, { account_id });
+    const [older, latest] = planned.sort((a, b) => a.periodOrdinal - b.periodOrdinal);
+    assert.ok(older.nextAttemptAt < latest.nextAttemptAt);
+    const exact = { ...claim, reporting_obligation_id: latest.reporting_obligation_id };
+    const lease = await store.claimObligation(exact);
+    assert.equal(lease.obligation.reporting_obligation_id, latest.reporting_obligation_id);
+    assert.equal(await store.claimObligation(exact), null, 'a leased target must not fall back to another period');
+    const next = await store.claimObligation(claim);
+    assert.equal(next.obligation.reporting_obligation_id, older.reporting_obligation_id);
+  });
+
+  test('configuration claims respect exclusions and never fall back to older work', async () => {
+    const account_id = 'configuration-claims';
+    const older = await producer.installConfiguration(input(account_id), { historyStart: iso(4) });
+    const target = await producer.installConfiguration(
+      { ...input(account_id), delivery_config_id: 'target' },
+      { historyStart: iso(3) }
+    );
+    const claim = { owner: 'config-worker', account_id, now: iso(0), leaseMilliseconds: 60_000 };
+    await producer.planObligations(claim.now, { account_id });
+    const onlyTarget = { ...claim, configurationId: target.configurationId };
+    const lease = await store.claimObligation(onlyTarget);
+    assert.equal(lease.obligation.configurationId, target.configurationId);
+    const excluded = await store.claimObligation({ ...claim, excludeConfigurationIds: [older.configurationId] });
+    assert.equal(excluded.obligation.configurationId, target.configurationId);
+    assert.equal(await store.claimObligation(onlyTarget), null);
+    const next = await store.claimObligation(claim);
+    assert.equal(next.obligation.configurationId, older.configurationId);
+  });
+
   test('prioritizes live claims and excludes history for an exhausted source budget', async () => {
     await producer.installConfiguration(input('history-claims'), { historyStart: iso(5) });
     const now = new Date();
