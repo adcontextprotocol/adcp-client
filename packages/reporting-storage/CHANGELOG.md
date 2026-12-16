@@ -1,5 +1,11 @@
 # @adcp/reporting-storage
 
+## 0.3.4
+
+### Patch Changes
+
+- 400ff5f: Honor exact obligation IDs, configuration IDs and configuration exclusions when claiming PostgreSQL reporting work so older pending periods cannot take a targeted lease.
+
 ## 0.3.3
 
 ### Patch Changes
