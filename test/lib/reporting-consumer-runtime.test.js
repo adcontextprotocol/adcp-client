@@ -577,7 +577,7 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
-  test('resumes a paginated ledger walk across bounded account runs', async () => {
+  test('resumes at the interrupted page without replaying validated pages after the ledger deadline', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const work = revisionWork(1);
     const persistence = memoryPersistence();
@@ -599,7 +599,7 @@ describe('Reliable Reporting buyer runtime', () => {
           return {
             ...revisionLedgerPage(work),
             periods: work.map(item => item.obligation),
-            revisions: work.map(item => item.revision),
+            revisions: [],
             pagination: { total_count: 2, has_more: true, cursor: 'walk-1' },
           };
         }
@@ -607,7 +607,7 @@ describe('Reliable Reporting buyer runtime', () => {
           return {
             ...revisionLedgerPage(work),
             periods: [],
-            revisions: [],
+            revisions: work.map(item => item.revision),
             pagination: { total_count: 2, has_more: true, cursor: 'walk-2' },
           };
         }
@@ -654,6 +654,12 @@ describe('Reliable Reporting buyer runtime', () => {
 
     await assert.rejects(first.runAccount(ACCOUNT_ID), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
     await first.stop();
+    const { ledgerWalk } = [...persistence.revisionReads.values()][0];
+    assert.equal(ledgerWalk.pageCount, 2);
+    assert.equal(ledgerWalk.cursor, 'walk-2');
+    assert.deepEqual(ledgerWalk.seenCursors, ['walk-1', 'walk-2']);
+    assert.equal(persistence.cursors.size, 0, 'a partial ledger cannot advance the change feed');
+    assert.deepEqual(exactReads, []);
     persistence.cursors.set(`${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`, {
       checkpoint: 'checkpoint-before-saved-walk',
       generation: 1,
@@ -670,7 +676,6 @@ describe('Reliable Reporting buyer runtime', () => {
       { run: 1, cursor: undefined },
       { run: 1, cursor: 'walk-1' },
       { run: 1, cursor: 'walk-2' },
-      { run: 2, cursor: 'walk-1' },
       { run: 2, cursor: 'walk-2' },
     ]);
     assert.deepEqual(exactReads, [work[0].revision.reporting_revision_id]);

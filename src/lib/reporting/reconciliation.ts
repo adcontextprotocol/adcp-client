@@ -1708,11 +1708,11 @@ export async function loadReportingLedger(
       let scope: NonNullable<GetReportingStatusResponse['scope']> | undefined = checkpoint?.scope;
       let totalCount: number | undefined = checkpoint?.totalCount;
       let totalCountPresence: boolean | undefined = checkpoint?.totalCountPresent;
-      let pageCount = checkpoint?.pageCount ?? 0;
+      let pageCount = checkpointPageCount;
+      let savePendingPage: (() => Promise<void>) | undefined;
 
       do {
-        pageCount += 1;
-        if (pageCount > maxPages || Date.now() > deadline) {
+        if (pageCount >= maxPages) {
           throw new ReportingReconciliationError('LEDGER_LIMIT_EXCEEDED', 'reporting ledger exceeded load limits');
         }
         const response = await callBeforeDeadline(
@@ -1728,7 +1728,14 @@ export async function loadReportingLedger(
           deadline,
           'LEDGER_LIMIT_EXCEEDED',
           'get_reporting_status exceeded the reporting ledger load deadline'
-        );
+        ).catch(async error => {
+          // The maps still contain exactly the validated prefix. The request
+          // that exhausted the budget must be retried with the same cursor.
+          if (error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED') {
+            await savePendingPage?.();
+          }
+          throw error;
+        });
         if (cursor && isCursorSnapshotMismatch(response)) {
           throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'seller rejected the saved snapshot cursor');
         }
@@ -1847,6 +1854,7 @@ export async function loadReportingLedger(
           throw new ReportingReconciliationError('LEDGER_LIMIT_EXCEEDED', 'reporting ledger exceeds record limit');
         }
 
+        pageCount += 1;
         if (pagination.has_more) {
           if (!pagination.cursor || seenCursors.has(pagination.cursor)) {
             throw new ReportingReconciliationError('CURSOR_LOOP', 'ledger pagination did not advance');
@@ -1855,13 +1863,10 @@ export async function loadReportingLedger(
           cursor = pagination.cursor;
           // The checkpoint contains every deduplicated record needed to finish
           // this snapshot. Saving every growing page would make persistence
-          // quadratic; the first new page guarantees progress, and fixed-size
-          // intervals bound replay while limiting writes to one per 64 pages.
-          if (
-            walk &&
-            (pageCount === checkpointPageCount + 1 || pageCount % LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL === 0)
-          ) {
-            await walk.save({
+          // quadratic. Materialize the arrays only at the first page of a run,
+          // at fixed intervals for crash recovery, or when the next read times out.
+          if (walk) {
+            const page = {
               requestSha256,
               request,
               cursor,
@@ -1874,16 +1879,24 @@ export async function loadReportingLedger(
               ...(totalCount !== undefined ? { totalCount } : {}),
               totalCountPresent: totalCountPresence,
               pageCount,
-              seenCursors: [...seenCursors],
-              obligations: [...obligations.values()],
-              revisions: [...revisions.values()],
-              materializations: [...materializations.values()],
-              receipts: [...receipts.values()],
-              adjustments: [...adjustments.values()],
-              adjustmentReceipts: [...adjustmentReceipts.values()],
-              consumerStatuses: [...consumerStatuses.values()],
-            });
-            persistedWalk = true;
+            };
+            savePendingPage = () =>
+              walk.save({
+                ...page,
+                seenCursors: [...seenCursors],
+                obligations: [...obligations.values()],
+                revisions: [...revisions.values()],
+                materializations: [...materializations.values()],
+                receipts: [...receipts.values()],
+                adjustments: [...adjustments.values()],
+                adjustmentReceipts: [...adjustmentReceipts.values()],
+                consumerStatuses: [...consumerStatuses.values()],
+              });
+            if (pageCount === checkpointPageCount + 1 || pageCount % LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL === 0) {
+              await savePendingPage();
+              savePendingPage = undefined;
+              persistedWalk = true;
+            }
           }
         } else {
           cursor = undefined;

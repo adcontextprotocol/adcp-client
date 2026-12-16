@@ -1442,6 +1442,45 @@ test('rejects unbounded ledger loading and snapshot restart policies', async () 
   }
 });
 
+test('keeps the last complete page across repeated ledger deadlines without saving every page', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const pages = [];
+  const saves = [];
+  const walk = {
+    async save(checkpoint) {
+      saves.push(checkpoint?.pageCount);
+      this.checkpoint = structuredClone(checkpoint);
+    },
+  };
+  const client = {
+    async getReportingStatus({ pagination }) {
+      const page = Number(pagination.cursor ?? 1);
+      pages.push(page);
+      now += 10;
+      return {
+        ...response(),
+        pagination: { total_count: 7255, has_more: page < 128, ...(page < 128 ? { cursor: String(page + 1) } : {}) },
+      };
+    },
+  };
+  const load = () =>
+    loadReportingLedger(client, { account: { account_id: 'account-1' } }, 0, { maxLoadMs: 630, maxPages: 128 }, walk);
+
+  for (const completed of [63, 126]) {
+    await assert.rejects(load(), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
+    assert.equal(walk.checkpoint.pageCount, completed);
+    assert.equal(walk.checkpoint.cursor, String(completed + 1));
+  }
+  const ledger = await load();
+  assert.equal(ledger.revisions.length, 1);
+  assert.deepEqual(
+    pages,
+    Array.from({ length: 128 }, (_, index) => index + 1)
+  );
+  assert.deepEqual(saves, [1, 63, 64, 126, 127, undefined]);
+});
+
 test('aborts a hung reporting-status request at the ledger deadline', async () => {
   let aborted = false;
   const client = {
