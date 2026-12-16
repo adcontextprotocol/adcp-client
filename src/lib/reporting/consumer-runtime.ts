@@ -6,13 +6,14 @@ import type {
   ReportingStatusChangedWebhook,
   ReportingSubscriptionCoverage,
 } from '../types/core.generated';
-import type {
-  ReportingChangesCheckpointStoreV1,
-  ReportingConsumerNotificationStoreV1,
-  ReportingRevisionReadStateStoreV1,
-  ReportingRevisionReadStateV1,
-  ReportingConsumerWorkLeaseStoreV1,
-  ReportingConsumerWorkLeaseV1,
+import {
+  ReportingConsumerPersistenceConflictError,
+  type ReportingChangesCheckpointStoreV1,
+  type ReportingConsumerNotificationStoreV1,
+  type ReportingRevisionReadStateStoreV1,
+  type ReportingRevisionReadStateV1,
+  type ReportingConsumerWorkLeaseStoreV1,
+  type ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';
 import { canonicalJsonSha256 } from '../utils/jcs';
 import { reportingMaxPageSize } from './pagination';
@@ -805,6 +806,15 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
               : {}),
           });
         } catch (error) {
+          if (
+            error instanceof Error &&
+            error.name === ReportingConsumerPersistenceConflictError.name &&
+            'code' in error &&
+            error.code === ReportingConsumerPersistenceConflictError.code
+          ) {
+            markLeaseLost(error);
+            return { ...context, state: 'lease_lost' };
+          }
           await reportError(error, context);
         }
       }
