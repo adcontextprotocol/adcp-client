@@ -34,8 +34,8 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
-// Leave the cursor rotation intact after a pair of first reads.
-const RESERVED_REVISION_READS = 2;
+// Share each bounded pass even when the cost of an exact read is unknown.
+const FIRST_READS_PER_RECHECK = 2;
 const DAY_MILLISECONDS = 86_400_000;
 
 /**
@@ -4576,7 +4576,6 @@ export async function reconcileReporting<TCredential = unknown>(
 
   // A prior statement can concern a different revision or a failed read.
   // Only an attestation for these bytes puts the plan in the recheck queue.
-  // Cap the promotion so overdue work and integrity checks retain their turn.
   // A local calendar day can be shorter or longer than 24 hours.
   const dailyObligations = new Set(
     ledger.obligations
@@ -4585,6 +4584,7 @@ export async function reconcileReporting<TCredential = unknown>(
   );
   const daily: number[] = [];
   const other: number[] = [];
+  const rechecks: number[] = [];
   for (const index of readable) {
     if (priority.has(index)) continue;
     const plan = plans[index]!;
@@ -4595,20 +4595,29 @@ export async function reconcileReporting<TCredential = unknown>(
       (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
       statement.observed_revision_content_sha256
     ) {
+      rechecks.push(index);
       continue;
     }
     const duration = Date.parse(plan.period.end) - Date.parse(plan.period.start);
     if (
-      duration === DAY_MILLISECONDS ||
-      (plan.reportingObligationId && dailyObligations.has(plan.reportingObligationId))
+      daily.length < FIRST_READS_PER_RECHECK &&
+      (duration === DAY_MILLISECONDS ||
+        (plan.reportingObligationId && dailyObligations.has(plan.reportingObligationId)))
     ) {
       daily.push(index);
-    } else if (other.length < RESERVED_REVISION_READS) {
+    } else {
       other.push(index);
     }
-    if (daily.length === RESERVED_REVISION_READS) break;
   }
-  for (const index of [...daily, ...other].slice(0, RESERVED_REVISION_READS)) priority.add(index);
+  // Give daily reports the opening pair, then keep the cursor order within
+  // each queue. Either queue can use the remaining turns once the other drains.
+  let nextRecheck = 0;
+  for (const [position, index] of [...daily, ...other].entries()) {
+    priority.add(index);
+    if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
+      priority.add(rechecks[nextRecheck++]!);
+    }
+  }
   readOrder = [...priority, ...readOrder.filter(index => !priority.has(index))];
   let budgetExhausted = false;
   let priorityRead = false;
