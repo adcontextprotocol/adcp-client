@@ -1426,6 +1426,88 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     };
   }
 
+  async function prepareCycle(cycle: ReliableReportingCycleOptionsV1) {
+    const accountId = cycleAccountId(cycle);
+    const planningNow = cycle.now ?? new Date();
+    simulatedNow = cycle.now;
+    cycle.signal?.throwIfAborted();
+    await checkSchema();
+    await checkIssueEvents();
+    // The boundary sweep: reconcile every subscribed principal before planning, so each elapsed
+    // period is frozen by the cycle that follows its end.
+    const sweepFailures = managed ? await managed.sweep(cycle.signal) : [];
+    // Subscription obligations first: the engine's frozen owed sets, never grid-filled.
+    const subscriptionPlanning = subscriptionOptions
+      ? await planSubscriptionCycle(subscriptionOptions, accountId, planningNow, cycle.signal)
+      : undefined;
+    const planned = (
+      await producer.planObligations(planningNow.toISOString(), {
+        ...(accountId !== undefined ? { account_id: accountId } : {}),
+        ...(cycle.maxObligations !== undefined ? { maxObligations: cycle.maxObligations } : {}),
+        ...(cycle.maxHistoryObligationsPerSource !== undefined
+          ? { maxHistoryObligationsPerSource: cycle.maxHistoryObligationsPerSource }
+          : {}),
+      })
+    ).length;
+
+    return async () => {
+      cycle.signal?.throwIfAborted();
+      const result = await producer.runWorker({
+        ...(cycle.signal ? { signal: cycle.signal } : {}),
+        ...(cycle.now ? { now: () => cycle.now! } : {}),
+        ...(accountId !== undefined ? { account_id: accountId } : {}),
+        ...(cycle.maxWorkerIterations !== undefined ? { maxIterations: cycle.maxWorkerIterations } : {}),
+        ...(cycle.maxHistorySlicesPerSource !== undefined
+          ? { maxHistorySlicesPerSource: cycle.maxHistorySlicesPerSource }
+          : {}),
+        ...(cycle.retryDelayMilliseconds !== undefined ? { retryDelayMilliseconds: cycle.retryDelayMilliseconds } : {}),
+        ...(cycle.executionDeadlineMilliseconds !== undefined
+          ? { executionDeadlineMilliseconds: cycle.executionDeadlineMilliseconds }
+          : {}),
+        ...(cycle.settlementGraceMilliseconds !== undefined
+          ? { settlementGraceMilliseconds: cycle.settlementGraceMilliseconds }
+          : {}),
+      });
+      // After the worker, so a revision it committed has already recorded its events. Observer and store
+      // failures come back in `errors`; they never reject the cycle.
+      const issueDelivery =
+        issueEvents && !cycle.signal?.aborted
+          ? await issueEvents.runOnce({
+              ...(accountId !== undefined ? { accountId } : {}),
+              ...(cycle.signal ? { signal: cycle.signal } : {}),
+            })
+          : undefined;
+      if (subscriptionPlanning?.failures.length) {
+        if (subscriptionOptions!.onPlanningError) {
+          for (const failure of subscriptionPlanning.failures) {
+            await subscriptionOptions!.onPlanningError(failure.error, failure.context);
+          }
+        } else {
+          throw new AggregateError(
+            subscriptionPlanning.failures.map(failure => failure.error),
+            `Reporting subscription obligations could not be written for ${subscriptionPlanning.failures.length} subscription(s)`
+          );
+        }
+      }
+      return {
+        planned: planned + (subscriptionPlanning?.planned ?? 0),
+        ...result,
+        ...(issueDelivery ? { issueEvents: issueDelivery } : {}),
+        ...(managed
+          ? {
+              subscriptionPlanningFailures: [
+                ...sweepFailures,
+                ...(subscriptionPlanning?.failures ?? []).map(failure => ({
+                  ...failure.context,
+                  error: failure.error,
+                })),
+              ],
+            }
+          : {}),
+      };
+    };
+  }
+
   const service: ReliableReportingServiceV1<TCtxMeta> = {
     setup: Object.freeze({
       component: 'reliable-reporting-core',
@@ -1569,80 +1651,8 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     },
 
     async runCycle(cycle) {
-      const accountId = cycleAccountId(cycle);
-      const planningNow = cycle.now ?? new Date();
-      simulatedNow = cycle.now;
-      cycle.signal?.throwIfAborted();
-      await checkSchema();
-      await checkIssueEvents();
-      // The boundary sweep: reconcile every subscribed principal before planning, so each elapsed
-      // period is frozen by the cycle that follows its end.
-      const sweepFailures = managed ? await managed.sweep(cycle.signal) : [];
-      // Subscription obligations first: the engine's frozen owed sets, never grid-filled.
-      const subscriptionPlanning = subscriptionOptions
-        ? await planSubscriptionCycle(subscriptionOptions, accountId, planningNow, cycle.signal)
-        : undefined;
-      const planned = await producer.planObligations(planningNow.toISOString(), {
-        ...(accountId !== undefined ? { account_id: accountId } : {}),
-        ...(cycle.maxObligations !== undefined ? { maxObligations: cycle.maxObligations } : {}),
-        ...(cycle.maxHistoryObligationsPerSource !== undefined
-          ? { maxHistoryObligationsPerSource: cycle.maxHistoryObligationsPerSource }
-          : {}),
-      });
-      cycle.signal?.throwIfAborted();
-      const result = await producer.runWorker({
-        ...(cycle.signal ? { signal: cycle.signal } : {}),
-        ...(cycle.now ? { now: () => cycle.now! } : {}),
-        ...(accountId !== undefined ? { account_id: accountId } : {}),
-        ...(cycle.maxWorkerIterations !== undefined ? { maxIterations: cycle.maxWorkerIterations } : {}),
-        ...(cycle.maxHistorySlicesPerSource !== undefined
-          ? { maxHistorySlicesPerSource: cycle.maxHistorySlicesPerSource }
-          : {}),
-        ...(cycle.retryDelayMilliseconds !== undefined ? { retryDelayMilliseconds: cycle.retryDelayMilliseconds } : {}),
-        ...(cycle.executionDeadlineMilliseconds !== undefined
-          ? { executionDeadlineMilliseconds: cycle.executionDeadlineMilliseconds }
-          : {}),
-        ...(cycle.settlementGraceMilliseconds !== undefined
-          ? { settlementGraceMilliseconds: cycle.settlementGraceMilliseconds }
-          : {}),
-      });
-      // After the worker, so a revision it committed has already recorded its events. Observer and store
-      // failures come back in `errors`; they never reject the cycle.
-      const issueDelivery =
-        issueEvents && !cycle.signal?.aborted
-          ? await issueEvents.runOnce({
-              ...(accountId !== undefined ? { accountId } : {}),
-              ...(cycle.signal ? { signal: cycle.signal } : {}),
-            })
-          : undefined;
-      if (subscriptionPlanning?.failures.length) {
-        if (subscriptionOptions!.onPlanningError) {
-          for (const failure of subscriptionPlanning.failures) {
-            await subscriptionOptions!.onPlanningError(failure.error, failure.context);
-          }
-        } else {
-          throw new AggregateError(
-            subscriptionPlanning.failures.map(failure => failure.error),
-            `Reporting subscription obligations could not be written for ${subscriptionPlanning.failures.length} subscription(s)`
-          );
-        }
-      }
-      return {
-        planned: planned.length + (subscriptionPlanning?.planned ?? 0),
-        ...result,
-        ...(issueDelivery ? { issueEvents: issueDelivery } : {}),
-        ...(managed
-          ? {
-              subscriptionPlanningFailures: [
-                ...sweepFailures,
-                ...(subscriptionPlanning?.failures ?? []).map(failure => ({
-                  ...failure.context,
-                  error: failure.error,
-                })),
-              ],
-            }
-          : {}),
-      };
+      const execute = await prepareCycle(cycle);
+      return execute();
     },
 
     async runMaintenance(maintenanceOptions) {
@@ -1668,7 +1678,14 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
                   reportReportingSchedulerError(scheduler, signal, error, { phase: 'maintenance' })
                 ),
             };
-      schedulerPromise = schedulerLoop(service, scheduler, signal, options.store, scheduledMaintenance).finally(() => {
+      schedulerPromise = schedulerLoop(
+        service,
+        prepareCycle,
+        scheduler,
+        signal,
+        options.store,
+        scheduledMaintenance
+      ).finally(() => {
         schedulerPromise = undefined;
         schedulerAbort = undefined;
       });
@@ -1717,6 +1734,9 @@ function routeSource(
 
 async function schedulerLoop<TCtxMeta>(
   service: ReliableReportingServiceV1<TCtxMeta>,
+  prepareCycle: (
+    cycle: ReliableReportingCycleOptionsV1
+  ) => Promise<() => ReturnType<ReliableReportingServiceV1<TCtxMeta>['runCycle']>>,
   options: ReliableReportingSchedulerOptionsV1,
   signal: AbortSignal,
   store: ReportingLedgerStore,
@@ -1790,6 +1810,24 @@ async function schedulerLoop<TCtxMeta>(
     })().finally(() => generationRetries.delete(key));
     generationRetries.set(key, task);
   };
+  async function forAccount(accountId: string | undefined, action: () => Promise<void>) {
+    try {
+      await action();
+    } catch (error) {
+      if (accountId !== undefined && isReportingProducerLockContention(error)) {
+        const configurationId = (error as Error & { configurationId?: unknown }).configurationId;
+        if (typeof configurationId === 'string') {
+          scheduleGenerationRetry(accountId, configurationId);
+          return;
+        }
+      }
+      // One tenant's cycle failure must not starve the tenants queued behind
+      // it: a persistently failing account would otherwise skip every later
+      // account on every interval, indefinitely.
+      await reportReportingSchedulerError(options, signal, error, { phase: 'cycle', accountId });
+    }
+  }
+
   while (!signal.aborted) {
     let accountIds: Array<string | undefined> = [];
     try {
@@ -1810,10 +1848,13 @@ async function schedulerLoop<TCtxMeta>(
       await reportReportingSchedulerError(options, signal, error, { phase: 'roster' });
     }
     rotation += 1;
+    // Reserve open periods across the deployment before a slow source can
+    // carry later accounts past their period boundary without an obligation.
+    const workers: Array<() => Promise<void>> = [];
     for (const accountId of accountIds) {
       if (signal.aborted) break;
-      try {
-        const cycle = await service.runCycle({
+      await forAccount(accountId, async () => {
+        const cycleOptions: ReliableReportingCycleOptionsV1 = {
           ...(accountId === undefined ? { deploymentWide: true as const } : { accountId }),
           signal,
           ...(options.maxHistoryObligationsPerSource !== undefined
@@ -1837,29 +1878,29 @@ async function schedulerLoop<TCtxMeta>(
           ...(options.settlementGraceMilliseconds !== undefined
             ? { settlementGraceMilliseconds: options.settlementGraceMilliseconds }
             : {}),
-        });
-        if (accountId !== undefined) {
-          for (const configurationId of cycle.lockContendedConfigurationIds ?? []) {
-            scheduleGenerationRetry(accountId, configurationId);
+        };
+        const execute = options.deploymentWide
+          ? await prepareCycle(cycleOptions)
+          : () => service.runCycle(cycleOptions);
+        const run = async () => {
+          const cycle = await execute();
+          if (accountId !== undefined) {
+            for (const configurationId of cycle.lockContendedConfigurationIds ?? []) {
+              scheduleGenerationRetry(accountId, configurationId);
+            }
           }
-        }
-        // The issue observer's failures never fail the cycle; each still reaches onError.
-        for (const error of cycle.issueEvents?.errors ?? []) {
-          await reportReportingSchedulerError(options, signal, error, { phase: 'issue_observer', accountId });
-        }
-      } catch (error) {
-        if (accountId !== undefined && isReportingProducerLockContention(error)) {
-          const configurationId = (error as Error & { configurationId?: unknown }).configurationId;
-          if (typeof configurationId === 'string') {
-            scheduleGenerationRetry(accountId, configurationId);
-            continue;
+          // The issue observer's failures never fail the cycle; each still reaches onError.
+          for (const error of cycle.issueEvents?.errors ?? []) {
+            await reportReportingSchedulerError(options, signal, error, { phase: 'issue_observer', accountId });
           }
-        }
-        // One tenant's cycle failure must not starve the tenants queued behind
-        // it: a persistently failing account would otherwise skip every later
-        // account on every interval, indefinitely.
-        await reportReportingSchedulerError(options, signal, error, { phase: 'cycle', accountId });
-      }
+        };
+        if (options.deploymentWide) workers.push(() => forAccount(accountId, run));
+        else await run();
+      });
+    }
+    for (const run of workers) {
+      if (signal.aborted) break;
+      await run();
     }
     // Maintenance is paced independently of the cycle interval: it runs on the
     // first pass and then at most once per its own interval, after the tenants'
