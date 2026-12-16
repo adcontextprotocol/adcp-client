@@ -1020,6 +1020,70 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.deepEqual(reads.slice(4), ['revision-8-0', 'revision-5-6', 'revision-5-7', 'revision-5-3']);
   });
 
+  test('drains sustained arrivals while slow rechecks and missing seller acknowledgements compete for reads', async t => {
+    const { reconcileReporting } = require('../../dist/lib/reporting/reconciliation.js');
+    const work = revisionWork(50, 3_600_000);
+    for (const { obligation } of work) {
+      obligation.schedule = { period_duration: 'PT1H', alignment: 'utc', period_timezone: 'UTC', delivery_sla: 'PT1H' };
+    }
+    const ids = work.map(item => item.revision.reporting_revision_id);
+    const responses = new Map(
+      work.map(({ revision }) => [revision.reporting_revision_id, exactRevisionResponse(revision)])
+    );
+    const rechecks = ids.slice(0, 32);
+    const missing = ids.slice(32, 34);
+    const acknowledged = new Map();
+    const reads = [];
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    const reconcile = (count, revisionReadAfter, maxLoadMs) => {
+      const items = work.slice(0, count);
+      const client = {
+        getReportingStatus: async () => ({
+          ...revisionLedgerPage(items),
+          consumer_statuses: [...acknowledged.values()],
+        }),
+        getMediaBuyDelivery: async ({ reporting_revision_id }) => {
+          reads.push(reporting_revision_id);
+          clock += 100;
+          return responses.get(reporting_revision_id);
+        },
+        syncReportingReceipts: async () => ({ status: 'completed', results: [] }),
+        syncReportingStatus: async ({ statuses }) => ({
+          status: 'completed',
+          results: statuses.map(status => {
+            // Two locally consumed revisions never acquire a seller acknowledgement.
+            if (missing.includes(status.reporting_revision_id)) return { result: 'rejected' };
+            acknowledged.set(status.reporting_revision_id, status);
+            return { result: 'recorded', reporting_status_id: status.reporting_status_id };
+          }),
+        }),
+      };
+      return reconcileReporting({
+        ...account(client).reconciliation,
+        expectedPeriods: items.map(item => item.expected),
+        now: new Date('2026-09-05T00:00:00Z'),
+        ledgerLimits: { maxLoadMs },
+        revisionReadAfter,
+      });
+    };
+
+    await reconcile(34, undefined, 4000);
+    assert.equal(acknowledged.size, 32);
+    reads.length = 0;
+    // Four unread hours at the start, three arrivals per pass and time for nine reads.
+    const backlog = [];
+    for (const count of [41, 44, 47, 50]) {
+      await reconcile(count, reads.at(-1) ?? ids[0], 900);
+      backlog.push(ids.slice(34, count).filter(id => !acknowledged.has(id)).length);
+    }
+    assert.deepEqual(backlog, [3, 2, 1, 0]);
+    assert.deepEqual(
+      reads.filter(id => rechecks.includes(id)),
+      rechecks.slice(1, 13)
+    );
+  });
+
   test('advances the change checkpoint while bounded passes drain deferred revisions', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const work = revisionWork(6);
@@ -1099,9 +1163,10 @@ describe('Reliable Reporting buyer runtime', () => {
           [3, 'runtime-revision-0004'],
           [3, 'runtime-revision-0005'],
           [3, 'runtime-revision-0000'],
-          [3, 'runtime-revision-0002'],
+          // The two interrupted reads get their turn between the rotating rechecks.
           [3, 'runtime-revision-0001'],
           [3, 'runtime-revision-0003'],
+          [3, 'runtime-revision-0002'],
         ]
       );
       assert.equal(completed.changesCheckpoint, 'runtime-revision-checkpoint');
