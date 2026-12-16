@@ -1,5 +1,19 @@
 # Changelog
 
+## 17.5.15
+
+### Patch Changes
+
+- 8ee0341: Resume a scheduled Reliable Reporting ledger walk promptly when it saves progress before a deadline. Up to two follow-up turns help finish the snapshot before the seller rejects its cursor. Each turn reacquires the account lease and keeps the configured limits.
+- 71a2014: Run one host-selected sub-day reporting period through its exact obligation lease while preserving the configured delivery SLA.
+- 32b666f: Validate installment spend and publication evidence in the exported Zod schemas for individual rows and full delivery responses. Zero spend remains valid.
+- fd31d8a: `canonicalJsonSha256`, `hashPayload` and signed-body verification now take time and memory proportional to the payload when it holds one long string. They used to build strings one character at a time, which V8 stores as a chain with one link per character. A 40-million-character `data:` URL took about 1.3 GB to hash with `canonicalJsonSha256` and 2.7 GB with `hashPayload`, and could crash the process. It now takes about 120 MB. Every canonical form and hash is byte-identical to before, including for strings with lone surrogates.
+- af016ec: Give newly advertised daily reports priority over retries of revisions already reported as unreadable. Retry those revisions alongside integrity rechecks, and give a replacement revision its own first read.
+- 4d9777a: Reliable Reporting reconciliation indexes logical slices and their related records once per ledger walk, preventing large account histories from blocking the event loop while preserving the selected reporting evidence.
+- b6a7086: Reliable Reporting consumers reuse MCP discovery across status pages in a single account's ledger walk. This leaves more of the load deadline for reading pages. Each walk starts a fresh connection scope.
+- 8308eaa: The deployment-wide Reliable Reporting scheduler plans each account before starting source work. A slow source on one account can no longer delay the same pass's five-minute period reservations for other accounts.
+- 4435be3: Expose the seed scenario that blocked a fixture batch as `unsupported_seed_scenario` on the storyboard skip and projected compliance steps. This lets graders identify the cause even when the batch includes several fixture types.
+
 ## 17.5.14
 
 ### Patch Changes
