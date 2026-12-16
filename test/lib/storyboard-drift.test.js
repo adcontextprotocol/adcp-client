@@ -26,6 +26,9 @@ const EnvelopeSchema = ProtocolEnvelopeSchema.merge(AdCPVersionEnvelopeSchema);
 
 // Runner-internal tasks with no agent-facing schema.
 const HARNESS_TASKS = new Set([
+  // Protocol-authored validation-only steps (no `task`) normalize to this
+  // pseudo-task; they are never dispatched, so no response schema applies.
+  '__validation_only__',
   'comply_test_controller',
   'protected_resource_metadata',
   'oauth_auth_server_metadata',

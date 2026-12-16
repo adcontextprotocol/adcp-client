@@ -446,7 +446,7 @@
     "!skills/*.previous/**",
     ".claude-plugin/**/*",
     "compliance/cache/3.0.12/**/*",
-    "compliance/cache/3.1.30/**/*",
+    "compliance/cache/3.1.34/**/*",
     "compliance/cache/3.1.0-beta.7/**/*",
     "compliance/cache/3.2.0/**/*",
     "ADCP_VERSION",
@@ -657,7 +657,7 @@
     },
     "minimatch": "^11.0.8"
   },
-  "adcp_version": "3.1.30",
+  "adcp_version": "3.1.34",
   "sideEffects": [
     "**/default-invariants.*"
   ]

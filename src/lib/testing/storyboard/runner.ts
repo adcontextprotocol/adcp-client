@@ -82,7 +82,8 @@ import {
 } from './probes';
 import { readBrandJsonUrl } from '../../signing/agent-resolver/capabilities-types';
 import { resolveDeclaredTestKit, validateTestKit } from './test-kit';
-import { validateStoryboardShape } from './loader';
+import { normalizeValidationOnlyTasks, validateStoryboardShape, VALIDATION_ONLY_TASK } from './loader';
+import { evaluatePhaseCondition, phaseConditionUsesContext } from './phase-condition';
 import { trustedStoryboardComplianceRoot } from './provenance';
 import { applyNativeA2AComplianceTransportOptions } from './native-a2a-compliance';
 import { probeRequestSigningVector } from './request-signing/probe-dispatch';
@@ -527,6 +528,72 @@ function evaluateRequiresCapabilityGate(
     return evaluateCapabilityPredicate(predicate, undefined);
   }
   return null;
+}
+
+function storyboardCapabilityPredicates(storyboard: Storyboard): RequiresCapabilityPredicate[] {
+  return [
+    ...(storyboard.requires_capability ? [storyboard.requires_capability] : []),
+    ...(storyboard.requires_all_capabilities ?? []),
+  ];
+}
+
+export function describeStoryboardCapabilityGates(storyboard: Storyboard): string | null {
+  const predicates = storyboardCapabilityPredicates(storyboard);
+  if (predicates.length === 0) return null;
+  return predicates.map(describeCapabilityPredicate).join(' AND ');
+}
+
+function describeCapabilityPredicate(predicate: RequiresCapabilityPredicate): string {
+  if ('present' in predicate) return `${predicate.path} ${predicate.present ? 'present' : 'absent'}`;
+  if ('contains' in predicate) return `${predicate.path} contains ${JSON.stringify(predicate.contains)}`;
+  if ('not_contains' in predicate) {
+    return `${predicate.path} does not contain ${JSON.stringify(predicate.not_contains)}`;
+  }
+  return `${predicate.path} = ${JSON.stringify(predicate.equals)}`;
+}
+
+/**
+ * Evaluate every root applicability predicate (`requires_capability` plus
+ * `requires_all_capabilities`) as one AND gate. The singular form keeps its
+ * historical compatibility fallback; compound predicates fail closed when the
+ * raw capabilities payload is unavailable.
+ */
+function evaluateStoryboardCapabilityGates(
+  storyboard: Storyboard,
+  profile: AgentProfile | undefined,
+  agentTools?: readonly string[],
+  adcpVersion?: string
+): string | null {
+  const predicates = [
+    ...(storyboard.requires_capability ? [{ predicate: storyboard.requires_capability, failClosed: false }] : []),
+    ...(storyboard.requires_all_capabilities ?? []).map(predicate => ({ predicate, failClosed: true })),
+  ];
+  const failures = predicates
+    .map(({ predicate, failClosed }) => {
+      if (!failClosed) return evaluateRequiresCapabilityGate(predicate, profile, agentTools, adcpVersion);
+      const rawCapabilities = profile?.raw_capabilities;
+      if (rawCapabilities === undefined) {
+        return (
+          `Capability predicate \`${describeCapabilityPredicate(predicate)}\` could not be evaluated: ` +
+          'no declared or resolved value (raw capabilities unavailable).'
+        );
+      }
+      const declared = resolveCapabilityPath(rawCapabilities, predicate.path);
+      const resolved = resolveCapabilityPathForGate(rawCapabilities, predicate, adcpVersion);
+      const detail = evaluateCapabilityPredicate(predicate, resolved);
+      if (detail === null) return null;
+      const provenance =
+        declared !== undefined
+          ? `declared value ${JSON.stringify(declared)}`
+          : resolved !== undefined
+            ? `resolved schema default ${JSON.stringify(resolved)}`
+            : 'no declared or resolved value';
+      return `${detail} [${provenance}]`;
+    })
+    .filter((detail): detail is string => detail !== null);
+  if (failures.length === 0) return null;
+  if (failures.length === 1) return failures[0]!;
+  return `Capability predicates not satisfied:\n${failures.map(detail => `- ${detail}`).join('\n')}`;
 }
 
 function collectPhaseCapabilitySkipDetails(
@@ -1253,6 +1320,7 @@ async function runStoryboardBody(
   options: StoryboardRunOptions
 ): Promise<StoryboardResult> {
   validateTestKit(options.test_kit);
+  storyboard = normalizeValidationOnlyTasks(storyboard);
   // Enforce authoring-time branch_set invariants regardless of how the
   // storyboard reached us. YAML callers already ran these rules in
   // parseStoryboard; programmatic callers (hand-built Storyboard objects or
@@ -1287,10 +1355,11 @@ async function runStoryboardBody(
   // executeStoryboardPass has completed discovery; reporting a missing runner
   // adapter before learning that the agent never claimed the capability would
   // incorrectly turn not_applicable into requirement_unmet.
-  const deferCapabilityAndRequires = storyboard.requires_capability !== undefined && options._profile === undefined;
-  if (storyboard.requires_capability && !deferCapabilityAndRequires) {
-    const unmetDetail = evaluateRequiresCapabilityGate(
-      storyboard.requires_capability,
+  const hasCapabilityGate = storyboardCapabilityPredicates(storyboard).length > 0;
+  const deferCapabilityAndRequires = hasCapabilityGate && options._profile === undefined;
+  if (hasCapabilityGate && !deferCapabilityAndRequires) {
+    const unmetDetail = evaluateStoryboardCapabilityGates(
+      storyboard,
       options._profile,
       options.agentTools,
       options.adcpVersion
@@ -2520,13 +2589,8 @@ async function executeStoryboardPass(
   // Capability applicability is intentionally first. Optional capability
   // storyboards must grade not_applicable for agents that did not opt in,
   // without inspecting or reporting any missing operator runtime adapter.
-  if (storyboard.requires_capability) {
-    const unmetDetail = evaluateRequiresCapabilityGate(
-      storyboard.requires_capability,
-      profile,
-      options.agentTools,
-      options.adcpVersion
-    );
+  if (storyboardCapabilityPredicates(storyboard).length > 0) {
+    const unmetDetail = evaluateStoryboardCapabilityGates(storyboard, profile, options.agentTools, options.adcpVersion);
     if (unmetDetail !== null) {
       if (!callerOwnsClients) await closeScopedConnections(options.protocol);
       return {
@@ -2770,9 +2834,10 @@ async function executeStoryboardPass(
     storyboard,
     phaseCapabilitySkipDetails
   );
-  const capabilitySkippedPhaseIds = new Set([
+  const preflightExcludedPhaseIds = new Set([
     ...phaseCapabilitySkipDetails.keys(),
-    ...storyboard.phases.filter(phase => shouldSkipPhase(phase, options)).map(phase => phase.id),
+    ...storyboard.phases.filter(phase => shouldSkipPhaseBeforeRun(phase, options)).map(phase => phase.id),
+    ...storyboard.phases.filter(phase => phaseUsesRuntimeContext(phase)).map(phase => phase.id),
   ]);
   let creativeAssetFixtureGap = preflightRemainingCreativeAssetDirectives(
     allSteps,
@@ -2796,7 +2861,7 @@ async function executeStoryboardPass(
       storyboardRequiresPublisherAuthRunner:
         storyboard.requires?.includes('trusted_match_publisher_auth_runner') === true,
     },
-    capabilitySkippedPhaseIds
+    preflightExcludedPhaseIds
   );
   let creativeAssetFixtureGapRecorded = false;
   if (!hasExecutableSteps) {
@@ -2982,7 +3047,7 @@ async function executeStoryboardPass(
       context,
       options,
       buildExecutionState(),
-      capabilitySkippedPhaseIds
+      preflightExcludedPhaseIds
     );
   }
 
@@ -3137,7 +3202,7 @@ async function executeStoryboardPass(
     let phaseAbsent = false;
     let presenceDetected = false;
 
-    if (shouldSkipPhase(phase, options)) {
+    if (shouldSkipPhase(phase, options, context)) {
       phaseResults.push({
         phase_id: phase.id,
         phase_title: phase.title,
@@ -3146,6 +3211,47 @@ async function executeStoryboardPass(
         duration_ms: 0,
       });
       continue;
+    }
+
+    // A context-gated phase cannot be preflighted until the context it reads
+    // is complete. Once its guard resolves to "run", make the phase eligible
+    // and inspect all of its creative directives before dispatching its first
+    // step. This preserves the no-partial-side-effects preflight contract
+    // without treating an unavailable future context key as a reason to skip.
+    if (phaseUsesRuntimeContext(phase)) {
+      preflightExcludedPhaseIds.delete(phase.id);
+      const firstPhaseStepIndex = allSteps.find(target => target.phaseId === phase.id)?.globalIndex ?? 0;
+      creativeAssetFixtureGap = preflightRemainingCreativeAssetDirectives(
+        allSteps,
+        firstPhaseStepIndex - 1,
+        context,
+        options,
+        buildExecutionState(),
+        preflightExcludedPhaseIds
+      );
+      if (creativeAssetFixtureGap?.target.phaseId === phase.id) {
+        const gapStep = buildCreativeAssetFixtureUnavailableStep(
+          creativeAssetFixtureGap.target.step,
+          phase.id,
+          context,
+          allSteps,
+          buildExecutionState(),
+          creativeAssetFixtureGap.failure
+        );
+        gapStep.storyboard_id = storyboard.id;
+        priorStepResults.set(gapStep.step_id, gapStep);
+        skippedCount++;
+        creativeAssetFixtureGapRecorded = true;
+        phaseResults.push({
+          phase_id: phase.id,
+          phase_title: phase.title,
+          passed: true,
+          steps: [gapStep],
+          duration_ms: Date.now() - phaseStart,
+        });
+        priorPhaseIds.push(phase.id);
+        continue;
+      }
     }
 
     // Pre-empt OAuth-metadata probes when the agent's capabilities never
@@ -3316,6 +3422,14 @@ async function executeStoryboardPass(
         });
         skippedCount++;
         phasePassed = false;
+        continue;
+      }
+
+      if (step.task === VALIDATION_ONLY_TASK) {
+        const result = validationOnlyCoverageGap(step, phase.id, context, allSteps, runnerVars, storyboard.id);
+        stepResults.push(result);
+        priorStepResults.set(step.id, result);
+        skippedCount++;
         continue;
       }
 
@@ -3648,7 +3762,7 @@ async function executeStoryboardPass(
             context,
             options,
             stepExecutionState,
-            capabilitySkippedPhaseIds
+            preflightExcludedPhaseIds
           );
         }
         if (creativeAssetFixtureGap) {
@@ -3985,9 +4099,9 @@ async function runMultiPass(
   // this multi-pass preflight has discovered the profile. Resolve both gates
   // once here so an optional capability remains not_applicable and a missing
   // run-scoped harness remains one storyboard skip rather than N pass skips.
-  if (storyboard.requires_capability) {
-    const unmetDetail = evaluateRequiresCapabilityGate(
-      storyboard.requires_capability,
+  if (storyboardCapabilityPredicates(storyboard).length > 0) {
+    const unmetDetail = evaluateStoryboardCapabilityGates(
+      storyboard,
       preSeedProfile,
       options.agentTools,
       options.adcpVersion
@@ -4022,7 +4136,8 @@ async function runMultiPass(
   );
   const preSeedExcludedPhaseIds = new Set([
     ...phaseCapabilitySkipDetails.keys(),
-    ...storyboard.phases.filter(phase => shouldSkipPhase(phase, options)).map(phase => phase.id),
+    ...storyboard.phases.filter(phase => shouldSkipPhaseBeforeRun(phase, options)).map(phase => phase.id),
+    ...storyboard.phases.filter(phase => phaseUsesRuntimeContext(phase)).map(phase => phase.id),
   ]);
   const preSeedFixtureGap = preflightRemainingCreativeAssetDirectives(
     flattenSteps(storyboard),
@@ -4287,6 +4402,7 @@ export async function runStoryboardStep(
 ): Promise<StoryboardStepResult> {
   return withMCPConnectionScope(
     async () => {
+      storyboard = normalizeValidationOnlyTasks(storyboard);
       validateStoryboardShape(storyboard);
       options = applyStoryboardVersionOptions(storyboard, options);
       // adcp#6735 — same declared-kit resolution as runStoryboard, so the
@@ -4371,13 +4487,8 @@ async function runStoryboardStepBody(
   // capability applicability comes before the operator runtime requirement.
   // In particular, a non-TMP agent must not be told that it is missing a
   // publisher-auth adapter for a capability it never declared.
-  if (storyboard.requires_capability) {
-    const unmetDetail = evaluateRequiresCapabilityGate(
-      storyboard.requires_capability,
-      profile,
-      options.agentTools,
-      options.adcpVersion
-    );
+  if (storyboardCapabilityPredicates(storyboard).length > 0) {
+    const unmetDetail = evaluateStoryboardCapabilityGates(storyboard, profile, options.agentTools, options.adcpVersion);
     if (unmetDetail !== null) {
       const result: StoryboardStepResult = {
         storyboard_id: storyboard.id,
@@ -4554,6 +4665,10 @@ async function executeStep(
         agentTools: effectiveOptions.agentTools ?? normalizeAgentToolNames(runState.agentProfile.tools),
       }
     : effectiveOptions;
+
+  if (step.task === VALIDATION_ONLY_TASK) {
+    return validationOnlyCoverageGap(step, phaseId, context, allSteps, runState.runnerVars);
+  }
 
   // Recognize the dedicated TMP publisher-auth probes before generic auth
   // overrides, missing-tool checks, or MCP/A2A routing.
@@ -5878,6 +5993,39 @@ async function executeStep(
     extraction: extractionFromTaskResult(taskResult),
     ...(inputSchemaStripNotices.length > 0 && { notices: inputSchemaStripNotices }),
     ...(hints.length > 0 && { hints }),
+  };
+}
+
+/**
+ * Result for a protocol-authored step with validations but no `task`. Such a
+ * step grades agent-synthesized output (or records unavailable coverage); it is
+ * never dispatched as an AdCP tool call.
+ */
+function validationOnlyCoverageGap(
+  step: StoryboardStep,
+  phaseId: string,
+  context: StoryboardContext,
+  allSteps: FlatStep[],
+  runnerVars: RunnerVariables | undefined,
+  storyboardId?: string
+): StoryboardStepResult {
+  const detail =
+    'Validation-only agent output requires an orchestrator output adapter and is not dispatched as an AdCP tool.';
+  return {
+    ...(storyboardId ? { storyboard_id: storyboardId } : {}),
+    step_id: step.id,
+    phase_id: phaseId,
+    title: step.title,
+    task: step.task,
+    passed: true,
+    skipped: true,
+    skip_reason: 'fixture_unavailable',
+    skip: buildSkip('fixture_unavailable', detail),
+    duration_ms: 0,
+    validations: [],
+    context,
+    next: getNextStepPreview(step.id, allSteps, context, runnerVars),
+    extraction: { path: 'none', note: detail },
   };
 }
 
@@ -7407,27 +7555,43 @@ function agentAdvertisesOauth(profile: AgentProfile | undefined): boolean {
 }
 
 /**
- * Evaluate a phase's `skip_if` expression against the runtime options. Only
- * a tiny grammar is supported today; unknown expressions fail closed (phase runs).
+ * Parse-tolerant view of a phase `skip_if` guard. The 13.x runner keeps its
+ * historical "unknown grammar → phase runs" behaviour for expressions outside
+ * the closed phase-condition grammar (for example the 3.0.12 bundle's
+ * `agent.webhook_auth_mode == 'hmac_legacy'`) rather than rejecting the
+ * storyboard at load time.
  */
-function shouldSkipPhase(phase: StoryboardPhase, options: StoryboardRunOptions): boolean {
+function parseablePhaseSkipIf(phase: StoryboardPhase): string | undefined {
   const expr = phase.skip_if?.trim();
-  if (!expr) return false;
-  const match = /^(!?)test_kit\.([a-zA-Z0-9_.]+)$/.exec(expr);
-  if (!match) return false; // unknown grammar → run the phase
-  const negated = match[1] === '!';
-  const path = match[2]!.split('.');
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dynamic test-kit shape
-  let value: any = (options as { test_kit?: unknown }).test_kit;
-  for (const segment of path) {
-    if (value == null || typeof value !== 'object') {
-      value = undefined;
-      break;
-    }
-    value = (value as Record<string, unknown>)[segment];
+  if (!expr) return undefined;
+  try {
+    phaseConditionUsesContext(expr);
+    return expr;
+  } catch {
+    return undefined;
   }
-  const truthy = Boolean(value);
-  return negated ? !truthy : truthy;
+}
+
+/** Evaluate a phase guard against the context available at its boundary. */
+function shouldSkipPhase(phase: StoryboardPhase, options: StoryboardRunOptions, context: StoryboardContext): boolean {
+  const expr = parseablePhaseSkipIf(phase);
+  if (!expr) return false;
+  return evaluatePhaseCondition(expr, { context, test_kit: options.test_kit });
+}
+
+/**
+ * Preflight only guards whose inputs cannot change during the run. Runtime
+ * context guards are deliberately deferred to their phase boundary.
+ */
+function shouldSkipPhaseBeforeRun(phase: StoryboardPhase, options: StoryboardRunOptions): boolean {
+  const expr = parseablePhaseSkipIf(phase);
+  if (!expr || phaseConditionUsesContext(expr)) return false;
+  return evaluatePhaseCondition(expr, { test_kit: options.test_kit });
+}
+
+function phaseUsesRuntimeContext(phase: StoryboardPhase): boolean {
+  const expr = parseablePhaseSkipIf(phase);
+  return expr ? phaseConditionUsesContext(expr) : false;
 }
 
 /**
