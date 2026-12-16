@@ -1291,6 +1291,9 @@ ${managedDueArm}       )
     now: string;
     leaseMilliseconds: number;
     account_id?: string;
+    configurationId?: string;
+    reporting_obligation_id?: string;
+    excludeConfigurationIds?: string[];
     excludeHistoryOfferingIds?: string[];
     preferHistory?: boolean;
   }): Promise<ReportingLedgerLeaseV1 | null> {
@@ -1306,6 +1309,9 @@ ${managedDueArm}       )
          SELECT obligation_id FROM adcp_reporting_obligations
           WHERE state = 'pending' AND next_attempt_at <= $2
             AND ($4::text IS NULL OR account_id = $4)
+            AND ($6::text IS NULL OR configuration_id = $6)
+            AND ($8::text IS NULL OR obligation_id = $8)
+            AND NOT (configuration_id = ANY($7::text[]))
             AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
             AND (COALESCE(data->>'history', 'false') <> 'true'
               OR NOT (data->>'offeringId' = ANY($5::text[])))
@@ -1317,7 +1323,16 @@ ${managedDueArm}       )
               lease_expires_at = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond')
          FROM candidate WHERE obligation.obligation_id = candidate.obligation_id
        RETURNING obligation.data, obligation.lease_generation::text, obligation.lease_expires_at`,
-      [input.owner, input.now, input.leaseMilliseconds, input.account_id ?? null, input.excludeHistoryOfferingIds ?? []]
+      [
+        input.owner,
+        input.now,
+        input.leaseMilliseconds,
+        input.account_id ?? null,
+        input.excludeHistoryOfferingIds ?? [],
+        input.configurationId ?? null,
+        input.excludeConfigurationIds ?? [],
+        input.reporting_obligation_id ?? null,
+      ]
     );
     const row = result.rows[0];
     return row
