@@ -14,6 +14,7 @@ const {
   loadReportingLedger,
   reconcileReporting,
   ReportingInspectionError,
+  withMCPConnectionScope,
 } = require('@adcp/sdk');
 const { TOOL_RESPONSE_SCHEMAS, getCanonicalToolValidator } = require('@adcp/sdk/schemas');
 
@@ -1440,6 +1441,60 @@ test('rejects unbounded ledger loading and snapshot restart policies', async () 
       error => error.code === 'INVALID_LEDGER_LIMITS'
     );
   }
+});
+
+test('reuses MCP discovery across pages only within one reporting ledger walk', async t => {
+  const { createMcpHandler, McpServer } = require('@modelcontextprotocol/server');
+  const { tryCallModernMCPTool } = require('../dist/lib/protocols/mcp-modern.js');
+  const { z } = require('zod');
+  const cursors = [];
+  const handler = createMcpHandler(() => {
+    const server = new McpServer({ name: 'reporting', version: '1.0.0' });
+    const inputSchema = { pagination: z.object({ cursor: z.string().optional() }) };
+    server.registerTool('get_reporting_status', { inputSchema }, async ({ pagination }) => {
+      cursors.push(pagination.cursor);
+      const page = response();
+      if (!pagination.cursor) page.pagination = { ...page.pagination, has_more: true, cursor: 'second' };
+      return { content: [], structuredContent: page };
+    });
+    return server;
+  });
+  t.after(() => handler.close());
+  let discoveries = 0;
+  const transport = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.method === 'POST' && (await request.clone().json()).method === 'server/discover') discoveries++;
+    return handler.fetch(request);
+  };
+  const client = {
+    getReportingStatus(args, { signal }) {
+      // Each SDK task owns a scope unless the caller supplies one.
+      return withMCPConnectionScope(async () => {
+        const result = await tryCallModernMCPTool(
+          'https://seller.example/mcp',
+          'get_reporting_status',
+          args,
+          undefined,
+          [],
+          undefined,
+          {
+            fetchFn: transport,
+            signal,
+          }
+        );
+        return result.response.structuredContent;
+      });
+    },
+  };
+  const load = () => loadReportingLedger(client, { account: { account_id: 'account-1' } });
+  await load();
+  assert.equal(discoveries, 1);
+  await withMCPConnectionScope(async () => {
+    await load();
+    await load();
+  });
+  assert.equal(discoveries, 3);
+  assert.deepEqual(cursors, [undefined, 'second', undefined, 'second', undefined, 'second']);
 });
 
 test('keeps the last complete page across repeated ledger deadlines without saving every page', async t => {
