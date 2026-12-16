@@ -38,6 +38,7 @@ const CONSUMER_STATUS_BATCH_MAX = 100;
 // Share each bounded pass even when the cost of an exact read is unknown.
 const FIRST_READS_PER_RECHECK = 2;
 const DAY_MILLISECONDS = 86_400_000;
+const RECONCILIATION_BATCH_SIZE = 256;
 
 /**
  * Ceiling on the accumulated rows of one revision read, in approximate bytes.
@@ -2124,30 +2125,71 @@ function sameReportingPeriod(left: unknown, right: unknown): boolean {
   return same(leftDimensions, rightDimensions);
 }
 
-function sameReportingSlice(left: ReportingSliceFields, right: ReportingSliceFields): boolean {
-  return (
-    left.account_id === right.account_id &&
-    left.report_definition_id === right.report_definition_id &&
-    left.reporting_profile === right.reporting_profile &&
-    Array.isArray(left.media_buy_ids) &&
-    Array.isArray(right.media_buy_ids) &&
-    sameStringSet(left.media_buy_ids, right.media_buy_ids) &&
-    sameReportingPeriod(left.period, right.period)
-  );
+function reportingSliceIdentityKey(value: ReportingSliceFields): string | undefined {
+  if (!Array.isArray(value.media_buy_ids) || !isReportingPeriodShape(value.period)) return undefined;
+  const start = instantIdentityKey(value.period.start);
+  const end = instantIdentityKey(value.period.end);
+  if (start === undefined || end === undefined) return undefined;
+  const periodDimensions: Record<string, unknown> = { ...value.period };
+  delete periodDimensions.start;
+  delete periodDimensions.end;
+  return canonical({
+    account_id: value.account_id,
+    report_definition_id: value.report_definition_id,
+    reporting_profile: value.reporting_profile,
+    media_buy_ids: [...value.media_buy_ids].sort(),
+    period: { start, end, dimensions: periodDimensions },
+  });
 }
 
-/**
- * Whether another obligation in the ledger covers this obligation's logical
- * slice at a different required finality, so revisions in the slice have to
- * be attributed by finality rather than shared.
- */
-function sharesSliceWithOtherFinality(obligation: ManagedReportingObligation, ledger: ReportingLedger): boolean {
-  return ledger.obligations.some(
-    other =>
-      other.reporting_obligation_id !== obligation.reporting_obligation_id &&
-      other.required_finality !== obligation.required_finality &&
-      sameReportingSlice(other, obligation)
-  );
+interface ReportingSelectionIndex {
+  materializationsByObligation: ReadonlyMap<string, readonly ReportingMaterialization[]>;
+  receiptsByObligation: ReadonlyMap<string, readonly ReportingReceipt[]>;
+  revisionsById: ReadonlyMap<string, ManagedReportingRevision>;
+  revisionsBySlice: ReadonlyMap<string, readonly ManagedReportingRevision[]>;
+  revisionPositions: ReadonlyMap<string, number>;
+  obligationSliceKeys: ReadonlyMap<ManagedReportingObligation, string>;
+  finalitiesBySlice: ReadonlyMap<string, ReadonlySet<ManagedReportingObligation['required_finality']>>;
+}
+
+function indexReportingSelection(ledger: ReportingLedger): ReportingSelectionIndex {
+  const receiptsByObligation = new Map<string, ReportingReceipt[]>();
+  for (const receipt of ledger.receipts) {
+    const receipts = receiptsByObligation.get(receipt.reporting_obligation_id);
+    if (receipts) receipts.push(receipt);
+    else receiptsByObligation.set(receipt.reporting_obligation_id, [receipt]);
+  }
+  const revisionsById = new Map<string, ManagedReportingRevision>();
+  const revisionsBySlice = new Map<string, ManagedReportingRevision[]>();
+  const revisionPositions = new Map<string, number>();
+  for (const [position, revision] of ledger.revisions.entries()) {
+    revisionsById.set(revision.reporting_revision_id, revision);
+    revisionPositions.set(revision.reporting_revision_id, position);
+    const sliceKey = reportingSliceIdentityKey(revision);
+    if (sliceKey === undefined) continue;
+    const revisions = revisionsBySlice.get(sliceKey);
+    if (revisions) revisions.push(revision);
+    else revisionsBySlice.set(sliceKey, [revision]);
+  }
+  const obligationSliceKeys = new Map<ManagedReportingObligation, string>();
+  const finalitiesBySlice = new Map<string, Set<ManagedReportingObligation['required_finality']>>();
+  for (const obligation of ledger.obligations) {
+    const sliceKey = reportingSliceIdentityKey(obligation);
+    if (sliceKey === undefined) continue;
+    obligationSliceKeys.set(obligation, sliceKey);
+    const finalities = finalitiesBySlice.get(sliceKey);
+    if (finalities) finalities.add(obligation.required_finality);
+    else finalitiesBySlice.set(sliceKey, new Set([obligation.required_finality]));
+  }
+  return {
+    materializationsByObligation: indexMaterializationsByObligation(ledger.materializations),
+    receiptsByObligation,
+    revisionsById,
+    revisionsBySlice,
+    revisionPositions,
+    obligationSliceKeys,
+    finalitiesBySlice,
+  };
 }
 
 function reportingRevisionScopeKey(value: ManagedReportingRevision | ManagedReportingObligation): string {
@@ -2196,19 +2238,33 @@ function assertDirectReportingLedgerGraph(ledger: ReportingLedger): void {
 function selectCurrent(
   obligation: ManagedReportingObligation,
   ledger: ReportingLedger,
-  expected?: ExpectedReportingPeriod
+  expected?: ExpectedReportingPeriod,
+  selectionIndex = indexReportingSelection(ledger)
 ): { revision?: ManagedReportingRevision; materialization?: ReportingMaterialization; reasons: string[] } {
   const reasons: string[] = [];
-  const attempts = ledger.materializations.filter(
-    item => item.reporting_obligation_id === obligation.reporting_obligation_id
-  );
+  const attempts = selectionIndex.materializationsByObligation.get(obligation.reporting_obligation_id) ?? [];
   const revisionIds = new Set(attempts.map(item => item.reporting_revision_id));
   // Include owned revisions even before this destination has an artifact.
   // Keep explicit artifact joins too, so an off-scope reference is diagnosed
   // below instead of being hidden by the logical-slice join.
-  const slice = ledger.revisions.filter(
-    item => revisionIds.has(item.reporting_revision_id) || sameReportingSlice(item, obligation)
-  );
+  const sliceKey = selectionIndex.obligationSliceKeys.get(obligation);
+  const revisionsInSlice = sliceKey === undefined ? [] : (selectionIndex.revisionsBySlice.get(sliceKey) ?? []);
+  const slice = [...revisionsInSlice];
+  const includedRevisionIds = new Set(slice.map(item => item.reporting_revision_id));
+  for (const revisionId of revisionIds) {
+    const revision = selectionIndex.revisionsById.get(revisionId);
+    if (revision && !includedRevisionIds.has(revisionId)) {
+      slice.push(revision);
+      includedRevisionIds.add(revisionId);
+    }
+  }
+  if (revisionIds.size > 0 && slice.length > 1) {
+    slice.sort(
+      (left, right) =>
+        (selectionIndex.revisionPositions.get(left.reporting_revision_id) ?? Number.MAX_SAFE_INTEGER) -
+        (selectionIndex.revisionPositions.get(right.reporting_revision_id) ?? Number.MAX_SAFE_INTEGER)
+    );
+  }
   // A revision does not name its obligation (`core/reporting-revision.json`:
   // one canonical revision may fan out to many obligations), so it is joined
   // by logical slice. When the only obligation for a slice is this one, every
@@ -2221,12 +2277,13 @@ function selectCurrent(
   // therefore become complete from a snapshot revision"). An explicit
   // materialization join is the seller attributing the revision to this
   // obligation, so it stays a candidate whatever its finality.
-  const candidates = sharesSliceWithOtherFinality(obligation, ledger)
-    ? slice.filter(
-        item => revisionIds.has(item.reporting_revision_id) || item.finality === obligation.required_finality
-      )
-    : slice;
-  const receipts = ledger.receipts.filter(item => item.reporting_obligation_id === obligation.reporting_obligation_id);
+  const candidates =
+    sliceKey !== undefined && (selectionIndex.finalitiesBySlice.get(sliceKey)?.size ?? 0) > 1
+      ? slice.filter(
+          item => revisionIds.has(item.reporting_revision_id) || item.finality === obligation.required_finality
+        )
+      : slice;
+  const receipts = selectionIndex.receiptsByObligation.get(obligation.reporting_obligation_id) ?? [];
   const successfulAttempts = attempts.filter(item => item.status === 'available' || item.status === 'delivered');
   const acceptedReceipts = receipts.filter(item => item.status === 'accepted');
   const closedHealthy = obligation.health === 'healthy' || obligation.health === 'complete';
@@ -2538,7 +2595,8 @@ function planReportingConsumerStatuses(
   missingExpectedPeriods: readonly ExpectedReportingPeriod[],
   unansweredExpectedPeriods: readonly ExpectedReportingPeriod[],
   consumerStatusChains: ConsumerStatusChainIndex,
-  now: Date
+  now: Date,
+  selectionIndex: ReportingSelectionIndex
 ): ReportingConsumerStatusPlanV1[] {
   const missing = new Set(missingExpectedPeriods);
   const unanswered = new Set(unansweredExpectedPeriods);
@@ -2660,7 +2718,7 @@ function planReportingConsumerStatuses(
     }
 
     const obligation = obligationForPeriod;
-    const selected = selectCurrent(obligation, ledger, expected);
+    const selected = selectCurrent(obligation, ledger, expected, selectionIndex);
     const revision = selected.revision;
     // A chain the buyer could not resolve is not the same claim as a period the
     // seller never published for, and it is not a claim about the head either:
@@ -3844,7 +3902,8 @@ function evaluateReportingLedgerWithConsumerStatusIndex(
   expectedPeriods: ExpectedReportingPeriod[] | undefined,
   now: Date,
   operationsContact: { url?: string; email?: string } | undefined,
-  consumerStatusChains: ConsumerStatusChainIndex
+  consumerStatusChains: ConsumerStatusChainIndex,
+  selectionIndex = indexReportingSelection(ledger)
 ): Omit<ReportingReconciliationResult, 'submittedReceipts' | 'submittedAdjustmentReceipts'> {
   assertExpectedMemberships(expectedPeriods);
   assertDirectReportingLedgerGraph(ledger);
@@ -3854,7 +3913,7 @@ function evaluateReportingLedgerWithConsumerStatusIndex(
   const expected = expectedPeriods ?? [];
   const { expectedByIdentity, obligationCounts, obligationsByIdentity, identityByExpected, identityByObligation } =
     buildExpectedIdentityIndex(ledger.obligations, expected);
-  const materializationsByObligation = indexMaterializationsByObligation(ledger.materializations);
+  const materializationsByObligation = selectionIndex.materializationsByObligation;
   const matchingObligations = matchExpectedPeriods(
     expected,
     identityByExpected,
@@ -3902,7 +3961,7 @@ function evaluateReportingLedgerWithConsumerStatusIndex(
     const matchingExpected = expectedByIdentity.get(identity) ?? [];
     const bijective = matchingExpected.length === 1 && obligationCounts.get(identity) === 1;
     const expected = bijective ? matchingExpected[0] : undefined;
-    const selected = selectCurrent(obligation, ledger, expected);
+    const selected = selectCurrent(obligation, ledger, expected, selectionIndex);
     const reasons = [...selected.reasons];
     if (matchingExpected.length > 0 && !bijective) reasons.push('EXPECTED_PERIOD_NOT_BIJECTIVE');
     // Guarded and bounded: `health` is seller-supplied, so a non-string threw
@@ -3923,8 +3982,8 @@ function evaluateReportingLedgerWithConsumerStatusIndex(
     }
     if (selected.revision) uniqueRevisions.set(selected.revision.reporting_revision_id, selected.revision);
     if (obligation.reconciliation_mode === 'consumer_receipt' && selected.revision && selected.materialization) {
-      const accepted = ledger.receipts.some(receipt =>
-        receiptMatches(receipt, selected.revision!, selected.materialization!)
+      const accepted = (selectionIndex.receiptsByObligation.get(obligation.reporting_obligation_id) ?? []).some(
+        receipt => receiptMatches(receipt, selected.revision!, selected.materialization!)
       );
       if (!accepted) reasons.push('MISSING_MATCHING_CONSUMER_RECEIPT');
 
@@ -3988,7 +4047,8 @@ function evaluateReportingLedgerWithConsumerStatusIndex(
     missingExpectedPeriods,
     unansweredExpectedPeriods,
     consumerStatusChains,
-    now
+    now,
+    selectionIndex
   );
   const escalations = collectReportingEscalations(ledger, { ...(operationsContact ? { operationsContact } : {}) });
   const scopeDefinitive = ledger.scope.scope_closed && ledger.scope.coverage_complete;
@@ -4217,6 +4277,12 @@ function adjustmentCheckpointMatches(
   );
 }
 
+async function yieldReportingBatch(position: number): Promise<void> {
+  if (position > 0 && position % RECONCILIATION_BATCH_SIZE === 0) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+}
+
 export async function reconcileReporting<TCredential = unknown>(
   options: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
@@ -4305,6 +4371,7 @@ export async function reconcileReporting<TCredential = unknown>(
     options.ledgerLimits,
     ledgerWalk
   );
+  let selectionIndex = indexReportingSelection(ledger);
   const newReceipts: ReportingReceipt[] = [];
   const newAdjustmentReceipts: ReportingAdjustmentReceipt[] = [];
   const pendingSubmissions: Array<{ receipt: ReportingReceipt; idempotencyKey: string }> = [];
@@ -4326,16 +4393,22 @@ export async function reconcileReporting<TCredential = unknown>(
     options.expectedPeriods
   );
 
-  for (const obligation of ledger.obligations) {
+  for (const [position, obligation] of ledger.obligations.entries()) {
+    await yieldReportingBatch(position);
     if (obligation.reconciliation_mode !== 'consumer_receipt') continue;
     const identity = expectedIdentityKey(obligation);
     const matches = expectedByIdentity.get(identity) ?? [];
     if (matches.length !== 1 || obligationCounts.get(identity) !== 1) continue;
     const expected = matches[0]!;
-    const selected = selectCurrent(obligation, ledger, expected);
+    const selected = selectCurrent(obligation, ledger, expected, selectionIndex);
     if (!selected.revision || !selected.materialization || selected.reasons.length) continue;
-    if (ledger.receipts.some(receipt => receiptMatches(receipt, selected.revision!, selected.materialization!)))
+    if (
+      (selectionIndex.receiptsByObligation.get(obligation.reporting_obligation_id) ?? []).some(receipt =>
+        receiptMatches(receipt, selected.revision!, selected.materialization!)
+      )
+    ) {
       continue;
+    }
     if (!inspect) {
       throw new ReportingReconciliationError(
         'INSPECTOR_REQUIRED',
@@ -4373,18 +4446,20 @@ export async function reconcileReporting<TCredential = unknown>(
   }
 
   const eligibleRevisions = new Map<string, ReportingRevision>();
-  for (const obligation of ledger.obligations) {
+  for (const [position, obligation] of ledger.obligations.entries()) {
+    await yieldReportingBatch(position);
     if (obligation.reconciliation_mode !== 'consumer_receipt') continue;
     const identity = expectedIdentityKey(obligation);
     const matches = expectedByIdentity.get(identity) ?? [];
     if (matches.length !== 1 || obligationCounts.get(identity) !== 1) continue;
-    const selected = selectCurrent(obligation, ledger, matches[0]);
+    const selected = selectCurrent(obligation, ledger, matches[0], selectionIndex);
     if (selected.revision?.finality === 'official' && selected.reasons.length === 0) {
       eligibleRevisions.set(selected.revision.reporting_revision_id, selected.revision);
     }
   }
   const adjustmentReceiptHistories = indexAdjustmentReceipts(ledger.adjustmentReceipts ?? []);
-  for (const adjustment of ledger.adjustments ?? []) {
+  for (const [position, adjustment] of (ledger.adjustments ?? []).entries()) {
+    await yieldReportingBatch(position);
     const revision = eligibleRevisions.get(adjustment.adjusts_reporting_revision_id);
     if (!revision) continue;
     const current = currentAdjustmentReceipt(adjustment, adjustmentReceiptHistories);
@@ -4529,6 +4604,7 @@ export async function reconcileReporting<TCredential = unknown>(
       options.ledgerLimits,
       ledgerWalk
     );
+    selectionIndex = indexReportingSelection(ledger);
   }
 
   // One clock for the whole run: planning, attestation and every timestamp the
@@ -4540,7 +4616,8 @@ export async function reconcileReporting<TCredential = unknown>(
     options.expectedPeriods,
     now,
     options.operationsContact,
-    consumerStatusChains
+    consumerStatusChains,
+    selectionIndex
   );
 
   // rc.3 buyer duty: a current status is owed by `expected_at` plus the
@@ -4649,7 +4726,8 @@ export async function reconcileReporting<TCredential = unknown>(
   readOrder = [...priority, ...readOrder.filter(index => !priority.has(index))];
   let budgetExhausted = false;
   let priorityRead = false;
-  for (const index of readOrder) {
+  for (const [position, index] of readOrder.entries()) {
+    await yieldReportingBatch(position);
     const plan = plans[index]!;
     if (!plan.overdue && !(readEarly && plan.requiresConsumption)) continue;
     // A plan suppressed before attestation is not going to be posted whatever

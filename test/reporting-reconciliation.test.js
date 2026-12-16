@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 
 const {
   buildReportingAdjustmentReceipt,
@@ -340,6 +341,36 @@ function asLedger(raw) {
 
 const reportingNow = new Date('2026-09-03T00:00:00Z');
 
+function deliveryOnlyPacingObligations(count) {
+  return Array.from({ length: count }, (_, index) => {
+    const periodStart = new Date(Date.UTC(2026, 0, 1, 0, index * 5)).toISOString();
+    const periodEnd = new Date(Date.UTC(2026, 0, 1, 0, (index + 1) * 5)).toISOString();
+    const item = {
+      ...obligation(`obligation-${index}`),
+      period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+      scope_resolved_at: periodEnd,
+      coverage: { ...structuredClone(coverage), evaluated_at: periodEnd },
+      expected_at: periodEnd,
+      required_finality: index % 2 === 0 ? 'snapshot' : 'official',
+      reconciliation_mode: 'delivery_only',
+      reconciliation_status: 'not_required',
+      production_status: 'pending',
+      revision_count: 0,
+      issues: [],
+    };
+    for (const field of [
+      'destination_ref',
+      'materialization_count',
+      'successful_materialization_count',
+      'receipt_count',
+      'accepted_receipt_count',
+    ]) {
+      delete item[field];
+    }
+    return item;
+  });
+}
+
 test('matches staging-sized reporting histories with bounded period comparisons', () => {
   const periodCount = 2_000;
   let periodStartReads = 0;
@@ -416,6 +447,112 @@ test('matches staging-sized reporting histories with bounded period comparisons'
     consumerStatusPeriodStartReads <= periodCount * 10,
     `expected at most ${periodCount * 10} consumer-status period-start reads, got ${consumerStatusPeriodStartReads}`
   );
+});
+
+test('preserves mixed-finality slice selection and result order', () => {
+  const raw = response([]);
+  const snapshotObligation = raw.periods[0];
+  Object.assign(snapshotObligation, {
+    reporting_obligation_id: 'obligation-snapshot',
+    required_finality: 'snapshot',
+    reconciliation_mode: 'delivery_only',
+    reconciliation_status: 'not_required',
+    revision_count: 1,
+  });
+  for (const field of [
+    'destination_ref',
+    'materialization_count',
+    'successful_materialization_count',
+    'receipt_count',
+    'accepted_receipt_count',
+  ]) {
+    delete snapshotObligation[field];
+  }
+  const officialObligation = {
+    ...structuredClone(snapshotObligation),
+    reporting_obligation_id: 'obligation-official',
+    required_finality: 'official',
+  };
+  const officialRevision = raw.revisions[0];
+  const snapshotRevision = {
+    ...structuredClone(officialRevision),
+    reporting_revision_id: 'revision-august-snapshot',
+    finality: 'snapshot',
+  };
+  delete snapshotRevision.finality_basis;
+  delete snapshotRevision.finality_policy_id;
+  delete snapshotRevision.finalized_at;
+  raw.periods = [snapshotObligation, officialObligation];
+  raw.revisions = [snapshotRevision, officialRevision];
+  raw.materializations = [];
+  raw.pagination.total_count = raw.periods.length + raw.revisions.length;
+
+  const result = evaluateReportingLedger(asLedger(raw), undefined, reportingNow);
+
+  assert.deepEqual(
+    result.obligations.map(item => [item.reportingObligationId, item.reportingRevisionId]),
+    [
+      ['obligation-snapshot', 'revision-august-snapshot'],
+      ['obligation-official', 'revision-august-official'],
+    ]
+  );
+  assert.deepEqual(
+    result.totalsByRevision.map(item => item.reportingRevisionId),
+    ['revision-august-snapshot', 'revision-august-official']
+  );
+});
+
+test('selects current revisions from 7,000 mixed-finality slices within one event-loop budget', () => {
+  const obligations = deliveryOnlyPacingObligations(7_000);
+  const raw = response([]);
+  const ledger = {
+    ...asLedger(raw),
+    obligations,
+    revisions: [],
+    materializations: [],
+    receipts: [],
+  };
+
+  const startedAt = performance.now();
+  const result = evaluateReportingLedger(ledger, undefined, reportingNow);
+  const elapsedMilliseconds = performance.now() - startedAt;
+
+  assert.equal(result.obligations.length, obligations.length);
+  assert.ok(
+    elapsedMilliseconds < 1_000,
+    `expected 7,000 obligations in under 1,000ms, took ${elapsedMilliseconds.toFixed(1)}ms`
+  );
+});
+
+test('yields to the event loop while reconciling a long obligation batch', async () => {
+  const raw = response([]);
+  raw.periods = deliveryOnlyPacingObligations(512);
+  raw.revisions = [];
+  raw.materializations = [];
+  raw.receipts = [];
+  raw.pagination.total_count = raw.periods.length;
+  let eventLoopTurnObserved = false;
+  const eventLoopTurn = new Promise(resolve =>
+    setImmediate(() => {
+      eventLoopTurnObserved = true;
+      resolve();
+    })
+  );
+
+  await reconcileReporting({
+    client: {
+      async getReportingStatus() {
+        return raw;
+      },
+    },
+    request: { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } },
+    expectedPeriods: [],
+    inspect: async () => assert.fail('delivery-only obligations must not be inspected'),
+    now: reportingNow,
+  });
+
+  assert.equal(eventLoopTurnObserved, true);
+  await eventLoopTurn;
 });
 
 test('preserves declared and inferred consumer-status leaf semantics', () => {
