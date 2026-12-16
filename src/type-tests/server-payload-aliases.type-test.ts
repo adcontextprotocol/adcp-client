@@ -17,6 +17,7 @@ import type {
 import type { CreateMediaBuyError, CreateMediaBuySuccess } from '../lib/types';
 import type { AdcpToolMap } from '../lib/server/create-adcp-server';
 import type { TaskHandoff } from '../lib/server/decisioning/async-outcome';
+import type { ProposalGetProductsPayload } from '../lib/server/decisioning/proposal/types';
 import type {
   CreateMediaBuyHandlerResult,
   GetProductsHandlerResult,
@@ -142,3 +143,10 @@ const clarification = {
   message: 'Which age range?',
 } satisfies GetProductsHandlerResult;
 void clarification;
+
+const budgetRequest = {
+  status: 'input-required',
+  reason: 'BUDGET_REQUIRED',
+  message: 'What is your campaign budget?',
+} satisfies ProposalGetProductsPayload;
+void budgetRequest;

@@ -406,6 +406,10 @@ export interface ProposalManager<TRecipe extends Recipe = Recipe, TCtxMeta = unk
   /**
    * Initial product discovery from a buyer brief.
    *
+   * If the brief needs clarification, return `status: 'input-required'` with
+   * a reason and message. Use `partial_results` for any products that help
+   * the buyer answer the question.
+   *
    * Each returned `Product` SHOULD carry an `implementation_config`
    * matching the bound `DecisioningPlatform`'s recipe schema (see
    * {@link Recipe}). The framework treats `implementation_config` as

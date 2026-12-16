@@ -290,7 +290,12 @@ export interface SalesPlatform<TCtxMeta = Record<string, unknown>> {
   // full catalog directly, it should maintain an internal cache and return
   // the current catalog view instead of turning wholesale discovery into a
   // long-running operation.
-  /** Catalog discovery: return products directly or hand off curated discovery to a background task. */
+  /**
+   * Return a catalog with its cache scope or hand off curated discovery to a
+   * background task. If the buyer needs to clarify a brief or supply a budget,
+   * return `status: 'input-required'` with a reason and message. Omit `products`
+   * and `cache_scope` on that reply.
+   */
   getProducts?(req: CanonicalGetProductsRequest, ctx: Ctx<TCtxMeta>): Promise<GetProductsHandlerResult>;
 
   // ── create_media_buy: unified hybrid shape ──────────────────────────
