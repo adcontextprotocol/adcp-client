@@ -1854,7 +1854,7 @@ async function schedulerLoop<TCtxMeta>(
     for (const accountId of accountIds) {
       if (signal.aborted) break;
       await forAccount(accountId, async () => {
-        const execute = await prepareCycle({
+        const cycleOptions: ReliableReportingCycleOptionsV1 = {
           ...(accountId === undefined ? { deploymentWide: true as const } : { accountId }),
           signal,
           ...(options.maxHistoryObligationsPerSource !== undefined
@@ -1878,7 +1878,10 @@ async function schedulerLoop<TCtxMeta>(
           ...(options.settlementGraceMilliseconds !== undefined
             ? { settlementGraceMilliseconds: options.settlementGraceMilliseconds }
             : {}),
-        });
+        };
+        const execute = options.deploymentWide
+          ? await prepareCycle(cycleOptions)
+          : () => service.runCycle(cycleOptions);
         const run = async () => {
           const cycle = await execute();
           if (accountId !== undefined) {
