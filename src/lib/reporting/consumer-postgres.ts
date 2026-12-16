@@ -133,7 +133,9 @@ export interface PostgresReportingConsumerRuntimeV1 {
 }
 
 export class ReportingConsumerPersistenceConflictError extends Error {
+  static readonly code = 'REPORTING_CONSUMER_PERSISTENCE_CONFLICT';
   override readonly name = 'ReportingConsumerPersistenceConflictError';
+  readonly code = ReportingConsumerPersistenceConflictError.code;
 }
 
 export function getReportingConsumerPostgresMigration(options: { tablePrefix?: string } = {}): string {

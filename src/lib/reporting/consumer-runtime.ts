@@ -6,13 +6,14 @@ import type {
   ReportingStatusChangedWebhook,
   ReportingSubscriptionCoverage,
 } from '../types/core.generated';
-import type {
-  ReportingChangesCheckpointStoreV1,
-  ReportingConsumerNotificationStoreV1,
-  ReportingRevisionReadStateStoreV1,
-  ReportingRevisionReadStateV1,
-  ReportingConsumerWorkLeaseStoreV1,
-  ReportingConsumerWorkLeaseV1,
+import {
+  ReportingConsumerPersistenceConflictError,
+  type ReportingChangesCheckpointStoreV1,
+  type ReportingConsumerNotificationStoreV1,
+  type ReportingRevisionReadStateStoreV1,
+  type ReportingRevisionReadStateV1,
+  type ReportingConsumerWorkLeaseStoreV1,
+  type ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';
 import { canonicalJsonSha256 } from '../utils/jcs';
 import { reportingMaxPageSize } from './pagination';
@@ -683,7 +684,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     let interruptedRevisionRead: string | undefined;
     const persistRevisionReadState = async (state: ReportingRevisionReadStateV1): Promise<void> => {
       revisionReadState = state;
-      await revisionReadStateStore.put(key, state, lease);
+      try {
+        await revisionReadStateStore.put(key, state, lease);
+      } catch (error) {
+        if (isReportingConsumerPersistenceConflict(error)) markLeaseLost(error);
+        throw error;
+      }
     };
     const persistInterruptedRevisionRead = async (): Promise<void> => {
       if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
@@ -805,6 +811,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
               : {}),
           });
         } catch (error) {
+          if (isReportingConsumerPersistenceConflict(error)) {
+            return { ...context, state: 'lease_lost' };
+          }
           await reportError(error, context);
         }
       }
@@ -860,7 +869,11 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     } catch (error) {
       if (accounts.get(accountKey) === account) completedWalkKeys.delete(accountKey);
       if (shutdownAbort.signal.aborted) {
-        await persistInterruptedRevisionRead().catch(persistenceError => reportError(persistenceError, context));
+        await persistInterruptedRevisionRead().catch(async persistenceError => {
+          if (!isReportingConsumerPersistenceConflict(persistenceError)) {
+            await reportError(persistenceError, context);
+          }
+        });
         return { ...context, state: 'stopping' };
       }
       if (leaseLost || leaseAbort.signal.aborted) {
@@ -1342,6 +1355,15 @@ function runtimeAccountKey(consumerScope: string, accountId: string): string {
 
 function consumerError(code: string, message: string): ReportingReconciliationError {
   return new ReportingReconciliationError(code, message);
+}
+
+function isReportingConsumerPersistenceConflict(error: unknown): error is ReportingConsumerPersistenceConflictError {
+  return (
+    error instanceof Error &&
+    error.name === ReportingConsumerPersistenceConflictError.name &&
+    'code' in error &&
+    error.code === ReportingConsumerPersistenceConflictError.code
+  );
 }
 
 function boundedInteger(value: number, name: string, minimum: number, maximum: number): void {

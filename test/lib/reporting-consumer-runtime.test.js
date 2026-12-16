@@ -109,6 +109,53 @@ function memoryPersistence() {
   };
 }
 
+function fencedMemoryPersistence(ReportingConsumerPersistenceConflictError) {
+  const persistence = memoryPersistence();
+  const originalPut = persistence.revisionReadStateStore.put;
+  let currentLease;
+  let generation = 0;
+  persistence.workLeases = {
+    async claim({ key, ownerToken }) {
+      if (currentLease) return null;
+      currentLease = {
+        scopeKey: `${key.consumerScope}|${key.accountId}`,
+        ownerToken,
+        generation: ++generation,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      };
+      return currentLease;
+    },
+    async renew(lease) {
+      return lease === currentLease ? lease : null;
+    },
+    async release(lease) {
+      if (lease !== currentLease) return false;
+      currentLease = undefined;
+      return true;
+    },
+  };
+  persistence.revisionReadStateStore.put = async (key, state, lease) => {
+    if (lease !== currentLease) {
+      throw new ReportingConsumerPersistenceConflictError('The revision read state lease is no longer current');
+    }
+    await originalPut(key, state);
+  };
+  return {
+    persistence,
+    replaceLease() {
+      assert.ok(currentLease, 'a lease must be active before it can be replaced');
+      currentLease = {
+        ...currentLease,
+        ownerToken: 'replacement-worker',
+        generation: ++generation,
+      };
+    },
+    clearLease() {
+      currentLease = undefined;
+    },
+  };
+}
+
 function account(client) {
   return {
     consumerScope: 'seller.example|buyer-principal-1',
@@ -1701,6 +1748,156 @@ describe('Reliable Reporting buyer runtime', () => {
       assert.equal(errors[0].accountId, ACCOUNT_ID);
       assert.equal(errors[0].context.consumerScope, AUTHENTICATION.consumerScope);
     } finally {
+      await consumer.stop();
+    }
+  });
+
+  test('returns lease_lost when the revision-read state lease is replaced after reconciliation', async () => {
+    const {
+      ReportingConsumerPersistenceConflictError,
+      createReliableReportingConsumerV1,
+    } = require('../../dist/lib/reporting/index.js');
+    const { persistence, replaceLease, clearLease } = fencedMemoryPersistence(
+      ReportingConsumerPersistenceConflictError
+    );
+
+    const errors = [];
+    const work = revisionWork(1);
+    let revisionReads = 0;
+    let replaceOnFirstRead = true;
+    const configuredAccount = account({
+      async getReportingStatus() {
+        return revisionLedgerPage(work);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+      async getMediaBuyDelivery() {
+        revisionReads += 1;
+        const result = exactRevisionResponse(work[0].revision);
+        if (replaceOnFirstRead) {
+          replaceLease();
+          replaceOnFirstRead = false;
+        }
+        return result;
+      },
+    });
+    configuredAccount.reconciliation.expectedPeriods = work.map(item => item.expected);
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence,
+      ownerToken: 'buyer-worker-lease-replaced',
+      runOnStart: false,
+      onError(error) {
+        errors.push(error);
+      },
+    });
+    try {
+      const first = await consumer.runAccount(ACCOUNT_ID);
+      assert.equal(replaceOnFirstRead, false, 'the successor lease is installed before the final state save');
+      assert.equal(first.state, 'lease_lost');
+      assert.equal(errors.length, 0, 'a fenced lease conflict is not a consumer failure');
+      assert.equal(persistence.cursors.size, 0, 'the lost lease cannot advance the durable checkpoint');
+
+      clearLease();
+      const retry = await consumer.runAccount(ACCOUNT_ID);
+      assert.equal(retry.state, 'reconciled');
+      assert.equal(retry.changesCheckpoint, 'runtime-revision-checkpoint');
+      assert.equal(revisionReads, 2, 'the revision is retried after the lost lease');
+    } finally {
+      clearLease();
+      await consumer.stop();
+    }
+  });
+
+  test('returns lease_lost when the revision-read state lease is replaced during a ledger walk', async () => {
+    const {
+      ReportingConsumerPersistenceConflictError,
+      createReliableReportingConsumerV1,
+    } = require('../../dist/lib/reporting/index.js');
+    const { persistence, replaceLease, clearLease } = fencedMemoryPersistence(
+      ReportingConsumerPersistenceConflictError
+    );
+    const errors = [];
+    const work = revisionWork(1);
+    const ledgerPage = revisionLedgerPage(work);
+    let replaceOnFirstPage = true;
+    let revisionReads = 0;
+    const client = {
+      async getReportingStatus(params) {
+        const firstPage = params.pagination?.cursor === undefined;
+        const result = firstPage ? ledgerPage : page({ checkpoint: 'runtime-revision-checkpoint' });
+        if (firstPage && replaceOnFirstPage) {
+          replaceLease();
+          replaceOnFirstPage = false;
+        }
+        return {
+          ...result,
+          ledger_snapshot_id: 'snapshot-lease-replaced-walk',
+          ledger_as_of: ledgerPage.ledger_as_of,
+          changes_checkpoint: ledgerPage.changes_checkpoint,
+          scope: ledgerPage.scope,
+          pagination: {
+            total_count: 2,
+            has_more: firstPage,
+            ...(firstPage ? { cursor: 'page-2' } : {}),
+          },
+        };
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus(params) {
+        return {
+          status: 'completed',
+          results: params.statuses.map(status => ({
+            result: 'recorded',
+            reporting_status_id: status.reporting_status_id,
+          })),
+        };
+      },
+      async getMediaBuyDelivery() {
+        revisionReads += 1;
+        return exactRevisionResponse(work[0].revision);
+      },
+    };
+    const configuredAccount = {
+      ...account(client),
+      reconciliation: {
+        ...account(client).reconciliation,
+        expectedPeriods: work.map(item => item.expected),
+      },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [configuredAccount],
+      persistence,
+      ownerToken: 'buyer-worker-walk-lease-replaced',
+      runOnStart: false,
+      onError(error) {
+        errors.push(error);
+      },
+    });
+    try {
+      const first = await consumer.runAccount(ACCOUNT_ID);
+      assert.equal(first.state, 'lease_lost');
+      assert.equal(errors.length, 0, 'a fenced walk checkpoint is not a consumer failure');
+      assert.equal(revisionReads, 0, 'the fenced page checkpoint stops the rest of the walk');
+
+      clearLease();
+      const retry = await consumer.runAccount(ACCOUNT_ID);
+      assert.equal(retry.state, 'reconciled');
+      assert.equal(revisionReads, 1, 'the retry completes the walk from the prior durable checkpoint');
+    } finally {
+      clearLease();
       await consumer.stop();
     }
   });
