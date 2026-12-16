@@ -36,6 +36,33 @@ export function canonicalJsonSha256(value: unknown): string {
   return createHash('sha256').update(canonicalize(value)).digest('hex');
 }
 
+// String building below must stay linear in the input length. Appending one
+// character at a time with `+=` makes V8 build a rope with one link per
+// character, which costs gigabytes on a multi-megabyte string (a base64 data
+// URL, say). `JSON.stringify` and `String.prototype.replace` both build their
+// result in one native pass. See adcp-client#3981.
+
+/**
+ * A lone surrogate, scanning left to right: a high surrogate not followed by
+ * a low one, or a low surrogate not preceded by a high one. Not a `u` regex, so
+ * it matches UTF-16 code units.
+ */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+/** The characters RFC 8785 §3.2.2.2 escapes: `"`, `\` and U+0000..U+001F. */
+const JCS_STRING_ESCAPE = /["\\\u0000-\u001f]/g;
+
+const nativeIsWellFormed = (String.prototype as { isWellFormed?: (this: string) => boolean }).isWellFormed;
+
+/** True when the string has no lone surrogates. Native on Node 20+. */
+function isWellFormedString(value: string): boolean {
+  return nativeIsWellFormed ? nativeIsWellFormed.call(value) : !LONE_SURROGATE.test(value);
+}
+
+function unicodeEscape(code: number): string {
+  return '\\u' + code.toString(16).padStart(4, '0');
+}
+
 function serialize(value: unknown): string {
   if (value === null) return 'null';
   if (value === true) return 'true';
@@ -135,31 +162,35 @@ function serializeNumber(n: number): string {
  * - Lone surrogates are preserved for backwards compatibility with existing
  *   shared idempotency/signing callers; protocol surfaces that require strict
  *   I-JSON must validate the canonical output at their boundary
+ *
+ * For a well-formed string these rules are exactly ECMAScript's
+ * QuoteJSONString, so `JSON.stringify` produces the same bytes natively. The
+ * two differ only on lone surrogates, which `JSON.stringify` escapes as
+ * `\udXXX` and this serializer passes through raw; those strings take the
+ * regex path instead.
  */
 function serializeString(s: string): string {
-  let out = '"';
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    if (code === 0x22) {
-      out += '\\"';
-    } else if (code === 0x5c) {
-      out += '\\\\';
-    } else if (code === 0x08) {
-      out += '\\b';
-    } else if (code === 0x09) {
-      out += '\\t';
-    } else if (code === 0x0a) {
-      out += '\\n';
-    } else if (code === 0x0c) {
-      out += '\\f';
-    } else if (code === 0x0d) {
-      out += '\\r';
-    } else if (code < 0x20) {
-      out += '\\u' + code.toString(16).padStart(4, '0');
-    } else {
-      out += s[i];
-    }
+  if (isWellFormedString(s)) return JSON.stringify(s);
+  return '"' + s.replace(JCS_STRING_ESCAPE, escapeJcsCharacter) + '"';
+}
+
+function escapeJcsCharacter(ch: string): string {
+  switch (ch) {
+    case '"':
+      return '\\"';
+    case '\\':
+      return '\\\\';
+    case '\b':
+      return '\\b';
+    case '\t':
+      return '\\t';
+    case '\n':
+      return '\\n';
+    case '\f':
+      return '\\f';
+    case '\r':
+      return '\\r';
+    default:
+      return unicodeEscape(ch.charCodeAt(0));
   }
-  out += '"';
-  return out;
 }
