@@ -2407,9 +2407,106 @@ describe('seller reporting ledger', () => {
     assert.equal(malformedCursor.failure_kind, 'lookup_unavailable');
     assert.equal(validateResponse('get_reporting_status', malformedCursor, '3.2.1').valid, true);
     const restatement = await producer.runWorker({ now: () => new Date(anchor + 3 * 86_400_000), maxIterations: 1 });
-    assert.equal(restatement.revisionsCommitted, 1);
-    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id)).length, 2);
+    assert.equal(restatement.failed, 0);
+    assert.equal(restatement.claimed, 1);
+    assert.equal(restatement.revisionsCommitted, 0);
+    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id)).length, 1);
   });
+
+  const residual = (spend, impressions = 0) => [{ media_buy_id: 'fixture-media-buy', impressions, spend }];
+  for (const { name, reads, commits } of [
+    {
+      name: 'records an unchanged day-nine check once',
+      reads: [residual('1.65', 135), residual('1.65', 135)],
+      commits: [1, 0],
+    },
+    { name: 'publishes the first empty day only', reads: [[], []], commits: [1, 0] },
+    {
+      name: 'publishes a negative residual after a late movement',
+      reads: [residual('1.65', 135), residual('-0.003048')],
+      commits: [1, 1],
+    },
+    {
+      name: 'publishes a spend-only correction with zero impressions',
+      reads: [residual('0.00'), residual('0.0489792')],
+      commits: [1, 1],
+    },
+    {
+      name: 'compares against the latest content after an unchanged read and a restart',
+      reads: [residual('0.01'), residual('0.01'), residual('-0.01'), residual('-0.01'), residual('0.01')],
+      commits: [1, 0, 1, 0, 1],
+    },
+  ]) {
+    test(`P1D snapshot ${name}`, async () => {
+      const day = 86_400_000;
+      const store = new MemoryLedgerStore();
+      const request = redactedReportingSourceRequestV1();
+      const offering = redactedReportingSourceOfferingV1;
+      const producerFor = rows =>
+        createReportingProducer({
+          store,
+          source: createInlineReportingSourceExecutor(() => rows, offering),
+          offerings: [offering],
+          contact: { name: 'Reporting operations' },
+        });
+      const producer = producerFor(reads[0]);
+      await producer.installConfiguration({
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: request.delivery_config_id,
+        delivery_config_version: request.delivery_config_version,
+        offeringId: request.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'pacing',
+        requiredFinality: 'snapshot',
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: {
+          anchor: request.period.start,
+          periodMilliseconds: day,
+          periodDuration: 'P1D',
+          alignment: 'source_timezone',
+          periodTimezone: 'UTC',
+          deliverySlaDuration: 'P8D',
+          deliverySlaMilliseconds: 8 * day,
+          recoveryWindowMilliseconds: day,
+          restatementMilliseconds: reads.slice(1).map((_, index) => (9 + index) * day),
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      });
+      [...store.configurations.values()][0].installedAt = request.period.start;
+      const [period] = await producer.planObligations(request.period.end);
+      const id = period.reporting_obligation_id;
+      const expected = [];
+      let lastPublication;
+      for (const [index, rows] of reads.entries()) {
+        const now = () => new Date(Date.parse(period.period.end) + (8 + index) * day);
+        const worker = producerFor(rows);
+        const check = await worker.runWorker({ now, maxIterations: 1 });
+        assert.equal(check.failed, 0);
+        assert.equal(check.claimed, 1);
+        assert.equal(check.revisionsCommitted, commits[index]);
+        if (commits[index]) expected.push(rows.map(row => row.spend));
+        const revisions = await store.listRevisions(id);
+        assert.deepEqual(
+          revisions.map(r => r.rows.map(row => row.spend)),
+          expected
+        );
+        const saved = await store.getObligation(id);
+        assert.equal(saved.publicationReadCount, index + 1);
+        assert.equal(saved.committedPublicationCountAtLastRead, expected.length);
+        assert.equal(saved.state, index + 1 === reads.length ? 'terminal' : 'pending');
+        assert.notEqual(saved.lastSourceRead.sourcePublicationId, lastPublication);
+        lastPublication = saved.lastSourceRead.sourcePublicationId;
+        assert.equal(saved.lastSourceRead.sourceContentFingerprint, revisions.at(-1).sourceContentFingerprint);
+        assert.equal((await worker.runWorker({ now, maxIterations: 1 })).claimed, 0);
+      }
+    });
+  }
 
   test('publishes only changed PT5M re-reads and recovers a committed revision without duplication', async () => {
     const store = new MemoryLedgerStore();

@@ -990,7 +990,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           validateManifestFinalityForObligation(obligation, manifest);
           const unchangedProvisionalSnapshot =
             !replaysCommittedPublication &&
-            obligation.schedule.periodMilliseconds < DAY_MILLISECONDS &&
+            obligation.schedule.periodMilliseconds <= DAY_MILLISECONDS &&
             offering.publicationClass === 'PROVISIONAL_SNAPSHOT' &&
             latestSuccessfulRead?.sourceContentFingerprint !== undefined &&
             latestSuccessfulRead.sourceContentFingerprint === manifest.publication.contentFingerprint;
