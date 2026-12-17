@@ -1,5 +1,12 @@
 # @adcp/reporting-storage
 
+## 0.3.6
+
+### Patch Changes
+
+- 35fa6ee: Compress the complete reporting ledger snapshot so large account status reads fit within the stored-byte limit while older snapshots remain readable.
+- 1fdb275: Reserve alternating intraday producer turns for the newest due PT5M intervals while daily work, older retries, and history claims keep their bounded turns.
+
 ## 0.3.5
 
 ### Patch Changes
