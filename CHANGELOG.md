@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.16
+
+### Patch Changes
+
+- 07d0c98: Give fresh daily reports priority over previously read reports awaiting seller confirmation. Keep retrying older reports and verifying their contents.
+
 ## 17.5.15
 
 ### Patch Changes
