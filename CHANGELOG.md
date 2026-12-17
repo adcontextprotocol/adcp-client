@@ -1,5 +1,12 @@
 # Changelog
 
+## 17.5.17
+
+### Patch Changes
+
+- 2a60f5e: Resume a notification's saved reporting ledger after a load deadline before returning it to the queue. Each of up to two continuations takes a fresh lease and reads from the saved page without repeating the change probe. Hard limits and failures without progress still stop the walk.
+- fdc76f2: Fix concurrent webhook verification failures when a cached JWKS expires or a signing key rotates. Verifiers that need fresh keys now wait for the same refresh. With `failClosed` enabled, a failed refresh still rejects verification.
+
 ## 17.5.16
 
 ### Patch Changes
