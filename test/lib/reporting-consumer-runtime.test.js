@@ -1215,16 +1215,17 @@ describe('Reliable Reporting buyer runtime', () => {
         };
       },
     };
-    const reconcile = (items, revisionReadAfter, maxLoadMs) =>
+    const reconcile = (items, revisionReadAfter, maxLoadMs, options = {}) =>
       reconcileReporting({
         ...account(client).reconciliation,
         expectedPeriods: items.map(item => item.expected),
         now,
         ledgerLimits: { maxLoadMs },
         revisionReadAfter,
+        ...options,
       });
 
-    return { reads, reconcile, ledger, responses };
+    return { reads, reconcile, ledger, responses, client };
   }
 
   test('a cursor in hourly rechecks gives pacing and both daily revisions a turn before resuming checks', async t => {
@@ -1293,6 +1294,122 @@ describe('Reliable Reporting buyer runtime', () => {
     await reconcile(work, 'revision-8-1', 200);
     assert.deepEqual(reads, ['revision-8-2', 'replacement']);
     assert.equal(ledger.consumer_statuses.at(-1).consumer_status, 'received');
+  });
+
+  function dailyReadsWithPending(t) {
+    const creative = feed(1, 3, 'P1D');
+    const packages = feed(7, 3, 'P1D');
+    const pacing = feed(8, 2, 'PT5M', 300_000, 'pacing', Date.parse('2026-09-04T00:00:00Z'));
+    const scheduled = scheduledReads(t, [creative, packages, pacing], new Date('2026-09-05T00:00:00Z'));
+    const pending = new Map();
+    const lookups = [];
+    const options = {
+      pendingConsumerStatusScope: AUTHENTICATION.consumerScope,
+      pendingConsumerStatusStore: {
+        async get(key) {
+          lookups.push({ key, reads: scheduled.reads.length });
+          return pending.get(JSON.stringify(key));
+        },
+        async put(key, value) {
+          pending.set(JSON.stringify(key), value);
+        },
+        async clear(key) {
+          pending.delete(JSON.stringify(key));
+        },
+      },
+    };
+    const days = creative.map((item, index) => [item, packages[index]]);
+    return { ...scheduled, days, work: [...days.flat(), ...pacing], options, lookups, pending };
+  }
+
+  test('fresh daily reads precede pending retries after sync times out and pending days still rotate', async t => {
+    const { client, reconcile, work, days, options, reads, lookups, pending } = dailyReadsWithPending(t);
+    t.mock.method(
+      client,
+      'syncReportingStatus',
+      async () => {
+        throw new Error('sync timed out');
+      },
+      { times: 2 }
+    );
+    await reconcile(days[0], undefined, 200, options);
+    assert.equal(pending.size, 2);
+
+    reads.length = lookups.length = 0;
+    const lost = await reconcile(work, 'revision-8-0', 300, options);
+    assert.deepEqual(reads, ['revision-8-1', 'revision-1-2', 'revision-7-2']);
+    assert.equal(lost.failedConsumerStatuses.length, 3);
+    // Four hints after pacing, then the three mandatory pre-post lookups.
+    assert.deepEqual(
+      lookups.map(call => call.reads),
+      [1, 1, 1, 1, 3, 3, 3]
+    );
+    assert.equal(new Set(lookups.slice(0, 4).map(call => JSON.stringify(call.key))).size, 4);
+    assert.ok(
+      lookups.every(({ key }) => key.consumerScope === AUTHENTICATION.consumerScope && key.accountId === ACCOUNT_ID)
+    );
+
+    // The latest pair now has pending evidence too. Give the unread middle day its turn.
+    reads.length = 0;
+    await reconcile(work, 'revision-7-0', 300, options);
+    assert.deepEqual(reads, ['revision-8-1', 'revision-1-1', 'revision-7-1']);
+    reads.length = 0;
+    await reconcile(work, 'revision-8-0', 300, options);
+    assert.deepEqual(reads, ['revision-8-1', 'revision-1-0', 'revision-7-0']);
+    reads.length = 0;
+    await reconcile(work, 'revision-7-0', 300, options);
+    assert.deepEqual(reads, ['revision-8-1', 'revision-1-2', 'revision-7-2']);
+    assert.equal(pending.size, 0);
+  });
+
+  test('a replacement is fresh even when its period has a pending statement', async t => {
+    const { client, reconcile, work, days, options, reads, responses } = dailyReadsWithPending(t);
+    t.mock.method(
+      client,
+      'syncReportingStatus',
+      async () => {
+        throw new Error('sync timed out');
+      },
+      { times: 1 }
+    );
+    await reconcile(days[2], undefined, 200, options);
+    const replacement = days[2][0].revision;
+    replacement.reporting_revision_id = 'replacement';
+    responses.set('replacement', exactRevisionResponse(replacement));
+    reads.length = 0;
+    await reconcile(work, 'revision-8-0', 300, options);
+    assert.deepEqual(reads, ['revision-8-1', 'replacement', 'revision-1-0']);
+  });
+
+  test('unavailable scheduling hints still require exact daily reads and seller confirmation', async t => {
+    const { reconcile, work, options, reads, ledger } = dailyReadsWithPending(t);
+    t.mock.method(
+      options.pendingConsumerStatusStore,
+      'get',
+      async () => {
+        throw new Error('lookup unavailable');
+      },
+      { times: 4 }
+    );
+    const result = await reconcile(work, 'revision-8-0', 300, options);
+    assert.deepEqual(reads, ['revision-8-1', 'revision-1-2', 'revision-7-2']);
+    assert.equal(result.postedConsumerStatuses.length, 3);
+    assert.equal(ledger.consumer_statuses.length, 3);
+    assert.ok(ledger.consumer_statuses.every(status => status.observed_revision_content_sha256));
+  });
+
+  test('retry-only passes skip daily scheduling lookups', async t => {
+    const { reconcile, work, options, reads, lookups } = dailyReadsWithPending(t);
+    await reconcile(work, 'revision-8-0', 300, {
+      ...options,
+      revisionReadPriority: 'revision-1-0',
+      revisionReadPriorityOnly: true,
+    });
+    assert.deepEqual(reads, ['revision-1-0']);
+    assert.deepEqual(
+      lookups.map(call => call.reads),
+      [1]
+    );
   });
 
   test('drains sustained arrivals while slow rechecks and missing seller acknowledgements compete for reads', async t => {
