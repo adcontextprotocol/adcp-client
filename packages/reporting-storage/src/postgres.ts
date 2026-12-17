@@ -236,7 +236,7 @@ CREATE INDEX IF NOT EXISTS adcp_reporting_obligations_account_due
   ON adcp_reporting_obligations (account_id, next_attempt_at, obligation_id)
   WHERE state = 'pending';
 
--- Match live-first claims without sorting the entire pending history backlog.
+-- Index live/history and due filters for reporting claims.
 CREATE INDEX IF NOT EXISTS adcp_reporting_obligations_priority_due
   ON adcp_reporting_obligations ((COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id)
   WHERE state = 'pending';
@@ -1439,9 +1439,15 @@ ${managedDueArm}       )
       input.excludeConfigurationIds ?? [],
       input.reporting_obligation_id ?? null,
     ];
+    // Daily and Official work may overtake one day of older intraday retries; older retries keep their turn.
+    const dueOrder = `next_attempt_at - CASE
+        WHEN data->'schedule'->>'periodMilliseconds' = '86400000'
+          OR data->>'requiredFinality' = 'official'
+        THEN INTERVAL '1 day' ELSE INTERVAL '0' END,
+        next_attempt_at, obligation_id`;
     const claimOrder = input.preferHistory
-      ? `(COALESCE(data->>'history', 'false') = 'true') DESC, next_attempt_at, obligation_id`
-      : `(COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id`;
+      ? `(COALESCE(data->>'history', 'false') = 'true') DESC, ${dueOrder}`
+      : `(COALESCE(data->>'history', 'false') = 'true'), ${dueOrder}`;
     const result = await this.query<
       QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
     >(
