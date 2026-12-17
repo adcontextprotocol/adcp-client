@@ -236,7 +236,7 @@ CREATE INDEX IF NOT EXISTS adcp_reporting_obligations_account_due
   ON adcp_reporting_obligations (account_id, next_attempt_at, obligation_id)
   WHERE state = 'pending';
 
--- Match live-first claims without sorting the entire pending history backlog.
+-- Index live/history and due filters for reporting claims.
 CREATE INDEX IF NOT EXISTS adcp_reporting_obligations_priority_due
   ON adcp_reporting_obligations ((COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id)
   WHERE state = 'pending';
@@ -641,6 +641,11 @@ const MAX_CONSUMER_STATUS_STATEMENTS = 100_000;
 const SNAPSHOT_RETENTION_MS = 15 * 60 * 1000;
 const CHECKPOINT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const TERMINAL_REPAIR_SCAN_COOLDOWN_MS = 30_000;
+const INTRADAY_CLAIM_INTERVAL = 5;
+/** The producer's default pass length; longer passes repeat the same claim quota. */
+const CLAIM_POSITION_CYCLE = 25;
+const CLAIM_POSITION_TTL_MS = 2 * 60 * 60 * 1_000;
+const CLAIM_POSITION_PRUNE_INTERVAL_MS = 60_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const COMPACT_SNAPSHOT_FORMAT = 'reporting-ledger-obligation-templates-v1';
 
@@ -820,6 +825,8 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly changeFeed: boolean;
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
+  private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
+  private nextClaimPositionPruneAt = 0;
 
   constructor(
     private readonly pool: ReportingPgPool,
@@ -1439,9 +1446,26 @@ ${managedDueArm}       )
       input.excludeConfigurationIds ?? [],
       input.reporting_obligation_id ?? null,
     ];
+    const claimTime = Date.now();
+    if (claimTime >= this.nextClaimPositionPruneAt) {
+      for (const [owner, position] of this.claimPositionByOwner) {
+        if (position.updatedAt + CLAIM_POSITION_TTL_MS <= claimTime) this.claimPositionByOwner.delete(owner);
+      }
+      this.nextClaimPositionPruneAt = claimTime + CLAIM_POSITION_PRUNE_INTERVAL_MS;
+    }
+    let preferIntraday = false;
+    if (!input.preferHistory && !input.configurationId && !input.reporting_obligation_id) {
+      const position = this.claimPositionByOwner.get(input.owner)?.next ?? 0;
+      preferIntraday = position % INTRADAY_CLAIM_INTERVAL === INTRADAY_CLAIM_INTERVAL - 1;
+      // The producer uses a fresh owner per pass. Expire short passes and release complete ones.
+      if (position === CLAIM_POSITION_CYCLE - 1) this.claimPositionByOwner.delete(input.owner);
+      else this.claimPositionByOwner.set(input.owner, { next: position + 1, updatedAt: claimTime });
+    }
+    const reportPriority = `CASE WHEN data->'schedule'->>'periodMilliseconds' = '86400000'
+      OR data->>'requiredFinality' = 'official' THEN ${preferIntraday ? 1 : 0} ELSE ${preferIntraday ? 0 : 1} END`;
     const claimOrder = input.preferHistory
-      ? `(COALESCE(data->>'history', 'false') = 'true') DESC, next_attempt_at, obligation_id`
-      : `(COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id`;
+      ? `(COALESCE(data->>'history', 'false') = 'true') DESC, ${reportPriority}, next_attempt_at, obligation_id`
+      : `(COALESCE(data->>'history', 'false') = 'true'), ${reportPriority}, next_attempt_at, obligation_id`;
     const result = await this.query<
       QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
     >(
