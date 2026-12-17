@@ -548,6 +548,7 @@ const CHECKPOINT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const COMPACT_SNAPSHOT_FORMAT = 'reporting-ledger-obligation-templates-v1';
 const INTRADAY_CLAIM_INTERVAL = 5;
+const INTRADAY_FRESHNESS_TURN_INTERVAL = 2;
 /** The producer's default pass length; longer passes repeat the same claim quota. */
 const CLAIM_POSITION_CYCLE = 25;
 const CLAIM_POSITION_TTL_MS = 2 * 60 * 60 * 1_000;
@@ -1314,18 +1315,25 @@ ${managedDueArm}       )
       this.nextClaimPositionPruneAt = claimTime + CLAIM_POSITION_PRUNE_INTERVAL_MS;
     }
     let preferIntraday = false;
+    let preferNewestDueIntraday = false;
     if (!input.preferHistory && !input.configurationId && !input.reporting_obligation_id) {
       const position = this.claimPositionByOwner.get(input.owner)?.next ?? 0;
       preferIntraday = position % INTRADAY_CLAIM_INTERVAL === INTRADAY_CLAIM_INTERVAL - 1;
+      // Alternating intraday turns serve current PT5M work and drain older retries.
+      preferNewestDueIntraday =
+        preferIntraday && Math.floor(position / INTRADAY_CLAIM_INTERVAL) % INTRADAY_FRESHNESS_TURN_INTERVAL === 0;
       // The producer uses a fresh owner per pass. Expire short passes and release complete ones.
       if (position === CLAIM_POSITION_CYCLE - 1) this.claimPositionByOwner.delete(input.owner);
       else this.claimPositionByOwner.set(input.owner, { next: position + 1, updatedAt: claimTime });
     }
     const reportPriority = `CASE WHEN data->'schedule'->>'periodMilliseconds' = '86400000'
       OR data->>'requiredFinality' = 'official' THEN ${preferIntraday ? 1 : 0} ELSE ${preferIntraday ? 0 : 1} END`;
-    const claimOrder = input.preferHistory
-      ? `(COALESCE(data->>'history', 'false') = 'true') DESC, ${reportPriority}, next_attempt_at, obligation_id`
-      : `(COALESCE(data->>'history', 'false') = 'true'), ${reportPriority}, next_attempt_at, obligation_id`;
+    const intradayFreshnessOrder = preferNewestDueIntraday
+      ? `CASE WHEN data->'schedule'->>'periodMilliseconds' = '300000' THEN 0 ELSE 1 END,
+         CASE WHEN data->'schedule'->>'periodMilliseconds' = '300000' THEN period_end END DESC NULLS LAST, `
+      : '';
+    const historyPriority = `(COALESCE(data->>'history', 'false') = 'true')${input.preferHistory ? ' DESC' : ''}`;
+    const claimOrder = `${historyPriority}, ${reportPriority}, ${intradayFreshnessOrder}next_attempt_at, obligation_id`;
     const result = await this.query<
       QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
     >(
