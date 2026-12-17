@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import { gunzip, gzip } from 'node:zlib';
 
 import { canonicalize, DEFAULT_UNKNOWN_ERROR_RECOVERY, getErrorRecovery, type ErrorRecovery } from '@adcp/sdk';
 import type { ReportingAdjustmentReceipt, ReportingMaterialization, ReportingReceipt } from '@adcp/sdk/types';
@@ -547,6 +549,9 @@ const SNAPSHOT_RETENTION_MS = 15 * 60 * 1000;
 const CHECKPOINT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const COMPACT_SNAPSHOT_FORMAT = 'reporting-ledger-obligation-templates-v1';
+const COMPRESSED_SNAPSHOT_FORMAT = 'reporting-ledger-gzip-base64-v1';
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
 const INTRADAY_CLAIM_INTERVAL = 5;
 /** The producer's default pass length; longer passes repeat the same claim quota. */
 const CLAIM_POSITION_CYCLE = 25;
@@ -560,7 +565,12 @@ type CompactReportingLedgerSnapshotV1 = {
   obligationTemplates: Array<Record<string, unknown>>;
   obligations: Array<{ templateIndex: number; fields: Record<string, unknown> }>;
 };
-type StoredReportingLedgerSnapshotV1 = ReportingLedgerSnapshotV1 | CompactReportingLedgerSnapshotV1;
+type CompressedReportingLedgerSnapshotV1 = {
+  storageFormat: typeof COMPRESSED_SNAPSHOT_FORMAT;
+  payload: string;
+};
+type UncompressedReportingLedgerSnapshotV1 = ReportingLedgerSnapshotV1 | CompactReportingLedgerSnapshotV1;
+type StoredReportingLedgerSnapshotV1 = UncompressedReportingLedgerSnapshotV1 | CompressedReportingLedgerSnapshotV1;
 type StoredConsumerStatusBatchResult = {
   kind: 'recorded' | 'unchanged' | 'failed';
   id: string;
@@ -4954,7 +4964,7 @@ ${managedDueArm}       )
           consumerStatusProjection,
           issues,
         };
-        const snapshotJson = JSON.stringify(compactReportingLedgerSnapshot(snapshot));
+        const snapshotJson = await compressReportingLedgerSnapshot(snapshot);
         const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
         if (snapshotBytes > MAX_SNAPSHOT_BYTES) {
           throw new Error('Reporting ledger snapshot exceeds the byte limit');
@@ -5016,7 +5026,7 @@ ${managedDueArm}       )
       [snapshotId, account_id]
     );
     if (!storedSnapshot) throw new ReportingLedgerSnapshotUnavailableError();
-    const snapshot = expandReportingLedgerSnapshot(storedSnapshot);
+    const snapshot = await expandReportingLedgerSnapshot(storedSnapshot);
     const offset = cursor ? decodeCursor(cursor, snapshot) : 0;
     const items = snapshotItems(snapshot);
     const selected = items.slice(offset, offset + limit);
@@ -6262,12 +6272,12 @@ ${managedDueArm}       )
   }
 }
 
-function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): StoredReportingLedgerSnapshotV1 {
-  if (snapshot.obligations.length < 2) return snapshot;
+function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): UncompressedReportingLedgerSnapshotV1 {
   const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
   if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
     throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
   }
+  if (snapshot.obligations.length < 2) return snapshot;
   const indexesByConfiguration = new Map<string, number[]>();
   for (const [index, obligation] of snapshot.obligations.entries()) {
     const indexes = indexesByConfiguration.get(obligation.configurationId) ?? [];
@@ -6315,7 +6325,39 @@ function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): St
   return Buffer.byteLength(JSON.stringify(compact), 'utf8') < expandedBytes ? compact : snapshot;
 }
 
-function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1): ReportingLedgerSnapshotV1 {
+async function compressReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): Promise<string> {
+  const content = Buffer.from(JSON.stringify(compactReportingLedgerSnapshot(snapshot)), 'utf8');
+  const compressed = await gzipAsync(content);
+  const stored: CompressedReportingLedgerSnapshotV1 = {
+    storageFormat: COMPRESSED_SNAPSHOT_FORMAT,
+    payload: compressed.toString('base64'),
+  };
+  return JSON.stringify(stored);
+}
+
+async function expandReportingLedgerSnapshot(
+  stored: StoredReportingLedgerSnapshotV1
+): Promise<ReportingLedgerSnapshotV1> {
+  if (isRecord(stored) && stored.storageFormat === COMPRESSED_SNAPSHOT_FORMAT) {
+    if (typeof stored.payload !== 'string' || stored.payload.length > Math.ceil(MAX_SNAPSHOT_BYTES / 3) * 4) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    try {
+      const content = await gunzipAsync(Buffer.from(stored.payload, 'base64'), {
+        maxOutputLength: MAX_EXPANDED_SNAPSHOT_BYTES,
+      });
+      const decoded = JSON.parse(content.toString('utf8')) as UncompressedReportingLedgerSnapshotV1;
+      return expandUncompressedReportingLedgerSnapshot(decoded);
+    } catch {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+  }
+  return expandUncompressedReportingLedgerSnapshot(stored);
+}
+
+function expandUncompressedReportingLedgerSnapshot(
+  stored: UncompressedReportingLedgerSnapshotV1
+): ReportingLedgerSnapshotV1 {
   if (!isRecord(stored) || !Object.hasOwn(stored, 'storageFormat')) {
     return clone(stored as ReportingLedgerSnapshotV1);
   }

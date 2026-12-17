@@ -10,6 +10,7 @@ const {
 } = require('./helpers/reporting-row-storage-mode.js');
 const { createHash } = require('node:crypto');
 const { after, before, describe, test } = require('node:test');
+const { gunzipSync, gzipSync } = require('node:zlib');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 
@@ -189,21 +190,15 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     const snapshot = await store.createSnapshot(query);
     const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
     assert.ok(expandedBytes > 8 * 1024 * 1024, 'the expanded snapshot reproduces the former hard failure');
-    const stored = await pool.query(
-      `SELECT byte_count,
-              data->>'storageFormat' AS storage_format,
-              jsonb_array_length(data->'obligationTemplates') AS template_count
-         FROM adcp_reporting_snapshots WHERE snapshot_id = $1`,
-      [snapshot.snapshotId]
-    );
+    const stored = await pool.query(`SELECT byte_count, data FROM adcp_reporting_snapshots WHERE snapshot_id = $1`, [
+      snapshot.snapshotId,
+    ]);
     const compactBytes = Number(stored.rows[0].byte_count);
-    const estimatedObligationCapacity = Math.floor((periodCount * 8 * 1024 * 1024) / compactBytes);
-    t.diagnostic(
-      `300-obligation compact snapshot: ${compactBytes} bytes; expanded: ${expandedBytes} bytes; ` +
-        `conservative 8 MiB capacity: ${estimatedObligationCapacity} obligations`
-    );
-    assert.equal(stored.rows[0].storage_format, 'reporting-ledger-obligation-templates-v1');
-    assert.equal(stored.rows[0].template_count, 2);
+    t.diagnostic(`300-obligation snapshot: ${compactBytes} stored bytes; ${expandedBytes} expanded bytes`);
+    assert.equal(stored.rows[0].data.storageFormat, 'reporting-ledger-gzip-base64-v1');
+    const compactData = JSON.parse(gunzipSync(Buffer.from(stored.rows[0].data.payload, 'base64')).toString('utf8'));
+    assert.equal(compactData.storageFormat, 'reporting-ledger-obligation-templates-v1');
+    assert.equal(compactData.obligationTemplates.length, 2);
     assert.ok(compactBytes < 4 * 1024 * 1024, 'the 8784-shaped snapshot keeps at least 4 MiB headroom');
 
     const fixedStore = new Proxy(store, {
@@ -239,6 +234,73 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     );
     assert.equal(JSON.stringify(compactPage), JSON.stringify(legacyPage));
     assert.equal(JSON.stringify(compactCursorPage), JSON.stringify(legacyCursorPage));
+
+    await t.test('stores a multi-section account snapshot beyond 8 MiB', async () => {
+      const consumerId = 'snapshot-multi-section-consumer';
+      await pool.query(
+        `UPDATE adcp_reporting_configurations
+            SET data = jsonb_set(data, '{sourceScope,snapshotEvidence}', to_jsonb(repeat('c', 600000)))
+          WHERE account_id = $1`,
+        [accountId]
+      );
+      await pool.query(
+        `INSERT INTO adcp_reporting_consumer_statuses
+           (account_id, consumer_id, consumer_status_id, chain_key, obligation_id,
+            semantic_fingerprint, data, created_at)
+         SELECT $1, $2, 'rsta_multi_' || obligation_id, 'multi:' || obligation_id,
+                obligation_id, 'sha256:multi-' || obligation_id,
+                jsonb_build_object(
+                  'reporting_status_id', 'rsta_multi_' || obligation_id,
+                  'delivery_config_id', data->>'delivery_config_id',
+                  'delivery_config_version', (data->>'delivery_config_version')::integer,
+                  'report_definition_id', data->>'report_definition_id',
+                  'period', jsonb_build_object(
+                    'start', data->'period'->>'start',
+                    'end', data->'period'->>'end',
+                    'source_timezone', data->'period'->>'sourceTimezone'),
+                  'consumer_status', 'revision_missing',
+                  'status_as_of', clock_timestamp(),
+                  'snapshotEvidence', repeat('s', 8000)),
+                clock_timestamp()
+           FROM adcp_reporting_obligations WHERE account_id = $1`,
+        [accountId, consumerId]
+      );
+      await pool.query(
+        `INSERT INTO adcp_reporting_issues (issue_id, obligation_id, data, observed_at)
+         SELECT 'rpti_multi_' || obligation_id, obligation_id,
+                jsonb_build_object(
+                  'issueId', 'rpti_multi_' || obligation_id,
+                  'reporting_obligation_id', obligation_id,
+                  'code', 'REPORT_OVERDUE',
+                  'severity', 'delayed',
+                  'responsibleParty', 'seller',
+                  'recommendedAction', 'wait_for_retry',
+                  'openedAt', period_end,
+                  'observedAt', period_end,
+                  'detail', jsonb_build_object('snapshotEvidence', repeat('i', 8000))),
+                clock_timestamp()
+           FROM adcp_reporting_obligations WHERE account_id = $1`,
+        [accountId]
+      );
+
+      const multiSectionQuery = { ...query, consumer_id: consumerId };
+      const multiSectionSnapshot = await store.createSnapshot(multiSectionQuery);
+      const storedMultiSection = await pool.query(
+        `SELECT data, byte_count FROM adcp_reporting_snapshots WHERE snapshot_id = $1`,
+        [multiSectionSnapshot.snapshotId]
+      );
+      const storedData = storedMultiSection.rows[0].data;
+      assert.equal(storedData.storageFormat, 'reporting-ledger-gzip-base64-v1');
+      assert.ok(Number(storedMultiSection.rows[0].byte_count) < 8 * 1024 * 1024);
+      const encoded = JSON.parse(gunzipSync(Buffer.from(storedData.payload, 'base64')).toString('utf8'));
+      assert.ok(Buffer.byteLength(JSON.stringify(encoded)) > 8 * 1024 * 1024);
+      assert.equal(encoded.snapshot.configurations.length, 2);
+      assert.equal(encoded.obligations.length, periodCount);
+      assert.equal(encoded.snapshot.consumerStatuses.length, periodCount);
+      assert.equal(encoded.snapshot.issues.length, periodCount);
+      const page = await store.readSnapshotPage(multiSectionSnapshot.snapshotId, accountId, undefined, 10);
+      assert.deepEqual(page.snapshot, multiSectionSnapshot);
+    });
   });
 
   test('refuses a compact snapshot whose expanded obligations exceed the read capacity', async () => {
@@ -258,6 +320,21 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
           SET data = $2::jsonb, byte_count = $3
         WHERE snapshot_id = $1`,
       [snapshot.snapshotId, storedJson, Buffer.byteLength(storedJson, 'utf8')]
+    );
+    await assert.rejects(
+      () => store.readSnapshotPage(snapshot.snapshotId, accountId, undefined, 1),
+      error => error.name === 'ReportingLedgerSnapshotUnavailableError'
+    );
+    const compressed = {
+      storageFormat: 'reporting-ledger-gzip-base64-v1',
+      payload: gzipSync(Buffer.from(storedJson)).toString('base64'),
+    };
+    const compressedJson = JSON.stringify(compressed);
+    await pool.query(
+      `UPDATE adcp_reporting_snapshots
+          SET data = $2::jsonb, byte_count = $3
+        WHERE snapshot_id = $1`,
+      [snapshot.snapshotId, compressedJson, Buffer.byteLength(compressedJson, 'utf8')]
     );
     await assert.rejects(
       () => store.readSnapshotPage(snapshot.snapshotId, accountId, undefined, 1),
