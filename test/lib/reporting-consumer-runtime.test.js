@@ -1743,6 +1743,173 @@ describe('Reliable Reporting buyer runtime', () => {
     }
   });
 
+  test('a notification resumes a large ledger before returning to the queue, without another delta probe', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const key = `${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`;
+    persistence.cursors.set(key, { checkpoint: 'before', generation: 1 });
+    const ledger = revisionLedgerPage(revisionWork(96, 300_000));
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const seen = [];
+    let probes = 0;
+    let claims = 0;
+    const claim = persistence.workLeases.claim;
+    persistence.workLeases.claim = input => {
+      claims++;
+      return claim(input);
+    };
+    const seller = account({
+      async getReportingStatus({ changes_after, pagination }) {
+        assert.equal(persistence.cursors.get(key).checkpoint, 'before');
+        if (changes_after) {
+          probes++;
+          return page({ checkpoint: 'delta', total: probes === 1 ? 1 : 0 });
+        }
+        const index = Number(pagination.cursor ?? 0);
+        seen.push(index);
+        now += 2_100;
+        return {
+          ...ledger,
+          changes_checkpoint: 'after',
+          periods: [ledger.periods[index]],
+          revisions: [ledger.revisions[index]],
+          pagination: {
+            total_count: 192,
+            has_more: index < 95,
+            ...(index < 95 ? { cursor: String(index + 1) } : {}),
+          },
+        };
+      },
+    });
+    seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'notification-long-walk',
+    });
+    try {
+      const result = await consumer.runAccount(ACCOUNT_ID, 'reporting.ledger_changed', seller.consumerScope);
+      assert.equal(result.state, 'reconciled');
+      assert.equal(result.reason, 'reporting.ledger_changed');
+      assert.equal(probes, 1);
+      assert.equal(claims, 2);
+      assert.deepEqual(
+        seen,
+        Array.from({ length: 96 }, (_, i) => i)
+      );
+      assert.deepEqual(persistence.cursors.get(key), { checkpoint: 'after', generation: 2 });
+      assert.deepEqual(result.reconciliation.ledger.obligations, ledger.periods);
+      assert.deepEqual(result.reconciliation.ledger.revisions, ledger.revisions);
+      assert.equal(persistence.revisionReads.get(key).ledgerWalk, undefined);
+    } finally {
+      await consumer.stop();
+    }
+  });
+
+  test('notification continuations yield after three turns without marking a partial walk processed', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const cursors = [];
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const seller = account({
+      async getReportingStatus({ pagination }) {
+        cursors.push(pagination.cursor);
+        now += 180_000;
+        return page({ checkpoint: 'after', hasMore: cursors.length < 4, cursor: String(cursors.length) });
+      },
+    });
+    seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'notification-bounded-walk',
+    });
+    const deliver = () =>
+      consumer.handleAuthenticatedNotification(
+        { notification_type: 'reporting.status_changed', account_id: ACCOUNT_ID, idempotency_key: 'status-slow-walk' },
+        AUTHENTICATION
+      );
+    try {
+      await assert.rejects(deliver(), { code: 'LEDGER_LIMIT_EXCEEDED' });
+      assert.deepEqual(cursors, [undefined, '1', '2']);
+      assert.equal(persistence.cursors.size, 0);
+      assert.equal((await deliver()).state, 'reconciled');
+      assert.equal((await deliver()).state, 'duplicate');
+      assert.deepEqual(cursors, [undefined, '1', '2', '3']);
+    } finally {
+      await consumer.stop();
+    }
+  });
+
+  test('a notification joining an older poll cannot take over its partial snapshot', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const started = deferred();
+    const finish = deferred();
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    let calls = 0;
+    const seller = account({
+      async getReportingStatus() {
+        calls++;
+        started.resolve();
+        await finish.promise;
+        now += 180_000;
+        return page({ checkpoint: 'older', hasMore: true, cursor: 'older-page' });
+      },
+    });
+    seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'notification-during-poll',
+    });
+    try {
+      const poll = consumer.runAccount(ACCOUNT_ID, 'poll');
+      await started.promise;
+      const notification = consumer.runAccount(ACCOUNT_ID, 'reporting.delivery_ready');
+      finish.resolve();
+      await Promise.all([poll, notification].map(work => assert.rejects(work, { code: 'LEDGER_LIMIT_EXCEEDED' })));
+      assert.equal(calls, 1);
+      assert.equal(persistence.cursors.size, 0);
+    } finally {
+      await consumer.stop();
+    }
+  });
+
+  test('a notification stops at a hard page limit even with a saved cursor', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    let claims = 0;
+    const claim = persistence.workLeases.claim;
+    persistence.workLeases.claim = input => {
+      claims++;
+      return claim(input);
+    };
+    const seller = account({
+      async getReportingStatus() {
+        return page({ checkpoint: 'limit', hasMore: true, cursor: 'next' });
+      },
+    });
+    seller.reconciliation.ledgerLimits = { maxPages: 1 };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'notification-page-limit',
+    });
+    try {
+      await assert.rejects(consumer.runAccount(ACCOUNT_ID, 'reporting.delivery_ready'), {
+        code: 'LEDGER_LIMIT_EXCEEDED',
+      });
+      assert.equal(claims, 1);
+      assert.equal(persistence.cursors.size, 0);
+    } finally {
+      await consumer.stop();
+    }
+  });
+
   test('bootstraps durably, repairs ledger notifications, and skips duplicate doorbells', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();
