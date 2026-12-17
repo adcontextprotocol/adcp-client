@@ -4283,6 +4283,44 @@ async function yieldReportingBatch(position: number): Promise<void> {
   }
 }
 
+async function dailyReadSlots(
+  daily: number[],
+  plans: ReportingConsumerStatusPlanV1[],
+  now: Date,
+  hasPendingRead: (plan: ReportingConsumerStatusPlanV1) => Promise<boolean>
+): Promise<number[]> {
+  const rotating = daily.slice(0, FIRST_READS_PER_RECHECK);
+  if (daily.length < 2) return rotating;
+
+  // Only the newest closed pair and two other revisions in cursor order need hints.
+  // Equal end times retain cursor order, including sibling daily feeds.
+  const end = (index: number) => Date.parse(plans[index]!.period.end);
+  const newest: number[] = [];
+  for (const index of daily) {
+    const closed = end(index);
+    if (closed > now.getTime()) continue;
+    const before = newest.findIndex(other => closed > end(other));
+    if (before >= 0) newest.splice(before, 0, index);
+    else newest.push(index);
+    if (newest.length > FIRST_READS_PER_RECHECK) newest.pop();
+  }
+  const candidates = [...newest];
+  for (const index of daily) {
+    if (candidates.length === 2 * FIRST_READS_PER_RECHECK) break;
+    if (!candidates.includes(index)) candidates.push(index);
+  }
+  const pending = await Promise.all(candidates.map(index => hasPendingRead(plans[index]!)));
+  // Keep the cursor moving through a single outstanding feed when there is
+  // neither a closed pair to protect nor a pending retry to move aside.
+  const closedPair = newest.length === 2 && end(newest[0]!) === end(newest[1]!);
+  if (!closedPair && !pending.includes(true)) return rotating;
+
+  // A pending statement changes scheduling only. Every retry still needs an
+  // exact read and seller confirmation, in cursor order when all are pending.
+  const fresh = candidates.filter((_, position) => !pending[position]);
+  return [...new Set([...fresh, ...rotating])].slice(0, FIRST_READS_PER_RECHECK);
+}
+
 export async function reconcileReporting<TCredential = unknown>(
   options: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
@@ -4688,7 +4726,7 @@ export async function reconcileReporting<TCredential = unknown>(
       .map(obligation => obligation.reporting_obligation_id)
   );
   const daily: number[] = [];
-  const other: number[] = [];
+  const firstReads: number[] = [];
   const rechecks: number[] = [];
   for (const index of readable) {
     if (priority.has(index)) continue;
@@ -4704,30 +4742,62 @@ export async function reconcileReporting<TCredential = unknown>(
       rechecks.push(index);
       continue;
     }
+    firstReads.push(index);
     const duration = Date.parse(plan.period.end) - Date.parse(plan.period.start);
     if (
-      daily.length < FIRST_READS_PER_RECHECK &&
-      (duration === DAY_MILLISECONDS ||
-        (plan.reportingObligationId && dailyObligations.has(plan.reportingObligationId)))
+      duration === DAY_MILLISECONDS ||
+      (plan.reportingObligationId && dailyObligations.has(plan.reportingObligationId))
     ) {
       daily.push(index);
-    } else {
-      other.push(index);
     }
   }
-  // Give daily reports the opening pair, then keep the cursor order within
-  // each queue. Either queue can use the remaining turns once the other drains.
-  let nextRecheck = 0;
-  for (const [position, index] of [...daily, ...other].entries()) {
-    priority.add(index);
-    if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
-      priority.add(rechecks[nextRecheck++]!);
-    }
-  }
-  readOrder = [...priority, ...readOrder.filter(index => !priority.has(index))];
+  const store = options.pendingConsumerStatusStore;
+  const hasPendingDailyRead = async (plan: ReportingConsumerStatusPlanV1) => {
+    const id = plan.reportingRevisionId;
+    if (!id || !store) return false;
+    const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+    // A failed hint cannot establish consumption. The mandatory pre-post
+    // lookup and replay checks still run independently after attestation.
+    const hint = await callBeforeDeadline(
+      () => store.get(key),
+      readDeadline,
+      'LEDGER_LIMIT_EXCEEDED',
+      'daily scheduling lookup exceeded the read deadline'
+    ).catch(() => undefined);
+    const statement = hint?.statement;
+    return (
+      statement?.reporting_revision_id === id &&
+      (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
+      typeof statement.observed_revision_content_sha256 === 'string' &&
+      sameSha256(
+        statement.observed_revision_content_sha256,
+        selectionIndex.revisionsById.get(id)?.revision_content_sha256
+      )
+    );
+  };
   let budgetExhausted = false;
+  const orderRemainingReads = async () => {
+    const opening =
+      !store || options.revisionReadPriorityOnly || budgetExhausted || Date.now() >= readDeadline
+        ? daily.slice(0, FIRST_READS_PER_RECHECK)
+        : await dailyReadSlots(daily, plans, now, hasPendingDailyRead);
+    // Give daily reports the opening pair, then keep the cursor order within
+    // each queue. Either queue can use the remaining turns once the other drains.
+    let nextRecheck = 0;
+    for (const [position, index] of [...opening, ...firstReads.filter(index => !opening.includes(index))].entries()) {
+      priority.add(index);
+      if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
+        priority.add(rechecks[nextRecheck++]!);
+      }
+    }
+    return [...priority, ...readOrder.filter(index => !priority.has(index))];
+  };
+  // A slow scheduling lookup must never spend the explicit retry or pacing turn.
+  let scheduled = [...priority];
   let priorityRead = false;
-  for (const [position, index] of readOrder.entries()) {
+  for (let position = 0; position < plans.length; position++) {
+    if (position === scheduled.length) scheduled = await orderRemainingReads();
+    const index = scheduled[position]!;
     await yieldReportingBatch(position);
     const plan = plans[index]!;
     if (!plan.overdue && !(readEarly && plan.requiresConsumption)) continue;
