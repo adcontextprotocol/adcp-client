@@ -36,6 +36,14 @@ const DEFAULT_MAX_CONCURRENCY = 4;
 // Give a slow snapshot up to three bounded turns before yielding to the rest of the roster.
 const MAX_LEDGER_CONTINUATIONS = 2;
 
+function isLedgerLoadDeadline(error: unknown): boolean {
+  return (
+    error instanceof ReportingReconciliationError &&
+    error.code === 'LEDGER_LIMIT_EXCEEDED' &&
+    error.message === 'get_reporting_status exceeded the reporting ledger load deadline'
+  );
+}
+
 type ReportingNotificationV1 =
   | ReportingDeliveryReadyWebhook
   | ReportingLedgerChangedWebhook
@@ -608,7 +616,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const execute = async (
     account: ReliableReportingConsumerAccountV1<TCredential>,
-    reason: ReliableReportingConsumerRunReasonV1
+    reason: ReliableReportingConsumerRunReasonV1,
+    continuingLedger: boolean
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = { consumerScope: account.consumerScope, accountId: account.accountId };
     const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
@@ -718,7 +727,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           !revisionReadState?.retryRevisionId &&
           !account.subscriptionExpectations);
       let cursorRecovered = false;
-      if (incremental && previous) {
+      // A change probe may return empty while the authoritative snapshot it
+      // triggered is still incomplete. Finish that snapshot before settling.
+      if (incremental && previous && !(continuingLedger && revisionReadState?.ledgerWalk)) {
         try {
           const delta = await drainReportingChanges(
             {
@@ -898,7 +909,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const runSelectedAccount = (
     account: ReliableReportingConsumerAccountV1<TCredential>,
-    reason: ReliableReportingConsumerRunReasonV1
+    reason: ReliableReportingConsumerRunReasonV1,
+    continuingLedger = false
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = runtimeAccountKey(account.consumerScope, account.accountId);
     if (stopped)
@@ -915,7 +927,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             ...accountRunContext(account, reason),
             state: 'stopping' as const,
           })
-        : execute(account, reason)
+        : execute(account, reason, continuingLedger)
     ).finally(() => {
       active.delete(key);
       releaseGeneration();
@@ -942,20 +954,45 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       // lease with the current account generation. Hard page and record limits
       // share the deadline's error code but cannot benefit from another turn.
       const current = accounts.get(key);
-      if (
-        continuations > 0 &&
-        !stopped &&
-        current &&
-        run?.savedLedgerPage &&
-        error instanceof ReportingReconciliationError &&
-        error.code === 'LEDGER_LIMIT_EXCEEDED' &&
-        error.message === 'get_reporting_status exceeded the reporting ledger load deadline'
-      ) {
+      if (continuations > 0 && !stopped && current && run?.savedLedgerPage && isLedgerLoadDeadline(error)) {
         return runSelectedAccountAndReportError(current, reason, continuations - 1);
       }
       return undefined;
     } finally {
       releaseGeneration();
+    }
+  };
+
+  // A notification caller owns acknowledgement and must receive terminal
+  // errors. Give it the scheduled walk's bounded turns before queue redelivery.
+  const runNotification = async (
+    account: ReliableReportingConsumerAccountV1<TCredential>,
+    reason: ReportingNotificationV1['notification_type']
+  ): Promise<ReliableReportingConsumerRunResultV1> => {
+    const key = runtimeAccountKey(account.consumerScope, account.accountId);
+    let selected = account;
+    for (let turn = 0; ; turn++) {
+      // Only the caller that started a walk owns its retry budget. A joined
+      // poll can predate the notification and must keep its original reason.
+      const existing = active.get(key);
+      if (existing) return existing.work;
+      const work = runSelectedAccount(selected, reason, turn > 0);
+      const run = active.get(key);
+      try {
+        return await work;
+      } catch (error) {
+        const current = accounts.get(key);
+        if (
+          turn >= MAX_LEDGER_CONTINUATIONS ||
+          stopped ||
+          !current ||
+          !run?.savedLedgerPage ||
+          !isLedgerLoadDeadline(error)
+        ) {
+          throw error;
+        }
+        selected = current;
+      }
     }
   };
 
@@ -1070,6 +1107,13 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       );
     }
     if (!account) return Promise.reject(new TypeError(`unknown reporting consumer account ${accountId}`));
+    if (
+      reason === 'reporting.delivery_ready' ||
+      reason === 'reporting.ledger_changed' ||
+      reason === 'reporting.status_changed'
+    ) {
+      return runNotification(account, reason);
+    }
     return runSelectedAccount(account, reason);
   };
 
@@ -1177,7 +1221,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         }
       }
       if (accounts.get(runtimeAccountKey(account.consumerScope, account.accountId)) !== account) return null;
-      const result = await runSelectedAccount(account, notification.notification_type);
+      const result = await runNotification(account, notification.notification_type);
       if (result.state === 'reconciled' || result.state === 'unchanged') {
         await options.persistence.notifications?.markProcessed(notificationIdentity);
       }
