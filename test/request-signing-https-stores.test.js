@@ -6,6 +6,8 @@ const path = require('node:path');
 
 const {
   HttpsJwksResolver,
+  createWebhookVerifier,
+  signWebhook,
   HttpsRevocationStore,
   RequestSignatureError,
   verifyRequestSignature: verifyRequestSignatureForProfile,
@@ -100,6 +102,58 @@ describe('HttpsJwksResolver', () => {
     }
   });
 
+  it('verifies concurrent webhooks through one refresh of an expired JWKS', async () => {
+    const key = { ...primaryPublic, adcp_use: 'webhook-signing' };
+    const server = await startJwksServer({ jwks: [key] });
+    try {
+      let clock = 1_000;
+      const now = () => clock;
+      const jwks = new HttpsJwksResolver(server.url, { allowPrivateIp: true, failClosed: true, now });
+      const verify = createWebhookVerifier({ jwks, now });
+      const signer = { keyid: key.kid, alg: 'ed25519', privateKey: { ...primaryPrivate, adcp_use: key.adcp_use } };
+      const deliver = id => {
+        const request = {
+          method: 'POST',
+          url: 'https://buyer.example/reporting',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        };
+        const { headers } = signWebhook(request, signer, { now });
+        return verify({ ...request, headers });
+      };
+
+      await deliver(0);
+      clock += 61;
+      const results = await Promise.all([1, 2, 3].map(deliver));
+      assert.deepStrictEqual(
+        results.map(result => result.status),
+        ['verified', 'verified', 'verified']
+      );
+      assert.deepStrictEqual(server.state.ifNoneMatchSeen, [null, 'v1']);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('fails closed for every caller when the shared refresh fails', async () => {
+    const server = await startJwksServer({ jwks: [primaryPublic] });
+    let clock = 1_000;
+    const resolver = new HttpsJwksResolver(server.url, { allowPrivateIp: true, failClosed: true, now: () => clock });
+    try {
+      await resolver.resolve(primaryPublic.kid);
+    } finally {
+      await server.stop();
+    }
+    clock += 61;
+    const results = await Promise.allSettled([
+      resolver.resolve(primaryPublic.kid),
+      resolver.resolve(primaryPublic.kid),
+    ]);
+    assert.ok(results.every(result => result.status === 'rejected'));
+    assert.strictEqual(results[0].reason, results[1].reason);
+    await assert.rejects(resolver.resolve(primaryPublic.kid), /JWKS snapshot expired/);
+  });
+
   it('refetches lazily on unknown kid once the cooldown has elapsed', async () => {
     // Start with only the primary key published. Later add a rotated key.
     const server = await startJwksServer({ jwks: [primaryPublic] });
@@ -129,7 +183,8 @@ describe('HttpsJwksResolver', () => {
       // Advance past cooldown; now unknown-kid resolve MUST trigger a refetch
       // and pick up the rotated key.
       clock += 60;
-      const refreshed = await resolver.resolve('test-ed25519-rotated');
+      const [refreshed, concurrent] = await Promise.all([resolver.resolve(rotated.kid), resolver.resolve(rotated.kid)]);
+      assert.deepStrictEqual(concurrent, rotated);
       assert.ok(refreshed, 'rotated kid picked up after cooldown');
       assert.strictEqual(refreshed.kid, 'test-ed25519-rotated');
       assert.strictEqual(server.state.requestCount, 2);
