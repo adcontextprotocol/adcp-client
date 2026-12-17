@@ -65,16 +65,16 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
     );
   }
 
-  async function claim(accountId) {
+  async function claim(accountId, owner) {
     return store.claimObligation({
-      owner: 'priority-test',
+      owner,
       account_id: accountId,
       now: '2026-12-17T15:00:00.000Z',
       leaseMilliseconds: 60_000,
     });
   }
 
-  test('claims four due P1D snapshot and Official obligations before 1,209 older PT5M retries', async () => {
+  test('claims four due daily snapshots in pass one despite 1,209 PT5M retries older than a day', async () => {
     for (const [accountId, count] of [
       ['priority-a', 604],
       ['priority-b', 605],
@@ -85,23 +85,36 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
         configurationId: intraday,
         grain: 'pt5m',
         count,
-        retryAt: '2026-12-17T13:30:00.000Z',
+        retryAt: '2026-12-16T13:30:00.000Z',
       });
-      for (const finality of ['snapshot', 'official']) {
-        const daily = await insertConfiguration(accountId, `p1d-${finality}`);
+      for (const feed of ['package', 'creative']) {
+        const daily = await insertConfiguration(accountId, `p1d-${feed}`);
         await insertObligations({
           accountId,
           configurationId: daily,
           grain: 'p1d',
           count: 1,
           retryAt: '2026-12-17T14:00:00.000Z',
-          finality,
         });
       }
-      const firstTwo = [await claim(accountId), await claim(accountId)];
-      assert.deepEqual(firstTwo.map(lease => lease.obligation.requiredFinality).sort(), ['official', 'snapshot']);
-      assert.ok(firstTwo.every(lease => lease.obligation.schedule.periodDuration === 'P1D'));
-      assert.equal((await claim(accountId)).obligation.schedule.periodDuration, 'PT5M');
+      const firstPass = [];
+      for (let index = 0; index < 25; index += 1) {
+        firstPass.push((await claim(accountId, `${accountId}-pass-one`)).obligation);
+      }
+      assert.deepEqual(
+        firstPass
+          .slice(0, 2)
+          .map(obligation => obligation.reporting_obligation_id)
+          .sort(),
+        [`${accountId}-p1d-creative-1`, `${accountId}-p1d-package-1`]
+      );
+      assert.ok(firstPass.slice(0, 2).every(obligation => obligation.requiredFinality === 'snapshot'));
+      assert.ok(firstPass.slice(2).every(obligation => obligation.schedule.periodDuration === 'PT5M'));
+      const secondPass = [];
+      for (let index = 0; index < 25; index += 1) {
+        secondPass.push((await claim(accountId, `${accountId}-pass-two`)).obligation);
+      }
+      assert.ok(secondPass.every(obligation => obligation.schedule.periodDuration === 'PT5M'));
     }
     const pending = await pool.query(
       `SELECT COUNT(*) FILTER (WHERE data->'schedule'->>'periodDuration' = 'PT5M') AS intraday,
@@ -113,7 +126,7 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
     assert.equal(Number(pending.rows[0].daily), 4);
   });
 
-  test('an intraday retry older than the daily priority window still gets a turn', async () => {
+  test('reserves intraday claims in each pass while daily work stays due', async () => {
     const accountId = 'priority-bound';
     const intraday = await insertConfiguration(accountId, 'pt5m');
     const daily = await insertConfiguration(accountId, 'p1d');
@@ -121,18 +134,28 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
       accountId,
       configurationId: intraday,
       grain: 'pt5m',
-      count: 1,
+      count: 30,
       retryAt: '2026-12-16T13:59:00.000Z',
     });
     await insertObligations({
       accountId,
       configurationId: daily,
       grain: 'p1d',
-      count: 1,
+      count: 30,
       retryAt: '2026-12-17T14:00:00.000Z',
     });
-    assert.equal((await claim(accountId)).obligation.schedule.periodDuration, 'PT5M');
-    assert.equal((await claim(accountId)).obligation.schedule.periodDuration, 'P1D');
+    for (const pass of ['one', 'two']) {
+      const claimed = [];
+      for (let index = 0; index < 25; index += 1) {
+        claimed.push((await claim(accountId, `${accountId}-${pass}`)).obligation);
+      }
+      assert.equal(claimed[0].schedule.periodDuration, 'P1D');
+      assert.ok(claimed.some(obligation => obligation.schedule.periodDuration === 'PT5M'));
+      assert.ok(claimed.some(obligation => obligation.schedule.periodDuration === 'P1D'));
+      if (pass === 'one') {
+        assert.equal(claimed.filter(obligation => obligation.schedule.periodDuration === 'PT5M').length, 5);
+      }
+    }
   });
 
   test('an Official obligation has the same bounded priority on a shorter schedule', async () => {
@@ -154,7 +177,7 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
       retryAt: '2026-12-17T14:00:00.000Z',
       finality: 'official',
     });
-    assert.equal((await claim(accountId)).obligation.requiredFinality, 'official');
-    assert.equal((await claim(accountId)).obligation.requiredFinality, 'snapshot');
+    assert.equal((await claim(accountId, `${accountId}-pass`)).obligation.requiredFinality, 'official');
+    assert.equal((await claim(accountId, `${accountId}-pass`)).obligation.requiredFinality, 'snapshot');
   });
 });
