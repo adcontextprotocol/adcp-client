@@ -1328,9 +1328,11 @@ ${managedDueArm}       )
     }
     const reportPriority = `CASE WHEN data->'schedule'->>'periodMilliseconds' = '86400000'
       OR data->>'requiredFinality' = 'official' THEN ${preferIntraday ? 1 : 0} ELSE ${preferIntraday ? 0 : 1} END`;
+    const livePt5m = `data->'schedule'->>'periodMilliseconds' = '300000'
+      AND data->>'requiredFinality' <> 'official'`;
     const intradayFreshnessOrder = preferNewestDueIntraday
-      ? `CASE WHEN data->'schedule'->>'periodMilliseconds' = '300000' THEN 0 ELSE 1 END,
-         CASE WHEN data->'schedule'->>'periodMilliseconds' = '300000' THEN period_end END DESC NULLS LAST, `
+      ? `CASE WHEN ${livePt5m} THEN 0 ELSE 1 END,
+         CASE WHEN ${livePt5m} THEN period_end END DESC NULLS LAST, `
       : '';
     const historyPriority = `(COALESCE(data->>'history', 'false') = 'true')${input.preferHistory ? ' DESC' : ''}`;
     const claimOrder = `${historyPriority}, ${reportPriority}, ${intradayFreshnessOrder}next_attempt_at, obligation_id`;

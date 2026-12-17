@@ -203,6 +203,31 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
     assert.equal((await claim(accountId, `${accountId}-pass`)).obligation.requiredFinality, 'snapshot');
   });
 
+  test('a fresh turn keeps due daily and Official ordering when no live PT5M is due', async () => {
+    const accountId = 'priority-freshness-fallback';
+    const daily = await insertConfiguration(accountId, 'p1d');
+    const official = await insertConfiguration(accountId, 'pt5m', 'pt5m-official');
+    await insertObligations({
+      accountId,
+      configurationId: daily,
+      grain: 'p1d',
+      count: 6,
+      retryAt: '2026-12-17T14:00:00.000Z',
+    });
+    await insertObligations({
+      accountId,
+      configurationId: official,
+      grain: 'pt5m',
+      count: 1,
+      retryAt: '2026-12-17T14:30:00.000Z',
+      finality: 'official',
+    });
+    for (let index = 0; index < 5; index += 1) {
+      const selected = await claim(accountId, 'priority-freshness-fallback-pass');
+      assert.equal(selected.obligation.configurationId, daily);
+    }
+  });
+
   test('a rotating live turn claims the freshest due PT5M interval across configurations', async () => {
     const accountId = 'priority-live-freshness';
     const older = await insertConfiguration(accountId, 'pt5m', 'older-retries');
