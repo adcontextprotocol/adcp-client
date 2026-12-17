@@ -51,8 +51,7 @@ const DEFAULT_MAX_AGE_SECONDS = 3600;
  *   - Honors `ETag` (sends `If-None-Match` on refetch) and `Cache-Control:
  *     max-age=N` (uses whichever expires sooner: the server's max-age or
  *     `maxAgeSeconds`).
- *   - Keeps stale entries on transient fetch failures — verification goes
- *     down only when we have no snapshot at all.
+ *   - Keeps stale entries on transient fetch failures unless failClosed is set.
  *   - Runs through the SSRF-safe fetch primitive: an attacker-supplied JWKS
  *     URL can't resolve to IMDS or the server's private network.
  *
@@ -98,24 +97,11 @@ export class HttpsJwksResolver implements JwksResolver {
         throw new Error('JWKS lookup is in its retry cooldown');
       }
       await this.refresh();
-    } else if (this.cache.keys.has(keyid)) {
-      // Fast path — known kid in a non-expired snapshot.
-      if (this.now() < this.cache.expiresAt) {
-        return this.cache.keys.get(keyid) ?? null;
-      }
-      // Cache past its expiry; refresh if cooldown elapsed. When the cooldown
-      // hasn't elapsed we deliberately serve the expired key: the `minCooldown`
-      // protects the counterparty's JWKS endpoint from being hammered, and the
-      // spec's 30-second floor is also the maximum staleness a verifier may
-      // tolerate in this path.
-      if (this.now() - this.lastAttemptAt >= this.minCooldown) {
-        await this.refresh().catch(error => {
-          if (this.failClosed) throw error;
-          /* keep stale on transient failure */
-        });
-      }
-    } else if (this.now() - this.lastAttemptAt >= this.minCooldown) {
-      // Unknown kid and cooldown elapsed — counterparty may have rotated.
+    } else if (this.cache.keys.has(keyid) && this.now() < this.cache.expiresAt) {
+      return this.cache.keys.get(keyid) ?? null;
+    } else if (this.inFlight || this.now() - this.lastAttemptAt >= this.minCooldown) {
+      // The cooldown starts when a fetch begins. Callers needing a fresh
+      // snapshot can join that fetch without issuing another request.
       await this.refresh().catch(error => {
         if (this.failClosed) throw error;
         /* keep stale on transient failure */
