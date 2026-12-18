@@ -4321,6 +4321,23 @@ async function dailyReadSlots(
   return [...new Set([...fresh, ...rotating])].slice(0, FIRST_READS_PER_RECHECK);
 }
 
+function interleaveFirstReads(remaining: readonly number[], subdayPacing: ReadonlySet<number>): number[] {
+  if (remaining.length < 2 || !subdayPacing.size) return [...remaining];
+  const startsWithPacing = subdayPacing.has(remaining[0]!);
+  const leading: number[] = [];
+  const trailing: number[] = [];
+  for (const index of remaining) {
+    if (subdayPacing.has(index) === startsWithPacing) leading.push(index);
+    else trailing.push(index);
+  }
+  const ordered: number[] = [];
+  for (let i = 0; i < Math.max(leading.length, trailing.length); i++) {
+    if (i < leading.length) ordered.push(leading[i]!);
+    if (i < trailing.length) ordered.push(trailing[i]!);
+  }
+  return ordered;
+}
+
 export async function reconcileReporting<TCredential = unknown>(
   options: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
@@ -4705,17 +4722,21 @@ export async function reconcileReporting<TCredential = unknown>(
     const plan = plans[index]!;
     return plan.requiresConsumption && plan.suppressed === undefined && (plan.overdue || readEarly);
   });
+  const subdayPacing = new Set<number>();
   let newestPacing: number | undefined;
   for (const index of readable) {
     const expected = options.expectedPeriods?.[index];
     if (expected?.feedPurpose !== 'pacing') continue;
     const duration = Date.parse(expected.periodEnd) - Date.parse(expected.periodStart);
     if (!(duration > 0 && duration < DAY_MILLISECONDS)) continue;
+    subdayPacing.add(index);
     if (newestPacing === undefined || plans[index]!.period.end > plans[newestPacing]!.period.end) {
       newestPacing = index;
     }
   }
-  if (newestPacing !== undefined) priority.add(newestPacing);
+  if (newestPacing !== undefined && plans[newestPacing]!.reportingRevisionId !== options.revisionReadAfter) {
+    priority.add(newestPacing);
+  }
 
   // A failed read of this revision still needs a retry, but it shares the
   // recheck budget. A replacement revision gets a first read of its own.
@@ -4784,7 +4805,8 @@ export async function reconcileReporting<TCredential = unknown>(
     // Give daily reports the opening pair, then keep the cursor order within
     // each queue. Either queue can use the remaining turns once the other drains.
     let nextRecheck = 0;
-    for (const [position, index] of [...opening, ...firstReads.filter(index => !opening.includes(index))].entries()) {
+    const remaining = firstReads.filter(index => !opening.includes(index));
+    for (const [position, index] of [...opening, ...interleaveFirstReads(remaining, subdayPacing)].entries()) {
       priority.add(index);
       if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
         priority.add(rechecks[nextRecheck++]!);
