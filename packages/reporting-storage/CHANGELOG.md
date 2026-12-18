@@ -1,5 +1,17 @@
 # @adcp/reporting-storage
 
+## 0.5.3
+
+### Patch Changes
+
+- b6396ac: Claim due daily and Official reporting obligations first while reserving every fifth ordinary claim for intraday retries.
+
+  The priority order sorts all eligible due obligations for global claims and one account's due obligations for account-scoped claims. A staging sort took 73 ms at 1,385 due rows. A default producer pass can perform up to 25 such sorts, so larger backlogs increase claim CPU. This patch does not require a schema migration.
+
+- 6566c67: Apply the PostgreSQL reporting snapshot limit of 10,000 items separately to each collection. Status reads can now page through more than 10,000 combined items while retaining the existing snapshot byte limits.
+- Updated dependencies [f2e33c6]
+  - @adcp/sdk@17.5.18
+
 ## 0.5.2
 
 ### Patch Changes

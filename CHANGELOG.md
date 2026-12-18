@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.18
+
+### Patch Changes
+
+- f2e33c6: Record successful daily reporting checks without publishing a duplicate revision when a provisional snapshot is unchanged. Corrections, including negative spend adjustments, still publish.
+
 ## 17.5.17
 
 ### Patch Changes
