@@ -36,7 +36,6 @@ test(
       periodEnd: new Date(firstEnd).toISOString(),
     });
     const { configuration, lease, revision } = fixture;
-    // 76 configurations with 100 hourly periods and one with 99. Keep the walk on a single account.
     for (let i = 1; i <= 76; i++) {
       await store.putConfiguration({
         ...configuration,
@@ -96,7 +95,6 @@ test(
       await store.commitRevision(record, held);
     }
 
-    // Two periods just before installation have statements but no corresponding obligation.
     const statuses = await pool.query(
       `WITH statements AS (
          SELECT n AS status_number, configuration_id, obligation_id, period_start, period_end
@@ -205,7 +203,6 @@ test(
     });
 
     await t.test('rejects a stored snapshot over 8 MiB even with few items', async () => {
-      // Use incompressible evidence and a period outside the revision overflow above.
       await pool.query(
         `UPDATE adcp_reporting_configurations
             SET data = jsonb_set(data, '{sourceScope,evidence}', to_jsonb($2::text))
