@@ -1084,6 +1084,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
           deliveryAttemptCheckpoint: attemptCheckpoint,
           emit: async event => {
             frozen = await event.freezeRecipients(candidates);
+            await pool.query('ANALYZE adcp_reporting_notification_activity_recipients');
             // None of the synthetic recipients resolves, so nothing is sent.
             return { notificationId: event.notificationId, emissionId: event.emissionId, matched: 0, deliveries: [] };
           },
