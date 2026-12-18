@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { isAbortOrTimeoutError } from '../protocols/abort';
 import { withMCPConnectionScope } from '../protocols/mcp-scope';
 import type {
   GetReportingStatusRequest,
@@ -1634,6 +1635,16 @@ function isCursorSnapshotMismatch(response: GetReportingStatusResponse): boolean
 }
 
 const LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL = 64;
+const LEDGER_LOAD_DEADLINE_MESSAGE = 'get_reporting_status exceeded the reporting ledger load deadline';
+
+function isRetryableStatusReadTimeout(error: unknown): boolean {
+  if (error instanceof ReportingReconciliationError) {
+    return error.code === 'LEDGER_LIMIT_EXCEEDED' && error.message === LEDGER_LOAD_DEADLINE_MESSAGE;
+  }
+  if (!error || typeof error !== 'object' || !isAbortOrTimeoutError(error)) return false;
+  if ('name' in error && error.name === 'AbortError') return false;
+  return !('retryable' in error && error.retryable === false);
+}
 
 export async function loadReportingLedger(
   client: ReportingReconciliationClient,
@@ -1743,11 +1754,11 @@ async function walkReportingLedger(
             ),
           deadline,
           'LEDGER_LIMIT_EXCEEDED',
-          'get_reporting_status exceeded the reporting ledger load deadline'
+          LEDGER_LOAD_DEADLINE_MESSAGE
         ).catch(async error => {
           // The maps still contain exactly the validated prefix. The request
           // that exhausted the budget must be retried with the same cursor.
-          if (error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED') {
+          if (isRetryableStatusReadTimeout(error)) {
             await savePendingPage?.();
           }
           throw error;
