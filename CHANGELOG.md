@@ -1,5 +1,12 @@
 # Changelog
 
+## 17.5.19
+
+### Patch Changes
+
+- ec2a849: Keep each continuously registered account's polling turn when the reporting roster refreshes. Share bounded first reads between subdaily pacing and other reports, and resume after the newest pacing revision when it took the last turn. Overdue reports can catch up without increasing the read budget.
+- 9685aee: Save the last validated reporting status page when a request times out. A consumer can resume at the interrupted page while the seller's snapshot remains valid.
+
 ## 17.5.18
 
 ### Patch Changes
