@@ -4759,7 +4759,6 @@ ${managedDueArm}       )
           throw new ReportingLedgerContinuityError('Reporting ledger is missing an elapsed obligation');
         }
         const obligationIds = obligations.map(value => value.reporting_obligation_id);
-        // Each collection has its own bound. Fetch one extra row to detect overflow before pagination.
         let revisions = await this.listSnapshotRevisions(
           client,
           obligationIds,
