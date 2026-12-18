@@ -62,6 +62,7 @@ export interface ReliableReportingConsumerAccountV1<TCredential = unknown> {
   accountId: string;
   /** Non-secret, caller-owned identity for this configuration; callbacks echo the run's original value. */
   accountGenerationToken?: string;
+  continueLedgerWithinLease?: boolean;
   /** Full-snapshot reconciliation inputs. Durable stores are injected by this runtime. */
   reconciliation: Omit<ReconcileReportingOptions<TCredential>, DurableOptionKeys>;
   /**
@@ -511,6 +512,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     {
       account: ReliableReportingConsumerAccountV1<TCredential>;
       work: Promise<ReliableReportingConsumerRunResultV1>;
+      retryOwner: 'scheduler' | 'notification' | 'lease';
       savedLedgerPage?: boolean;
     }
   >();
@@ -777,7 +779,16 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ? await subscriptionExpectedPeriods(account, runSignal)
         : undefined;
       const request = revisionReadState?.ledgerWalk?.request ?? withoutChangesAfter(account.reconciliation.request);
-      const reconciliation = await reconcileReporting({
+      const run = active.get(accountKey);
+      if (
+        run &&
+        !continuingLedger &&
+        account.continueLedgerWithinLease === true &&
+        (run.retryOwner === 'notification' || (reason === 'manual' && revisionReadState?.ledgerWalk))
+      ) {
+        run.retryOwner = 'lease';
+      }
+      const reconciliationOptions = {
         ...account.reconciliation,
         ...(subscriptionExpected
           ? { expectedPeriods: [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected] }
@@ -804,7 +815,6 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
               ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
               ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
             });
-            const run = active.get(accountKey);
             if (run) run.savedLedgerPage = checkpoint !== undefined;
           },
         },
@@ -817,7 +827,41 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           assertLeaseCurrent
         ),
         pendingConsumerStatusScope: account.consumerScope,
-      } as ReconcileReportingOptions<TCredential>);
+      } as ReconcileReportingOptions<TCredential>;
+      const maxLoadMs = reconciliationOptions.ledgerLimits?.maxLoadMs ?? 60_000;
+      const deadline = Date.now() + maxLoadMs * (MAX_LEDGER_CONTINUATIONS + 1);
+      let reconciliation: ReportingReconciliationResult;
+      for (let turn = 0; ; turn++) {
+        try {
+          reconciliation = await reconcileReporting(reconciliationOptions);
+          break;
+        } catch (error) {
+          const current = accounts.get(accountKey);
+          const remaining = deadline - Date.now();
+          if (
+            run?.retryOwner !== 'lease' ||
+            !run.savedLedgerPage ||
+            !revisionReadState?.ledgerWalk ||
+            !reconciliationOptions.ledgerWalk ||
+            !isLedgerLoadDeadline(error) ||
+            turn >= MAX_LEDGER_CONTINUATIONS ||
+            remaining <= 0 ||
+            !current ||
+            (current !== account &&
+              (account.accountGenerationToken === undefined ||
+                current.accountGenerationToken !== account.accountGenerationToken))
+          ) {
+            throw error;
+          }
+          assertLeaseCurrent();
+          run.savedLedgerPage = false;
+          reconciliationOptions.ledgerWalk.checkpoint = revisionReadState.ledgerWalk;
+          reconciliationOptions.ledgerLimits = {
+            ...reconciliationOptions.ledgerLimits,
+            maxLoadMs: Math.min(maxLoadMs, remaining),
+          };
+        }
+      }
       if (shutdownAbort.signal.aborted) {
         await persistInterruptedRevisionRead();
         return { ...context, state: 'stopping' };
@@ -916,8 +960,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const runSelectedAccount = (
     account: ReliableReportingConsumerAccountV1<TCredential>,
-    reason: ReliableReportingConsumerRunReasonV1,
-    continuingLedger = false
+    reason: ReliableReportingConsumerRunReasonV1
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = runtimeAccountKey(account.consumerScope, account.accountId);
     if (stopped)
@@ -927,19 +970,14 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       });
     const existing = active.get(key);
     if (existing) return existing.work;
-    const releaseGeneration = retainGeneration(account);
-    const work = withAccountSlot(() =>
-      stopped
-        ? Promise.resolve({
-            ...accountRunContext(account, reason),
-            state: 'stopping' as const,
-          })
-        : execute(account, reason, continuingLedger)
-    ).finally(() => {
+    const notification =
+      reason === 'reporting.delivery_ready' ||
+      reason === 'reporting.ledger_changed' ||
+      reason === 'reporting.status_changed';
+    const work = runTurns(account, reason).finally(() => {
       active.delete(key);
-      releaseGeneration();
     });
-    active.set(key, { account, work });
+    active.set(key, { account, work, retryOwner: notification ? 'notification' : 'scheduler' });
     return work;
   };
 
@@ -961,7 +999,14 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       // lease with the current account generation. Hard page and record limits
       // share the deadline's error code but cannot benefit from another turn.
       const current = accounts.get(key);
-      if (continuations > 0 && !stopped && current && run?.savedLedgerPage && isLedgerLoadDeadline(error)) {
+      if (
+        continuations > 0 &&
+        !stopped &&
+        current &&
+        run?.savedLedgerPage &&
+        run.retryOwner === 'scheduler' &&
+        isLedgerLoadDeadline(error)
+      ) {
         return runSelectedAccountAndReportError(current, reason, continuations - 1);
       }
       return undefined;
@@ -972,33 +1017,43 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   // A notification caller owns acknowledgement and must receive terminal
   // errors. Give it the scheduled walk's bounded turns before queue redelivery.
-  const runNotification = async (
+  const runTurns = async (
     account: ReliableReportingConsumerAccountV1<TCredential>,
-    reason: ReportingNotificationV1['notification_type']
+    reason: ReliableReportingConsumerRunReasonV1
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = runtimeAccountKey(account.consumerScope, account.accountId);
     let selected = account;
     for (let turn = 0; ; turn++) {
       // Only the caller that started a walk owns its retry budget. A joined
       // poll can predate the notification and must keep its original reason.
-      const existing = active.get(key);
-      if (existing) return existing.work;
-      const work = runSelectedAccount(selected, reason, turn > 0);
-      const run = active.get(key);
+      const releaseGeneration = retainGeneration(selected);
       try {
-        return await work;
+        return await withAccountSlot(() =>
+          stopped
+            ? Promise.resolve({
+                ...accountRunContext(selected, reason),
+                state: 'stopping' as const,
+              })
+            : execute(selected, reason, turn > 0)
+        );
       } catch (error) {
         const current = accounts.get(key);
+        const run = active.get(key);
         if (
+          run?.retryOwner !== 'notification' ||
           turn >= MAX_LEDGER_CONTINUATIONS ||
           stopped ||
           !current ||
-          !run?.savedLedgerPage ||
+          !run.savedLedgerPage ||
           !isLedgerLoadDeadline(error)
         ) {
           throw error;
         }
         selected = current;
+        run.account = current;
+        run.savedLedgerPage = false;
+      } finally {
+        releaseGeneration();
       }
     }
   };
@@ -1114,13 +1169,6 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       );
     }
     if (!account) return Promise.reject(new TypeError(`unknown reporting consumer account ${accountId}`));
-    if (
-      reason === 'reporting.delivery_ready' ||
-      reason === 'reporting.ledger_changed' ||
-      reason === 'reporting.status_changed'
-    ) {
-      return runNotification(account, reason);
-    }
     return runSelectedAccount(account, reason);
   };
 
@@ -1209,11 +1257,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
       const existing = active.get(accountKey);
       if (existing) {
-        const releaseGeneration = retainGeneration(existing.account);
+        const joinedAccount = existing.account;
+        const releaseGeneration = retainGeneration(joinedAccount);
         try {
           await existing.work;
         } catch (error) {
-          await reportError(error, accountRunContext(existing.account, notification.notification_type));
+          await reportError(error, accountRunContext(joinedAccount, notification.notification_type));
         } finally {
           releaseGeneration();
         }
@@ -1228,7 +1277,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         }
       }
       if (accounts.get(runtimeAccountKey(account.consumerScope, account.accountId)) !== account) return null;
-      const result = await runNotification(account, notification.notification_type);
+      const result = await runSelectedAccount(account, notification.notification_type);
       if (result.state === 'reconciled' || result.state === 'unchanged') {
         await options.persistence.notifications?.markProcessed(notificationIdentity);
       }
