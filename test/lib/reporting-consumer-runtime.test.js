@@ -2012,6 +2012,162 @@ describe('Reliable Reporting buyer runtime', () => {
     }
   });
 
+  for (const [reason, pages] of [
+    ['reporting.ledger_changed', 3],
+    ['reporting.ledger_changed', 4],
+    ['manual', 3],
+  ]) {
+    test(`a leased ${reason} walk gets at most three turns before queued peers (${pages} pages)`, async t => {
+      const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+      const persistence = memoryPersistence();
+      const started = deferred();
+      const finish = deferred();
+      const events = [];
+      const claim = persistence.workLeases.claim;
+      const release = persistence.workLeases.release;
+      persistence.workLeases.claim = input => {
+        events.push(`claim:${input.key.accountId}`);
+        return claim(input);
+      };
+      persistence.workLeases.release = lease => {
+        events.push('release');
+        return release(lease);
+      };
+      let now = Date.now();
+      const expires = now + 900_000;
+      t.mock.method(Date, 'now', () => now);
+      const seller = account({
+        async getReportingStatus({ pagination }) {
+          const index = Number(pagination.cursor ?? 0);
+          if (index === (reason === 'manual' ? 1 : 0)) {
+            started.resolve();
+            await finish.promise;
+          }
+          assert.ok(now < expires, 'queued peers outlived the seller cursor');
+          events.push(index);
+          if (index + 1 === pages) return page({ checkpoint: 'done' });
+          now += 180_000;
+          return page({ checkpoint: 'done', hasMore: true, cursor: String(index + 1) });
+        },
+      });
+      seller.continueLedgerWithinLease = true;
+      seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+      const peers = ['peer-one', 'peer-two'].map(accountId => {
+        const peer = account({
+          async getReportingStatus() {
+            return { ...page({ checkpoint: 'peer' }), account_id: accountId };
+          },
+        });
+        peer.accountId = accountId;
+        peer.reconciliation.request = { account: { account_id: accountId } };
+        return peer;
+      });
+      const consumer = createReliableReportingConsumerV1({
+        accounts: [seller, ...peers],
+        persistence,
+        ownerToken: 'notification-source-permit',
+        maxConcurrentAccounts: 1,
+        onResult(result) {
+          if (result.accountId !== ACCOUNT_ID) now += 465_000;
+        },
+      });
+      try {
+        if (reason === 'manual') {
+          await assert.rejects(consumer.runAccount(ACCOUNT_ID), { code: 'LEDGER_LIMIT_EXCEEDED' });
+          events.length = 0;
+        }
+        const walk = consumer.runAccount(ACCOUNT_ID, reason);
+        await started.promise;
+        const waiting = peers.map(peer => consumer.runAccount(peer.accountId));
+        finish.resolve();
+        const key = `${seller.consumerScope}|${ACCOUNT_ID}`;
+        if (pages === 4) {
+          await assert.rejects(walk, { code: 'LEDGER_LIMIT_EXCEEDED' });
+          assert.equal(persistence.revisionReads.get(key).ledgerWalk.cursor, '3');
+          assert.equal(persistence.cursors.has(key), false);
+        } else {
+          assert.equal((await walk).state, 'reconciled');
+          assert.equal(persistence.cursors.get(key).checkpoint, 'done');
+        }
+        await Promise.all(waiting);
+        assert.deepEqual(events, [
+          `claim:${ACCOUNT_ID}`,
+          ...(reason === 'manual' ? [1, 2] : [0, 1, 2]),
+          'release',
+          'claim:peer-one',
+          'release',
+          'claim:peer-two',
+          'release',
+        ]);
+      } finally {
+        finish.resolve();
+        await consumer.stop();
+      }
+    });
+  }
+
+  for (const stop of ['roster replacement', 'lease expiry', 'no progress', 'request timeout']) {
+    test(`a leased continuation stops on ${stop}`, async t => {
+      const {
+        createReliableReportingConsumerV1,
+        ReportingReconciliationError,
+      } = require('../../dist/lib/reporting/index.js');
+      const persistence = memoryPersistence();
+      let now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+      const claim = persistence.workLeases.claim;
+      if (stop === 'lease expiry') {
+        persistence.workLeases.claim = async input => {
+          const lease = await claim(input);
+          lease.expiresAt = new Date(now + 120_000).toISOString();
+          return lease;
+        };
+      }
+      const cursors = [];
+      const seller = account({
+        async getReportingStatus({ pagination }) {
+          cursors.push(pagination.cursor);
+          if (pagination.cursor) {
+            if (stop === 'request timeout') {
+              now += 30_000;
+              throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+            }
+            throw new ReportingReconciliationError(
+              'LEDGER_LIMIT_EXCEEDED',
+              'get_reporting_status exceeded the reporting ledger load deadline'
+            );
+          }
+          if (stop === 'roster replacement') {
+            consumer.replaceAccounts([{ ...seller, accountGenerationToken: 'other' }]);
+          }
+          now += 180_000;
+          return page({ checkpoint: 'partial', hasMore: true, cursor: 'next' });
+        },
+      });
+      seller.continueLedgerWithinLease = true;
+      seller.accountGenerationToken = 'original';
+      seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+      const consumer = createReliableReportingConsumerV1({
+        accounts: [seller],
+        persistence,
+        ownerToken: 'notification-stop',
+      });
+      try {
+        const walk = consumer.runAccount(ACCOUNT_ID, 'reporting.ledger_changed');
+        if (stop === 'lease expiry') assert.equal((await walk).state, 'lease_lost');
+        else if (stop === 'request timeout') await assert.rejects(walk, { name: 'TimeoutError' });
+        else await assert.rejects(walk, { code: 'LEDGER_LIMIT_EXCEEDED' });
+        assert.deepEqual(
+          cursors,
+          stop === 'lease expiry' || stop === 'roster replacement' ? [undefined] : [undefined, 'next']
+        );
+        assert.equal(persistence.cursors.size, 0);
+      } finally {
+        await consumer.stop();
+      }
+    });
+  }
+
   for (const pages of [2, 3, 4]) {
     test(`startup joining a ${pages}-page notification observes only its bounded outcome`, async t => {
       const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
