@@ -61,7 +61,7 @@ const profileWithController = {
 };
 
 describe('Storyboard.requires gate (#1626)', () => {
-  test('requires: [controller] skips with missing_test_controller when agent lacks it', async () => {
+  test('requires: [controller] skips the storyboard with requirement_unmet when controller is missing', async () => {
     const sb = buildStoryboard({ requires: ['controller'] });
     const result = await runStoryboard('http://fake-local-99999', sb, {
       _profile: profileWithoutController,
@@ -73,15 +73,15 @@ describe('Storyboard.requires gate (#1626)', () => {
     assert.equal(result.passed_count, 0);
     assert.equal(result.failed_count, 0);
 
-    const step = result.phases[0].steps[0];
+    assert.equal(result.phases.length, 1);
+    const [phase] = result.phases;
+    assert.equal(phase.phase_id, 'requirement_unmet');
+    assert.equal(phase.steps.length, 1);
+    const [step] = phase.steps;
+    assert.equal(step.step_id, 'requirement_unmet:controller');
     assert.equal(step.skipped, true);
-    assert.equal(
-      step.skip_reason,
-      'missing_test_controller',
-      'controller maps to existing missing_test_controller skip_reason for back-compat'
-    );
-    assert.ok(step.skip, 'structured skip block present');
-    assert.equal(step.skip.reason, 'missing_test_controller');
+    assert.equal(step.skip_reason, 'requirement_unmet');
+    assert.equal(step.skip.reason, 'requirement_unmet');
     assert.equal(step.skip.requirement, 'controller', 'requirement field carries the unmet requirement name');
     assert.match(step.skip.detail, /comply_test_controller/);
   });
