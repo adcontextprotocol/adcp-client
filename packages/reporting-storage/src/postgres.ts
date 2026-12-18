@@ -4759,17 +4759,19 @@ ${managedDueArm}       )
           throw new ReportingLedgerContinuityError('Reporting ledger is missing an elapsed obligation');
         }
         const obligationIds = obligations.map(value => value.reporting_obligation_id);
-        const remaining = MAX_SNAPSHOT_ITEMS - obligations.length;
-        let revisions = await this.listSnapshotRevisions(client, obligationIds, query, ledgerAsOf, remaining + 1);
-        if (revisions.length > remaining) throw new Error('Reporting ledger snapshot exceeds the item limit');
-        const adjustmentCapacity = remaining - revisions.length;
-        let adjustments = await this.listSnapshotAdjustments(client, obligationIds, ledgerAsOf, adjustmentCapacity + 1);
-        if (adjustments.length > adjustmentCapacity) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
+        let revisions = await this.listSnapshotRevisions(
+          client,
+          obligationIds,
+          query,
+          ledgerAsOf,
+          MAX_SNAPSHOT_ITEMS + 1
+        );
+        if (revisions.length > MAX_SNAPSHOT_ITEMS) {
+          throw new Error('Reporting ledger snapshot exceeds the revision limit');
         }
-        const consumerStatusCapacity = adjustmentCapacity - adjustments.length;
-        if (consumerStatuses.length > consumerStatusCapacity) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
+        let adjustments = await this.listSnapshotAdjustments(client, obligationIds, ledgerAsOf, MAX_SNAPSHOT_ITEMS + 1);
+        if (adjustments.length > MAX_SNAPSHOT_ITEMS) {
+          throw new Error('Reporting ledger snapshot exceeds the adjustment limit');
         }
         let issues = await this.listSnapshotIssues(client, obligationIds, MAX_SNAPSHOT_ITEMS + 1);
         const managedBindings = managedInstalled
@@ -4791,9 +4793,13 @@ ${managedDueArm}       )
             : [];
         // Terminal acceptances whose bodies have aged out. The projection
         // needs them or a settled subject reopens the moment retention bites.
-        const tombstonedAcceptedSubjects = managedInstalled
-          ? (await this.listTombstonedAcceptedSubjects(client, query, obligationIds, false, ledgerAsOf)).subjects
-          : [];
+        const acceptedTombstones = managedInstalled
+          ? await this.listTombstonedAcceptedSubjects(client, query, obligationIds, false, ledgerAsOf)
+          : { subjects: [], complete: true };
+        if (!acceptedTombstones.complete) {
+          throw new Error('Reporting ledger snapshot exceeds the accepted subject limit');
+        }
+        const tombstonedAcceptedSubjects = acceptedTombstones.subjects;
         // Conclusions survive their evidence: a pruned successful
         // materialization must still read as delivered, or the filtered
         // health path recomputes a settled revision as never delivered.
@@ -4831,16 +4837,13 @@ ${managedDueArm}       )
           throw new Error('Reporting ledger snapshot exceeds the managed projection limit');
         }
         if (
-          obligations.length +
-            revisions.length +
-            adjustments.length +
-            consumerStatuses.length +
-            materializations.length +
-            receipts.length +
-            adjustmentReceipts.length >
-          MAX_SNAPSHOT_ITEMS
+          managedBindings.length > MAX_SNAPSHOT_ITEMS ||
+          tombstonedDeliveredRevisionIds.length > MAX_SNAPSHOT_ITEMS ||
+          materializations.length > MAX_SNAPSHOT_ITEMS ||
+          receipts.length > MAX_SNAPSHOT_ITEMS ||
+          adjustmentReceipts.length > MAX_SNAPSHOT_ITEMS
         ) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
+          throw new Error('Reporting ledger snapshot exceeds the managed item limit');
         }
         if (issues.length > MAX_SNAPSHOT_ITEMS) throw new Error('Reporting ledger snapshot exceeds the issue limit');
         // Filter the same composite health that the handler emits so cursor
