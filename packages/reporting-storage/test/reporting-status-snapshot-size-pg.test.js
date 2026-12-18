@@ -28,7 +28,8 @@ test(
     const store = newReportingLedgerStoreForTest(ledger, pool, { acknowledgeIsolatedDatabase: true });
 
     const hour = 3_600_000;
-    const end = Math.floor(Date.now() / hour) * hour;
+    const clock = await pool.query("SELECT date_trunc('hour', statement_timestamp()) AS latest_recovery_deadline");
+    const end = clock.rows[0].latest_recovery_deadline.getTime() - hour;
     const firstEnd = end - 99 * hour;
     const fixture = await createRowStorageFixture({
       store,
