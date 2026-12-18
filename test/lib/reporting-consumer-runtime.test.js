@@ -1228,6 +1228,69 @@ describe('Reliable Reporting buyer runtime', () => {
     return { reads, reconcile, ledger, responses, client };
   }
 
+  test('shares a bounded pass between overdue pacing reports and an older hourly backlog', async t => {
+    const hourly = feed(5, 6, 'PT1H', 3_600_000);
+    const pacing = feed(8, 3, 'PT5M', 300_000, 'pacing', Date.parse('2026-09-01T12:00:00Z'));
+    const { reads, reconcile, ledger } = scheduledReads(t, [hourly, pacing], new Date('2026-09-02T12:00:00Z'));
+    const work = [...hourly, ...pacing];
+    const first = await reconcile(work, undefined, 600);
+    assert.deepEqual(reads, [
+      'revision-8-2',
+      'revision-5-0',
+      'revision-8-0',
+      'revision-5-1',
+      'revision-8-1',
+      'revision-5-2',
+    ]);
+    assert.equal(first.consumerStatuses.filter(plan => plan.suppressed === 'local_budget_exhausted').length, 3);
+    assert.equal(first.postedConsumerStatuses.length, 6);
+    await reconcile(work, reads.at(-1), 600);
+    assert.equal(ledger.consumer_statuses.length, work.length);
+    assert.deepEqual(
+      new Set(ledger.consumer_statuses.map(s => s.reporting_revision_id)),
+      new Set(work.map(item => item.revision.reporting_revision_id))
+    );
+  });
+
+  test('resumes overdue pacing reads when only a single read fits and keeps integrity rechecks', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const pacing = feed(8, 3, 'PT5M', 300_000, 'pacing');
+    const now = new Date('2026-09-02T12:00:00Z');
+    const { reads, client, ledger } = scheduledReads(t, [pacing], now);
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [
+        {
+          ...account(client),
+          reconciliation: {
+            ...account(client).reconciliation,
+            expectedPeriods: pacing.map(item => item.expected),
+            now,
+            ledgerLimits: { maxLoadMs: 100 },
+          },
+        },
+      ],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-pacing',
+      runOnStart: false,
+    });
+    t.after(() => consumer.stop());
+    const first = await consumer.runAccount(ACCOUNT_ID, 'poll');
+    assert.deepEqual(
+      first.reconciliation.consumerStatuses.slice(0, 2).map(plan => plan.suppressed),
+      ['local_budget_exhausted', 'local_budget_exhausted']
+    );
+    for (let pass = 0; pass < 3; pass++) await consumer.runAccount(ACCOUNT_ID, 'poll');
+    assert.deepEqual(reads, ['revision-8-2', 'revision-8-0', 'revision-8-2', 'revision-8-1']);
+    assert.deepEqual(
+      ledger.consumer_statuses.map(s => [s.reporting_revision_id, s.consumer_status]),
+      [
+        ['revision-8-2', 'received'],
+        ['revision-8-0', 'received'],
+        ['revision-8-1', 'received'],
+      ]
+    );
+  });
+
   test('a cursor in hourly rechecks gives pacing and both daily revisions a turn before resuming checks', async t => {
     const hourly = feed(5, 8, 'PT1H', 3_600_000);
     const creative = feed(1, 1, 'P1D');
@@ -2450,6 +2513,61 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.equal(receiptSubmissions, 0);
     assert.equal(persistence.cursors.size, 0);
     await consumer.stop();
+  });
+
+  test('preserves queued polling turns only for continuously registered scoped accounts', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const started = deferred();
+    const release = deferred();
+    const turns = [];
+    function configured(id, settings, consumerScope = AUTHENTICATION.consumerScope) {
+      const client = {
+        async getReportingStatus() {
+          turns.push(`${settings}/${id}`);
+          if (settings === 'first' && id === 'a') {
+            started.resolve();
+            await release.promise;
+          }
+          return { ...page({ checkpoint: undefined }), account_id: id };
+        },
+      };
+      return {
+        ...account(client),
+        accountId: id,
+        consumerScope,
+        accountGenerationToken: settings,
+        reconciliation: { ...account(client).reconciliation, request: { account: { account_id: id } } },
+      };
+    }
+    const refreshed = [
+      configured('c', 'second'),
+      configured('removed', 'other', 'other.example|buyer-principal-1'),
+      configured('b', 'second'),
+      configured('a', 'second'),
+    ];
+    const errors = [];
+    const consumer = createReliableReportingConsumerV1({
+      accounts: ['a', 'b', 'removed', 'returning', 'c'].map(id => configured(id, 'first')),
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-refresh',
+      maxConcurrentAccounts: 1,
+      pollIntervalMs: 1000,
+      onError: error => errors.push(error),
+    });
+    t.after(() => consumer.stop());
+    consumer.start();
+    await started.promise;
+    consumer.replaceAccounts(refreshed);
+    consumer.replaceAccounts([...refreshed, configured('returning', 'second')]);
+    assert.deepEqual(turns, ['first/a']);
+    release.resolve();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(turns, ['first/a', 'second/b', 'second/c']);
+    t.mock.timers.tick(1000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(turns.slice(3), ['second/c', 'other/removed', 'second/b', 'second/a', 'second/returning']);
+    assert.deepEqual(errors, []);
   });
 
   test('atomically refreshes the buyer account roster without restarting', async () => {

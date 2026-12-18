@@ -407,6 +407,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   boundedInteger(maxConcurrentAccounts, 'maxConcurrentAccounts', 1, 256);
 
   const accounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
+  let queuedPollKeys = new Set<string>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
   const completedWalkKeys = new Set<string>();
   const localRevisionReadStates = new Map<string, ReportingRevisionReadStateV1>();
@@ -476,6 +477,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     }
     const previousTokens = new Set([...accounts.values()].map(account => account.accountGenerationToken));
     const nextTokens = new Set([...nextAccounts.values()].map(account => account.accountGenerationToken));
+    for (const key of queuedPollKeys) {
+      if (!nextAccounts.has(key)) queuedPollKeys.delete(key);
+    }
     accounts.clear();
     accountsById.clear();
     for (const [key, account] of nextAccounts) accounts.set(key, account);
@@ -578,6 +582,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   };
 
   const runAll = async (reason: 'startup' | 'poll'): Promise<void> => {
+    queuedPollKeys = new Set(accounts.keys());
     const configured = [...accounts.values()];
     const queued: Array<{ account: ReliableReportingConsumerAccountV1<TCredential>; prioritized: boolean }> = [];
     let nextState = 0;
@@ -599,16 +604,18 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     );
     const queue = queued
       .sort((left, right) => Number(right.prioritized) - Number(left.prioritized))
-      .map(item => item.account);
+      .map(({ account }) => runtimeAccountKey(account.consumerScope, account.accountId));
     let next = 0;
     await Promise.all(
       Array.from({ length: Math.min(maxConcurrentAccounts, queue.length) }, async () => {
         while (!stopped) {
           const index = next++;
           if (index >= queue.length) return;
-          const queued = queue[index]!;
-          if (accounts.get(runtimeAccountKey(queued.consumerScope, queued.accountId)) !== queued) continue;
-          await runSelectedAccountAndReportError(queued, reason, MAX_LEDGER_CONTINUATIONS);
+          const key = queue[index]!;
+          if (!queuedPollKeys.delete(key)) continue;
+          const current = accounts.get(key);
+          if (!current) continue;
+          await runSelectedAccountAndReportError(current, reason, MAX_LEDGER_CONTINUATIONS);
         }
       })
     );
