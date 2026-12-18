@@ -1215,11 +1215,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
       const existing = active.get(accountKey);
       if (existing) {
-        const releaseGeneration = retainGeneration(existing.account);
+        const joinedAccount = existing.account;
+        const releaseGeneration = retainGeneration(joinedAccount);
         try {
           await existing.work;
         } catch (error) {
-          await reportError(error, accountRunContext(existing.account, notification.notification_type));
+          await reportError(error, accountRunContext(joinedAccount, notification.notification_type));
         } finally {
           releaseGeneration();
         }

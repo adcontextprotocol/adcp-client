@@ -2080,6 +2080,82 @@ describe('Reliable Reporting buyer runtime', () => {
     });
   }
 
+  test('an authenticated joiner retains its original generation until the error callback finishes', async t => {
+    const {
+      createReliableReportingConsumerV1,
+      ReportingReconciliationError,
+    } = require('../../dist/lib/reporting/index.js');
+    const started = deferred();
+    const finish = deferred();
+    const releaseError = deferred();
+    const persistence = memoryPersistence();
+    const errors = [];
+    const drained = [];
+    const failure = new ReportingReconciliationError(
+      'LEDGER_LIMIT_EXCEEDED',
+      'get_reporting_status exceeded the reporting ledger load deadline'
+    );
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = account({
+      async getReportingStatus() {
+        started.resolve();
+        await finish.promise;
+        consumer.replaceAccounts([second]);
+        now += 180_000;
+        return page({ checkpoint: 'partial', hasMore: true, cursor: 'next' });
+      },
+    });
+    first.accountGenerationToken = 'first';
+    first.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+    const second = account({
+      async getReportingStatus({ pagination }) {
+        assert.equal(pagination.cursor, 'next');
+        consumer.replaceAccounts([{ ...second, accountGenerationToken: 'third' }]);
+        throw failure;
+      },
+    });
+    second.accountGenerationToken = 'second';
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [first],
+      persistence,
+      ownerToken: 'notification-generation',
+      async onError(error, accountId, context) {
+        errors.push([context.reason, context.accountGenerationToken, error.code]);
+        await releaseError.promise;
+      },
+      onAccountGenerationDrained(token) {
+        drained.push(token);
+      },
+    });
+    try {
+      const notification = consumer.runAccount(ACCOUNT_ID, 'reporting.ledger_changed');
+      await started.promise;
+      const joined = consumer.handleAuthenticatedNotification(
+        {
+          notification_type: 'reporting.status_changed',
+          account_id: ACCOUNT_ID,
+          idempotency_key: 'joined-status-refresh',
+        },
+        AUTHENTICATION
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      finish.resolve();
+      await assert.rejects(notification, error => error === failure);
+      assert.deepEqual(drained, ['second']);
+      assert.deepEqual(errors, [['reporting.status_changed', 'first', failure.code]]);
+      assert.equal(persistence.revisionReads.get(`${first.consumerScope}|${ACCOUNT_ID}`).ledgerWalk.cursor, 'next');
+      assert.equal(persistence.cursors.size, 0);
+      releaseError.resolve();
+      assert.equal(await joined, null);
+      assert.deepEqual(drained, ['second', 'first']);
+    } finally {
+      finish.resolve();
+      releaseError.resolve();
+      await consumer.stop();
+    }
+  });
+
   test('notification continuations yield after three turns without marking a partial walk processed', async t => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();
