@@ -683,6 +683,148 @@ describe('Reliable Reporting buyer runtime', () => {
     await restarted.stop();
   });
 
+  for (const expired of [false, true]) {
+    const outcome = expired ? 'discards an expired snapshot' : 'resumes at page 64';
+    test(`a 30s status timeout saves page 63 and ${outcome} after restart`, async t => {
+      const {
+        createReliableReportingConsumerV1,
+        ReportingConsumerPersistenceConflictError,
+      } = require('../../dist/lib/reporting/index.js');
+      const { persistence } = fencedMemoryPersistence(ReportingConsumerPersistenceConflictError);
+      const key = `${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`;
+      const ledger = revisionLedgerPage(revisionWork(64, 300_000));
+      const processed = t.mock.method(persistence.notifications, 'markProcessed');
+      const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      const requested = deferred();
+      const calls = [];
+      const walkWrites = [];
+      const put = persistence.revisionReadStateStore.put;
+      persistence.revisionReadStateStore.put = async (key, state, lease) => {
+        const before = await persistence.revisionReadStateStore.get(key);
+        await put(key, state, lease);
+        if (before?.ledgerWalk || state.ledgerWalk) walkWrites.push([lease.generation, state.ledgerWalk?.pageCount]);
+      };
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse(ledger.ledger_as_of) });
+      const expiresAt = Date.now() + 15 * 60_000;
+      const seller = account({
+        async getReportingStatus({ view, pagination }) {
+          if (view !== 'periods') return page({ checkpoint: 'summary' });
+          const cursor = pagination.cursor;
+          calls.push(cursor);
+          if (calls.length === 64) {
+            requested.resolve();
+            return new Promise((_, reject) => setTimeout(() => reject(timeout), 30_000));
+          }
+          if (Date.now() >= expiresAt) {
+            if (!cursor) return page({ checkpoint: 'fresh' });
+            return {
+              status: 'failed',
+              view: 'periods',
+              failure_kind: 'operational',
+              errors: [{ code: 'CURSOR_SNAPSHOT_MISMATCH', message: 'Snapshot expired.' }],
+            };
+          }
+          const index = Number(cursor ?? 0);
+          return {
+            ...ledger,
+            periods: [ledger.periods[index]],
+            revisions: [ledger.revisions[index]],
+            pagination: {
+              total_count: 128,
+              has_more: index < 63,
+              ...(index < 63 ? { cursor: String(index + 1) } : {}),
+            },
+          };
+        },
+      });
+      seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+      const start = ownerToken => createReliableReportingConsumerV1({ accounts: [seller], persistence, ownerToken });
+      const first = start('first-owner');
+      t.after(() => first.stop());
+      const poll = first.runAccount(ACCOUNT_ID, 'poll');
+      await requested.promise;
+      const joined = first.runAccount(ACCOUNT_ID, 'reporting.ledger_changed');
+      const rejected = Promise.all([poll, joined].map(run => assert.rejects(run, error => error === timeout)));
+      t.mock.timers.tick(30_000);
+      await rejected;
+      await first.stop();
+      assert.equal(calls.length, 64);
+      assert.deepEqual(walkWrites, [
+        [1, 1],
+        [1, 63],
+      ]);
+      const { ledgerWalk } = persistence.revisionReads.get(key);
+      assert.equal(ledgerWalk.cursor, '63');
+      assert.deepEqual(ledgerWalk.seenCursors, calls.slice(1));
+      assert.deepEqual(ledgerWalk.obligations, ledger.periods.slice(0, 63));
+      assert.deepEqual(ledgerWalk.revisions, ledger.revisions.slice(0, 63));
+      assert.equal(persistence.cursors.size, 0);
+      assert.equal(processed.mock.callCount(), 0);
+
+      t.mock.timers.tick(expiresAt - Date.now() - (expired ? 0 : 1));
+      const restarted = start('next-owner');
+      t.after(() => restarted.stop());
+      const notification = {
+        notification_type: 'reporting.ledger_changed',
+        account_id: ACCOUNT_ID,
+        idempotency_key: 'ledger-notification-0064',
+      };
+      const result = await restarted.handleAuthenticatedNotification(notification, AUTHENTICATION);
+      assert.equal(result.state, 'reconciled');
+      assert.deepEqual(calls.slice(64), expired ? ['63', undefined] : ['63']);
+      assert.deepEqual(result.reconciliation.ledger.obligations, expired ? [] : ledger.periods);
+      assert.deepEqual(result.reconciliation.ledger.revisions, expired ? [] : ledger.revisions);
+      assert.equal(persistence.cursors.get(key).checkpoint, expired ? 'fresh' : ledger.changes_checkpoint);
+      assert.equal(persistence.revisionReads.get(key).ledgerWalk, undefined);
+      assert.deepEqual(walkWrites.slice(2), [[2, undefined]]);
+      assert.equal((await restarted.handleAuthenticatedNotification(notification, AUTHENTICATION)).state, 'duplicate');
+      assert.equal(processed.mock.callCount(), 1);
+    });
+  }
+
+  for (const [reason, error, savedPages] of [
+    ['request timeout', Object.assign(new Error(), { code: 'REQUEST_TIMEOUT' }), 2],
+    ['MCP timeout', Object.assign(new Error(), { code: -32001 }), 2],
+    ['task timeout', Object.assign(new Error(), { code: 'TASK_TIMEOUT' }), 2],
+    ['cancellation', new DOMException('Cancelled', 'AbortError'), 1],
+    ['nonretryable timeout', Object.assign(new Error(), { name: 'TimeoutError', retryable: false }), 1],
+    ['unclassified failure', new Error('Request timed out'), 1],
+    ['lost lease', new DOMException('Timed out', 'TimeoutError'), 1],
+  ]) {
+    test(`status read failure preserves only eligible progress on ${reason}`, async t => {
+      const {
+        createReliableReportingConsumerV1,
+        ReportingConsumerPersistenceConflictError,
+      } = require('../../dist/lib/reporting/index.js');
+      const { persistence, replaceLease } = fencedMemoryPersistence(ReportingConsumerPersistenceConflictError);
+      const key = `${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`;
+      const rotation = { revisionReadAfter: 'previous', retryRevisionId: 'retry' };
+      persistence.revisionReads.set(key, rotation);
+      const seller = account({
+        async getReportingStatus({ pagination }) {
+          if (pagination.cursor === '2') {
+            if (reason === 'lost lease') replaceLease();
+            throw error;
+          }
+          return page({ checkpoint: 'partial', cursor: pagination.cursor ? '2' : '1', hasMore: true });
+        },
+      });
+      const consumer = createReliableReportingConsumerV1({
+        accounts: [seller],
+        persistence,
+        ownerToken: 'status-owner',
+      });
+      t.after(() => consumer.stop());
+      const run = consumer.runAccount(ACCOUNT_ID, 'reporting.ledger_changed');
+      if (reason === 'lost lease') assert.equal((await run).state, 'lease_lost');
+      else await assert.rejects(run, failure => failure === error);
+      const { ledgerWalk, ...retained } = persistence.revisionReads.get(key);
+      assert.deepEqual(retained, rotation);
+      assert.equal(ledgerWalk.pageCount, savedPages);
+      assert.equal(persistence.cursors.size, 0);
+    });
+  }
+
   test('finishes a large saved ledger snapshot when a replacement advances the period window', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const work = revisionWork(1);
