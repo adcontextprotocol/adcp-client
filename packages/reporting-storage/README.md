@@ -34,16 +34,14 @@ ones you use.
 
 ## Subpaths
 
-| Import                                  | What it holds                                                                                                                              |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `@adcp/reporting-storage`               | `postgresStorage`, the versioned migrations, `PostgresReportingLedgerStore`, row storage, object writes, the host change feed, maintenance |
-| `@adcp/reporting-storage/managed`       | managed-delivery runtime, `PostgresReportingManagedDeliveryStore`, the adapter contract and router                                         |
-| `@adcp/reporting-storage/notifications` | notification activity stores, checkpoints and runtime                                                                                      |
-| `@adcp/reporting-storage/service`       | `createPostgresReliableReportingProductionService`                                                                                         |
-| `@adcp/reporting-storage/gcs`           | GCS fence, reader, managed-delivery adapter and row-object provider                                                                        |
-| `@adcp/reporting-storage/s3`            | S3 row-object provider                                                                                                                     |
-| `@adcp/reporting-storage/azure`         | Azure Blob row-object provider                                                                                                             |
-| `@adcp/reporting-storage/bigquery`      | BigQuery warehouse sink                                                                                                                    |
+- `@adcp/reporting-storage` — `postgresStorage`, the versioned migrations, `PostgresReportingLedgerStore`, row storage, object writes, the host change feed, maintenance
+- `@adcp/reporting-storage/managed` — managed-delivery runtime, `PostgresReportingManagedDeliveryStore`, the adapter contract and router
+- `@adcp/reporting-storage/notifications` — notification activity stores, checkpoints and runtime
+- `@adcp/reporting-storage/service` — `createPostgresReliableReportingProductionService`
+- `@adcp/reporting-storage/gcs` — GCS fence, reader, managed-delivery adapter and row-object provider
+- `@adcp/reporting-storage/s3` — S3 row-object provider
+- `@adcp/reporting-storage/azure` — Azure Blob row-object provider
+- `@adcp/reporting-storage/bigquery` — BigQuery warehouse sink
 
 The protocol layer stays in `@adcp/sdk`: the `ReportingLedgerStore` interface, the protocol handlers, the producer,
 `createReliableReportingService`, row encoding and digests, `@adcp/sdk/reporting/consumer` and `@adcp/sdk/reporting/source`.
