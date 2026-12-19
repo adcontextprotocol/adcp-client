@@ -1014,6 +1014,11 @@ function asCanonicalProductResponse<T extends { products?: unknown[] }>(
   legacyFormatConverter: LegacyFormatConverter | undefined
 ): T {
   assertSafeGetProductsResponse(response);
+  // An input request has no catalog to project. Adding an empty one would
+  // make the seller's question subject to the product cache_scope rule.
+  if ('status' in response && response.status === 'input-required' && response.products === undefined) {
+    return asCanonicalServerResponse(response);
+  }
   validateDualProductFormatDeclarations(response, legacyFormatConverter);
   const projected = toCanonicalOnlyResponse(response as T & { products?: V1Product[] }, {
     legacyFormatConverter,
