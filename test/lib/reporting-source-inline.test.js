@@ -1477,6 +1477,209 @@ describe('createInlineReportingSourceExecutor', () => {
     assert.equal(manifest.coverage.status, 'full');
   });
 
+  test('settles an out-of-flight constituent without reporting a measured zero', async () => {
+    const source = createInlineReportingSourceExecutor(
+      input => ({
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        reporting_rows: [],
+        availability_evidence: {
+          version: '1.0',
+          cells: input.requested_metrics.map(metric => ({
+            constituent_id: input.constituents[0].constituent_id,
+            metric,
+            status: 'not_owed',
+            reason: 'outside_flight',
+          })),
+        },
+      }),
+      redactedReportingSourceOfferingV1
+    );
+    const manifest = await runReportingSourceReplayConformanceV1({
+      level: 'basic',
+      executor: source,
+      request: request('fixture-inline-outside-flight'),
+      objectReader: source,
+    });
+    assert.equal(manifest.coverage.status, 'full');
+    assert.equal(manifest.coverage.constituents[0].status, 'not_owed');
+    assert.equal(manifest.coverage.constituents[0].reason, 'outside_flight');
+    assert.equal(manifest.coverage.constituents[0].dataThrough, undefined);
+    assert.equal(manifest.rowCount, 0);
+    assert.equal(manifest.explicitZero, false);
+    assert.ok(
+      manifest.metricAvailability.every(
+        cell => cell.status === 'not_owed' && cell.reason === 'outside_flight' && cell.dataThrough === undefined
+      )
+    );
+  });
+
+  test('settles a package-grain out-of-flight period without package rows', async () => {
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.applicability.constituentKinds.push('package_item');
+    offering.dimensions.push({ name: 'package_id', support: 'exact' });
+    const source = createInlineReportingSourceExecutor(
+      input => ({
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        reporting_rows: [],
+        availability_evidence: {
+          version: '1.0',
+          cells: input.constituents.flatMap(constituent =>
+            input.requested_metrics.map(metric => ({
+              constituent_id: constituent.constituent_id,
+              metric,
+              status: 'not_owed',
+              reason: 'outside_flight',
+            }))
+          ),
+        },
+      }),
+      offering
+    );
+    const manifest = await runReportingSourceReplayConformanceV1({
+      level: 'basic',
+      executor: source,
+      request: packageSlice('fixture-inline-package-outside-flight'),
+      objectReader: source,
+    });
+    assert.equal(manifest.coverage.status, 'full');
+    assert.equal(manifest.explicitZero, false);
+    assert.equal(manifest.rowCount, 0);
+    assert.ok(
+      manifest.coverage.constituents.every(item => item.status === 'not_owed' && item.dataThrough === undefined)
+    );
+  });
+
+  test('publishes measured and not-owed buys together under full coverage', async () => {
+    const slice = request('fixture-inline-mixed-outside-flight');
+    const prior = slice.coverage.constituents[0];
+    const current = {
+      ...prior,
+      constituentId: 'fixture-current-constituent',
+      mediaBuyId: 'fixture-current-buy',
+      productBinding: { ...prior.productBinding, mediaBuyId: 'fixture-current-buy' },
+    };
+    slice.coverage.constituents.push(current);
+    slice.coverage.mediaBuyIds.push('fixture-current-buy');
+    slice.coverage.denominatorFingerprint = reportingCoverageDenominatorFingerprintV1(slice.coverage.constituents);
+    const source = createInlineReportingSourceExecutor(
+      input => ({
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        reporting_rows: [{ media_buy_id: 'fixture-current-buy', impressions: 5, spend: '0.50' }],
+        availability_evidence: {
+          version: '1.0',
+          cells: input.constituents.flatMap(constituent =>
+            input.requested_metrics.map(metric =>
+              constituent.media_buy_id === 'fixture-media-buy'
+                ? { constituent_id: constituent.constituent_id, metric, status: 'not_owed', reason: 'outside_flight' }
+                : {
+                    constituent_id: constituent.constituent_id,
+                    metric,
+                    status: 'present',
+                    data_through: input.end_date,
+                  }
+            )
+          ),
+        },
+      }),
+      redactedReportingSourceOfferingV1
+    );
+    const manifest = await runReportingSourceReplayConformanceV1({
+      level: 'basic',
+      executor: source,
+      request: slice,
+      objectReader: source,
+    });
+    assert.equal(manifest.coverage.status, 'full');
+    assert.equal(manifest.rowCount, 1);
+    assert.equal(manifest.explicitZero, false);
+    assert.deepEqual(
+      manifest.coverage.constituents.map(item => item.status),
+      ['not_owed', 'present']
+    );
+  });
+
+  test('keeps a measured zero distinct from a not-owed buy in one empty batch', async () => {
+    const slice = request('fixture-inline-zero-beside-not-owed');
+    const prior = slice.coverage.constituents[0];
+    slice.coverage.constituents.push({
+      ...prior,
+      constituentId: 'fixture-zero-constituent',
+      mediaBuyId: 'fixture-zero-buy',
+      productBinding: { ...prior.productBinding, mediaBuyId: 'fixture-zero-buy' },
+    });
+    slice.coverage.mediaBuyIds.push('fixture-zero-buy');
+    slice.coverage.denominatorFingerprint = reportingCoverageDenominatorFingerprintV1(slice.coverage.constituents);
+    const source = createInlineReportingSourceExecutor(
+      input => ({
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        reporting_rows: [],
+        availability_evidence: {
+          version: '1.0',
+          cells: input.constituents.flatMap(constituent =>
+            input.requested_metrics.map(metric =>
+              constituent.media_buy_id === 'fixture-media-buy'
+                ? { constituent_id: constituent.constituent_id, metric, status: 'not_owed', reason: 'outside_flight' }
+                : {
+                    constituent_id: constituent.constituent_id,
+                    metric,
+                    status: 'explicit_zero',
+                    data_through: input.end_date,
+                  }
+            )
+          ),
+        },
+      }),
+      redactedReportingSourceOfferingV1
+    );
+    const manifest = await runReportingSourceReplayConformanceV1({
+      level: 'basic',
+      executor: source,
+      request: slice,
+      objectReader: source,
+    });
+    assert.equal(manifest.coverage.status, 'full');
+    assert.equal(manifest.rowCount, 0);
+    assert.equal(manifest.explicitZero, false);
+    assert.deepEqual(
+      manifest.coverage.constituents.map(item => item.status),
+      ['not_owed', 'explicit_zero']
+    );
+  });
+
+  test('refuses not-owed evidence with a watermark, wrong reason, or a row', async () => {
+    const cases = [
+      { key: 'watermark', cell: { data_through: '2026-09-02T00:00:00Z' }, rows: [] },
+      { key: 'wrong-reason', cell: { reason: 'source_missing' }, rows: [] },
+      { key: 'row', cell: {}, rows: [{ media_buy_id: 'fixture-media-buy', impressions: 1, spend: '0.01' }] },
+    ];
+    for (const item of cases) {
+      const source = createInlineReportingSourceExecutor(
+        input => ({
+          reporting_period: { start: input.start_date, end: input.end_date },
+          currency: 'USD',
+          reporting_rows: item.rows,
+          availability_evidence: {
+            version: '1.0',
+            cells: input.requested_metrics.map(metric => ({
+              constituent_id: input.constituents[0].constituent_id,
+              metric,
+              status: 'not_owed',
+              reason: 'outside_flight',
+              ...item.cell,
+            })),
+          },
+        }),
+        redactedReportingSourceOfferingV1
+      );
+      const result = await source.execute(request(`fixture-inline-not-owed-${item.key}`), context());
+      assert.equal(validateReportingSourceFailureV1(result, 'INTEGRITY_FAILED').code, 'INTEGRITY_FAILED');
+    }
+  });
+
   test('does not seal nonterminal handler statuses as zero-row evidence', async () => {
     for (const status of ['working', 'submitted', 'input_required', 'deferred']) {
       const source = createInlineReportingSourceExecutor(
