@@ -67,6 +67,32 @@ export async function listAllMcpTools(
   return { tools: [...tools.values()], pages };
 }
 
+/** Legacy sessions whose last full listing installed all per-tool metadata. */
+const completeClients = new WeakSet<object>();
+
+export function hasListedMcpTools(client: MCPClient): boolean {
+  return completeClients.has(client);
+}
+
+function metadataCommitter(client: Pick<MCPClient, 'request' | 'listTools'>) {
+  const commit = (client as { cacheToolMetadata?: unknown }).cacheToolMetadata;
+  return typeof commit === 'function' ? (tools: McpListedTool[]) => commit.call(client, tools) : undefined;
+}
+
+export function restoreMcpToolCatalog(client: MCPClient, tools: McpListedTool[], toolName: string): boolean {
+  const commit = metadataCommitter(client);
+  if (!commit) return false;
+  const parsed = ListToolsResultSchema.safeParse({ tools });
+  if (!parsed.success || !parsed.data.tools.some(tool => tool.name === toolName)) return false;
+  try {
+    commit(parsed.data.tools);
+    return true;
+  } catch {
+    // Some client versions cannot compile a cached output schema. Fetch the live catalog.
+    return false;
+  }
+}
+
 /** A complete catalog read from a legacy client. */
 export interface McpToolCatalog {
   tools: McpListedTool[];
@@ -91,20 +117,27 @@ export async function listMcpToolCatalog(
   client: Pick<MCPClient, 'listTools' | 'request'>,
   params: ListToolsParams,
   options: RequestOptions | undefined,
-  wrapPage: <T>(fetch: () => Promise<T>) => Promise<T> = fetch => fetch()
+  wrapPage: <T>(fetch: () => Promise<T>) => Promise<T> = fetch => fetch(),
+  onComplete?: (tools: McpListedTool[]) => void
 ): Promise<McpToolCatalog> {
-  const commit = (client as { cacheToolMetadata?: unknown }).cacheToolMetadata;
-  const { tools, pages } = await listAllMcpTools(cursor =>
-    wrapPage(() => {
+  const commit = metadataCommitter(client);
+  let complete = false;
+  const { tools, pages } = await listAllMcpTools(async cursor => {
+    const page = await wrapPage(() => {
       const pageParams = toolsListPageParams(params, cursor);
-      return typeof commit !== 'function' && cursor === undefined
+      return !commit && cursor === undefined
         ? client.listTools(pageParams, options)
         : client.request({ method: 'tools/list', params: pageParams }, ListToolsResultSchema, options);
-    })
-  );
-  if (typeof commit !== 'function') return { tools, metadataCached: pages === 1 };
-  commit.call(client, tools);
-  return { tools, metadataCached: true };
+    });
+    complete = !page.nextCursor;
+    return page;
+  });
+  if (commit) commit(tools);
+  const metadataCached = Boolean(commit) || pages === 1;
+  if (complete && metadataCached) completeClients.add(client);
+  else completeClients.delete(client);
+  if (complete) onComplete?.(tools);
+  return { tools, metadataCached };
 }
 
 /** Request params for one page: the caller's base params plus the page cursor. */
