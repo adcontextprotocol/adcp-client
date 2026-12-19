@@ -39,6 +39,7 @@ import { applyNativeA2AComplianceTransportOptions } from '../storyboard/native-a
 import { validateTestKit, validateTestKitAuthOverlay } from '../storyboard/test-kit';
 import { isProtectedContextKey } from '../storyboard/protected-context';
 import { assertNoPreparationAuthorizer } from '../storyboard/prepared-fixtures';
+import { assertValidWebhookWindowCap } from '../storyboard/webhook-assertions';
 import { checkAccountDiscoveryGate, isAccountBearingSpecialism } from './spec-conformance';
 
 // Side-effect import: registers default assertion stubs for invariant ids that
@@ -612,6 +613,13 @@ export interface ComplyOptions extends TestOptions {
    */
   webhook_receiver?: StoryboardRunOptions['webhook_receiver'];
   /**
+   * Cap every webhook observation window at this many seconds. Passed through
+   * to `runStoryboard`; see `StoryboardRunOptions.maxWebhookWindowSeconds`.
+   * A capped run records the cap in `ComplianceResult.max_webhook_window_seconds`
+   * and omits `bundle_results`: it is a local check, not a grading verdict.
+   */
+  maxWebhookWindowSeconds?: StoryboardRunOptions['maxWebhookWindowSeconds'];
+  /**
    * Target an inbound buyer/orchestrator receiver for `replay_webhook_vector`
    * storyboards. Passed through to `runStoryboard`.
    */
@@ -777,6 +785,7 @@ export type ComplyStoryboardRouting = ComplyStoryboardRoute | ComplyStoryboardSk
  */
 export async function comply(agentUrl: string, options: ComplyOptions = {}): Promise<ComplianceResult> {
   assertNoPreparationAuthorizer(options);
+  assertValidWebhookWindowCap(options);
   if ('platform_type' in options) {
     throw new Error(
       'comply() no longer accepts platform_type. Agent selection is now driven by ' +
@@ -825,7 +834,7 @@ export async function comply(agentUrl: string, options: ComplyOptions = {}): Pro
     withMCPConnectionScope(
       async () => {
         try {
-          return await complyImpl(agentUrl, options);
+          return withWebhookWindowCap(await complyImpl(agentUrl, options), options.maxWebhookWindowSeconds);
         } finally {
           await closeScopedConnections(options.protocol);
         }
@@ -833,6 +842,17 @@ export async function comply(agentUrl: string, options: ComplyOptions = {}): Pro
       { isolate: true }
     )
   );
+}
+
+/**
+ * Mark a capped run. Bundle verdicts are authoritative only for full-window
+ * runs, so a capped run reports the cap instead of `bundle_results`, the same
+ * way a targeted run does.
+ */
+function withWebhookWindowCap(result: ComplianceResult, cap: number | undefined): ComplianceResult {
+  if (cap === undefined) return result;
+  const { bundle_results: _withheld, ...rest } = result;
+  return { ...rest, max_webhook_window_seconds: cap };
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -3434,6 +3454,9 @@ export function formatComplianceResults(result: ComplianceResult): string {
       observation => observation.source?.code === 'timeout-budget-exceeded'
     );
     output += `⚠️  INCOMPLETE RUN: ${timeoutObservation?.message ?? 'The compliance timeout budget was reached before every selected storyboard ran.'}\n\n`;
+  }
+  if (result.max_webhook_window_seconds !== undefined) {
+    output += `⚠️  CAPPED WEBHOOK WINDOWS: every webhook observation window was capped at ${result.max_webhook_window_seconds}s. This is not a full-window result and carries no bundle verdicts.\n\n`;
   }
   if (
     result.summary.steps_passed !== undefined ||

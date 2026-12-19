@@ -172,6 +172,12 @@ export interface ComplianceResult {
    * without that timeout, including `unreachable` and `auth_required` outcomes.
    */
   completeness?: 'complete' | 'timed_out';
+  /**
+   * The `maxWebhookWindowSeconds` cap this run applied. Present whenever the
+   * caller set one; such a run omits `bundle_results`, because capped
+   * webhook windows do not establish a full-window verdict.
+   */
+  max_webhook_window_seconds?: number;
   agent_profile: AgentProfile;
   /** Machine-readable overall status */
   overall_status: OverallStatus;
@@ -197,7 +203,9 @@ export interface ComplianceResult {
   /**
    * Authoritative verdicts for the exact universal, protocol, and specialism
    * bundles selected from the compliance cache. Omitted for explicit targeted
-   * storyboard runs, which do not establish complete bundle coverage.
+   * storyboard runs, which do not establish complete bundle coverage, and for
+   * runs with `max_webhook_window_seconds`, which do not observe full webhook
+   * windows.
    */
   bundle_results?: ComplianceBundleResult[];
   /** Storyboard IDs graded not-applicable because the agent's declared major version predates the storyboard */
