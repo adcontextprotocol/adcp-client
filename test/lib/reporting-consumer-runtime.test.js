@@ -1454,6 +1454,42 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.deepEqual(reads.slice(4), ['revision-8-0', 'revision-5-6', 'revision-5-7', 'revision-5-3']);
   });
 
+  test('reads an overdue never-posted pacing interval before rotated replacements exhaust the budget', async t => {
+    const pacing = feed(8, 8, 'PT5M', 300_000, 'pacing');
+    const { reads, reconcile, ledger, responses } = scheduledReads(t, [pacing], new Date('2026-09-05T00:00:00Z'));
+    const neverPosted = pacing[2];
+    const recheck = pacing[6];
+    await reconcile(
+      pacing.filter(item => item !== neverPosted),
+      undefined,
+      800
+    );
+    assert.equal(ledger.consumer_statuses.length, 7);
+
+    reads.length = 0;
+    for (const [index, item] of pacing.entries()) {
+      if (item === neverPosted || item === recheck) continue;
+      item.revision.reporting_revision_id = `replacement-8-${index}`;
+      responses.set(item.revision.reporting_revision_id, exactRevisionResponse(item.revision));
+    }
+
+    const cursor = pacing[3].revision.reporting_revision_id;
+    const result = await reconcile(pacing, cursor, 400);
+
+    assert.deepEqual(reads, [
+      'replacement-8-7',
+      neverPosted.revision.reporting_revision_id,
+      'replacement-8-4',
+      recheck.revision.reporting_revision_id,
+    ]);
+    assert.equal(result.postedConsumerStatuses.length, 3);
+    assert.ok(
+      ledger.consumer_statuses.some(
+        status => status.reporting_revision_id === neverPosted.revision.reporting_revision_id
+      )
+    );
+  });
+
   test('an advancing V8 cursor gives both new daily revisions priority over four unreadable days', async t => {
     const start = Date.parse('2026-11-19T00:00:00Z');
     const days = feed(1, 26, 'P1D', 86_400_000, 'analytics', start);
