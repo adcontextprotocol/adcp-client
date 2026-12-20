@@ -203,6 +203,41 @@ function pendingConsumerStatusStore() {
 }
 
 describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', () => {
+  test('publishes and consumes a frozen out-of-flight buy as not owed', async () => {
+    const seller = await harness({ rows: [] });
+    const periodStart = new Date(seller.anchor).toISOString();
+    const periodEnd = new Date(seller.anchor + DAY).toISOString();
+    seller.setRows({
+      reporting_period: { start: periodStart, end: periodEnd },
+      currency: 'USD',
+      reporting_rows: [],
+      availability_evidence: {
+        version: '1.0',
+        cells: seller.request.requestedMetrics.map(metric => ({
+          constituent_id: seller.request.coverage.constituents[0].constituentId,
+          metric,
+          status: 'not_owed',
+          reason: 'outside_flight',
+        })),
+      },
+    });
+    await seller.producer.planObligations(periodEnd);
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + DAY + HOUR), maxIterations: 2 });
+    const obligationId = [...seller.store.obligations.values()][0].reporting_obligation_id;
+    const [revision] = await seller.store.listRevisions(obligationId);
+    assert.ok(revision);
+    assert.deepEqual(revision.wireRevision.coverage.not_owed_media_buy_ids, ['fixture-media-buy']);
+    assert.deepEqual(revision.wireRevision.coverage.fully_covered_media_buy_ids, []);
+    assert.equal(revision.wireRevision.row_count, 0);
+    assert.deepEqual(revision.wireRevision.control_totals, []);
+    const at = seller.anchor + DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const result = await seller.reconcile(at, [expectedPeriod(seller.request, seller.anchor)]);
+    assert.deepEqual(result.failedConsumerStatuses, []);
+    assert.equal(result.postedConsumerStatuses[0]?.consumerStatus, 'received');
+    assert.equal(result.consumerStatuses[0]?.reason?.includes('COVERAGE_SCOPE_MISMATCH'), false);
+  });
+
   test('posts revision_missing, then says nothing, then supersedes it with a consumed received', async () => {
     const seller = await harness();
     const expected = [expectedPeriod(seller.request, seller.anchor)];

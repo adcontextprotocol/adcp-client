@@ -27,8 +27,8 @@
  *
  * | code | spec predicate | decidable from metadata? |
  * | --- | --- | --- |
- * | `scope_media_buy_missing` | a frozen buy is absent from the revision **and not represented by an explicit zero row** | **No.** `reporting-revision.json` defines `media_buy_ids` as the denominator *"inherited from the obligation, including buys with zero rows"*, so comparing the two sets is a tautology against a conformant seller. |
- * | `coverage_short` | revision covers fewer packages than the obligation's frozen `coverage.covered_package_ids` | **Yes.** |
+ * | `scope_media_buy_missing` | a frozen buy has no row, explicit zero row, or not-owed classification | **No.** `reporting-revision.json` defines `media_buy_ids` as the denominator *"inherited from the obligation, including buys with zero rows"*, so comparing the two sets is a tautology against a conformant seller. |
+ * | `coverage_short` | a frozen package is neither measured nor classified not owed in the revision | **Yes.** |
  * | `metric_missing` | a metric named in the pinned definition's `metrics[].name` is absent | **No.** `control_totals` are profile-defined aggregates scoped to `coverage.covered_package_ids`, a different and usually smaller set than the definition's metrics. |
  * | `schema_nonconformant` | rows do not validate against the pinned `schema_uri`/`schema_sha256` | **No.** Requires actually validating rows. |
  * | `currency_mismatch` | a value's unit disagrees with the unit the pinned definition fixed | **Yes.** |
@@ -63,7 +63,12 @@ export interface ReportingContractFactsV1 {
 /** The exact revision the buyer read, as the seller published it. */
 export interface ReportingConsumedRevisionV1 {
   reporting_revision_id?: string;
-  coverage?: { status?: string; covered_package_ids?: readonly string[] };
+  coverage?: {
+    status?: string;
+    covered_package_ids?: readonly string[];
+    not_owed_media_buy_ids?: readonly string[];
+    not_owed_package_ids?: readonly string[];
+  };
   control_totals?: readonly ReportingControlTotal[];
 }
 
@@ -133,20 +138,24 @@ export function detectReportingContentMismatch(
   rows: ReportingRowEvidenceV1 = {}
 ): ReportingContentMismatchV1 | undefined {
   if (rows.representedMediaBuyIds) {
-    const omitted = (facts.mediaBuyIds ?? []).find(id => !rows.representedMediaBuyIds!.includes(id));
+    const omitted = (facts.mediaBuyIds ?? []).find(
+      id => !rows.representedMediaBuyIds!.includes(id) && !revision.coverage?.not_owed_media_buy_ids?.includes(id)
+    );
     if (omitted !== undefined) {
       return {
         mismatchCode: 'scope_media_buy_missing',
-        detail: `media_buy_id ${bounded(omitted)} is in the obligation denominator but has no rows and no explicit zero row`,
+        detail: `media_buy_id ${bounded(omitted)} is in the obligation denominator but has no row, explicit zero row, or not-owed evidence`,
       };
     }
   }
 
   // Unconditional. Under `allow_partial` the obligation already froze the
   // reduced denominator, so a revision narrower than that frozen set is still
-  // short of what the generation promised.
+  // short of what the generation promised unless it is proved not owed.
   const missingPackage = (facts.coveredPackageIds ?? []).find(
-    id => !(revision.coverage?.covered_package_ids ?? []).includes(id)
+    id =>
+      !(revision.coverage?.covered_package_ids ?? []).includes(id) &&
+      !(revision.coverage?.not_owed_package_ids ?? []).includes(id)
   );
   if (missingPackage !== undefined) {
     return {
@@ -170,7 +179,12 @@ export function detectReportingContentMismatch(
   }
 
   // Before schema_nonconformant, per the spec's explicit precedence note.
-  if (rows.observedMetricNames) {
+  const allBuysExempt =
+    facts.mediaBuyIds?.length && facts.mediaBuyIds.every(id => revision.coverage?.not_owed_media_buy_ids?.includes(id));
+  const allPackagesExempt = (facts.coveredPackageIds ?? []).every(id =>
+    revision.coverage?.not_owed_package_ids?.includes(id)
+  );
+  if (rows.observedMetricNames && !(allBuysExempt && allPackagesExempt)) {
     const missingMetric = (facts.committedMetrics ?? []).find(name => !rows.observedMetricNames!.includes(name));
     if (missingMetric !== undefined) {
       return {
