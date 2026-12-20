@@ -19,7 +19,12 @@ export * from './types';
 export * from './health';
 export * from './coverage';
 export * from './lifecycle';
-export * from './producer';
+export {
+  assertSupportedReportingAuthoritativeParty,
+  createReportingProducer,
+  reportingCanonicalAdjustmentSha256V1,
+  UnsupportedReportingFeatureError,
+} from './producer';
 export * from './handler';
 export * from './status-ingest';
 export * from './consumer-status-identity';
