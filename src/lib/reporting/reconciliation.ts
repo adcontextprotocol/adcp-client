@@ -4340,21 +4340,27 @@ async function dailyReadSlots(
   return [...new Set([...fresh, ...rotating])].slice(0, FIRST_READS_PER_RECHECK);
 }
 
-function interleaveFirstReads(remaining: readonly number[], subdayPacing: ReadonlySet<number>): number[] {
-  if (remaining.length < 2 || !subdayPacing.size) return [...remaining];
-  const startsWithPacing = subdayPacing.has(remaining[0]!);
-  const leading: number[] = [];
-  const trailing: number[] = [];
-  for (const index of remaining) {
-    if (subdayPacing.has(index) === startsWithPacing) leading.push(index);
-    else trailing.push(index);
-  }
+function shareReadTurns(leading: readonly number[], trailing: readonly number[]): number[] {
   const ordered: number[] = [];
   for (let i = 0; i < Math.max(leading.length, trailing.length); i++) {
     if (i < leading.length) ordered.push(leading[i]!);
     if (i < trailing.length) ordered.push(trailing[i]!);
   }
   return ordered;
+}
+
+function interleaveFirstReads(
+  remaining: readonly number[],
+  subdayPacing: ReadonlySet<number>,
+  overdueNeverPostedPacing: ReadonlySet<number>
+): number[] {
+  if (remaining.length < 2 || !subdayPacing.size) return [...remaining];
+  const pacing = remaining.filter(index => subdayPacing.has(index));
+  const other = remaining.filter(index => !subdayPacing.has(index));
+  const overdueNeverPosted = pacing.filter(index => overdueNeverPostedPacing.has(index));
+  const pacingBacklog = pacing.filter(index => !overdueNeverPostedPacing.has(index));
+  const orderedPacing = shareReadTurns(overdueNeverPosted, pacingBacklog);
+  return subdayPacing.has(remaining[0]!) ? shareReadTurns(orderedPacing, other) : shareReadTurns(other, orderedPacing);
 }
 
 export async function reconcileReporting<TCredential = unknown>(
@@ -4742,6 +4748,7 @@ export async function reconcileReporting<TCredential = unknown>(
     return plan.requiresConsumption && plan.suppressed === undefined && (plan.overdue || readEarly);
   });
   const subdayPacing = new Set<number>();
+  const overdueNeverPostedPacing = new Set<number>();
   let newestPacing: number | undefined;
   for (const index of readable) {
     const expected = options.expectedPeriods?.[index];
@@ -4749,6 +4756,11 @@ export async function reconcileReporting<TCredential = unknown>(
     const duration = Date.parse(expected.periodEnd) - Date.parse(expected.periodStart);
     if (!(duration > 0 && duration < DAY_MILLISECONDS)) continue;
     subdayPacing.add(index);
+    const plan = plans[index]!;
+    const { statement } = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
+    if (plan.overdue && plan.supersedesReportingStatusId === undefined && statement === undefined) {
+      overdueNeverPostedPacing.add(index);
+    }
     if (newestPacing === undefined || plans[index]!.period.end > plans[newestPacing]!.period.end) {
       newestPacing = index;
     }
@@ -4825,7 +4837,10 @@ export async function reconcileReporting<TCredential = unknown>(
     // each queue. Either queue can use the remaining turns once the other drains.
     let nextRecheck = 0;
     const remaining = firstReads.filter(index => !opening.includes(index));
-    for (const [position, index] of [...opening, ...interleaveFirstReads(remaining, subdayPacing)].entries()) {
+    for (const [position, index] of [
+      ...opening,
+      ...interleaveFirstReads(remaining, subdayPacing, overdueNeverPostedPacing),
+    ].entries()) {
       priority.add(index);
       if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
         priority.add(rechecks[nextRecheck++]!);
