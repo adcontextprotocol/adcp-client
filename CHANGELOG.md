@@ -1,5 +1,12 @@
 # Changelog
 
+## 17.5.21
+
+### Patch Changes
+
+- 352aa09: When account slots are full, the reporting consumer alternates saved ledger walks with ordinary work. Accounts using `continueLedgerWithinLease` get a turn after saving progress at a deadline without raising the concurrency limit.
+- 84ada59: Sync the registry OpenAPI schema and generated types so callers can read the optional retry delay and diagnostic ID on 503 responses from `refreshAgent`.
+
 ## 17.5.20
 
 ### Patch Changes
