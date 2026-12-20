@@ -36,6 +36,7 @@ import {
   capabilityPathPredicates,
 } from '../storyboard/runner';
 import { applyNativeA2AComplianceTransportOptions } from '../storyboard/native-a2a-compliance';
+import { collectSandboxDependentPhases, storyboardRootSandboxReason } from '../storyboard/sandbox-applicability';
 import { validateTestKit, validateTestKitAuthOverlay } from '../storyboard/test-kit';
 import { isProtectedContextKey } from '../storyboard/protected-context';
 import { assertNoPreparationAuthorizer } from '../storyboard/prepared-fixtures';
@@ -1181,7 +1182,11 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
   // `capability_unsupported` token, and a future synthesized use of it would
   // silently inherit neutrality.
   const predicates = storyboardCapabilityPredicates(storyboard);
-  if (predicates.length === 0) return false;
+  // The other root applicability gate: a storyboard that needs a sandbox
+  // account is out of scope for an agent declaring `account.sandbox: false`
+  // (../storyboard/sandbox-applicability). Same anchor discipline — the
+  // storyboard must structurally carry the gate.
+  if (predicates.length === 0 && storyboardRootSandboxReason(storyboard) === null) return false;
   // Version-scoped, fail closed. The "Applicability order" paragraph that
   // makes this grade normative — capability predicates evaluated before
   // `requires`, an unsatisfied predicate keeping the storyboard "out of the
@@ -1312,6 +1317,7 @@ export function buildComplianceBundleResults(
         storyboard.phases.filter(phase => phase.branch_set !== undefined).map(phase => phase.id)
       );
       const phaseDefs = new Map(storyboard.phases.map(phase => [phase.id, phase]));
+      const sandboxGatedPhaseIds = collectSandboxDependentPhases(storyboard);
       const hasCoverageGapSkip = (result.passes?.flatMap(pass => pass.phases) ?? result.phases).some(phase =>
         phase.steps.some(step => {
           if (!step.skipped && step.skip === undefined && step.skip_reason === undefined) return false;
@@ -1322,7 +1328,7 @@ export function buildComplianceBundleResults(
           const phaseDef = phaseDefs.get(phase.phase_id);
           if (
             result.overall_passed &&
-            phaseDef?.requires_capability !== undefined &&
+            (phaseDef?.requires_capability !== undefined || sandboxGatedPhaseIds.has(phase.phase_id)) &&
             phase.steps.length > 0 &&
             phase.steps.every(
               candidate =>
