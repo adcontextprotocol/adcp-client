@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.22
+
+### Patch Changes
+
+- 5535c24: Keep planning storefront reporting obligations while a deployment-wide worker publishes earlier reports. Slow publication can otherwise leave a just-closed period missing and make status reads temporarily unavailable.
+
 ## 17.5.21
 
 ### Patch Changes
