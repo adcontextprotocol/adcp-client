@@ -3311,7 +3311,9 @@ describe('seller reporting ledger', () => {
     assert.deepEqual(adjustments[0].wireAdjustment.media_buy_deltas, [
       {
         media_buy_id: request.coverage.mediaBuyIds[0],
-        control_total_deltas: adjustments[0].wireAdjustment.control_total_deltas,
+        control_total_deltas: adjustments[0].wireAdjustment.control_total_deltas.filter(
+          total => Number(total.value) !== 0
+        ),
       },
     ]);
 
