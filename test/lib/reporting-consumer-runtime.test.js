@@ -2485,6 +2485,128 @@ describe('Reliable Reporting buyer runtime', () => {
     }
   });
 
+  async function completedWalk(t, probe) {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const requests = [];
+    const seller = account({
+      async getReportingStatus(request) {
+        requests.push(request);
+        if (request.changes_after) return probe(request);
+        return page({ checkpoint: 'confirmed' });
+      },
+    });
+    seller.reconciliation.ledgerLimits = { maxLoadMs: 1000 };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'changes-probe-worker',
+      runOnStart: false,
+    });
+    t.after(() => consumer.stop());
+    assert.equal((await consumer.runAccount(ACCOUNT_ID)).state, 'reconciled');
+    const notification = {
+      notification_type: 'reporting.ledger_changed',
+      account_id: ACCOUNT_ID,
+      idempotency_key: 'ledger-probe-0001',
+    };
+    const acknowledgments = t.mock.method(persistence.notifications, 'markProcessed');
+    return {
+      notify: () => consumer.handleAuthenticatedNotification(notification, AUTHENTICATION),
+      poll: () => consumer.runAccount(ACCOUNT_ID, 'poll'),
+      calls: () => requests.map(request => request.changes_after),
+      checkpoint: () => persistence.cursors.get(`${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`),
+      acknowledgments: () => acknowledgments.mock.callCount(),
+    };
+  }
+
+  for (const [reason, error] of [
+    ['REQUEST_TIMEOUT', Object.assign(new Error('Request timed out'), { code: 'REQUEST_TIMEOUT' })],
+    ['AbortError', new DOMException('Request aborted', 'AbortError')],
+  ]) {
+    test(`changes probe retries ${reason} without another full walk`, async t => {
+      let attempts = 0;
+      const run = await completedWalk(t, () => {
+        if (++attempts === 1) throw error;
+        return page({ checkpoint: 'next' });
+      });
+      assert.equal((await run.notify()).state, 'unchanged');
+      assert.deepEqual(run.calls(), [undefined, 'confirmed', 'confirmed']);
+      assert.deepEqual(run.checkpoint(), { checkpoint: 'next', generation: 2 });
+      assert.equal(run.acknowledgments(), 1);
+    });
+  }
+
+  test('changes probe surfaces the second timeout without advancing or acknowledging', async t => {
+    const second = new DOMException('Second timeout', 'TimeoutError');
+    let attempts = 0;
+    const run = await completedWalk(t, () => {
+      if (++attempts === 1) throw new DOMException('First timeout', 'TimeoutError');
+      if (attempts === 2) throw second;
+      return page({ checkpoint: 'next' });
+    });
+    await assert.rejects(run.notify(), error => error === second);
+    assert.deepEqual(run.calls(), [undefined, 'confirmed', 'confirmed']);
+    assert.deepEqual(run.checkpoint(), { checkpoint: 'confirmed', generation: 1 });
+    assert.equal(run.acknowledgments(), 0);
+    assert.equal((await run.poll()).state, 'unchanged');
+    assert.deepEqual(run.calls(), [undefined, 'confirmed', 'confirmed', 'confirmed']);
+    assert.equal(run.acknowledgments(), 0);
+  });
+
+  test('changes probe shares the original deadline across attempts', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-20T00:00:00Z') });
+    let attempts = 0;
+    const run = await completedWalk(t, () => {
+      t.mock.timers.tick(600);
+      if (++attempts === 1) throw new DOMException('Timed out', 'TimeoutError');
+      return page({ checkpoint: 'too-late' });
+    });
+    await assert.rejects(run.notify(), { code: 'CHANGE_LIMIT_EXCEEDED' });
+    assert.deepEqual(run.calls(), [undefined, 'confirmed', 'confirmed']);
+    assert.equal(run.acknowledgments(), 0);
+  });
+
+  test('changes probe does not retry under an expired lease', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2098-12-31T23:59:59.900Z') });
+    const run = await completedWalk(t, () => {
+      t.mock.timers.tick(101);
+      throw new DOMException('Timed out', 'TimeoutError');
+    });
+    assert.equal((await run.notify()).state, 'lease_lost');
+    assert.deepEqual(run.calls(), [undefined, 'confirmed']);
+    assert.equal(run.acknowledgments(), 0);
+  });
+
+  test('changes probe restarts a partial probe from the confirmed checkpoint and reconciles a real change', async t => {
+    const cursors = [];
+    const run = await completedWalk(t, request => {
+      cursors.push(request.pagination.cursor);
+      if (cursors.length === 1) return page({ checkpoint: 'partial', cursor: 'page-two', hasMore: true });
+      if (cursors.length === 2) throw new DOMException('Timed out', 'TimeoutError');
+      return page({ checkpoint: 'changed', total: 1 });
+    });
+    const result = await run.notify();
+    assert.equal(result.state, 'reconciled');
+    assert.equal(result.cursorRecovered, false);
+    assert.deepEqual(cursors, [undefined, 'page-two', undefined]);
+    assert.deepEqual(run.calls(), [undefined, 'confirmed', 'confirmed', 'confirmed', undefined]);
+    assert.equal(run.acknowledgments(), 1);
+  });
+
+  test('changes probe reconciles in full when the retry rejects the cursor', async t => {
+    let attempts = 0;
+    const run = await completedWalk(t, () => {
+      if (++attempts === 1) throw new DOMException('Timed out', 'TimeoutError');
+      throw Object.assign(new Error('Invalid cursor'), { code: 'CURSOR_SNAPSHOT_MISMATCH' });
+    });
+    const result = await run.notify();
+    assert.equal(result.state, 'reconciled');
+    assert.equal(result.cursorRecovered, true);
+    assert.deepEqual(run.calls(), [undefined, 'confirmed', 'confirmed', undefined]);
+    assert.equal(run.acknowledgments(), 1);
+  });
+
   test('bootstraps durably, repairs ledger notifications, and skips duplicate doorbells', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();
