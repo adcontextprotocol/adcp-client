@@ -109,6 +109,11 @@ import {
   type CreativeAssetExpansionFailure,
 } from './creative-assets';
 import { resolveAccount, resolveBrand } from '../client';
+import {
+  collectPhaseSandboxSkipDetails,
+  evaluateStoryboardSandboxGate,
+  storyboardRootSandboxReason,
+} from './sandbox-applicability';
 import { requestUsesIdempotency, generateIdempotencyKey } from '../../utils/idempotency';
 import { isAdcpVersionAtLeast } from '../../utils/adcp-version-config';
 import {
@@ -945,6 +950,10 @@ function evaluateStoryboardCapabilityGates(
       return evaluateFailClosedCapabilityPredicate(predicate, rawCapabilities, adcpVersion);
     })
     .filter((detail): detail is string => detail !== null);
+  // Not an authored predicate: a declared `account.sandbox: false` takes a
+  // storyboard that needs a sandbox account out of scope (./sandbox-applicability).
+  const sandboxDetail = evaluateStoryboardSandboxGate(storyboard, profile?.raw_capabilities);
+  if (sandboxDetail !== null) failures.push(sandboxDetail);
   if (failures.length === 0) return null;
   if (failures.length === 1) return failures[0]!;
   return `Capability predicates not satisfied:\n${failures.map(detail => `- ${detail}`).join('\n')}`;
@@ -959,7 +968,7 @@ function evaluateStoryboardCapabilityGates(
  * verdict instead of being handed to `ComplyOptions.routeStoryboard`.
  */
 export function storyboardCapabilityGateUnmet(storyboard: Storyboard, options: StoryboardRunOptions): string | null {
-  if (storyboardCapabilityPredicates(storyboard).length === 0) return null;
+  if (!storyboardHasRootApplicabilityGates(storyboard)) return null;
   const versioned = applyStoryboardVersionOptions(storyboard, applyReusableProfileOptions(options));
   if (versioned._profile === undefined) return null;
   return evaluateStoryboardCapabilityGates(storyboard, versioned._profile, versioned.agentTools, versioned.adcpVersion);
@@ -972,14 +981,28 @@ function collectPhaseCapabilitySkipDetails(
   adcpVersion?: string
 ): Map<string, string> {
   const skipDetails = new Map<string, string>();
+  const sandboxDetails = collectPhaseSandboxSkipDetails(storyboard, profile?.raw_capabilities);
   for (const phase of storyboard.phases) {
-    if (!phase.requires_capability) continue;
-    const unmetDetail = evaluateRequiresCapabilityGate(phase.requires_capability, profile, agentTools, adcpVersion);
-    if (unmetDetail !== null) {
-      skipDetails.set(phase.id, unmetDetail);
+    const unmetDetail = phase.requires_capability
+      ? evaluateRequiresCapabilityGate(phase.requires_capability, profile, agentTools, adcpVersion)
+      : null;
+    const detail = unmetDetail ?? sandboxDetails.get(phase.id) ?? null;
+    if (detail !== null) {
+      skipDetails.set(phase.id, detail);
     }
   }
   return skipDetails;
+}
+
+/**
+ * True when a storyboard carries any root applicability gate: an authored
+ * `requires_capability` / `requires_all_capabilities` predicate, or a need
+ * for a sandbox account that a declared `account.sandbox: false` rules out.
+ * Call sites that only evaluate root gates when one exists key on this so
+ * the sandbox gate is not skipped for storyboards without predicates.
+ */
+export function storyboardHasRootApplicabilityGates(storyboard: Storyboard): boolean {
+  return storyboardCapabilityPredicates(storyboard).length > 0 || storyboardRootSandboxReason(storyboard) !== null;
 }
 
 function allExecutablePhasesCapabilitySkipped(
@@ -1977,7 +2000,9 @@ async function runStoryboardBody(
   const hasCapabilityGate = storyboardCapabilityPredicates(storyboard).length > 0;
   const deferCapabilityAndRequires =
     options.agents !== undefined || (hasCapabilityGate && options._profile === undefined);
-  if (hasCapabilityGate && !deferCapabilityAndRequires) {
+  // The sandbox gate needs a declared `account.sandbox: false`, so without a
+  // profile it is simply not evaluated here (it never defers discovery).
+  if (storyboardHasRootApplicabilityGates(storyboard) && !deferCapabilityAndRequires) {
     const unmetDetail = evaluateStoryboardCapabilityGates(
       storyboard,
       options._profile,
@@ -4550,8 +4575,7 @@ async function executeStoryboardPass(
   // Without a default, keep each selected route's own applicability verdict.
   // Phase predicates always remain scoped to the selected step route.
   const routedRootCapabilityDetail = (() => {
-    if (!routingContext || !options.default_agent || storyboardCapabilityPredicates(storyboard).length === 0)
-      return null;
+    if (!routingContext || !options.default_agent || !storyboardHasRootApplicabilityGates(storyboard)) return null;
     const profile = routingContext.profiles.get(options.default_agent);
     if (!profile) {
       return (
@@ -4676,14 +4700,17 @@ async function executeStoryboardPass(
           // Evaluated up front, not lazily behind `??`, because the controller
           // provenance below has to know whether this step will actually run.
           // `evaluateRequiresCapabilityGate` is pure, so hoisting it is free.
-          const phaseDetail = phase.requires_capability
-            ? evaluateRequiresCapabilityGate(
-                phase.requires_capability,
-                selected.profile,
-                selectedOptions.agentTools,
-                options.adcpVersion
-              )
-            : null;
+          const phaseDetail =
+            (phase.requires_capability
+              ? evaluateRequiresCapabilityGate(
+                  phase.requires_capability,
+                  selected.profile,
+                  selectedOptions.agentTools,
+                  options.adcpVersion
+                )
+              : null) ??
+            collectPhaseSandboxSkipDetails(storyboard, selected.profile?.raw_capabilities).get(phase.id) ??
+            null;
           // Only routes whose step will actually run can vouch for — or be
           // held to — the `controller` gate. A route the storyboard's own
           // capability predicate (root OR phase) puts out of scope executes
@@ -4780,7 +4807,7 @@ async function executeStoryboardPass(
   // Capability applicability is intentionally first. Optional capability
   // storyboards must grade not_applicable for agents that did not opt in,
   // without inspecting or reporting any missing operator runtime adapter.
-  if (storyboardCapabilityPredicates(storyboard).length > 0) {
+  if (storyboardHasRootApplicabilityGates(storyboard)) {
     const unmetDetail = routingContext
       ? routedRootCapabilitySkips.length > 0 && routedRootCapabilitySkips.length === callableStepCount
         ? routedRootCapabilitySkips[0]!
@@ -7142,7 +7169,7 @@ async function runMultiPass(
   // this multi-pass preflight has discovered the profile. Resolve both gates
   // once here so an optional capability remains not_applicable and a missing
   // run-scoped harness remains one storyboard skip rather than N pass skips.
-  if (storyboardCapabilityPredicates(storyboard).length > 0) {
+  if (storyboardHasRootApplicabilityGates(storyboard)) {
     const unmetDetail = evaluateStoryboardCapabilityGates(
       storyboard,
       preSeedProfile,
@@ -8073,7 +8100,7 @@ async function runStoryboardStepBody(
   // capability applicability comes before the operator runtime requirement.
   // In particular, a non-TMP agent must not be told that it is missing a
   // publisher-auth adapter for a capability it never declared.
-  if (storyboardCapabilityPredicates(storyboard).length > 0) {
+  if (storyboardHasRootApplicabilityGates(storyboard)) {
     const unmetDetail = evaluateStoryboardCapabilityGates(storyboard, profile, options.agentTools, options.adcpVersion);
     if (unmetDetail !== null) {
       const result: StoryboardStepResult = {
