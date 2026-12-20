@@ -583,11 +583,15 @@ function validateManifest(manifest: any, context: z.RefinementCtx) {
   const fullyCovered = manifest.coverage.constituents.filter((item: any) =>
     ['present', 'explicit_zero', 'not_owed'].includes(item.status)
   ).length;
-  const someCoverage =
-    fullyCovered > 0 || manifest.coverage.constituents.some((item: any) => item.status === 'partial');
+  const someCoverage = manifest.coverage.constituents.some((item: any) =>
+    ['present', 'explicit_zero', 'partial'].includes(item.status)
+  );
   if (manifest.coverage.status === 'full' && fullyCovered !== manifest.coverage.constituents.length)
     issue(['coverage', 'status'], 'Full coverage requires every constituent');
-  if (manifest.coverage.status === 'none' && someCoverage)
+  if (
+    manifest.coverage.status === 'none' &&
+    (someCoverage || (fullyCovered > 0 && fullyCovered === manifest.coverage.constituents.length))
+  )
     issue(['coverage', 'status'], 'No coverage cannot contain covered constituents');
   if (
     manifest.coverage.status === 'partial' &&

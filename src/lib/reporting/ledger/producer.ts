@@ -1809,7 +1809,14 @@ function buildLedgerRevision(
     publication.namespace,
     publication.publicationId,
   ]).slice(0, 32)}`;
-  const controlTotals = reportingControlTotals(rows, obligation.requestedMetrics);
+  const coverage = wireRevisionCoverage(obligation, publication.coverageManifest);
+  const excludedBuys = new Set(coverage.not_owed_media_buy_ids);
+  const excludedPackages = new Set(coverage.not_owed_package_ids);
+  if (rows.some(row => excludedBuys.has(String(row.media_buy_id)) || excludedPackages.has(String(row.package_id)))) {
+    throw new ReportingSourceConfigurationError('Not-owed constituents cannot have reporting rows');
+  }
+  const allExcluded = excludedBuys.size > 0 && excludedBuys.size === obligation.mediaBuyIds.length;
+  const controlTotals = allExcluded ? [] : reportingControlTotals(rows, obligation.requestedMetrics);
   const contentBytes = Buffer.from(
     canonicalize({
       reporting_revision_id: revisionId,
@@ -1837,7 +1844,7 @@ function buildLedgerRevision(
     schema_ref_policy: obligation.contract.schemaRefPolicy,
     account_id: obligation.account.account_id,
     media_buy_ids: obligation.mediaBuyIds,
-    coverage: wireRevisionCoverage(obligation, publication.coverageManifest),
+    coverage,
     period: {
       start: obligation.period.start,
       end: obligation.period.end,
@@ -2274,7 +2281,7 @@ function wireCoverage(obligation: ReportingLedgerObligationV1) {
 function wireRevisionCoverage(
   obligation: ReportingLedgerObligationV1,
   manifest: ReportingSourceManifestV1 | undefined
-) {
+): ReturnType<typeof wireCoverage> & { not_owed_media_buy_ids?: string[]; not_owed_package_ids?: string[] } {
   const frozen = wireCoverage(obligation);
   if (!manifest) return frozen;
   const statusByConstituent = new Map(manifest.coverage.constituents.map(item => [item.constituentId, item.status]));
@@ -2296,6 +2303,17 @@ function wireRevisionCoverage(
     );
   });
   if (notOwedBuys.length === 0 && notOwedPackages.length === 0) return frozen;
+  if (notOwedPackages.length && !obligation.requestedDimensions.includes('package_id')) {
+    throw new ReportingSourceConfigurationError('Not-owed packages require package_id in the report dimensions');
+  }
+  if (
+    obligation.constituents.some(
+      item =>
+        item.packageId && notOwedBuys.includes(mediaBuyFor(item) ?? '') && !notOwedPackages.includes(item.packageId)
+    )
+  ) {
+    throw new ReportingSourceConfigurationError('All frozen packages of a not-owed buy must be not owed');
+  }
   return {
     ...frozen,
     evaluated_at: manifest.period.observedAt,

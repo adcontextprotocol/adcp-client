@@ -179,7 +179,12 @@ export function detectReportingContentMismatch(
   }
 
   // Before schema_nonconformant, per the spec's explicit precedence note.
-  if (rows.observedMetricNames) {
+  const allBuysExempt =
+    facts.mediaBuyIds?.length && facts.mediaBuyIds.every(id => revision.coverage?.not_owed_media_buy_ids?.includes(id));
+  const allPackagesExempt = (facts.coveredPackageIds ?? []).every(id =>
+    revision.coverage?.not_owed_package_ids?.includes(id)
+  );
+  if (rows.observedMetricNames && !(allBuysExempt && allPackagesExempt)) {
     const missingMetric = (facts.committedMetrics ?? []).find(name => !rows.observedMetricNames!.includes(name));
     if (missingMetric !== undefined) {
       return {

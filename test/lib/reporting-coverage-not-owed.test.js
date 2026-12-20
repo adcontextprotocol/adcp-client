@@ -27,17 +27,19 @@ test('a fully not-owed period is covered without measured rows', () => {
   assert.equal(isReportingCoverageEvidence(coverage()), true);
 });
 
-test('not-owed counts as settled beside an unsupported constituent', () => {
-  assert.equal(
-    isReportingCoverageEvidence(
-      coverage({
-        status: 'partial',
-        media_buy_ids: ['mb_ended', 'mb_unsupported'],
-        unsupported_media_buy_ids: ['mb_unsupported'],
-      })
-    ),
-    true
-  );
+test('only owed items determine coverage status', () => {
+  for (const [field, expected] of [
+    ['unsupported_media_buy_ids', 'none'],
+    ['unknown_media_buy_ids', 'unknown'],
+    ['partially_covered_media_buy_ids', 'partial'],
+  ]) {
+    for (const status of ['full', 'partial', 'none', 'unknown']) {
+      assert.equal(
+        isReportingCoverageEvidence(coverage({ status, media_buy_ids: ['mb_ended', 'other'], [field]: ['other'] })),
+        status === expected
+      );
+    }
+  }
 });
 
 test('not-owed IDs cannot overlap measured or escape the frozen denominator', () => {

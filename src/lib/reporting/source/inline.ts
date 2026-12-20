@@ -2217,7 +2217,9 @@ function projectInlineAvailabilityEvidence(
   const fullyCovered = coverageConstituents.filter(constituent =>
     ['present', 'explicit_zero', 'not_owed'].includes(constituent.status)
   ).length;
-  const someCoverage = fullyCovered > 0 || coverageConstituents.some(constituent => constituent.status === 'partial');
+  const someCoverage = coverageConstituents.some(constituent =>
+    ['present', 'explicit_zero', 'partial'].includes(constituent.status)
+  );
   return {
     metricAvailability,
     coverageConstituents,

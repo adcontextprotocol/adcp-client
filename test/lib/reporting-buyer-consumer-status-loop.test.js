@@ -229,6 +229,7 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
     assert.deepEqual(revision.wireRevision.coverage.not_owed_media_buy_ids, ['fixture-media-buy']);
     assert.deepEqual(revision.wireRevision.coverage.fully_covered_media_buy_ids, []);
     assert.equal(revision.wireRevision.row_count, 0);
+    assert.deepEqual(revision.wireRevision.control_totals, []);
     const at = seller.anchor + DAY + 3 * HOUR;
     seller.observeAt(at);
     const result = await seller.reconcile(at, [expectedPeriod(seller.request, seller.anchor)]);

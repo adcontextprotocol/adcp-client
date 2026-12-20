@@ -90,6 +90,29 @@ describe('detectReportingContentMismatch', () => {
     assert.equal(result.mismatchCode, 'coverage_short');
   });
 
+  test('only an entirely exempt scope waives metric rows', () => {
+    const coverage = {
+      covered_package_ids: [],
+      not_owed_package_ids: ['pkg-1', 'pkg-2'],
+      not_owed_media_buy_ids: ['mb-1', 'mb-2'],
+    };
+    const empty = rows({ representedMediaBuyIds: [], observedMetricNames: [] });
+    assert.equal(detectReportingContentMismatch(facts(), revision({ coverage }), empty), undefined);
+    const mixed = {
+      ...coverage,
+      not_owed_package_ids: ['pkg-2'],
+      covered_package_ids: ['pkg-1'],
+      not_owed_media_buy_ids: ['mb-2'],
+    };
+    assert.equal(
+      detectReportingContentMismatch(facts(), revision({ coverage: mixed }), {
+        ...empty,
+        representedMediaBuyIds: ['mb-1'],
+      })?.mismatchCode,
+      'metric_missing'
+    );
+  });
+
   test('not-owed constituents remain in the denominator without requiring rows or measured packages', () => {
     const notOwed = revision({
       coverage: {

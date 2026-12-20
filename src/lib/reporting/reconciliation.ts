@@ -108,7 +108,10 @@ export interface ReportingCoverageEvidence {
   limitations: ReportingCoverageLimitation[];
 }
 
-export type ExpectedReportingCoverage = Omit<ReportingCoverageEvidence, 'evaluated_at' | 'limitations'>;
+export type ExpectedReportingCoverage = Omit<
+  ReportingCoverageEvidence,
+  'evaluated_at' | 'limitations' | 'not_owed_media_buy_ids' | 'not_owed_package_ids'
+>;
 
 export type ExpectedReportingBuyCoverage = Omit<
   ExpectedReportingCoverage,
@@ -1320,49 +1323,13 @@ export function isReportingCoverageEvidence(value: unknown): value is ReportingC
       return false;
     }
   }
-  const full =
-    coverage.partially_covered_media_buy_ids.length === 0 &&
-    coverage.unsupported_media_buy_ids.length === 0 &&
-    coverage.unknown_media_buy_ids.length === 0 &&
-    coverage.unsupported_package_ids.length === 0 &&
-    coverage.unknown_package_ids.length === 0 &&
-    sameStringSet(
-      [...coverage.fully_covered_media_buy_ids, ...(coverage.not_owed_media_buy_ids ?? [])],
-      coverage.media_buy_ids
-    ) &&
-    sameStringSet([...coverage.covered_package_ids, ...(coverage.not_owed_package_ids ?? [])], coverage.package_ids);
-  if (coverage.status === 'full') return full;
-  const nonempty = coverage.media_buy_ids.length > 0 || coverage.package_ids.length > 0;
-  const hasCovered =
-    coverage.fully_covered_media_buy_ids.length > 0 ||
-    coverage.covered_package_ids.length > 0 ||
-    (coverage.not_owed_media_buy_ids?.length ?? 0) > 0 ||
-    (coverage.not_owed_package_ids?.length ?? 0) > 0;
-  const hasUncovered =
-    coverage.partially_covered_media_buy_ids.length > 0 ||
-    coverage.unsupported_media_buy_ids.length > 0 ||
-    coverage.unknown_media_buy_ids.length > 0 ||
-    coverage.unsupported_package_ids.length > 0 ||
-    coverage.unknown_package_ids.length > 0;
-  if (coverage.status === 'partial') return hasCovered && hasUncovered;
-  if (coverage.status === 'none')
-    return (
-      nonempty &&
-      !hasCovered &&
-      coverage.fully_covered_media_buy_ids.length === 0 &&
-      coverage.partially_covered_media_buy_ids.length === 0 &&
-      coverage.covered_package_ids.length === 0 &&
-      coverage.unknown_media_buy_ids.length === 0 &&
-      coverage.unknown_package_ids.length === 0 &&
-      (coverage.unsupported_media_buy_ids.length > 0 || coverage.unsupported_package_ids.length > 0)
-    );
-  return (
-    coverage.status === 'unknown' &&
-    nonempty &&
-    !hasCovered &&
-    coverage.partially_covered_media_buy_ids.length === 0 &&
-    (coverage.unknown_media_buy_ids.length > 0 || coverage.unknown_package_ids.length > 0)
-  );
+  const unknown = coverage.unknown_media_buy_ids.length > 0 || coverage.unknown_package_ids.length > 0;
+  const unsupported = coverage.unsupported_media_buy_ids.length > 0 || coverage.unsupported_package_ids.length > 0;
+  const partial = coverage.partially_covered_media_buy_ids.length > 0;
+  if (!partial && !unsupported && !unknown) return coverage.status === 'full';
+  if (partial || coverage.fully_covered_media_buy_ids.length || coverage.covered_package_ids.length)
+    return coverage.status === 'partial';
+  return coverage.status === (unknown ? 'unknown' : 'none');
 }
 
 function revisionCoverageMatchesObligation(
@@ -1379,6 +1346,7 @@ function revisionCoverageMatchesObligation(
     return false;
   return same(revision, {
     ...obligation,
+    status: revision.status,
     evaluated_at: revision.evaluated_at,
     fully_covered_media_buy_ids: obligation.fully_covered_media_buy_ids.filter(id => !notOwedBuys.includes(id)),
     covered_package_ids: obligation.covered_package_ids.filter(id => !notOwedPackages.includes(id)),
@@ -2240,6 +2208,8 @@ function selectCurrent(
   if (!sameInstant(obligation.scope_resolved_at, obligation.period?.end)) reasons.push('SCOPE_CUTOFF_MISMATCH');
   if (
     !isReportingCoverageEvidence(obligation.coverage) ||
+    obligation.coverage.not_owed_media_buy_ids !== undefined ||
+    obligation.coverage.not_owed_package_ids !== undefined ||
     !sameInstant(obligation.coverage.evaluated_at, obligation.scope_resolved_at) ||
     !sameStringSet(obligation.coverage.media_buy_ids, obligation.media_buy_ids ?? []) ||
     !isReportingCoverageEvidence(revision.coverage) ||
