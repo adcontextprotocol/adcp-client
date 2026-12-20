@@ -61,6 +61,7 @@ import {
   reportingSchedulerDelay,
   rotateReportingRoster,
 } from './scheduler-support';
+import { reserveReportingBoundaries } from '../ledger/producer';
 import type { InlineReportingReplayRetentionV1 } from '../source';
 import { listedReportingSourceProductIdsV1 } from '../source/applicability';
 import {
@@ -1684,6 +1685,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
         scheduler,
         signal,
         options.store,
+        options.subscribers,
         scheduledMaintenance
       ).finally(() => {
         schedulerPromise = undefined;
@@ -1740,6 +1742,7 @@ async function schedulerLoop<TCtxMeta>(
   options: ReliableReportingSchedulerOptionsV1,
   signal: AbortSignal,
   store: ReportingLedgerStore,
+  subscribers: CreateReportingProducerOptionsV1['subscribers'],
   maintenance?: { intervalMilliseconds: number; run: () => Promise<unknown> }
 ): Promise<void> {
   // Rotation cursor. Without it the same ledger order runs every interval, so a
@@ -1828,6 +1831,27 @@ async function schedulerLoop<TCtxMeta>(
     }
   }
 
+  async function planDuringPublication(since: number, until: AbortSignal) {
+    let offset = 0;
+    while (!until.aborted) {
+      await reportingSchedulerDelay(options.intervalMilliseconds, until);
+      if (until.aborted) break;
+      let accounts: string[];
+      try {
+        accounts = rotateReportingRoster(await reportingDeploymentWideAccountIds(store), offset++);
+      } catch (error) {
+        await reportReportingSchedulerError(options, signal, error, { phase: 'roster' });
+        continue;
+      }
+      for (const accountId of accounts) {
+        if (until.aborted) break;
+        await forAccount(accountId, () =>
+          reserveReportingBoundaries(store, accountId, since, until, subscribers, options.maxObligationsPerAccount)
+        );
+      }
+    }
+  }
+
   while (!signal.aborted) {
     let accountIds: Array<string | undefined> = [];
     try {
@@ -1850,6 +1874,7 @@ async function schedulerLoop<TCtxMeta>(
     rotation += 1;
     // Reserve open periods across the deployment before a slow source can
     // carry later accounts past their period boundary without an obligation.
+    const planningStartedAt = Date.now();
     const workers: Array<() => Promise<void>> = [];
     for (const accountId of accountIds) {
       if (signal.aborted) break;
@@ -1898,9 +1923,18 @@ async function schedulerLoop<TCtxMeta>(
         else await run();
       });
     }
-    for (const run of workers) {
-      if (signal.aborted) break;
-      await run();
+    const published = new AbortController();
+    const planning = options.deploymentWide
+      ? planDuringPublication(planningStartedAt, AbortSignal.any([signal, published.signal]))
+      : undefined;
+    try {
+      for (const run of workers) {
+        if (signal.aborted) break;
+        await run();
+      }
+    } finally {
+      published.abort();
+      await planning;
     }
     // Maintenance is paced independently of the cycle interval: it runs on the
     // first pass and then at most once per its own interval, after the tenants'

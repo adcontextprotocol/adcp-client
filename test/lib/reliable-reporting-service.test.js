@@ -2687,6 +2687,86 @@ describe('ReliableReportingService', () => {
     assert.deepEqual(workers, ['account-a'], 'shutdown leaves queued accounts for another pass');
   });
 
+  test('deployment-wide planning keeps later closes readable while a worker is still publishing', async t => {
+    const start = Date.parse('2026-12-20T04:50:00Z');
+    const interval = 300_000;
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+    const { service, store } = serviceFixture({ resolveCurrency: () => 'USD' });
+    const account = { account_id: 'account-b' };
+    const install = async (id, duration, anchor, supersededAt) => {
+      const installed = await service.installConfiguration(configuration({ delivery_config_id: id }), {
+        account: { id: id === 'publisher' ? 'account-a' : account.account_id, ctx_metadata: {} },
+      });
+      const at = new Date(anchor).toISOString();
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: at,
+        supersededAt,
+        schedule: {
+          anchor: at,
+          periodMilliseconds: duration,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      });
+    };
+    await install('publisher', interval, start - interval);
+    await install('pacing', interval, start);
+    await install('ending', interval, start, new Date(start + interval + 1).toISOString());
+    await install('daily', 86_400_000, start + 2 * interval - 86_400_000);
+    const workers = [];
+    service.producer.runWorker = async options => {
+      workers.push(options.account_id);
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0 };
+    };
+    const tick = async () => {
+      t.mock.timers.tick(60_000);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    service.start({ deploymentWide: true, intervalMilliseconds: 60_000 });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(workers, ['account-a']);
+      const scans = t.mock.method(store, 'listObligations');
+      for (let minute = 0; minute < 6; minute++) await tick();
+      assert.equal(scans.mock.callCount(), 0);
+      const pending = [...store.obligations.values()].filter(
+        row => row.delivery_config_id === 'pacing' && row.periodOrdinal === 1
+      );
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].nextAttemptAt, new Date(start + 2 * interval).toISOString());
+      for (let minute = 6; minute < 11; minute++) await tick();
+      assert.equal(scans.mock.callCount(), 0);
+      store.ledgerAsOf = new Date().toISOString();
+      const period = { start: new Date(start).toISOString(), end: new Date(start + 2 * interval).toISOString() };
+      const status = await createReportingStatusHandler(store)({ account, view: 'periods', period }, { account });
+      assert.equal(status.status, 'completed');
+      const rows = await store.listObligations(account.account_id);
+      assert.deepEqual(
+        rows
+          .filter(row => row.delivery_config_id === 'pacing')
+          .map(row => row.periodOrdinal)
+          .sort(),
+        [0, 1, 2]
+      );
+      assert.deepEqual(
+        rows
+          .filter(row => row.delivery_config_id === 'ending')
+          .map(row => row.periodOrdinal)
+          .sort(),
+        [0, 1]
+      );
+      assert.equal(rows.filter(row => row.delivery_config_id === 'daily' && row.periodOrdinal === 0).length, 1);
+      assert.deepEqual(workers, ['account-a']);
+    } finally {
+      await service.stop();
+    }
+    const count = store.obligations.size;
+    for (let minute = 0; minute < 5; minute++) await tick();
+    assert.equal(store.obligations.size, count);
+    assert.deepEqual(workers, ['account-a']);
+  });
+
   test('deployment-wide planning and execution failures stay scoped to their accounts', async t => {
     const { service } = serviceFixture({ resolveCurrency: () => 'USD' });
     for (const id of ['account-a', 'account-b', 'account-c']) {
