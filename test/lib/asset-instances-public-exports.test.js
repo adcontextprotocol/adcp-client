@@ -129,6 +129,8 @@ void typesAssetCoversUnion;
   const result = spawnSync('npx', ['tsc', '-p', tsconfigPath], {
     cwd: path.resolve(__dirname, '../..'),
     encoding: 'utf8',
+    // The 13.x type surface (3.1.34 bundle) exceeds the default heap; match build:lib.
+    env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=8192`.trim() },
   });
 
   assert.strictEqual(result.status, 0, `${result.stdout}\n${result.stderr}`);
