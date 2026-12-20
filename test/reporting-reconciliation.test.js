@@ -1979,6 +1979,64 @@ test('rejects a media-buy adjustment breakdown that cannot reconcile to its tota
   assert.ok(receipt.rejection_codes.includes('MEDIA_BUY_DELTA_MISMATCH'));
 });
 
+test('rejects adjustment deltas for a buy outside the covered scope', () => {
+  const adjustment = reportingAdjustment({
+    media_buy_deltas: [
+      {
+        media_buy_id: 'buy-2',
+        control_total_deltas: [{ name: 'impressions', value: '12', value_type: 'integer', unit: 'impressions' }],
+      },
+    ],
+  });
+  const partialRevision = {
+    ...revision,
+    coverage: {
+      ...revision.coverage,
+      status: 'partial',
+      fully_covered_media_buy_ids: ['buy-1'],
+      unsupported_media_buy_ids: ['buy-2'],
+    },
+  };
+  const receipt = buildReportingAdjustmentReceipt(adjustment, partialRevision);
+  assert.equal(receipt.status, 'rejected');
+  assert.ok(receipt.rejection_codes.includes('MEDIA_BUY_DELTA_MISMATCH'));
+});
+
+test('allows a zero aggregate with offsetting nonzero entries and refuses zero entries', () => {
+  const total = { name: 'impressions', value: '0', value_type: 'integer', unit: 'impressions' };
+  const entries = [
+    { media_buy_id: 'buy-1', control_total_deltas: [{ ...total, value: '5' }] },
+    { media_buy_id: 'buy-2', control_total_deltas: [{ ...total, value: '-5' }] },
+  ];
+  assert.equal(
+    buildReportingAdjustmentReceipt(
+      reportingAdjustment({ control_total_deltas: [total], media_buy_deltas: entries }),
+      revision
+    ).status,
+    'accepted'
+  );
+  const spend = { name: 'spend', value: '3', value_type: 'integer', unit: 'USD' };
+  const zeroEntry = {
+    media_buy_id: 'buy-2',
+    control_total_deltas: [
+      { ...total, value: '-5' },
+      { ...spend, value: '0' },
+    ],
+  };
+  const receipt = buildReportingAdjustmentReceipt(
+    reportingAdjustment({
+      control_total_deltas: [total, spend],
+      media_buy_deltas: [
+        { ...entries[0], control_total_deltas: [...entries[0].control_total_deltas, spend] },
+        zeroEntry,
+      ],
+    }),
+    revision
+  );
+  assert.equal(receipt.status, 'rejected');
+  assert.ok(receipt.rejection_codes.includes('MEDIA_BUY_DELTA_MISMATCH'));
+});
+
 test('sums decimal media-buy deltas exactly', () => {
   const spend = { name: 'spend', value: '0.3', value_type: 'decimal', unit: 'USD' };
   const adjustment = reportingAdjustment({
@@ -2008,6 +2066,26 @@ test('rejects a breakdown that mixes package and buy entries', () => {
       },
       {
         media_buy_id: 'buy-2',
+        control_total_deltas: [{ name: 'impressions', value: '5', value_type: 'integer', unit: 'impressions' }],
+      },
+    ],
+  });
+  const receipt = buildReportingAdjustmentReceipt(adjustment, revision);
+  assert.equal(receipt.status, 'rejected');
+  assert.ok(receipt.rejection_codes.includes('MEDIA_BUY_DELTA_MISMATCH'));
+});
+
+test('rejects a package attributed to two covered buys', () => {
+  const adjustment = reportingAdjustment({
+    media_buy_deltas: [
+      {
+        media_buy_id: 'buy-1',
+        package_id: 'package-1',
+        control_total_deltas: [{ name: 'impressions', value: '7', value_type: 'integer', unit: 'impressions' }],
+      },
+      {
+        media_buy_id: 'buy-2',
+        package_id: 'package-1',
         control_total_deltas: [{ name: 'impressions', value: '5', value_type: 'integer', unit: 'impressions' }],
       },
     ],

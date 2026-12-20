@@ -2056,14 +2056,16 @@ function buildMediaBuyDeltas(
     const laterTotals = new Map(
       reportingControlTotals(laterRows, obligation.requestedMetrics).map(total => [total.name, total])
     );
-    const controlTotalDeltas = aggregateDeltas.map(total => {
-      const prior =
-        total.name === 'row_count' ? String(earlierRows.length) : (earlierTotals.get(total.name)?.value ?? '0');
-      const current =
-        total.name === 'row_count' ? String(laterRows.length) : (laterTotals.get(total.name)?.value ?? '0');
-      return { ...total, value: subtractDecimal(current, prior) };
-    });
-    if (controlTotalDeltas.every(total => total.value === '0')) continue;
+    const controlTotalDeltas = aggregateDeltas
+      .map(total => {
+        const prior =
+          total.name === 'row_count' ? String(earlierRows.length) : (earlierTotals.get(total.name)?.value ?? '0');
+        const current =
+          total.name === 'row_count' ? String(laterRows.length) : (laterTotals.get(total.name)?.value ?? '0');
+        return { ...total, value: subtractDecimal(current, prior) };
+      })
+      .filter(total => parseDecimal(total.value).coefficient !== 0n);
+    if (controlTotalDeltas.length === 0) continue;
     const group = later ?? earlier!;
     deltas.push({
       media_buy_id: group.mediaBuyId,

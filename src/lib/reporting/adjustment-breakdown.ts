@@ -44,9 +44,13 @@ export function validReportingMediaBuyDeltas(adjustment: ReportingAdjustment, re
   ) {
     return false;
   }
-  const allowedBuys = new Set(revision.media_buy_ids);
+  const allowedBuys = new Set([
+    ...revision.coverage.fully_covered_media_buy_ids,
+    ...revision.coverage.partially_covered_media_buy_ids,
+  ]);
   const allowedPackages = new Set(revision.coverage.covered_package_ids);
   const aggregate = new Map(adjustment.control_total_deltas.map(total => [total.name, total]));
+  if (aggregate.size !== adjustment.control_total_deltas.length) return false;
   const sums = new Map<string, Decimal>();
   const seen = new Set<string>();
   let packageQualified: boolean | undefined;
@@ -63,7 +67,7 @@ export function validReportingMediaBuyDeltas(adjustment: ReportingAdjustment, re
     ) {
       return false;
     }
-    const key = JSON.stringify([entry.media_buy_id, entry.package_id ?? null]);
+    const key = hasPackageId ? `package:${entry.package_id}` : `buy:${entry.media_buy_id}`;
     if (seen.has(key)) return false;
     seen.add(key);
     if (
@@ -75,9 +79,19 @@ export function validReportingMediaBuyDeltas(adjustment: ReportingAdjustment, re
     ) {
       return false;
     }
+    const entryNames = new Set<string>();
     for (const delta of entry.control_total_deltas) {
       const total = aggregate.get(delta.name);
-      if (!total || total.value_type !== delta.value_type || total.unit !== delta.unit) return false;
+      if (
+        !total ||
+        total.value_type !== delta.value_type ||
+        total.unit !== delta.unit ||
+        entryNames.has(delta.name) ||
+        decimal(delta.value).coefficient === 0n
+      ) {
+        return false;
+      }
+      entryNames.add(delta.name);
       sums.set(delta.name, add(sums.get(delta.name) ?? { coefficient: 0n, scale: 0 }, decimal(delta.value)));
     }
   }
@@ -85,7 +99,10 @@ export function validReportingMediaBuyDeltas(adjustment: ReportingAdjustment, re
   for (const total of adjustment.control_total_deltas) {
     const sum = sums.get(total.name);
     const expected = decimal(total.value);
-    if (!sum || add(sum, { coefficient: -expected.coefficient, scale: expected.scale }).coefficient !== 0n) {
+    if (
+      add(sum ?? { coefficient: 0n, scale: 0 }, { coefficient: -expected.coefficient, scale: expected.scale })
+        .coefficient !== 0n
+    ) {
       return false;
     }
   }
