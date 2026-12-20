@@ -2012,6 +2012,76 @@ describe('Reliable Reporting buyer runtime', () => {
     }
   });
 
+  test('saved seller walks share queued slots with fresh work without starving either', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const occupied = deferred();
+    const release = deferred();
+    const reads = [];
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const sellers = ['busy', 'first', 'second', 'paused-a', 'paused-b', 'opt-out', 'replaced'].map(accountId => {
+      const seller = account({
+        async getReportingStatus({ pagination }) {
+          if (accountId === 'busy') {
+            occupied.resolve();
+            await release.promise;
+          }
+          const interrupted = !['busy', 'first', 'second'].includes(accountId);
+          if (interrupted && !pagination.cursor) {
+            now += 180_000;
+            return { ...page({ checkpoint: accountId, hasMore: true, cursor: '24' }), account_id: accountId };
+          }
+          reads.push([accountId, pagination.cursor]);
+          return { ...page({ checkpoint: accountId }), account_id: accountId };
+        },
+      });
+      seller.accountId = accountId;
+      seller.accountGenerationToken = accountId;
+      seller.reconciliation.request = { account: { account_id: accountId } };
+      seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+      seller.continueLedgerWithinLease = accountId !== 'opt-out';
+      return seller;
+    });
+    const consumer = createReliableReportingConsumerV1({
+      accounts: sellers,
+      persistence,
+      ownerToken: 'bounded-resume',
+      maxConcurrentAccounts: 1,
+    });
+    try {
+      for (const id of ['paused-a', 'paused-b', 'opt-out', 'replaced']) {
+        await assert.rejects(consumer.runAccount(id), { code: 'LEDGER_LIMIT_EXCEEDED' });
+      }
+      consumer.replaceAccounts(
+        sellers.map(seller =>
+          seller.accountId === 'replaced' ? { ...seller, accountGenerationToken: 'other' } : seller
+        )
+      );
+      const busy = consumer.runAccount('busy');
+      await occupied.promise;
+      const waiting = ['first', 'second', 'opt-out', 'replaced', 'paused-a', 'paused-b'].map(id =>
+        consumer.runAccount(id)
+      );
+      assert.deepEqual(reads, []);
+      release.resolve();
+      const results = await Promise.all([busy, ...waiting]);
+      assert.ok(results.every(result => result.state === 'reconciled'));
+      assert.deepEqual(reads, [
+        ['busy', undefined],
+        ['paused-a', '24'],
+        ['first', undefined],
+        ['paused-b', '24'],
+        ['second', undefined],
+        ['opt-out', '24'],
+        ['replaced', '24'],
+      ]);
+    } finally {
+      release.resolve();
+      await consumer.stop();
+    }
+  });
+
   for (const [reason, pages] of [
     ['reporting.ledger_changed', 3],
     ['reporting.ledger_changed', 4],
