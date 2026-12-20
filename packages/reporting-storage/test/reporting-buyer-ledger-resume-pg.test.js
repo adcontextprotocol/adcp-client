@@ -12,6 +12,7 @@ process.env.NODE_ENV = 'test';
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 const DAY = 86_400_000;
+const RECOVERY_SECONDS = 3_600;
 const RECORD_COUNT = 150;
 const INTERRUPT_AFTER = 80;
 const ACCOUNT_ID = 'ledger-resume-account';
@@ -122,7 +123,7 @@ test(
           },
         },
         contact: { name: 'Reporting operations', email: 'reporting@example.com' },
-        automatedRecoveryWindowSeconds: 3_600,
+        automatedRecoveryWindowSeconds: RECOVERY_SECONDS,
         statusRetentionDays: 365,
         resolveSource: () => ({
           adapterId: 'fixture',
@@ -134,8 +135,8 @@ test(
         resolveConsumerId: () => 'buyer-principal',
       });
 
-      const today = Math.floor(Date.now() / DAY) * DAY;
-      const anchor = new Date(today - RECORD_COUNT * DAY).toISOString();
+      const lastDueEnd = Math.floor((Date.now() - RECOVERY_SECONDS * 1000) / DAY) * DAY;
+      const anchor = new Date(lastDueEnd - RECORD_COUNT * DAY).toISOString();
       const account = { account_id: ACCOUNT_ID };
       await service.producer.installConfiguration(
         {
@@ -156,14 +157,14 @@ test(
             anchor,
             periodMilliseconds: DAY,
             deliverySlaMilliseconds: 0,
-            recoveryWindowMilliseconds: 3_600_000,
+            recoveryWindowMilliseconds: RECOVERY_SECONDS * 1000,
           },
           sourceSettings: request.sourceSettings,
           contract: request.contract,
         },
         { historyStart: anchor }
       );
-      const obligations = await service.producer.planObligations(new Date(today + 1).toISOString(), {
+      const obligations = await service.producer.planObligations(new Date(lastDueEnd + 1).toISOString(), {
         account_id: ACCOUNT_ID,
         maxObligations: RECORD_COUNT,
       });
@@ -254,7 +255,7 @@ test(
         periodStart: obligation.period.start,
         periodEnd: obligation.period.end,
         deliverySlaSeconds: 0,
-        automatedRecoveryWindowSeconds: 3_600,
+        automatedRecoveryWindowSeconds: RECOVERY_SECONDS,
       }));
       const key = { consumerScope: CONSUMER_SCOPE, accountId: ACCOUNT_ID };
       const consumerOptions = {
@@ -264,7 +265,7 @@ test(
             accountId: ACCOUNT_ID,
             reconciliation: {
               client,
-              request: { account, period: { start: anchor, end: new Date(today).toISOString() } },
+              request: { account, period: { start: anchor, end: new Date(lastDueEnd).toISOString() } },
               expectedPeriods,
               ledgerLimits: { maxPages: 1_000, maxLoadMs: 90_000 },
               inspect: async () => {
