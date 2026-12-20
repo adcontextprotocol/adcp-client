@@ -411,6 +411,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   let queuedPollKeys = new Set<string>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
   const completedWalkKeys = new Set<string>();
+  const pausedWalkKeys = new Set<string>();
   const localRevisionReadStates = new Map<string, ReportingRevisionReadStateV1>();
   const revisionReadStateStore: ReportingRevisionReadStateStoreV1 = options.persistence.revisionReadStateStore ?? {
     async get(key) {
@@ -470,7 +471,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         (account.accountGenerationToken === undefined && prior !== account)
       ) {
         completedWalkKeys.delete(key);
+        pausedWalkKeys.delete(key);
       }
+      if (!account.continueLedgerWithinLease) pausedWalkKeys.delete(key);
       nextAccounts.set(key, account);
       const sameId = nextById.get(account.accountId) ?? [];
       sameId.push(account);
@@ -490,6 +493,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     }
     for (const key of completedWalkKeys) {
       if (!nextAccounts.has(key)) completedWalkKeys.delete(key);
+    }
+    for (const key of pausedWalkKeys) {
+      if (!nextAccounts.has(key)) pausedWalkKeys.delete(key);
     }
     for (const token of nextTokens) {
       if (token !== undefined) retiredGenerations.delete(token);
@@ -518,16 +524,21 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   >();
   let activeSlots = 0;
   const slotWaiters: Array<() => void> = [];
-  const withAccountSlot = async <T>(work: () => Promise<T>): Promise<T> => {
+  const resumeWaiters: Array<() => void> = [];
+  let nextQueue = resumeWaiters;
+  const withAccountSlot = async <T>(key: string, work: () => Promise<T>): Promise<T> => {
     if (activeSlots < maxConcurrentAccounts) {
       activeSlots += 1;
     } else {
-      await new Promise<void>(resolve => slotWaiters.push(resolve));
+      const queue = pausedWalkKeys.has(key) ? resumeWaiters : slotWaiters;
+      await new Promise<void>(resolve => queue.push(resolve));
     }
     try {
       return await work();
     } finally {
-      const next = slotWaiters.shift();
+      const resume = resumeWaiters.length > 0 && (nextQueue === resumeWaiters || slotWaiters.length === 0);
+      const next = (resume ? resumeWaiters : slotWaiters).shift();
+      nextQueue = resume ? slotWaiters : resumeWaiters;
       if (next) next();
       else activeSlots -= 1;
     }
@@ -637,6 +648,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       leaseMilliseconds,
     });
     if (!claimedLease) return { ...context, state: 'busy' };
+    pausedWalkKeys.delete(accountKey);
     let lease: ReportingConsumerWorkLeaseV1 = claimedLease;
 
     const leaseAbort = new AbortController();
@@ -949,6 +961,14 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       if (leaseLost || leaseAbort.signal.aborted) {
         return { ...context, state: 'lease_lost' };
       }
+      if (
+        account.continueLedgerWithinLease === true &&
+        accounts.get(accountKey) === account &&
+        active.get(accountKey)?.savedLedgerPage &&
+        isLedgerLoadDeadline(error)
+      ) {
+        pausedWalkKeys.add(accountKey);
+      }
       throw error;
     } finally {
       leaseFinished = true;
@@ -1028,7 +1048,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       // poll can predate the notification and must keep its original reason.
       const releaseGeneration = retainGeneration(selected);
       try {
-        return await withAccountSlot(() =>
+        return await withAccountSlot(key, () =>
           stopped
             ? Promise.resolve({
                 ...accountRunContext(selected, reason),
