@@ -16,6 +16,7 @@ import {
   type ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';
 import { canonicalJsonSha256 } from '../utils/jcs';
+import { isAbortOrTimeoutError } from '../protocols/abort';
 import { reportingMaxPageSize } from './pagination';
 import {
   ReportingReconciliationError,
@@ -33,6 +34,7 @@ const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const PRINCIPAL_CHANGED_DEDUPE_WINDOW = 1_024;
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_MAX_CONCURRENCY = 4;
+const CHANGE_DEADLINE_MESSAGE = 'reporting change walk exceeded time limit';
 // Give a slow snapshot up to three bounded turns before yielding to the rest of the roster.
 const MAX_LEDGER_CONTINUATIONS = 2;
 
@@ -233,7 +235,8 @@ export async function drainReportingChangesV1(
 
 async function drainReportingChanges(
   options: DrainReportingChangesOptionsV1,
-  stopAfterChangeDetected: boolean
+  stopAfterChangeDetected: boolean,
+  startedAt = Date.now()
 ): Promise<DrainReportingChangesResultV1> {
   boundedString(options.changesAfter, 'changesAfter', 16 * 1024);
   const maxPages = options.limits?.maxPages ?? 1_000;
@@ -244,7 +247,7 @@ async function drainReportingChanges(
   boundedInteger(maxLoadMs, 'maxLoadMs', 1, 3_600_000);
   const requestedAccountId = options.expectedAccountId ?? accountIdFromRequest(options.request);
   if (requestedAccountId !== undefined) boundedString(requestedAccountId, 'expectedAccountId', 512);
-  const deadline = Date.now() + maxLoadMs;
+  const deadline = startedAt + maxLoadMs;
   const cursors = new Set<string>();
   let cursor: string | undefined;
   let page = 0;
@@ -715,6 +718,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     );
     renewal.unref?.();
 
+    let probeTimedOut = false;
     let revisionReadState: ReportingRevisionReadStateV1 | undefined;
     let lastRevisionRead: string | undefined;
     let interruptedRevisionRead: string | undefined;
@@ -751,39 +755,54 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       // A change probe may return empty while the authoritative snapshot it
       // triggered is still incomplete. Finish that snapshot before settling.
       if (incremental && previous && !(continuingLedger && revisionReadState?.ledgerWalk)) {
-        try {
-          const delta = await drainReportingChanges(
-            {
-              client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
-              request: withoutChangesAfter(account.reconciliation.request),
-              changesAfter: previous.checkpoint,
-              limits: account.reconciliation.ledgerLimits,
-              expectedAccountId: account.accountId,
-            },
-            true
-          );
-          if (!delta.changed) {
-            if (leaseLost) return { ...context, state: 'lease_lost' };
-            await advanceCheckpoint(
-              options.persistence.changesCheckpointStore,
-              key,
-              previous.checkpoint,
-              delta.changesCheckpoint,
-              lease,
-              assertLeaseCurrent
-            );
-            const unchanged: ReliableReportingConsumerRunResultV1 = {
-              ...context,
-              state: 'unchanged',
-              changesCheckpoint: delta.changesCheckpoint,
-            };
-            await invokeHook(unchanged);
-            return unchanged;
+        const probe = {
+          client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
+          request: withoutChangesAfter(account.reconciliation.request),
+          changesAfter: previous.checkpoint,
+          limits: account.reconciliation.ledgerLimits,
+          expectedAccountId: account.accountId,
+        };
+        const startedAt = Date.now();
+        let delta: DrainReportingChangesResultV1 | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          assertLeaseCurrent();
+          try {
+            delta = await drainReportingChanges(probe, true, startedAt);
+            break;
+          } catch (error) {
+            assertLeaseCurrent();
+            const deadlineReached =
+              error instanceof ReportingReconciliationError &&
+              error.code === 'CHANGE_LIMIT_EXCEEDED' &&
+              error.message === CHANGE_DEADLINE_MESSAGE;
+            if (deadlineReached || isAbortOrTimeoutError(error)) {
+              const terminal = error && typeof error === 'object' && 'retryable' in error && error.retryable === false;
+              if (attempt === 0 && !deadlineReached && !terminal) continue;
+              probeTimedOut = true;
+              throw error;
+            }
+            cursorRecovered = true;
+            await reportError(error, context);
+            break;
           }
-        } catch (error) {
+        }
+        if (delta && !delta.changed) {
           if (leaseLost) return { ...context, state: 'lease_lost' };
-          cursorRecovered = true;
-          await reportError(error, context);
+          await advanceCheckpoint(
+            options.persistence.changesCheckpointStore,
+            key,
+            previous.checkpoint,
+            delta.changesCheckpoint,
+            lease,
+            assertLeaseCurrent
+          );
+          const unchanged: ReliableReportingConsumerRunResultV1 = {
+            ...context,
+            state: 'unchanged',
+            changesCheckpoint: delta.changesCheckpoint,
+          };
+          await invokeHook(unchanged);
+          return unchanged;
         }
       }
 
@@ -949,7 +968,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       await invokeHook(completed);
       return completed;
     } catch (error) {
-      if (accounts.get(accountKey) === account) completedWalkKeys.delete(accountKey);
+      if (!probeTimedOut && accounts.get(accountKey) === account) completedWalkKeys.delete(accountKey);
       if (shutdownAbort.signal.aborted) {
         await persistInterruptedRevisionRead().catch(async persistenceError => {
           if (!isReportingConsumerPersistenceConflict(persistenceError)) {
@@ -1437,12 +1456,12 @@ function combineSignals(left: AbortSignal | undefined, right: AbortSignal): Abor
 
 async function callWithDeadline<T>(operation: (signal: AbortSignal) => Promise<T>, deadline: number): Promise<T> {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) throw consumerError('CHANGE_LIMIT_EXCEEDED', 'reporting change walk exceeded time limit');
+  if (remaining <= 0) throw consumerError('CHANGE_LIMIT_EXCEEDED', CHANGE_DEADLINE_MESSAGE);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      const error = consumerError('CHANGE_LIMIT_EXCEEDED', 'reporting change walk exceeded time limit');
+      const error = consumerError('CHANGE_LIMIT_EXCEEDED', CHANGE_DEADLINE_MESSAGE);
       controller.abort(error);
       reject(error);
     }, remaining);
@@ -1451,7 +1470,7 @@ async function callWithDeadline<T>(operation: (signal: AbortSignal) => Promise<T
   try {
     const result = await Promise.race([operation(controller.signal), timeout]);
     if (Date.now() >= deadline) {
-      throw consumerError('CHANGE_LIMIT_EXCEEDED', 'reporting change walk exceeded time limit');
+      throw consumerError('CHANGE_LIMIT_EXCEEDED', CHANGE_DEADLINE_MESSAGE);
     }
     return result;
   } finally {
