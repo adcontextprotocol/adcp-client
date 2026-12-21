@@ -254,6 +254,7 @@ export interface ReportingLedger {
 
 /** Durable partial state for one snapshot-consistent reporting ledger walk. */
 export interface ReportingLedgerWalkCheckpointV1 {
+  validatedAgainst?: string;
   /** SHA-256 of the account and period request this walk belongs to. */
   requestSha256: string;
   /** Request pinned to the snapshot cursor until this walk completes. */
@@ -282,6 +283,7 @@ export interface ReportingLedgerWalkCheckpointV1 {
 /** Persistence hook used by a durable consumer to resume a bounded ledger walk. */
 export interface ReportingLedgerWalkPersistenceV1 {
   checkpoint?: ReportingLedgerWalkCheckpointV1;
+  validated?(checkpoint: ReportingLedgerWalkCheckpointV1): Promise<void>;
   save(checkpoint: ReportingLedgerWalkCheckpointV1 | undefined): Promise<void>;
 }
 
@@ -1742,7 +1744,8 @@ async function walkReportingLedger(
       let totalCount: number | undefined = checkpoint?.totalCount;
       let totalCountPresence: boolean | undefined = checkpoint?.totalCountPresent;
       let pageCount = checkpointPageCount;
-      let savePendingPage: (() => Promise<void>) | undefined;
+      let retryPage = checkpoint;
+      let pendingPage: (() => ReportingLedgerWalkCheckpointV1) | undefined;
 
       do {
         if (pageCount >= maxPages) {
@@ -1764,8 +1767,8 @@ async function walkReportingLedger(
         ).catch(async error => {
           // The maps still contain exactly the validated prefix. The request
           // that exhausted the budget must be retried with the same cursor.
-          if (isRetryableStatusReadTimeout(error)) {
-            await savePendingPage?.();
+          if (pendingPage && isRetryableStatusReadTimeout(error)) {
+            await walk?.save(pendingPage());
           }
           throw error;
         });
@@ -1861,6 +1864,7 @@ async function walkReportingLedger(
         if (totalCount !== undefined && totalCount > maxRecords) {
           throw new ReportingReconciliationError('LEDGER_LIMIT_EXCEEDED', 'reporting ledger exceeds record limit');
         }
+        if (!pagination.has_more && walk?.validated && pendingPage) retryPage = pendingPage();
         for (const item of response.periods ?? [])
           addImmutable(obligations, item.reporting_obligation_id, item, 'obligation');
         for (const item of response.revisions ?? [])
@@ -1913,21 +1917,21 @@ async function walkReportingLedger(
               totalCountPresent: totalCountPresence,
               pageCount,
             };
-            savePendingPage = () =>
-              walk.save({
-                ...page,
-                seenCursors: [...seenCursors],
-                obligations: [...obligations.values()],
-                revisions: [...revisions.values()],
-                materializations: [...materializations.values()],
-                receipts: [...receipts.values()],
-                adjustments: [...adjustments.values()],
-                adjustmentReceipts: [...adjustmentReceipts.values()],
-                consumerStatuses: [...consumerStatuses.values()],
-              });
+            pendingPage = () => ({
+              ...page,
+              seenCursors: [...seenCursors],
+              obligations: [...obligations.values()],
+              revisions: [...revisions.values()],
+              materializations: [...materializations.values()],
+              receipts: [...receipts.values()],
+              adjustments: [...adjustments.values()],
+              adjustmentReceipts: [...adjustmentReceipts.values()],
+              consumerStatuses: [...consumerStatuses.values()],
+            });
             if (pageCount === checkpointPageCount + 1 || pageCount % LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL === 0) {
-              await savePendingPage();
-              savePendingPage = undefined;
+              retryPage = pendingPage();
+              await walk.save(retryPage);
+              pendingPage = undefined;
               persistedWalk = true;
             }
           }
@@ -1954,7 +1958,8 @@ async function walkReportingLedger(
         adjustments,
         adjustmentReceipts
       );
-      if (persistedWalk) await walk?.save(undefined);
+      if (retryPage && walk?.validated) await walk.validated(retryPage);
+      else if (persistedWalk) await walk?.save(undefined);
       return {
         ledgerSnapshotId: snapshotId,
         ledgerAsOf,
@@ -4436,6 +4441,11 @@ export async function reconcileReporting<TCredential = unknown>(
   if (configuredLedgerWalk) {
     const activeWalk: ReportingLedgerWalkPersistenceV1 = {
       ...(configuredLedgerWalk.checkpoint ? { checkpoint: configuredLedgerWalk.checkpoint } : {}),
+      async validated(checkpoint) {
+        delete activeWalk.checkpoint;
+        if (configuredLedgerWalk.validated) await configuredLedgerWalk.validated(checkpoint);
+        else await configuredLedgerWalk.save(undefined);
+      },
       save: async checkpoint => {
         if (checkpoint) activeWalk.checkpoint = checkpoint;
         else delete activeWalk.checkpoint;
