@@ -1,5 +1,12 @@
 # Changelog
 
+## 17.5.26
+
+### Patch Changes
+
+- 86b4e69: Expose the registry's optional `adcp3_0_only` field so callers can identify runs that update only the AdCP 3.0 badge.
+- 7d9548d: Keep the last resumable reporting ledger page until the consumer confirms its changes cursor. A worker interrupted during revision processing can retry the final page under a new lease when the request, coverage and prior cursor still match.
+
 ## 17.5.25
 
 ### Patch Changes
