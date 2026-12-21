@@ -22,6 +22,7 @@ import {
   ReportingReconciliationError,
   reconcileReporting,
   type ReconcileReportingOptions,
+  type ReportingLedgerWalkCheckpointV1,
   type ReportingLedgerLimits,
   type ReportingPendingConsumerStatusStore,
   type ReportingCheckpointStore,
@@ -754,7 +755,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       let cursorRecovered = false;
       // A change probe may return empty while the authoritative snapshot it
       // triggered is still incomplete. Finish that snapshot before settling.
-      if (incremental && previous && !(continuingLedger && revisionReadState?.ledgerWalk)) {
+      if (
+        incremental &&
+        previous &&
+        !revisionReadState?.ledgerWalk?.validatedAgainst &&
+        !(continuingLedger && revisionReadState?.ledgerWalk)
+      ) {
         const probe = {
           client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
           request: withoutChangesAfter(account.reconciliation.request),
@@ -809,8 +815,30 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const subscriptionExpected = account.subscriptionExpectations
         ? await subscriptionExpectedPeriods(account, runSignal)
         : undefined;
-      const request = revisionReadState?.ledgerWalk?.request ?? withoutChangesAfter(account.reconciliation.request);
+      const expectedPeriods = subscriptionExpected
+        ? [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected]
+        : account.reconciliation.expectedPeriods;
+      const validationKey = () =>
+        canonicalJsonSha256({ previous: previous ?? null, expectedPeriods: expectedPeriods ?? [] });
+      const currentRequest = withoutChangesAfter(account.reconciliation.request);
       const run = active.get(accountKey);
+      const saveWalk = async (checkpoint: ReportingLedgerWalkCheckpointV1 | undefined) => {
+        if (!accounts.has(accountKey) || leaseLost) return;
+        await persistRevisionReadState({
+          ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
+          ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
+          ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
+        });
+        if (run) run.savedLedgerPage = checkpoint !== undefined && !checkpoint.validatedAgainst;
+      };
+      const saved = revisionReadState?.ledgerWalk;
+      if (
+        saved?.validatedAgainst &&
+        (saved.validatedAgainst !== validationKey() || saved.requestSha256 !== canonicalJsonSha256(currentRequest))
+      ) {
+        await saveWalk(undefined);
+      }
+      const request = saved?.validatedAgainst ? currentRequest : (saved?.request ?? currentRequest);
       if (
         run &&
         !continuingLedger &&
@@ -821,9 +849,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       }
       const reconciliationOptions = {
         ...account.reconciliation,
-        ...(subscriptionExpected
-          ? { expectedPeriods: [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected] }
-          : {}),
+        expectedPeriods,
         client: abortableClient(account.reconciliation.client, runSignal, account.accountId, {
           started(reportingRevisionId) {
             lastRevisionRead = reportingRevisionId;
@@ -837,16 +863,10 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
         ledgerWalk: {
           checkpoint: revisionReadState?.ledgerWalk,
-          save: async checkpoint => {
-            if (!accounts.has(accountKey) || leaseLost) return;
-            await persistRevisionReadState({
-              ...(revisionReadState?.revisionReadAfter
-                ? { revisionReadAfter: revisionReadState.revisionReadAfter }
-                : {}),
-              ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
-              ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
-            });
-            if (run) run.savedLedgerPage = checkpoint !== undefined;
+          save: saveWalk,
+          validated: async checkpoint => {
+            if (checkpoint.validatedAgainst) return;
+            await saveWalk({ ...checkpoint, validatedAgainst: validationKey() });
           },
         },
         request,
@@ -904,7 +924,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           'reporting reconciliation returned a different resolved account than the configured durable partition'
         );
       }
-      if (accounts.has(accountKey)) {
+      const finishRevisionReads = async () => {
+        if (!accounts.has(accountKey)) return;
+        assertLeaseCurrent();
         try {
           await persistRevisionReadState({
             ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
@@ -913,11 +935,13 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           });
         } catch (error) {
           if (isReportingConsumerPersistenceConflict(error)) {
-            return { ...context, state: 'lease_lost' };
+            throw error;
           }
           await reportError(error, context);
         }
-      }
+      };
+      const retainedWalk = revisionReadState?.ledgerWalk?.validatedAgainst;
+      if (!retainedWalk) await finishRevisionReads();
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
       if (checkpoint) {
@@ -932,16 +956,24 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           );
           checkpointAdvanced = true;
         } catch (error) {
+          if (retainedWalk) throw error;
           await reportError(error, context);
         }
       } else if (previous && options.persistence.changesCheckpointStore.clear) {
         try {
           assertLeaseCurrent();
-          await options.persistence.changesCheckpointStore.clear(key, previous.checkpoint, lease);
+          const cleared = await options.persistence.changesCheckpointStore.clear(key, previous.checkpoint, lease);
+          if (retainedWalk && !cleared)
+            throw consumerError(
+              'CHANGES_CHECKPOINT_CONFLICT',
+              'reporting changes checkpoint was concurrently advanced'
+            );
         } catch (error) {
+          if (retainedWalk) throw error;
           await reportError(error, context);
         }
       }
+      if (retainedWalk) await finishRevisionReads();
       const completed: ReliableReportingConsumerRunResultV1 = {
         ...context,
         state: 'reconciled',

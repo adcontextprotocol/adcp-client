@@ -1738,6 +1738,54 @@ test('aborts a hung receipt write at the reporting request deadline', async () =
   assert.equal(aborted, true);
 });
 
+test('reads a fresh snapshot after posting receipts while retaining the validated retry cursor', async () => {
+  const cursors = [];
+  let retained;
+  let receipt;
+  const result = await reconcileReporting({
+    client: {
+      async getReportingStatus({ pagination }) {
+        cursors.push(pagination.cursor);
+        if (receipt) return response([receipt]);
+        if (pagination.cursor) return { ...response(), periods: [] };
+        return {
+          ...response(),
+          revisions: [],
+          materializations: [],
+          pagination: { has_more: true, cursor: 'before-receipt', total_count: 3 },
+        };
+      },
+      async syncReportingReceipts(request) {
+        receipt = { ...request.receipts[0], received_at: '2026-09-02T00:01:00Z' };
+        return { status: 'completed', results: [{ result: 'recorded', receipt }] };
+      },
+    },
+    ledgerWalk: {
+      async save(checkpoint) {
+        retained = checkpoint;
+      },
+      async validated(checkpoint) {
+        retained = checkpoint;
+      },
+    },
+    request: { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } },
+    expectedPeriods: [expectedPeriod()],
+    now: new Date('2026-09-03T00:00:00Z'),
+    async inspect() {
+      return {
+        rowCount: 7,
+        controlTotals: totals,
+        canonicalContentDigest: digest,
+        consumerCommitRef: 'buyer-ledger-42',
+      };
+    },
+  });
+  assert.deepEqual(cursors, [undefined, 'before-receipt', undefined]);
+  assert.equal(retained?.cursor, 'before-receipt');
+  assert.equal(result.ledger.ledgerSnapshotId, 'snapshot-after-receipt');
+  assert.equal(result.definitive, true);
+});
+
 test('reconciles a closed billing period, retries inspection, and records a matching receipt', async () => {
   let recordedReceipt;
   let inspections = 0;

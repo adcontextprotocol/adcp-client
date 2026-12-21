@@ -472,6 +472,144 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.ok(postedRevisionIds.includes('runtime-revision-0001'));
   });
 
+  for (const recovery of [
+    'same window',
+    'changed request',
+    'changed coverage',
+    'advanced checkpoint',
+    'seller rejection',
+    'checkpoint conflict',
+    'lease takeover',
+  ]) {
+    test(`retains the validated walk during revision work: ${recovery}`, async t => {
+      const {
+        createReliableReportingConsumerV1,
+        ReportingConsumerPersistenceConflictError,
+      } = require('../../dist/lib/reporting/index.js');
+      const { persistence, replaceLease } = fencedMemoryPersistence(ReportingConsumerPersistenceConflictError);
+      const key = `${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`;
+      const prior = { checkpoint: 'prior', generation: 4 };
+      persistence.cursors.set(key, prior);
+      const work = revisionWork(1);
+      const ledger = revisionLedgerPage(work);
+      const interrupted = deferred();
+      const calls = [];
+      const reads = [];
+      const seller = account({
+        async getReportingStatus({ view, pagination, period }) {
+          assert.equal(view, 'periods');
+          const cursor = pagination.cursor;
+          calls.push(cursor);
+          if (cursor === 'last' && recovery === 'seller rejection' && calls.length === 4) {
+            return {
+              status: 'failed',
+              view,
+              failure_kind: 'operational',
+              errors: [{ code: 'CURSOR_SNAPSHOT_MISMATCH', message: 'Snapshot expired.' }],
+            };
+          }
+          return {
+            ...ledger,
+            scope: { ...ledger.scope, period_end: period.end },
+            periods: cursor ? [] : ledger.periods,
+            revisions: cursor === 'last' ? ledger.revisions : [],
+            pagination:
+              cursor === 'last'
+                ? { total_count: 2, has_more: false }
+                : { total_count: 2, has_more: true, cursor: cursor ? 'last' : 'middle' },
+          };
+        },
+        async getMediaBuyDelivery({ reporting_revision_id }, { signal }) {
+          reads.push(reporting_revision_id);
+          if (reads.length > 1) return exactRevisionResponse(work[0].revision);
+          interrupted.resolve();
+          return new Promise((_, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          );
+        },
+        async syncReportingReceipts() {
+          return { status: 'completed', results: [] };
+        },
+        async syncReportingStatus({ statuses }) {
+          return {
+            status: 'completed',
+            results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
+          };
+        },
+      });
+      seller.reconciliation.request.period = { start: ledger.scope.period_start, end: ledger.scope.period_end };
+      seller.reconciliation.expectedPeriods = [work[0].expected];
+      const start = ownerToken =>
+        createReliableReportingConsumerV1({ accounts: [seller], persistence, ownerToken, runOnStart: false });
+      const first = start('first-owner');
+      const run = first.runAccount(ACCOUNT_ID);
+      await interrupted.promise;
+      const duringRead = persistence.revisionReads.get(key);
+      await first.stop();
+      assert.equal((await run).state, 'stopping');
+      assert.deepEqual(persistence.cursors.get(key), prior);
+      assert.equal(persistence.revisionReads.get(key).retryRevisionId, work[0].revision.reporting_revision_id);
+      assert.equal(duringRead?.ledgerWalk?.cursor, 'last');
+      assert.deepEqual(duringRead.ledgerWalk.revisions, []);
+      if (recovery === 'changed request') seller.reconciliation.request.period.end = '2026-09-03T00:00:00.000Z';
+      if (recovery === 'changed coverage')
+        seller.reconciliation.expectedPeriods = revisionWork(2).map(item => item.expected);
+      if (recovery === 'advanced checkpoint') persistence.cursors.set(key, { checkpoint: 'other', generation: 5 });
+      const advance = persistence.changesCheckpointStore.compareAndSet;
+      const successor = { revisionReadAfter: 'successor-revision' };
+      let beforeAdvance;
+      persistence.changesCheckpointStore.compareAndSet = async (...args) => {
+        beforeAdvance = persistence.revisionReads.get(key);
+        if (recovery === 'checkpoint conflict') return 'conflict';
+        const result = await advance(...args);
+        if (recovery === 'lease takeover') {
+          replaceLease();
+          persistence.revisionReads.set(key, successor);
+        }
+        return result;
+      };
+      const next = start('second-owner');
+      t.after(() => next.stop());
+      if (recovery === 'checkpoint conflict') {
+        const processed = t.mock.method(persistence.notifications, 'markProcessed');
+        await assert.rejects(
+          next.handleAuthenticatedNotification(
+            {
+              notification_type: 'reporting.ledger_changed',
+              account_id: ACCOUNT_ID,
+              idempotency_key: 'interrupted-ledger-retry',
+            },
+            AUTHENTICATION
+          ),
+          { code: 'CHANGES_CHECKPOINT_CONFLICT' }
+        );
+        assert.equal(processed.mock.callCount(), 0);
+        assert.equal(persistence.revisionReads.get(key).ledgerWalk.cursor, 'last');
+        assert.equal(persistence.revisionReads.get(key).retryRevisionId, reads[0]);
+        return;
+      }
+      const result = await next.runAccount(ACCOUNT_ID, 'reporting.ledger_changed');
+      const fresh = [undefined, 'middle', 'last'];
+      const expected =
+        recovery === 'seller rejection'
+          ? ['last', ...fresh]
+          : ['changed request', 'changed coverage', 'advanced checkpoint'].includes(recovery)
+            ? fresh
+            : ['last'];
+      assert.deepEqual(calls.slice(3), expected);
+      assert.deepEqual(reads, [work[0].revision.reporting_revision_id, work[0].revision.reporting_revision_id]);
+      assert.equal(beforeAdvance?.ledgerWalk?.cursor, 'last');
+      assert.equal(persistence.cursors.get(key).checkpoint, ledger.changes_checkpoint);
+      if (recovery === 'lease takeover') {
+        assert.equal(result.state, 'lease_lost');
+        assert.deepEqual(persistence.revisionReads.get(key), successor);
+      } else {
+        assert.equal(result.state, 'reconciled');
+        assert.deepEqual(persistence.revisionReads.get(key), { revisionReadAfter: reads[1] });
+      }
+    });
+  }
+
   test('runs an account with an interrupted revision before the startup walk', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();
@@ -776,7 +914,15 @@ describe('Reliable Reporting buyer runtime', () => {
       assert.deepEqual(result.reconciliation.ledger.revisions, expired ? [] : ledger.revisions);
       assert.equal(persistence.cursors.get(key).checkpoint, expired ? 'fresh' : ledger.changes_checkpoint);
       assert.equal(persistence.revisionReads.get(key).ledgerWalk, undefined);
-      assert.deepEqual(walkWrites.slice(2), [[2, undefined]]);
+      assert.deepEqual(
+        walkWrites.slice(2),
+        expired
+          ? [[2, undefined]]
+          : [
+              [2, 63],
+              [2, undefined],
+            ]
+      );
       assert.equal((await restarted.handleAuthenticatedNotification(notification, AUTHENTICATION)).state, 'duplicate');
       assert.equal(processed.mock.callCount(), 1);
     });
