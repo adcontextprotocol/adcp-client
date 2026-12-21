@@ -4843,9 +4843,9 @@ async function executeStoryboardPass(
   if (storyboardHasRootApplicabilityGates(storyboard)) {
     // A routed run gates each step against its own agent's profile, so it has
     // no single set of failed predicates to record.
-    const verdict: StoryboardCapabilityGateVerdict | null = routingContext
+    const verdict: { detail: string; unmetPaths?: string[] } | null = routingContext
       ? routedRootCapabilitySkips.length > 0 && routedRootCapabilitySkips.length === callableStepCount
-        ? { detail: routedRootCapabilitySkips[0]!, unmetPaths: [] }
+        ? { detail: routedRootCapabilitySkips[0]!, unmetPaths: undefined }
         : null
       : evaluateStoryboardCapabilityGateVerdict(storyboard, profile, options.agentTools, options.adcpVersion);
     if (verdict !== null) {

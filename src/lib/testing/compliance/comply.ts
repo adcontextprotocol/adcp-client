@@ -1190,9 +1190,12 @@ function normalizedCapabilityPath(path: unknown): string {
 
 /**
  * True when the row records that only product-scope predicates failed.
- * Every recorded path must be one the storyboard gates on (or the sandbox
- * gate's `account.sandbox`), so a hand-built row cannot name a path the
- * storyboard never declared. A row without the field keeps capping.
+ * Every recorded path must be an authored predicate of the storyboard, so a
+ * row cannot name a path the storyboard never declared, and a row without the
+ * field keeps capping. The sandbox gate's `account.sandbox` does not count as
+ * product scope here: every storyboard gated on `compliance_testing.*` also
+ * needs a sandbox account, so a declared `account.sandbox: false` would
+ * otherwise excuse every controller scenario with one boolean.
  */
 function onlyProductScopePredicatesFailed(storyboard: Storyboard, unmetPaths: unknown): boolean {
   if (!Array.isArray(unmetPaths) || unmetPaths.length === 0) return false;
@@ -1201,7 +1204,7 @@ function onlyProductScopePredicatesFailed(storyboard: Storyboard, unmetPaths: un
       .flatMap(capabilityPathPredicates)
       .map(predicate => normalizedCapabilityPath(predicate.path))
   );
-  if (storyboardRootSandboxReason(storyboard) !== null) gatedPaths.add(SANDBOX_GATE_CAPABILITY_PATH);
+  gatedPaths.delete(SANDBOX_GATE_CAPABILITY_PATH);
   return unmetPaths.every(
     path => typeof path === 'string' && gatedPaths.has(normalizedCapabilityPath(path)) && !isControllerScopedPath(path)
   );
@@ -1314,6 +1317,12 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
  * A bundle passes only when every storyboard satisfies its required
  * conformance checks. Required failures take precedence, while every form of
  * missing coverage remains visible as partial, untested, or not_applicable.
+ *
+ * A root `capability_unsupported` row on a storyboard that ANDs a
+ * `compliance_testing.*` predicate with product predicates is graded from its
+ * `skip.unmet_capability_paths`. Rows built by the runner derive those paths
+ * from the storyboard and the agent's declaration; rows a caller passes in are
+ * trusted as given, like every other field of a supplied result.
  */
 export function buildComplianceBundleResults(
   bundles: readonly ResolvedBundle[],

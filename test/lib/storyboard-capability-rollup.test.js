@@ -54,6 +54,7 @@ const {
 } = require('../../dist/lib/testing/storyboard/agent-routing.js');
 const { runStoryboard } = require('../../dist/lib/testing/storyboard/runner.js');
 const { loadStoryboardFile } = require('../../dist/lib/testing/storyboard/loader.js');
+const { storyboardRootSandboxReason } = require('../../dist/lib/testing/storyboard/sandbox-applicability.js');
 const {
   buildComplianceBundleResults,
   resolveRoutedAssessment,
@@ -779,15 +780,25 @@ describe('rollup discrimination', () => {
       'a path the storyboard does not gate on is not evidence of a declined product'
     );
     assert.equal(rollup(rowFailing([42])), 'partial', 'non-string entries fail closed');
-    // The sandbox gate is product scope too, when the storyboard carries it.
+    // The sandbox gate is never product scope under a controller gate: every
+    // `compliance_testing.*` storyboard also needs a sandbox account, so one
+    // declared `account.sandbox: false` would excuse every scenario.
     const sandboxGated = {
       ...andComposed,
       phases: [{ id: 'p', steps: [{ id: 's', task: 'sync_accounts', sample_request: { sandbox: true } }] }],
     };
     assert.equal(
       rollupOf([sandboxGated, 'seller'], [rowFailing(['account.sandbox']), passingStub('seller')]),
-      'passing',
+      'partial',
       'declared account.sandbox: false'
+    );
+    assert.equal(
+      rollupOf(
+        [sandboxGated, 'seller'],
+        [rowFailing(['media_buy.buying_modes', 'account.sandbox']), passingStub('seller')]
+      ),
+      'partial',
+      'product predicate and sandbox gate both failed'
     );
     assert.equal(rollup(rowFailing(['account.sandbox'])), 'partial', 'no sandbox gate on this storyboard');
   });
@@ -1124,6 +1135,124 @@ describe('runner records the failed root predicates (adcp-client#3701)', () => {
       compliance_testing: { scenarios: [] },
     });
     assert.equal(rollupOf([storyboard, 'seller'], [scenarioOnly, passingStub('seller')]), 'partial');
+  });
+});
+
+describe('AND-composed gates cannot be escaped through other gates (adcp-client#3701 review)', () => {
+  const CANONICAL_FORMATS = path.join(
+    __dirname,
+    '..',
+    '..',
+    'compliance',
+    'cache',
+    'latest',
+    'domains',
+    'media-buy',
+    'scenarios',
+    'canonical_formats.yaml'
+  );
+  const run = (storyboard, rawCapabilities) =>
+    runStoryboard('https://seller.example/mcp', storyboard, {
+      protocol: 'mcp',
+      agentTools: ['get_adcp_capabilities', 'get_products', 'sync_accounts', 'comply_test_controller'],
+      _profile: {
+        name: 'fixture',
+        tools: ['get_adcp_capabilities', 'get_products', 'sync_accounts', 'comply_test_controller'],
+        raw_capabilities: rawCapabilities,
+      },
+    });
+  const unmetPaths = result => result.phases[0].steps[0].skip.unmet_capability_paths;
+
+  test(
+    'a declared account.sandbox: false does not excuse a controller scenario',
+    { skip: !fs.existsSync(CANONICAL_FORMATS) },
+    async () => {
+      const storyboard = { ...loadStoryboardFile(CANONICAL_FORMATS), adcp_version: ADCP_VERSION };
+      // Premise: the real scenario ANDs a product predicate with a controller
+      // predicate and needs a sandbox account.
+      const paths = storyboard.requires_all_capabilities.map(predicate => predicate.path);
+      assert.ok(paths.includes('compliance_testing.scenarios'), 'gates on a controller scenario');
+      assert.ok(storyboardRootSandboxReason(storyboard) !== null, 'needs a sandbox account');
+      const declaresEverything = {
+        account: { sandbox: false },
+        media_buy: { buying_modes: ['wholesale'] },
+        compliance_testing: { scenarios: ['seed_product'] },
+      };
+      const result = await run(storyboard, declaresEverything);
+      assert.deepEqual(unmetPaths(result), ['account.sandbox']);
+      assert.equal(rollupOf([storyboard, 'seller'], [result, passingStub('seller')]), 'partial');
+    }
+  );
+
+  test('an unsatisfied any_of mixing controller and product paths records both and caps', async () => {
+    const storyboard = {
+      id: 'mixed_any_of',
+      title: 'Mixed any_of',
+      adcp_version: ADCP_VERSION,
+      requires_capability: {
+        any_of: [
+          { path: 'compliance_testing.scenarios', contains: 'force_error' },
+          { path: 'media_buy.buying_modes', contains: 'wholesale' },
+        ],
+      },
+      phases: [{ id: 'p', title: 'P', steps: [{ id: 's', title: 'S', task: 'get_products' }] }],
+    };
+    const result = await run(storyboard, {
+      media_buy: { buying_modes: ['brief'] },
+      compliance_testing: { scenarios: [] },
+    });
+    assert.deepEqual(unmetPaths(result), ['compliance_testing.scenarios', 'media_buy.buying_modes']);
+    assert.equal(rollupOf([storyboard, 'seller'], [result, passingStub('seller')]), 'partial');
+  });
+});
+
+describe('the field is recorded on every single-agent run path (adcp-client#3701 review)', () => {
+  const storyboard = {
+    id: 'and_composed_live',
+    title: 'AND-composed gate, live discovery',
+    adcp_version: ADCP_VERSION,
+    requires_all_capabilities: [
+      { path: 'media_buy.buying_modes', contains: 'wholesale' },
+      { path: 'compliance_testing.scenarios', contains: 'force_create_media_buy_arm' },
+    ],
+    phases: [{ id: 'p', title: 'P', steps: [{ id: 's', title: 'S', task: 'get_products' }] }],
+  };
+  const capabilities = {
+    supported_protocols: ['media_buy'],
+    adcp: { major_versions: [3], supported_versions: ['3.1', '3.2'], idempotency: { supported: false } },
+    media_buy: { buying_modes: ['brief'] },
+    compliance_testing: { scenarios: ['force_create_media_buy_arm'] },
+  };
+
+  test('discovered during the pass (no supplied profile)', async () => {
+    const seller = await startAgent({ capabilities });
+    try {
+      const result = await runStoryboard(seller.url, storyboard, { ...RUN_OPTIONS, adcpVersion: ADCP_VERSION });
+      assert.equal(result.phases[0].steps[0].skip_reason, 'capability_unsupported');
+      assert.deepEqual(result.phases[0].steps[0].skip.unmet_capability_paths, ['media_buy.buying_modes']);
+      assert.equal(rollupOf([storyboard, 'seller'], [result, passingStub('seller')]), 'passing');
+    } finally {
+      await closeConnections();
+      await seller.close();
+    }
+  });
+
+  test('multi-pass preflight across two instances', async () => {
+    const first = await startAgent({ capabilities });
+    const second = await startAgent({ capabilities });
+    try {
+      const result = await runStoryboard([first.url, second.url], storyboard, {
+        ...RUN_OPTIONS,
+        adcpVersion: ADCP_VERSION,
+        multi_instance_strategy: 'multi-pass',
+      });
+      assert.equal(result.phases[0].steps[0].skip_reason, 'capability_unsupported');
+      assert.deepEqual(result.phases[0].steps[0].skip.unmet_capability_paths, ['media_buy.buying_modes']);
+    } finally {
+      await closeConnections();
+      await first.close();
+      await second.close();
+    }
   });
 });
 
