@@ -1,5 +1,6 @@
 import { globalAsyncLocalStorage } from '../utils/global-async-local-storage';
 import { createHmac, randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { isMCPCallCompleted } from './mcp-call-context';
 import { buildAuthFailureDiagnostics, redactReflected, signatureSecrets } from './authDiagnostics';
 import type { AuthFailureDiagnostics } from '../errors';
@@ -185,6 +186,7 @@ export function wrapFetchWithTransportDiagnostics(upstream: typeof fetch): typeo
     if (!slot?.onTransportActivity) return upstream(input, init);
     const handler = slot.onTransportActivity;
 
+    const elapsedStart = performance.now();
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
     const transportRequestId = randomUUID();
@@ -226,7 +228,7 @@ export function wrapFetchWithTransportDiagnostics(upstream: typeof fetch): typeo
 
     try {
       const response = await upstream(input, init);
-      const durationMs = Date.now() - startedAtMs;
+      const durationMs = performance.now() - elapsedStart;
       const responseHeaders = sanitizeResponseHeaders(response.headers);
       const authDiagnostics = buildAuthFailureDiagnostics(
         response.status,
@@ -255,7 +257,7 @@ export function wrapFetchWithTransportDiagnostics(upstream: typeof fetch): typeo
           emitTransportActivity(handler, responseEvent);
           return response;
         }
-        const observer = observeResponseBody(response, handler, correlation, startedAtMs, signal);
+        const observer = observeResponseBody(response, handler, correlation, elapsedStart, signal);
         emitTransportActivity(handler, {
           ...responseEvent,
           responseBodyTruncated: true,
@@ -290,7 +292,7 @@ export function wrapFetchWithTransportDiagnostics(upstream: typeof fetch): typeo
         type: 'request_failed',
         ...baseEvent,
         timestamp: new Date().toISOString(),
-        durationMs: Date.now() - startedAtMs,
+        durationMs: performance.now() - elapsedStart,
         errorName: error instanceof Error ? error.name : typeof error,
         errorMessage: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
       });
@@ -344,7 +346,7 @@ function observeResponseBody(
   response: Response,
   handler: TransportActivityHandler,
   correlation: Record<string, unknown>,
-  startedAtMs: number,
+  elapsedStart: number,
   signal: AbortSignal | undefined
 ): { response: Response; start: () => void } | undefined {
   const source = response.body;
@@ -387,7 +389,7 @@ function observeResponseBody(
         ...correlation,
         type: 'response_completed',
         timestamp: new Date().toISOString(),
-        durationMs: Date.now() - startedAtMs,
+        durationMs: performance.now() - elapsedStart,
         httpStatus,
         statusText,
         outcome: resolved,
