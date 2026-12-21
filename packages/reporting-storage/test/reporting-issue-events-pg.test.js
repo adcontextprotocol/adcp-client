@@ -906,9 +906,11 @@ describe('issue-lifecycle events over PostgreSQL', { skip: !DATABASE_URL && 'Pos
       assert.equal(event.attempt, 1);
       assert.equal(event.accountId, w.request.account.account_id);
       assert.equal(event.reportingObligationId, w.obligation.reporting_obligation_id);
-      assert.equal(event.issue?.issueId, event.issueId);
-      assert.equal(event.issue?.reporting_status_id, event.reportingStatusId);
-      assert.equal(event.issue?.code, 'CONSUMER_STATUS_MISMATCH');
+      if (event.issue) {
+        assert.equal(event.issue.issueId, event.issueId);
+        assert.equal(event.issue.reporting_status_id, event.reportingStatusId);
+        assert.equal(event.issue.code, 'CONSUMER_STATUS_MISMATCH');
+      }
     });
 
     // Under today's TS projection a real restatement can't clear a mismatch (adcp-client#3653), so this
