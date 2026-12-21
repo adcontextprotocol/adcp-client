@@ -36,6 +36,7 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
+const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
 // Share each bounded pass even when the cost of an exact read is unknown.
 const FIRST_READS_PER_RECHECK = 2;
 const DAY_MILLISECONDS = 86_400_000;
@@ -132,6 +133,8 @@ export type ReportingCanonicalDigestEvidence = ReportingCanonicalContentDigest &
   canonicalization_uri: string;
 };
 
+type EmptyRevisionCommitResult = 'committed' | 'already_committed' | 'deferred';
+
 type ManagedReportingRevision = Omit<ReportingRevision, 'canonical_content_digest'> & {
   report_definition_uri?: string;
   report_definition_sha256?: string;
@@ -201,7 +204,7 @@ export interface ReportingReconciliationClient {
       reporting_revision_id: string;
       pagination?: { max_results?: number; cursor?: string };
     },
-    options?: { signal?: AbortSignal; reportingObligation?: ReportingRevisionReadObligation }
+    options?: { signal?: AbortSignal; reportingObligation?: ReportingRevisionReadObligation; deferEmptyCommit?: true }
   ): Promise<{
     status?: string;
     reporting_revision_binding?: {
@@ -213,6 +216,10 @@ export interface ReportingReconciliationClient {
     reporting_rows?: unknown[];
     pagination?: { has_more?: boolean; cursor?: string; total_count?: number };
   }>;
+  commitEmptyRevisions?(
+    entries: readonly Pick<ReportingInspectionContext, 'revision' | 'obligation'>[],
+    options: { signal: AbortSignal }
+  ): Promise<ReadonlyMap<string, EmptyRevisionCommitResult>>;
 }
 
 /**
@@ -788,6 +795,7 @@ export interface ObligationReconciliation {
  * (`revisionReadTiming`).
  */
 export interface ReportingConsumerStatusPlanV1 {
+  emptyRevisionCommit?: EmptyRevisionCommitResult;
   deliveryConfigId: string;
   deliveryConfigVersion: number;
   reportDefinitionId: string;
@@ -4861,6 +4869,16 @@ export async function reconcileReporting<TCredential = unknown>(
   // A slow scheduling lookup must never spend the explicit retry or pacing turn.
   let scheduled = [...priority];
   let priorityRead = false;
+  const emptyCommits = options.client.commitEmptyRevisions
+    ? emptyRevisionCommitQueue(
+        options.client.commitEmptyRevisions.bind(options.client),
+        ledger,
+        selectionIndex,
+        plans,
+        attested,
+        readDeadline
+      )
+    : undefined;
   for (let position = 0; position < plans.length; position++) {
     if (position === scheduled.length) scheduled = await orderRemainingReads();
     const index = scheduled[position]!;
@@ -4891,7 +4909,17 @@ export async function reconcileReporting<TCredential = unknown>(
         : plan;
       continue;
     }
-    const next = await attestConsumerStatusPlan(plan, ledger, consumerStatusChains, options, readDeadline, now);
+    const candidate = emptyCommits?.candidate(plan);
+    if (!candidate && emptyCommits?.pending()) await emptyCommits.flush();
+    const next = await attestConsumerStatusPlan(
+      plan,
+      ledger,
+      consumerStatusChains,
+      options,
+      readDeadline,
+      now,
+      !!candidate
+    );
     if (
       options.revisionReadPriorityOnly === true &&
       plan.reportingRevisionId === options.revisionReadPriority &&
@@ -4904,7 +4932,11 @@ export async function reconcileReporting<TCredential = unknown>(
     if (next.suppressed === 'local_budget_exhausted' && next.budgetScope === 'run') budgetExhausted = true;
     const { budgetScope: _scope, ...carried } = next;
     attested[index] = carried.overdue || carried.suppressed !== undefined ? carried : withheldUntilDeadline(carried);
+    if (candidate && emptyCommits && carried.consumerStatus === 'received' && isConsumedRevisionStatement(carried)) {
+      if (emptyCommits.enqueue(index, candidate)) await emptyCommits.flush();
+    }
   }
+  if (emptyCommits?.pending()) await emptyCommits.flush();
   const consumerStatuses = attested;
   // Whether a plan is posted this run: every overdue plan, and before the
   // deadline only a completed read of a revision the seller listed.
@@ -5087,6 +5119,68 @@ export async function reconcileReporting<TCredential = unknown>(
   };
 }
 
+function emptyRevisionCommitQueue(
+  commit: NonNullable<ReportingReconciliationClient['commitEmptyRevisions']>,
+  ledger: ReportingLedger,
+  selection: ReportingSelectionIndex,
+  plans: ReportingConsumerStatusPlanV1[],
+  attested: ReportingConsumerStatusPlanV1[],
+  deadline: number
+) {
+  const obligations = new Map(ledger.obligations.map(item => [item.reporting_obligation_id, item]));
+  const excluded = new Set<string>();
+  for (const revision of ledger.revisions) {
+    if (revision.supersedes_reporting_revision_id) excluded.add(revision.supersedes_reporting_revision_id);
+  }
+  const seen = new Set<string>();
+  for (const { reportingRevisionId: id } of plans) {
+    if (!id) continue;
+    if (seen.has(id)) excluded.add(id);
+    seen.add(id);
+  }
+  type Entry = Parameters<typeof commit>[0][number];
+  const batch = new Map<number, Entry>();
+  return {
+    candidate(plan: ReportingConsumerStatusPlanV1): Entry | undefined {
+      const id = plan.reportingRevisionId;
+      if (!plan.requiresConsumption || plan.consumerStatus !== 'received' || !id || excluded.has(id)) return;
+      const revision = selection.revisionsById.get(id);
+      const obligation = plan.reportingObligationId && obligations.get(plan.reportingObligationId);
+      if (!obligation || revision?.row_count !== 0 || revision.supersedes_reporting_revision_id) return;
+      if (!revision.revision_content_sha256) return;
+      return { revision, obligation };
+    },
+    pending: () => batch.size > 0,
+    enqueue(index: number, entry: Entry) {
+      batch.set(index, entry);
+      return batch.size === EMPTY_REVISION_COMMIT_BATCH_MAX;
+    },
+    async flush() {
+      const results = await callBeforeDeadline(
+        signal => commit([...batch.values()], { signal }),
+        deadline,
+        'CONSUMER_STATUS_READ_FAILED',
+        'empty revision commit exceeded the reporting read deadline'
+      ).catch(() => undefined);
+      const expired = Date.now() >= deadline;
+      for (const index of batch.keys()) {
+        const result = results?.get(plans[index]!.reportingRevisionId!);
+        if (!expired && (result === 'committed' || result === 'already_committed')) {
+          attested[index] = { ...attested[index]!, emptyRevisionCommit: result };
+          continue;
+        }
+        attested[index] = {
+          ...plans[index]!,
+          emptyRevisionCommit: 'deferred',
+          suppressed: expired ? 'local_budget_exhausted' : 'deferred',
+          reason: 'not posted: the buyer did not confirm the empty revision commit within the read budget',
+        };
+      }
+      batch.clear();
+    },
+  };
+}
+
 /** Evidence that the buyer itself read the exact revision the seller requires. */
 interface ConsumedReportingRevisionV1 {
   /** SHA-256 of RFC 8785 JCS over the binding object, recomputed locally. */
@@ -5135,7 +5229,8 @@ async function attestConsumerStatusPlan(
   consumerStatusChains: ConsumerStatusChainIndex,
   options: ReconcileReportingOptions,
   deadline: number,
-  now: Date
+  now: Date,
+  deferEmptyCommit: boolean
 ): Promise<AttestedConsumerStatusPlan> {
   if (!plan.requiresConsumption || !plan.reportingRevisionId) return plan;
   if (!options.client.getMediaBuyDelivery) {
@@ -5157,7 +5252,8 @@ async function attestConsumerStatusPlan(
         }
       : undefined,
     deadline,
-    now
+    now,
+    deferEmptyCommit
   );
   const leaf = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
 
@@ -5192,7 +5288,10 @@ async function attestConsumerStatusPlan(
   const declared = ledger.revisions.find(
     revision => revision.reporting_revision_id === plan.reportingRevisionId
   )?.revision_content_sha256;
-  if (declared !== undefined && !sameSha256(outcome.digest, declared)) {
+  if (
+    (deferEmptyCommit && outcome.rowCount !== 0) ||
+    (declared !== undefined && !sameSha256(outcome.digest, declared))
+  ) {
     return withSuppression(
       {
         ...plan,
@@ -5310,7 +5409,8 @@ async function consumeReportingRevision(
   reportingRevisionId: string,
   reportingObligation: ReportingRevisionReadObligation | undefined,
   deadline: number,
-  now: Date
+  now: Date,
+  deferEmptyCommit: boolean
 ): Promise<ConsumedReportingRevisionV1 | UnconsumableReportingRevisionV1 | ExhaustedReportingReadBudgetV1> {
   const read = options.client.getMediaBuyDelivery!;
   const maxPages = options.ledgerLimits?.maxPages ?? 1_000;
@@ -5346,7 +5446,11 @@ async function consumeReportingRevision(
               reporting_revision_id: reportingRevisionId,
               pagination: { max_results: reportingMaxPageSize(), ...(cursor ? { cursor } : {}) },
             },
-            { signal, ...(reportingObligation ? { reportingObligation: { ...reportingObligation } } : {}) }
+            {
+              signal,
+              ...(reportingObligation ? { reportingObligation: { ...reportingObligation } } : {}),
+              ...(deferEmptyCommit ? { deferEmptyCommit: true } : {}),
+            }
           ),
         deadline,
         'CONSUMER_STATUS_READ_FAILED',
