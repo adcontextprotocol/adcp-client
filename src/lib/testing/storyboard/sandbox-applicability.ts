@@ -174,6 +174,9 @@ export function storyboardNeedsSandboxAccount(storyboard: Storyboard): boolean {
   return storyboardFixturesNeedSandboxAccount(storyboard) || collectSandboxDependentPhases(storyboard).size > 0;
 }
 
+/** Capability path the root sandbox gate reads; recorded when that gate fails. */
+export const SANDBOX_GATE_CAPABILITY_PATH = 'account.sandbox';
+
 /**
  * Root gate: the not-applicable detail for a storyboard the declared
  * `account.sandbox: false` takes out of scope, or `null` to run it.

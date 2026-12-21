@@ -2694,6 +2694,15 @@ export interface RunnerSkipResult {
    * adcp-client#1626.
    */
   requirement?: string;
+  /**
+   * Set on root `capability_unsupported` skips: the capability paths of the
+   * storyboard's root predicates that evaluated false, in authored order
+   * (every alternative's path for an unsatisfied `any_of`, and
+   * `account.sandbox` for the sandbox gate). The compliance rollup reads it
+   * to tell a declined product capability from an unmet
+   * `compliance_testing.*` scenario when a storyboard ANDs the two.
+   */
+  unmet_capability_paths?: string[];
 }
 
 export type RunnerSelectionReason =

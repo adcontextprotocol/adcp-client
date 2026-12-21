@@ -744,6 +744,54 @@ describe('rollup discrimination', () => {
     }
   });
 
+  test('AND-composed gate: neutral only when the failed predicates are all product scope (adcp-client#3701)', () => {
+    // The six 3.1.31+ scenarios that AND a product predicate with
+    // `compliance_testing.scenarios` (canonical_formats, ...): a seller that
+    // does not offer wholesale declined the product, not the scenario.
+    const andComposed = {
+      id: 'gated',
+      adcp_version: ADCP_VERSION,
+      requires_all_capabilities: [
+        { path: 'media_buy.buying_modes', contains: 'wholesale' },
+        { path: 'compliance_testing.scenarios', contains: 'force_create_media_buy_arm' },
+      ],
+      phases: [{ id: 'p' }],
+    };
+    const rowFailing = unmetPaths => {
+      const result = capabilityUnsupportedResult('gated');
+      if (unmetPaths !== undefined) result.phases[0].steps[0].skip.unmet_capability_paths = unmetPaths;
+      return result;
+    };
+    const rollup = result => rollupOf([andComposed, 'seller'], [result, passingStub('seller')]);
+
+    assert.equal(rollup(rowFailing(['media_buy.buying_modes'])), 'passing', 'only the product predicate failed');
+    assert.equal(rollup(rowFailing(['compliance_testing.scenarios'])), 'partial', 'only the scenario failed');
+    assert.equal(
+      rollup(rowFailing(['media_buy.buying_modes', 'compliance_testing.scenarios'])),
+      'partial',
+      'both failed: the controller-scope failure alone would cap, so the row caps'
+    );
+    assert.equal(rollup(rowFailing(undefined)), 'partial', 'a row without the field keeps capping');
+    assert.equal(rollup(rowFailing([])), 'partial', 'an empty list names no failure');
+    assert.equal(
+      rollup(rowFailing(['a.b'])),
+      'partial',
+      'a path the storyboard does not gate on is not evidence of a declined product'
+    );
+    assert.equal(rollup(rowFailing([42])), 'partial', 'non-string entries fail closed');
+    // The sandbox gate is product scope too, when the storyboard carries it.
+    const sandboxGated = {
+      ...andComposed,
+      phases: [{ id: 'p', steps: [{ id: 's', task: 'sync_accounts', sample_request: { sandbox: true } }] }],
+    };
+    assert.equal(
+      rollupOf([sandboxGated, 'seller'], [rowFailing(['account.sandbox']), passingStub('seller')]),
+      'passing',
+      'declared account.sandbox: false'
+    );
+    assert.equal(rollup(rowFailing(['account.sandbox'])), 'partial', 'no sandbox gate on this storyboard');
+  });
+
   test('fail-closed: a version-excluded sibling keeps capping the bundle', () => {
     // `options.notApplicable` comes from the agent's declared
     // `major_versions`. That path is untouched by this change.
@@ -1023,6 +1071,61 @@ describe('rollup discrimination', () => {
 // ────────────────────────────────────────────────────────────
 // 3b. Real bundle aggregates — the rule is generic, not governance-specific
 // ────────────────────────────────────────────────────────────
+
+describe('runner records the failed root predicates (adcp-client#3701)', () => {
+  const storyboard = {
+    id: 'and_composed',
+    title: 'AND-composed gate',
+    adcp_version: ADCP_VERSION,
+    requires_all_capabilities: [
+      { path: 'media_buy.buying_modes', contains: 'wholesale' },
+      { path: 'compliance_testing.scenarios', contains: 'force_create_media_buy_arm' },
+    ],
+    phases: [{ id: 'p', title: 'P', steps: [{ id: 's', title: 'S', task: 'get_products' }] }],
+  };
+  const run = rawCapabilities =>
+    runStoryboard('https://seller.example/mcp', storyboard, {
+      protocol: 'mcp',
+      agentTools: ['get_adcp_capabilities', 'get_products'],
+      _profile: {
+        name: 'fixture',
+        tools: ['get_adcp_capabilities', 'get_products'],
+        raw_capabilities: rawCapabilities,
+      },
+    });
+  const unmetPaths = result => result.phases[0].steps[0].skip.unmet_capability_paths;
+
+  test('names each predicate that evaluated false, in authored order', async () => {
+    const productOnly = await run({
+      media_buy: { buying_modes: ['brief'] },
+      compliance_testing: { scenarios: ['force_create_media_buy_arm'] },
+    });
+    assert.equal(productOnly.phases[0].steps[0].skip_reason, 'capability_unsupported');
+    assert.deepEqual(unmetPaths(productOnly), ['media_buy.buying_modes']);
+
+    const scenarioOnly = await run({
+      media_buy: { buying_modes: ['wholesale'] },
+      compliance_testing: { scenarios: [] },
+    });
+    assert.deepEqual(unmetPaths(scenarioOnly), ['compliance_testing.scenarios']);
+
+    const both = await run({ media_buy: { buying_modes: ['brief'] }, compliance_testing: { scenarios: [] } });
+    assert.deepEqual(unmetPaths(both), ['media_buy.buying_modes', 'compliance_testing.scenarios']);
+  });
+
+  test('the recorded row grades through the rollup end to end', async () => {
+    const productOnly = await run({
+      media_buy: { buying_modes: ['brief'] },
+      compliance_testing: { scenarios: ['force_create_media_buy_arm'] },
+    });
+    assert.equal(rollupOf([storyboard, 'seller'], [productOnly, passingStub('seller')]), 'passing');
+    const scenarioOnly = await run({
+      media_buy: { buying_modes: ['wholesale'] },
+      compliance_testing: { scenarios: [] },
+    });
+    assert.equal(rollupOf([storyboard, 'seller'], [scenarioOnly, passingStub('seller')]), 'partial');
+  });
+});
 
 describe('real AdCP 3.2 bundle aggregates', { skip: !scenariosAvailable }, () => {
   function resolveBundles(specialisms) {

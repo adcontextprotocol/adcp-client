@@ -36,7 +36,11 @@ import {
   capabilityPathPredicates,
 } from '../storyboard/runner';
 import { applyNativeA2AComplianceTransportOptions } from '../storyboard/native-a2a-compliance';
-import { collectSandboxDependentPhases, storyboardRootSandboxReason } from '../storyboard/sandbox-applicability';
+import {
+  collectSandboxDependentPhases,
+  SANDBOX_GATE_CAPABILITY_PATH,
+  storyboardRootSandboxReason,
+} from '../storyboard/sandbox-applicability';
 import { validateTestKit, validateTestKitAuthOverlay } from '../storyboard/test-kit';
 import { isProtectedContextKey } from '../storyboard/protected-context';
 import { assertNoPreparationAuthorizer } from '../storyboard/prepared-fixtures';
@@ -1176,6 +1180,33 @@ function capabilityPathSegments(path: unknown): string[] {
     .filter(segment => segment.length > 0);
 }
 
+function isControllerScopedPath(path: unknown): boolean {
+  return capabilityPathSegments(path).includes('compliance_testing');
+}
+
+function normalizedCapabilityPath(path: unknown): string {
+  return capabilityPathSegments(path).join('.');
+}
+
+/**
+ * True when the row records that only product-scope predicates failed.
+ * Every recorded path must be one the storyboard gates on (or the sandbox
+ * gate's `account.sandbox`), so a hand-built row cannot name a path the
+ * storyboard never declared. A row without the field keeps capping.
+ */
+function onlyProductScopePredicatesFailed(storyboard: Storyboard, unmetPaths: unknown): boolean {
+  if (!Array.isArray(unmetPaths) || unmetPaths.length === 0) return false;
+  const gatedPaths = new Set(
+    storyboardCapabilityPredicates(storyboard)
+      .flatMap(capabilityPathPredicates)
+      .map(predicate => normalizedCapabilityPath(predicate.path))
+  );
+  if (storyboardRootSandboxReason(storyboard) !== null) gatedPaths.add(SANDBOX_GATE_CAPABILITY_PATH);
+  return unmetPaths.every(
+    path => typeof path === 'string' && gatedPaths.has(normalizedCapabilityPath(path)) && !isControllerScopedPath(path)
+  );
+}
+
 function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardResult): boolean {
   // Anchor on a capability predicate the storyboard actually declares. Without
   // this the rule would rest on which emitter happens to use the
@@ -1209,14 +1240,11 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
   // the agent's own controller implements — test-harness scope, not product
   // surface. Neutralizing it would let an agent drop one scenario string from
   // its own list and flip the bundle to `passing` at no cost, which is the
-  // asymmetry this rule exists to avoid. Those storyboards stay coverage gaps.
-  if (
-    predicates
-      .flatMap(capabilityPathPredicates)
-      .some(predicate => capabilityPathSegments(predicate.path).includes('compliance_testing'))
-  ) {
-    return false;
-  }
+  // asymmetry this rule exists to avoid. When such a gate is ANDed with a
+  // product predicate, the row's `unmet_capability_paths` says which one
+  // failed: only a failure confined to product predicates is neutral
+  // (adcp-client#3701). Checked after the row's shape, below.
+  const gatesOnController = predicates.flatMap(capabilityPathPredicates).some(p => isControllerScopedPath(p.path));
 
   // `buildComplianceBundleResults` is exported, so the shape check is a public
   // grading boundary rather than an internal invariant. Rather than chase the
@@ -1263,7 +1291,7 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
   for (const key of Object.keys(step)) {
     if (!CAPABILITY_UNSUPPORTED_STEP_KEYS.has(key)) return false;
   }
-  return (
+  const isRootGateRow =
     step.step_id === CAPABILITY_UNSUPPORTED_ROW_ID &&
     step.skipped === true &&
     step.passed === true &&
@@ -1276,8 +1304,9 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
     // an unclaimed capability.
     step.skip.requirement === undefined &&
     // No execution evidence on the row itself.
-    (step.validations?.length ?? 0) === 0
-  );
+    (step.validations?.length ?? 0) === 0;
+  if (!isRootGateRow) return false;
+  return !gatesOnController || onlyProductScopePredicatesFailed(storyboard, step.skip?.unmet_capability_paths);
 }
 
 /**
