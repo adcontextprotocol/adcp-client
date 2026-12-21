@@ -380,13 +380,29 @@ function emptyCommitHost(count) {
   configured.reconciliation.expectedPeriods = work.map(item => item.expected);
   configured.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
   const persistence = memoryPersistence();
+  const errors = [];
   const consumer = createReliableReportingConsumerV1({
     accounts: [configured],
     persistence,
+    onError: (error, accountId) => errors.push({ error, accountId }),
     ownerToken: 'empty-commit-consumer',
     runOnStart: false,
   });
-  return { consumer, client, ids, ledger, heads, responses, batches, serial, writes, write, posted, persistence };
+  return {
+    consumer,
+    client,
+    ids,
+    ledger,
+    heads,
+    responses,
+    batches,
+    serial,
+    writes,
+    write,
+    posted,
+    persistence,
+    errors,
+  };
 }
 
 describe('empty revision commitments', () => {
@@ -415,7 +431,7 @@ describe('empty revision commitments', () => {
   });
 
   test('acknowledges no revision when the batch write fails', async t => {
-    const { consumer, client, posted } = emptyCommitHost(3);
+    const { consumer, client, posted, errors } = emptyCommitHost(3);
     t.after(() => consumer.stop());
     client.commitEmptyRevisions = async () => {
       throw new Error('metadata write failed');
@@ -423,6 +439,11 @@ describe('empty revision commitments', () => {
     const { reconciliation } = await consumer.runAccount(ACCOUNT_ID);
     assert.deepEqual(posted, []);
     assert.ok(reconciliation.consumerStatuses.every(plan => plan.requiresConsumption && plan.suppressed));
+    assert.ok(reconciliation.consumerStatuses.every(plan => plan.emptyRevisionCommit === 'failed'));
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].accountId, ACCOUNT_ID);
+    assert.equal(errors[0].error.code, 'EMPTY_REVISION_COMMIT_FAILED');
+    assert.doesNotMatch(errors[0].error.message, /metadata write failed/);
   });
 
   test('shutdown cancels the batch and keeps the first unconfirmed revision for retry', async () => {
@@ -469,7 +490,7 @@ describe('empty revision commitments', () => {
     assert.equal(partial.changesCheckpoint, undefined);
     assert.deepEqual(
       partial.reconciliation.consumerStatuses.map(plan => plan.emptyRevisionCommit),
-      ['committed', 'deferred', 'deferred']
+      ['committed', 'deferred', 'failed']
     );
     client.commitEmptyRevisions = commit;
     assert.equal((await notify()).state, 'reconciled');
@@ -541,7 +562,7 @@ describe('empty revision commitments', () => {
   });
 
   test('does not give a batch its own read budget', async t => {
-    const { consumer, client, posted } = emptyCommitHost(17);
+    const { consumer, client, posted, errors } = emptyCommitHost(17);
     t.after(() => consumer.stop());
     let clock = Date.now();
     t.mock.method(Date, 'now', () => clock);
@@ -558,6 +579,7 @@ describe('empty revision commitments', () => {
     const { reconciliation } = await consumer.runAccount(ACCOUNT_ID);
     assert.equal(posted.length, 0);
     assert.ok(reconciliation.consumerStatuses.every(plan => plan.suppressed === 'local_budget_exhausted'));
+    assert.deepEqual(errors, []);
   });
 
   test('without the hook all empty commits stay serial', async t => {

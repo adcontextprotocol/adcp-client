@@ -795,7 +795,7 @@ export interface ObligationReconciliation {
  * (`revisionReadTiming`).
  */
 export interface ReportingConsumerStatusPlanV1 {
-  emptyRevisionCommit?: EmptyRevisionCommitResult;
+  emptyRevisionCommit?: EmptyRevisionCommitResult | 'failed';
   deliveryConfigId: string;
   deliveryConfigVersion: number;
   reportDefinitionId: string;
@@ -5156,24 +5156,34 @@ function emptyRevisionCommitQueue(
       return batch.size === EMPTY_REVISION_COMMIT_BATCH_MAX;
     },
     async flush() {
-      const results = await callBeforeDeadline(
-        signal => commit([...batch.values()], { signal }),
-        deadline,
-        'CONSUMER_STATUS_READ_FAILED',
-        'empty revision commit exceeded the reporting read deadline'
-      ).catch(() => undefined);
-      const expired = Date.now() >= deadline;
+      let results: Awaited<ReturnType<typeof commit>> | undefined;
+      let expired = false;
+      try {
+        results = await callBeforeDeadline(
+          signal => commit([...batch.values()], { signal }),
+          deadline,
+          'EMPTY_REVISION_COMMIT_DEADLINE',
+          'empty revision commit exceeded the reporting read deadline'
+        );
+        expired = Date.now() >= deadline;
+      } catch (error) {
+        expired = error instanceof ReportingReconciliationError && error.code === 'EMPTY_REVISION_COMMIT_DEADLINE';
+      }
       for (const index of batch.keys()) {
-        const result = results?.get(plans[index]!.reportingRevisionId!);
+        const result = results?.get?.(plans[index]!.reportingRevisionId!);
         if (!expired && (result === 'committed' || result === 'already_committed')) {
           attested[index] = { ...attested[index]!, emptyRevisionCommit: result };
           continue;
         }
         attested[index] = {
           ...plans[index]!,
-          emptyRevisionCommit: 'deferred',
+          emptyRevisionCommit: expired || result === 'deferred' ? 'deferred' : 'failed',
           suppressed: expired ? 'local_budget_exhausted' : 'deferred',
-          reason: 'not posted: the buyer did not confirm the empty revision commit within the read budget',
+          reason: expired
+            ? suppressionReason('local_budget_exhausted', plans[index]!.reason)
+            : result === 'deferred'
+              ? 'not posted: the buyer deferred the empty revision commit'
+              : 'not posted: the empty revision commit failed or returned no valid result',
         };
       }
       batch.clear();

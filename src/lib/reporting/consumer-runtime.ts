@@ -927,7 +927,17 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           'reporting reconciliation returned a different resolved account than the configured durable partition'
         );
       }
-      const pendingCommit = hasDeferredEmptyCommit(reconciliation);
+      const pendingCommit = hasUnconfirmedEmptyCommit(reconciliation);
+      if (pendingCommit && reconciliation.consumerStatuses.some(plan => plan.emptyRevisionCommit === 'failed')) {
+        await reportError(
+          consumerError(
+            'EMPTY_REVISION_COMMIT_FAILED',
+            'one or more empty revision commits failed or returned no valid result'
+          ),
+          context
+        );
+        assertLeaseCurrent();
+      }
       const finishRevisionReads = async () => {
         if (!accounts.has(accountKey)) return;
         assertLeaseCurrent();
@@ -1356,7 +1366,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const result = await runSelectedAccount(account, notification.notification_type);
       if (
         result.state === 'unchanged' ||
-        (result.state === 'reconciled' && !hasDeferredEmptyCommit(result.reconciliation))
+        (result.state === 'reconciled' && !hasUnconfirmedEmptyCommit(result.reconciliation))
       ) {
         await options.persistence.notifications?.markProcessed(notificationIdentity);
       }
@@ -1365,8 +1375,10 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   };
 }
 
-function hasDeferredEmptyCommit(result: ReportingReconciliationResult): boolean {
-  return result.consumerStatuses.some(plan => plan.emptyRevisionCommit === 'deferred');
+function hasUnconfirmedEmptyCommit(result: ReportingReconciliationResult): boolean {
+  return result.consumerStatuses.some(
+    plan => plan.emptyRevisionCommit === 'deferred' || plan.emptyRevisionCommit === 'failed'
+  );
 }
 
 function leaseGuardedCheckpointStore(
