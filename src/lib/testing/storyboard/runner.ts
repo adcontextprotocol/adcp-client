@@ -112,6 +112,7 @@ import { resolveAccount, resolveBrand } from '../client';
 import {
   collectPhaseSandboxSkipDetails,
   evaluateStoryboardSandboxGate,
+  SANDBOX_GATE_CAPABILITY_PATH,
   storyboardRootSandboxReason,
 } from './sandbox-applicability';
 import { requestUsesIdempotency, generateIdempotencyKey } from '../../utils/idempotency';
@@ -927,36 +928,62 @@ function evaluateFailClosedCapabilityPredicate(
   return `${detail} [${provenance}]`;
 }
 
+interface StoryboardCapabilityGateVerdict {
+  detail: string;
+  /** Paths of the root predicates that evaluated false, in authored order. */
+  unmetPaths: string[];
+}
+
 function evaluateStoryboardCapabilityGates(
   storyboard: Storyboard,
   profile: AgentProfile | undefined,
   agentTools?: readonly string[],
   adcpVersion?: string
 ): string | null {
+  return evaluateStoryboardCapabilityGateVerdict(storyboard, profile, agentTools, adcpVersion)?.detail ?? null;
+}
+
+function evaluateStoryboardCapabilityGateVerdict(
+  storyboard: Storyboard,
+  profile: AgentProfile | undefined,
+  agentTools?: readonly string[],
+  adcpVersion?: string
+): StoryboardCapabilityGateVerdict | null {
   const predicates = [
     ...(storyboard.requires_capability ? [{ predicate: storyboard.requires_capability, failClosed: false }] : []),
     ...(storyboard.requires_all_capabilities ?? []).map(predicate => ({ predicate, failClosed: true })),
   ];
   const failures = predicates
     .map(({ predicate, failClosed }) => {
-      if (!failClosed) return evaluateRequiresCapabilityGate(predicate, profile, agentTools, adcpVersion);
+      const paths = capabilityPathPredicates(predicate).map(entry => entry.path);
+      if (!failClosed) {
+        const detail = evaluateRequiresCapabilityGate(predicate, profile, agentTools, adcpVersion);
+        return detail === null ? null : { detail, paths };
+      }
       const rawCapabilities = profile?.raw_capabilities;
       if (rawCapabilities === undefined) {
-        return (
-          `Capability predicate \`${describeCapabilityPredicate(predicate)}\` could not be evaluated: ` +
-          'no declared or resolved value (raw capabilities unavailable).'
-        );
+        return {
+          detail:
+            `Capability predicate \`${describeCapabilityPredicate(predicate)}\` could not be evaluated: ` +
+            'no declared or resolved value (raw capabilities unavailable).',
+          paths,
+        };
       }
-      return evaluateFailClosedCapabilityPredicate(predicate, rawCapabilities, adcpVersion);
+      const detail = evaluateFailClosedCapabilityPredicate(predicate, rawCapabilities, adcpVersion);
+      return detail === null ? null : { detail, paths };
     })
-    .filter((detail): detail is string => detail !== null);
+    .filter((failure): failure is { detail: string; paths: string[] } => failure !== null);
   // Not an authored predicate: a declared `account.sandbox: false` takes a
   // storyboard that needs a sandbox account out of scope (./sandbox-applicability).
   const sandboxDetail = evaluateStoryboardSandboxGate(storyboard, profile?.raw_capabilities);
-  if (sandboxDetail !== null) failures.push(sandboxDetail);
+  if (sandboxDetail !== null) failures.push({ detail: sandboxDetail, paths: [SANDBOX_GATE_CAPABILITY_PATH] });
   if (failures.length === 0) return null;
-  if (failures.length === 1) return failures[0]!;
-  return `Capability predicates not satisfied:\n${failures.map(detail => `- ${detail}`).join('\n')}`;
+  const unmetPaths = failures.flatMap(failure => failure.paths);
+  if (failures.length === 1) return { detail: failures[0]!.detail, unmetPaths };
+  return {
+    detail: `Capability predicates not satisfied:\n${failures.map(failure => `- ${failure.detail}`).join('\n')}`,
+    unmetPaths,
+  };
 }
 
 /**
@@ -2003,16 +2030,16 @@ async function runStoryboardBody(
   // The sandbox gate needs a declared `account.sandbox: false`, so without a
   // profile it is simply not evaluated here (it never defers discovery).
   if (storyboardHasRootApplicabilityGates(storyboard) && !deferCapabilityAndRequires) {
-    const unmetDetail = evaluateStoryboardCapabilityGates(
+    const verdict = evaluateStoryboardCapabilityGateVerdict(
       storyboard,
       options._profile,
       options.agentTools,
       options.adcpVersion
     );
-    if (unmetDetail !== null) {
+    if (verdict !== null) {
       const resultAgentUrls = options.agents ? Object.values(options.agents).map(e => e.url) : agentUrls;
       return {
-        ...buildCapabilityUnsupportedResult(resultAgentUrls, storyboard, unmetDetail),
+        ...buildCapabilityUnsupportedResult(resultAgentUrls, storyboard, verdict.detail, verdict.unmetPaths),
         notices: collectCapabilityNotices(storyboard, options._profile),
       };
     }
@@ -2237,7 +2264,8 @@ function fixtureOwnerTask(scenario: SeedCall['scenario']): string {
 function buildCapabilityUnsupportedResult(
   agentUrls: string[],
   storyboard: Storyboard,
-  detail: string
+  detail: string,
+  unmetCapabilityPaths?: readonly string[]
 ): StoryboardResult {
   const syntheticStep: StoryboardStepResult = {
     storyboard_id: storyboard.id,
@@ -2248,7 +2276,12 @@ function buildCapabilityUnsupportedResult(
     passed: true,
     skipped: true,
     skip_reason: 'capability_unsupported',
-    skip: { reason: DETAILED_SKIP_TO_CANONICAL.capability_unsupported, detail },
+    skip: {
+      reason: DETAILED_SKIP_TO_CANONICAL.capability_unsupported,
+      detail,
+      ...(unmetCapabilityPaths !== undefined &&
+        unmetCapabilityPaths.length > 0 && { unmet_capability_paths: [...unmetCapabilityPaths] }),
+    },
     duration_ms: 0,
     validations: [],
     context: {},
@@ -4808,15 +4841,17 @@ async function executeStoryboardPass(
   // storyboards must grade not_applicable for agents that did not opt in,
   // without inspecting or reporting any missing operator runtime adapter.
   if (storyboardHasRootApplicabilityGates(storyboard)) {
-    const unmetDetail = routingContext
+    // A routed run gates each step against its own agent's profile, so it has
+    // no single set of failed predicates to record.
+    const verdict: { detail: string; unmetPaths?: string[] } | null = routingContext
       ? routedRootCapabilitySkips.length > 0 && routedRootCapabilitySkips.length === callableStepCount
-        ? routedRootCapabilitySkips[0]!
+        ? { detail: routedRootCapabilitySkips[0]!, unmetPaths: undefined }
         : null
-      : evaluateStoryboardCapabilityGates(storyboard, profile, options.agentTools, options.adcpVersion);
-    if (unmetDetail !== null) {
+      : evaluateStoryboardCapabilityGateVerdict(storyboard, profile, options.agentTools, options.adcpVersion);
+    if (verdict !== null) {
       if (!callerOwnsClients) await closeScopedConnections(options.protocol);
       return {
-        ...buildCapabilityUnsupportedResult(agentUrls, storyboard, unmetDetail),
+        ...buildCapabilityUnsupportedResult(agentUrls, storyboard, verdict.detail, verdict.unmetPaths),
         notices: preflightNotices,
       };
     }
@@ -7170,16 +7205,16 @@ async function runMultiPass(
   // once here so an optional capability remains not_applicable and a missing
   // run-scoped harness remains one storyboard skip rather than N pass skips.
   if (storyboardHasRootApplicabilityGates(storyboard)) {
-    const unmetDetail = evaluateStoryboardCapabilityGates(
+    const verdict = evaluateStoryboardCapabilityGateVerdict(
       storyboard,
       preSeedProfile,
       options.agentTools,
       options.adcpVersion
     );
-    if (unmetDetail !== null) {
+    if (verdict !== null) {
       await closeScopedConnections(options.protocol);
       return {
-        ...buildCapabilityUnsupportedResult(agentUrls, storyboard, unmetDetail),
+        ...buildCapabilityUnsupportedResult(agentUrls, storyboard, verdict.detail, verdict.unmetPaths),
         notices: collectCapabilityNotices(storyboard, preSeedProfile),
       };
     }
