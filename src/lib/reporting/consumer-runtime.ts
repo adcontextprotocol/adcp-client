@@ -819,7 +819,10 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ? [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected]
         : account.reconciliation.expectedPeriods;
       const validationKey = () =>
-        canonicalJsonSha256({ previous: previous ?? null, expectedPeriods: expectedPeriods ?? [] });
+        canonicalJsonSha256({
+          previous: previous ?? null,
+          expectedPeriods: expectedPeriods?.map(periodValidationPins) ?? [],
+        });
       const currentRequest = withoutChangesAfter(account.reconciliation.request);
       const run = active.get(accountKey);
       const saveWalk = async (checkpoint: ReportingLedgerWalkCheckpointV1 | undefined) => {
@@ -1415,6 +1418,49 @@ async function advanceCheckpoint(
   if (result === 'conflict') {
     throw consumerError('CHANGES_CHECKPOINT_CONFLICT', 'reporting changes checkpoint was concurrently advanced');
   }
+}
+
+const periodValidationKeys = Object.keys({
+  deliveryConfigId: true,
+  deliveryConfigVersion: true,
+  reportDefinitionId: true,
+  feedPurpose: true,
+  reportingProfile: true,
+  destinationRef: true,
+  deliveryMethod: true,
+  requiredFinality: true,
+  reconciliationMode: true,
+  coverageRequirement: true,
+  reportDefinitionUri: true,
+  reportDefinitionSha256: true,
+  schemaVersion: true,
+  schemaUri: true,
+  schemaSha256: true,
+  schemaDialect: true,
+  schemaRefPolicy: true,
+  committedMetrics: true,
+  metricUnits: true,
+  automatedRecoveryWindowSeconds: true,
+  deliverySlaSeconds: true,
+  officialAfterSeconds: true,
+  periodSourceTimezone: true,
+  officialFinality: true,
+  periodStart: true,
+  periodEnd: true,
+  membership: true,
+  mediaBuyIds: true,
+  coverage: true,
+  verificationProfile: true,
+  canonicalization: true,
+} satisfies Record<keyof ExpectedReportingPeriod, true>) as (keyof ExpectedReportingPeriod)[];
+
+function periodValidationPins(period: ExpectedReportingPeriod): Record<string, unknown> {
+  const pins: Record<string, unknown> = {};
+  for (const key of periodValidationKeys) {
+    const value = period[key];
+    if (value !== undefined) pins[key] = value;
+  }
+  return pins;
 }
 
 function withoutChangesAfter(

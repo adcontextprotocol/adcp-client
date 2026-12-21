@@ -472,8 +472,59 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.ok(postedRevisionIds.includes('runtime-revision-0001'));
   });
 
+  test('validates a paged ledger with an application pacing callback on the expected period', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const work = revisionWork(1, 300_000);
+    const ledger = revisionLedgerPage(work);
+    const persistence = memoryPersistence();
+    const calls = [];
+    const seller = account({
+      async getReportingStatus({ pagination }) {
+        calls.push(pagination.cursor);
+        return {
+          ...ledger,
+          periods: pagination.cursor ? [] : ledger.periods,
+          revisions: pagination.cursor ? ledger.revisions : [],
+          pagination: pagination.cursor
+            ? { total_count: 2, has_more: false }
+            : { total_count: 2, has_more: true, cursor: 'last' },
+        };
+      },
+      async getMediaBuyDelivery() {
+        return exactRevisionResponse(work[0].revision);
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+      async syncReportingStatus({ statuses }) {
+        return {
+          status: 'completed',
+          results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
+        };
+      },
+    });
+    const measuredPacing = t.mock.fn(async () => 'measured');
+    seller.reconciliation.expectedPeriods = [
+      { ...work[0].expected, currentFigures: { grain: 'package_interval', measuredPacing } },
+    ];
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'pacing-reader',
+      runOnStart: false,
+    });
+    t.after(() => consumer.stop());
+    const result = await consumer.runAccount(ACCOUNT_ID);
+    assert.equal(result.state, 'reconciled');
+    assert.deepEqual(calls, [undefined, 'last']);
+    assert.equal(result.changesCheckpoint, ledger.changes_checkpoint);
+    assert.equal(measuredPacing.mock.callCount(), 0);
+  });
+
   for (const recovery of [
     'same window',
+    'local callback',
+    'changed coverage requirement',
     'changed request',
     'changed coverage',
     'advanced checkpoint',
@@ -551,6 +602,14 @@ describe('Reliable Reporting buyer runtime', () => {
       assert.equal(persistence.revisionReads.get(key).retryRevisionId, work[0].revision.reporting_revision_id);
       assert.equal(duringRead?.ledgerWalk?.cursor, 'last');
       assert.deepEqual(duringRead.ledgerWalk.revisions, []);
+      if (recovery === 'local callback') {
+        seller.reconciliation.expectedPeriods = [
+          { ...work[0].expected, currentFigures: { measuredPacing: async () => 'measured' } },
+        ];
+      }
+      if (recovery === 'changed coverage requirement') {
+        seller.reconciliation.expectedPeriods = [{ ...work[0].expected, coverageRequirement: 'allow_partial' }];
+      }
       if (recovery === 'changed request') seller.reconciliation.request.period.end = '2026-09-03T00:00:00.000Z';
       if (recovery === 'changed coverage')
         seller.reconciliation.expectedPeriods = revisionWork(2).map(item => item.expected);
@@ -593,7 +652,9 @@ describe('Reliable Reporting buyer runtime', () => {
       const expected =
         recovery === 'seller rejection'
           ? ['last', ...fresh]
-          : ['changed request', 'changed coverage', 'advanced checkpoint'].includes(recovery)
+          : ['changed request', 'changed coverage', 'changed coverage requirement', 'advanced checkpoint'].includes(
+                recovery
+              )
             ? fresh
             : ['last'];
       assert.deepEqual(calls.slice(3), expected);
