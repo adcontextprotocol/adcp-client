@@ -37,6 +37,7 @@ import {
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
 const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
+const EMPTY_REVISION_COMMIT_RESERVE_MS = 15_000;
 // Share each bounded pass even when the cost of an exact read is unknown.
 const FIRST_READS_PER_RECHECK = 2;
 const DAY_MILLISECONDS = 86_400_000;
@@ -4730,7 +4731,11 @@ export async function reconcileReporting<TCredential = unknown>(
   // revisions are left unread rather than accused: `unreadable` says the seller
   // advertised bytes the buyer could not consume, and a buyer that stopped
   // reading to stay inside its own limit has not established that.
-  const readDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
+  const revisionBudgetMs = options.ledgerLimits?.maxLoadMs ?? 60_000;
+  const revisionDeadline = Date.now() + revisionBudgetMs;
+  const readDeadline = options.client.commitEmptyRevisions
+    ? revisionDeadline - Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs / 2)
+    : revisionDeadline;
   const plans = evaluated.consumerStatuses;
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
   // Rotate the full backlog before reserving reads so each group follows
@@ -4876,7 +4881,7 @@ export async function reconcileReporting<TCredential = unknown>(
         selectionIndex,
         plans,
         attested,
-        readDeadline
+        revisionDeadline
       )
     : undefined;
   for (let position = 0; position < plans.length; position++) {
