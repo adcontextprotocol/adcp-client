@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.5.28
+
+### Patch Changes
+
+- 80b8bab: Reporting consumers can opt into `commitEmptyRevisions` to persist up to 16 independent, validated zero-row revisions together. Honor `deferEmptyCommit` on exact reads and return commit results keyed by revision ID. Only committed or already committed revisions are acknowledged. Nonempty revisions and predecessor chains keep their serial path.
+
 ## 17.5.27
 
 ### Patch Changes
