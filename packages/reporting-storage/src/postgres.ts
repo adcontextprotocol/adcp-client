@@ -651,6 +651,36 @@ const CLAIM_POSITION_TTL_MS = 2 * 60 * 60 * 1_000;
 const CLAIM_POSITION_PRUNE_INTERVAL_MS = 60_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const COMPACT_SNAPSHOT_FORMAT = 'reporting-ledger-obligation-templates-v1';
+const SHARDED_SNAPSHOT_FORMAT = 'reporting-ledger-shards-v1';
+export const REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION = `
+CREATE TABLE IF NOT EXISTS adcp_reporting_snapshot_shards (
+  snapshot_id UUID NOT NULL REFERENCES adcp_reporting_snapshots(snapshot_id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  data JSONB NOT NULL,
+  byte_count BIGINT NOT NULL,
+  PRIMARY KEY (snapshot_id, ordinal)
+)`.trim();
+const SNAPSHOT_SHARD_TARGET_BYTES = 4 * 1024 * 1024;
+const SHARDED_SNAPSHOT_FIELDS = [
+  'configurations',
+  'coverageOrdinals',
+  'obligations',
+  'revisions',
+  'adjustments',
+  'managedBindings',
+  'materializations',
+  'materializationHistoryProjection',
+  'materializationProjection',
+  'receipts',
+  'receiptProjection',
+  'adjustmentReceipts',
+  'adjustmentReceiptProjection',
+  'tombstonedAcceptedSubjects',
+  'tombstonedDeliveredRevisionIds',
+  'consumerStatuses',
+  'consumerStatusProjection',
+  'issues',
+] as const;
 
 type JsonRow<T> = QueryResultRow & { data: T };
 type CompactReportingLedgerSnapshotV1 = {
@@ -660,6 +690,16 @@ type CompactReportingLedgerSnapshotV1 = {
   obligations: Array<{ templateIndex: number; fields: Record<string, unknown> }>;
 };
 type StoredReportingLedgerSnapshotV1 = ReportingLedgerSnapshotV1 | CompactReportingLedgerSnapshotV1;
+type ShardedReportingLedgerSnapshotV1 = {
+  storageFormat: typeof SHARDED_SNAPSHOT_FORMAT;
+  snapshot: Record<string, unknown>;
+  shardCount: number;
+  fields: string[];
+};
+type ReportingLedgerSnapshotShardV1 = {
+  field: (typeof SHARDED_SNAPSHOT_FIELDS)[number];
+  values: unknown[];
+};
 type StoredConsumerStatusBatchResult = {
   kind: 'recorded' | 'unchanged' | 'failed';
   id: string;
@@ -802,6 +842,7 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   readonly migrations: readonly string[] = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+    REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   ]);
   /**
    * This store records issue-lifecycle events and serves them to the issue observer (adcp-client#3648).
@@ -4905,9 +4946,6 @@ ${managedDueArm}       )
             );
           }
         }
-        if (obligations.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
-        }
         const frozenCalendarProofRequired = configurations.some(configuration => {
           // Owed-set generations never resolve a period grid.
           if (isReportingLedgerOwedSetV1(configuration)) return false;
@@ -4946,9 +4984,6 @@ ${managedDueArm}       )
                 ledgerAsOf
               )
             : obligations;
-        if (coverageObligations.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the coverage item limit');
-        }
         const ledgerCoverage = evaluateReportingLedgerCoverageV1(
           query,
           configurations,
@@ -5018,7 +5053,7 @@ ${managedDueArm}       )
         if (adjustments.length > MAX_SNAPSHOT_ADJUSTMENTS) {
           throw new Error('Reporting ledger snapshot exceeds the adjustment limit');
         }
-        let issues = await this.listSnapshotIssues(client, obligationIds, MAX_SNAPSHOT_ITEMS + 1);
+        let issues = await this.listSnapshotIssues(client, obligationIds);
         const managedBindings = managedInstalled
           ? await this.listSnapshotManagedBindings(
               client,
@@ -5090,7 +5125,6 @@ ${managedDueArm}       )
         ) {
           throw new Error('Reporting ledger snapshot exceeds the managed item limit');
         }
-        if (issues.length > MAX_SNAPSHOT_ITEMS) throw new Error('Reporting ledger snapshot exceeds the issue limit');
         // Filter the same composite health that the handler emits so cursor
         // counts and pages remain truthful for both Core and Managed stores.
         if (query.view === 'periods' && query.health) {
@@ -5227,11 +5261,13 @@ ${managedDueArm}       )
       { isolation: 'REPEATABLE READ', readOnly: true }
     );
     const storedSnapshot = compactReportingLedgerSnapshot(snapshot);
-    const snapshotJson = JSON.stringify(storedSnapshot);
-    const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
-    if (snapshotBytes > MAX_SNAPSHOT_BYTES) {
+    const compactJson = JSON.stringify(storedSnapshot);
+    const compactBytes = Buffer.byteLength(compactJson, 'utf8');
+    const sharded = compactBytes > MAX_SNAPSHOT_BYTES ? shardReportingLedgerSnapshot(snapshot) : undefined;
+    const snapshotJson = sharded ? JSON.stringify(sharded.root) : compactJson;
+    const snapshotBytes = sharded?.bytes ?? compactBytes;
+    if (!sharded && snapshotBytes > MAX_SNAPSHOT_BYTES)
       throw new Error('Reporting ledger snapshot exceeds the byte limit');
-    }
     if (query.view === 'summary') return snapshot;
     return this.transaction(
       async client => {
@@ -5272,6 +5308,15 @@ ${managedDueArm}       )
             SNAPSHOT_RETENTION_MS,
           ]
         );
+        if (sharded) {
+          for (const [ordinal, shard] of sharded.shards.entries()) {
+            await client.query(
+              `INSERT INTO adcp_reporting_snapshot_shards (snapshot_id, ordinal, data, byte_count)
+               VALUES ($1, $2, $3::jsonb, $4)`,
+              [snapshot.snapshotId, ordinal, JSON.stringify(shard.data), shard.bytes]
+            );
+          }
+        }
         if (query.view === 'periods') {
           await client.query(
             `INSERT INTO adcp_reporting_checkpoints
@@ -5302,13 +5347,39 @@ ${managedDueArm}       )
     positiveInteger(limit, 'limit');
     if (limit > 500) throw new RangeError('limit must not exceed 500');
     if (!UUID_PATTERN.test(snapshotId)) throw new ReportingLedgerSnapshotUnavailableError();
-    const storedSnapshot = await this.one<StoredReportingLedgerSnapshotV1>(
-      `SELECT data FROM adcp_reporting_snapshots
-        WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
-      [snapshotId, account_id]
+    const snapshot = await this.transaction(
+      async client => {
+        const root = await client.query<JsonRow<StoredReportingLedgerSnapshotV1 | ShardedReportingLedgerSnapshotV1>>(
+          `SELECT data FROM adcp_reporting_snapshots
+            WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
+          [snapshotId, account_id]
+        );
+        const stored = root.rows[0]?.data;
+        if (!stored) throw new ReportingLedgerSnapshotUnavailableError();
+        if (isRecord(stored) && stored.storageFormat === SHARDED_SNAPSHOT_FORMAT) {
+          const rows = await client.query<JsonRow<ReportingLedgerSnapshotShardV1> & { ordinal: number }>(
+            `SELECT ordinal, data FROM adcp_reporting_snapshot_shards
+              WHERE snapshot_id = $1 ORDER BY ordinal`,
+            [snapshotId]
+          );
+          if (
+            Buffer.byteLength(JSON.stringify(stored), 'utf8') > MAX_SNAPSHOT_BYTES ||
+            rows.rows.some(
+              (row, index) =>
+                row.ordinal !== index || Buffer.byteLength(JSON.stringify(row.data), 'utf8') > MAX_SNAPSHOT_BYTES
+            )
+          ) {
+            throw new ReportingLedgerSnapshotUnavailableError();
+          }
+          return expandShardedReportingLedgerSnapshot(
+            stored as ShardedReportingLedgerSnapshotV1,
+            rows.rows.map(row => row.data)
+          );
+        }
+        return expandReportingLedgerSnapshot(stored as StoredReportingLedgerSnapshotV1);
+      },
+      { isolation: 'REPEATABLE READ', readOnly: true }
     );
-    if (!storedSnapshot) throw new ReportingLedgerSnapshotUnavailableError();
-    const snapshot = expandReportingLedgerSnapshot(storedSnapshot);
     const offset = cursor ? decodeCursor(cursor, snapshot) : 0;
     const items = snapshotItems(snapshot);
     const selected = items.slice(offset, offset + limit);
@@ -5485,9 +5556,8 @@ ${managedDueArm}       )
                AND exact_revision.revision_id = $9 AND exact_revision.recorded_at <= $2
           ))
           AND (NOT (data ? 'subscription')
-            OR (data->'subscription'->>'tenantId' = $12 AND data->'subscription'->>'principalId' = $13))
-        ORDER BY period_start, obligation_id
-        LIMIT $11`,
+            OR (data->'subscription'->>'tenantId' = $11 AND data->'subscription'->>'principalId' = $12))
+        ORDER BY period_start, obligation_id`,
       [
         query.account_id,
         ledgerAsOf,
@@ -5499,7 +5569,6 @@ ${managedDueArm}       )
         query.period?.end ?? defaultPeriod.end,
         query.reporting_revision_id ?? null,
         query.consumer_id ?? null,
-        MAX_SNAPSHOT_ITEMS + 1,
         query.subscription_principal?.tenantId ?? null,
         query.subscription_principal?.principalId ?? null,
       ]
@@ -5570,16 +5639,14 @@ ${managedDueArm}       )
 
   private async listSnapshotIssues(
     client: ReportingPgClient,
-    obligationIds: string[],
-    limit: number
+    obligationIds: string[]
   ): Promise<ReportingLedgerIssueV1[]> {
     if (!obligationIds.length) return [];
     const result = await client.query<JsonRow<ReportingLedgerIssueV1>>(
       `SELECT data FROM adcp_reporting_issues
         WHERE obligation_id = ANY($1::text[])
-        ORDER BY obligation_id, observed_at, issue_id
-        LIMIT $2`,
-      [obligationIds, limit]
+        ORDER BY obligation_id, observed_at, issue_id`,
+      [obligationIds]
     );
     return result.rows.map(row => row.data);
   }
@@ -6601,6 +6668,90 @@ ${managedDueArm}       )
       throw new Error('PostgresReportingLedgerStore database operation failed', { cause });
     }
   }
+}
+
+function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
+  root: ShardedReportingLedgerSnapshotV1;
+  shards: Array<{ data: ReportingLedgerSnapshotShardV1; bytes: number }>;
+  bytes: number;
+} {
+  const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+  if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+  }
+  const metadata = { ...snapshot } as Record<string, unknown>;
+  const shards: Array<{ data: ReportingLedgerSnapshotShardV1; bytes: number }> = [];
+  const fields: string[] = [];
+  for (const field of SHARDED_SNAPSHOT_FIELDS) {
+    const values = metadata[field];
+    if (!Array.isArray(values)) continue;
+    fields.push(field);
+    delete metadata[field];
+    let group: unknown[] = [];
+    let groupBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
+    const flush = () => {
+      if (!group.length) return;
+      const data: ReportingLedgerSnapshotShardV1 = { field, values: group };
+      const bytes = Buffer.byteLength(JSON.stringify(data), 'utf8');
+      if (bytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+      shards.push({ data, bytes });
+      group = [];
+      groupBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
+    };
+    for (const value of values) {
+      const valueBytes = Buffer.byteLength(JSON.stringify(value), 'utf8') + (group.length ? 1 : 0);
+      if (group.length && groupBytes + valueBytes > SNAPSHOT_SHARD_TARGET_BYTES) flush();
+      group.push(value);
+      groupBytes += valueBytes;
+      if (groupBytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+    }
+    flush();
+  }
+  const root: ShardedReportingLedgerSnapshotV1 = {
+    storageFormat: SHARDED_SNAPSHOT_FORMAT,
+    snapshot: metadata,
+    shardCount: shards.length,
+    fields,
+  };
+  const rootBytes = Buffer.byteLength(JSON.stringify(root), 'utf8');
+  if (rootBytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+  const bytes = rootBytes + shards.reduce((sum, shard) => sum + shard.bytes, 0);
+  if (bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+  }
+  return { root, shards, bytes };
+}
+
+function expandShardedReportingLedgerSnapshot(
+  root: ShardedReportingLedgerSnapshotV1,
+  shards: ReportingLedgerSnapshotShardV1[]
+): ReportingLedgerSnapshotV1 {
+  if (
+    root.storageFormat !== SHARDED_SNAPSHOT_FORMAT ||
+    !isRecord(root.snapshot) ||
+    !Array.isArray(root.fields) ||
+    !Number.isSafeInteger(root.shardCount) ||
+    root.shardCount !== shards.length
+  ) {
+    throw new ReportingLedgerSnapshotUnavailableError();
+  }
+  const snapshot = { ...root.snapshot } as Record<string, unknown>;
+  for (const field of root.fields) {
+    if (!SHARDED_SNAPSHOT_FIELDS.includes(field as ReportingLedgerSnapshotShardV1['field']) || field in snapshot) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    snapshot[field] = [];
+  }
+  for (const shard of shards) {
+    if (!isRecord(shard) || !root.fields.includes(shard.field) || !Array.isArray(shard.values)) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    (snapshot[shard.field] as unknown[]).push(...shard.values);
+  }
+  if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > MAX_EXPANDED_SNAPSHOT_BYTES) {
+    throw new ReportingLedgerSnapshotUnavailableError();
+  }
+  return snapshot as unknown as ReportingLedgerSnapshotV1;
 }
 
 function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): StoredReportingLedgerSnapshotV1 {
