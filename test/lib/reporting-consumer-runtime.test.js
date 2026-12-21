@@ -302,22 +302,298 @@ function revisionLedgerPage(work) {
   };
 }
 
-function exactRevisionResponse(revision) {
-  const content = `{"control_totals":[],"reporting_revision_id":"${revision.reporting_revision_id}","reporting_rows":[],"row_count":0}`;
+function exactRevisionResponse(revision, rows = []) {
+  const content = JSON.stringify({
+    control_totals: [],
+    reporting_revision_id: revision.reporting_revision_id,
+    reporting_rows: rows,
+    row_count: rows.length,
+  });
   const contentSha256 = createHash('sha256').update(content).digest('hex');
   revision.revision_content_sha256 = contentSha256;
   return {
     status: 'completed',
-    reporting_rows: [],
+    reporting_rows: rows,
     reporting_revision_binding: {
       reporting_revision_id: revision.reporting_revision_id,
-      row_count: 0,
+      row_count: rows.length,
       control_totals: [],
       content_sha256: contentSha256,
     },
-    pagination: { total_count: 0, has_more: false },
+    pagination: { total_count: rows.length, has_more: false },
   };
 }
+
+function emptyCommitHost(count) {
+  const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+  const work = revisionWork(count, 3_600_000);
+  for (const { obligation } of work) {
+    obligation.schedule = { period_duration: 'PT1H', alignment: 'utc', period_timezone: 'UTC', delivery_sla: 'PT1H' };
+  }
+  const ledger = revisionLedgerPage(work);
+  const ids = work.map(item => item.revision.reporting_revision_id);
+  const responses = new Map(
+    work.map(({ revision }) => [revision.reporting_revision_id, exactRevisionResponse(revision)])
+  );
+  const writes = [];
+  const batches = [];
+  const posted = [];
+  const serial = [];
+  const committed = new Set();
+  const heads = new Map();
+  const write = id => {
+    if (committed.has(id)) return 'already_committed';
+    const revision = ledger.revisions.find(item => item.reporting_revision_id === id);
+    if (revision.supersedes_reporting_revision_id && !committed.has(revision.supersedes_reporting_revision_id)) {
+      write(revision.supersedes_reporting_revision_id);
+    }
+    heads.set(revision.period.start, responses.get(id).reporting_rows);
+    committed.add(id);
+    writes.push(id);
+    return 'committed';
+  };
+  const client = {
+    getReportingStatus: async () => ledger,
+    syncReportingReceipts: async () => ({ status: 'completed', results: [] }),
+    async getMediaBuyDelivery({ reporting_revision_id: id }, { deferEmptyCommit }) {
+      if (!deferEmptyCommit) {
+        serial.push(id);
+        write(id);
+      }
+      return responses.get(id);
+    },
+    async commitEmptyRevisions(entries) {
+      const batch = entries.map(({ revision }) => revision.reporting_revision_id);
+      batches.push(batch);
+      return new Map(batch.map(id => [id, write(id)]));
+    },
+    async syncReportingStatus({ statuses }) {
+      posted.push(...statuses);
+      ledger.consumer_statuses.push(...statuses);
+      return {
+        status: 'completed',
+        results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
+      };
+    },
+  };
+  const configured = account(client);
+  configured.reconciliation.expectedPeriods = work.map(item => item.expected);
+  configured.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
+  const persistence = memoryPersistence();
+  const errors = [];
+  const consumer = createReliableReportingConsumerV1({
+    accounts: [configured],
+    persistence,
+    onError: (error, accountId) => errors.push({ error, accountId }),
+    ownerToken: 'empty-commit-consumer',
+    runOnStart: false,
+  });
+  return {
+    consumer,
+    client,
+    ids,
+    ledger,
+    heads,
+    responses,
+    batches,
+    serial,
+    writes,
+    write,
+    posted,
+    persistence,
+    errors,
+  };
+}
+
+describe('empty revision commitments', () => {
+  test('commits 16 independent validated revisions together before posting any acknowledgement', async t => {
+    const { consumer, client, ids, batches, serial, posted } = emptyCommitHost(16);
+    t.after(() => consumer.stop());
+    const commit = client.commitEmptyRevisions;
+    const release = deferred();
+    const entered = deferred();
+    client.commitEmptyRevisions = async entries => {
+      entered.resolve();
+      await release.promise;
+      return commit(entries);
+    };
+    const run = consumer.runAccount(ACCOUNT_ID);
+    await Promise.race([entered.promise, run]);
+    assert.equal(posted.length, 0);
+    release.resolve();
+    await run;
+    assert.deepEqual(batches, [ids]);
+    assert.deepEqual(serial, []);
+    assert.deepEqual(
+      posted.map(status => status.reporting_revision_id),
+      ids
+    );
+  });
+
+  test('acknowledges no revision when the batch write fails', async t => {
+    const { consumer, client, posted, errors } = emptyCommitHost(3);
+    t.after(() => consumer.stop());
+    client.commitEmptyRevisions = async () => {
+      throw new Error('metadata write failed');
+    };
+    const { reconciliation } = await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(posted, []);
+    assert.ok(reconciliation.consumerStatuses.every(plan => plan.requiresConsumption && plan.suppressed));
+    assert.ok(reconciliation.consumerStatuses.every(plan => plan.emptyRevisionCommit === 'failed'));
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].accountId, ACCOUNT_ID);
+    assert.equal(errors[0].error.code, 'EMPTY_REVISION_COMMIT_FAILED');
+    assert.doesNotMatch(errors[0].error.message, /metadata write failed/);
+  });
+
+  test('shutdown cancels the batch and keeps the first unconfirmed revision for retry', async () => {
+    const { consumer, client, ids, persistence, posted } = emptyCommitHost(3);
+    const entered = deferred();
+    client.commitEmptyRevisions = async (entries, { signal }) => {
+      entered.resolve();
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    };
+    const run = consumer.runAccount(ACCOUNT_ID);
+    await Promise.race([entered.promise, run]);
+    await consumer.stop();
+    assert.equal((await run).state, 'stopping');
+    assert.equal(posted.length, 0);
+    assert.equal(persistence.cursors.size, 0);
+    assert.equal([...persistence.revisionReads.values()][0].retryRevisionId, ids[0]);
+  });
+
+  test('replays a partial commit without duplicating writes or acknowledgements', async t => {
+    const { consumer, client, ids, writes, write, posted } = emptyCommitHost(3);
+    t.after(() => consumer.stop());
+    const commit = client.commitEmptyRevisions;
+    client.commitEmptyRevisions = async () =>
+      new Map([
+        [ids[0], write(ids[0])],
+        [ids[1], 'deferred'],
+      ]);
+    const notify = () =>
+      consumer.handleAuthenticatedNotification(
+        {
+          notification_type: 'reporting.ledger_changed',
+          idempotency_key: 'partial-empty-commit',
+          account_id: ACCOUNT_ID,
+        },
+        AUTHENTICATION
+      );
+    const partial = await notify();
+    assert.deepEqual(
+      posted.map(status => status.reporting_revision_id),
+      [ids[0]]
+    );
+    assert.equal(partial.changesCheckpoint, undefined);
+    assert.deepEqual(
+      partial.reconciliation.consumerStatuses.map(plan => plan.emptyRevisionCommit),
+      ['committed', 'deferred', 'failed']
+    );
+    client.commitEmptyRevisions = commit;
+    assert.equal((await notify()).state, 'reconciled');
+    assert.deepEqual(writes, ids);
+    assert.equal((await notify()).state, 'duplicate');
+    assert.deepEqual(
+      posted.map(status => status.reporting_revision_id),
+      ids
+    );
+  });
+
+  test('keeps nonempty reads and successors serial, including an uncommitted predecessor', async t => {
+    const { consumer, ids, ledger, responses, serial, batches, writes, posted } = emptyCommitHost(3);
+    t.after(() => consumer.stop());
+    const [nonempty, successor] = ledger.revisions;
+    nonempty.row_count = 1;
+    responses.set(ids[0], exactRevisionResponse(nonempty, [{ impressions: 1 }]));
+    const predecessor = { ...successor, reporting_revision_id: 'earlier', row_count: 1 };
+    responses.set('earlier', exactRevisionResponse(predecessor, [{ impressions: 2 }]));
+    successor.supersedes_reporting_revision_id = predecessor.reporting_revision_id;
+    ledger.revisions.unshift(predecessor);
+    ledger.periods[1].revision_count++;
+    ledger.pagination.total_count++;
+    await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(serial, ids.slice(0, 2));
+    assert.deepEqual(writes, [ids[0], 'earlier', ids[1], ids[2]]);
+    assert.deepEqual(batches, [[ids[2]]]);
+    assert.deepEqual(
+      posted.map(status => status.reporting_revision_id),
+      ids
+    );
+  });
+
+  test('an empty successor hides the rows from a previously committed revision', async t => {
+    const { consumer, ids, ledger, responses, heads, writes, posted } = emptyCommitHost(1);
+    t.after(() => consumer.stop());
+    const [first] = ledger.revisions;
+    first.row_count = 1;
+    responses.set(ids[0], exactRevisionResponse(first, [{ impressions: 1 }]));
+    await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(heads.get(first.period.start), [{ impressions: 1 }]);
+    const next = {
+      ...first,
+      reporting_revision_id: 'replacement',
+      supersedes_reporting_revision_id: ids[0],
+      row_count: 0,
+    };
+    responses.set('replacement', exactRevisionResponse(next));
+    ledger.revisions.push(next);
+    ledger.periods[0].revision_count++;
+    ledger.pagination.total_count++;
+    await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(writes, [ids[0], 'replacement']);
+    assert.deepEqual(heads.get(first.period.start), []);
+    assert.deepEqual(
+      posted.map(status => status.reporting_revision_id),
+      writes
+    );
+  });
+
+  test('excludes a digest mismatch and bounds each batch to 16 validated revisions', async t => {
+    const { consumer, ids, ledger, batches, posted } = emptyCommitHost(18);
+    t.after(() => consumer.stop());
+    ledger.revisions[0].revision_content_sha256 = 'f'.repeat(64);
+    await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(batches, [ids.slice(1, 17), ids.slice(17)]);
+    assert.equal(posted[0].failure_code, 'integrity_mismatch');
+    assert.equal(posted.filter(status => status.consumer_status === 'received').length, 17);
+  });
+
+  test('does not give a batch its own read budget', async t => {
+    const { consumer, client, posted, errors } = emptyCommitHost(17);
+    t.after(() => consumer.stop());
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    const read = client.getMediaBuyDelivery;
+    client.getMediaBuyDelivery = async (...args) => {
+      clock += 10_000;
+      return read(...args);
+    };
+    const commit = client.commitEmptyRevisions;
+    client.commitEmptyRevisions = async entries => {
+      clock += 20_001;
+      return commit(entries);
+    };
+    const { reconciliation } = await consumer.runAccount(ACCOUNT_ID);
+    assert.equal(posted.length, 0);
+    assert.ok(reconciliation.consumerStatuses.every(plan => plan.suppressed === 'local_budget_exhausted'));
+    assert.deepEqual(errors, []);
+  });
+
+  test('without the hook all empty commits stay serial', async t => {
+    const { consumer, client, posted, ids, serial } = emptyCommitHost(3);
+    t.after(() => consumer.stop());
+    delete client.commitEmptyRevisions;
+    await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(serial, ids);
+    assert.deepEqual(
+      posted.map(status => status.reporting_revision_id),
+      ids
+    );
+  });
+});
 
 describe('Reliable Reporting buyer runtime', () => {
   test('resumes after a successfully attested revision across a process restart', async () => {

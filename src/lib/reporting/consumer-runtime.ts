@@ -927,11 +927,23 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           'reporting reconciliation returned a different resolved account than the configured durable partition'
         );
       }
+      const pendingCommit = hasUnconfirmedEmptyCommit(reconciliation);
+      if (pendingCommit && reconciliation.consumerStatuses.some(plan => plan.emptyRevisionCommit === 'failed')) {
+        await reportError(
+          consumerError(
+            'EMPTY_REVISION_COMMIT_FAILED',
+            'one or more empty revision commits failed or returned no valid result'
+          ),
+          context
+        );
+        assertLeaseCurrent();
+      }
       const finishRevisionReads = async () => {
         if (!accounts.has(accountKey)) return;
         assertLeaseCurrent();
         try {
           await persistRevisionReadState({
+            ...(pendingCommit && revisionReadState?.ledgerWalk ? { ledgerWalk: revisionReadState.ledgerWalk } : {}),
             ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
               ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
               : {}),
@@ -947,7 +959,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       if (!retainedWalk) await finishRevisionReads();
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
-      if (checkpoint) {
+      if (checkpoint && !pendingCommit) {
         try {
           await advanceCheckpoint(
             options.persistence.changesCheckpointStore,
@@ -962,7 +974,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           if (retainedWalk) throw error;
           await reportError(error, context);
         }
-      } else if (previous && options.persistence.changesCheckpointStore.clear) {
+      } else if (!pendingCommit && previous && options.persistence.changesCheckpointStore.clear) {
         try {
           assertLeaseCurrent();
           const cleared = await options.persistence.changesCheckpointStore.clear(key, previous.checkpoint, lease);
@@ -1352,12 +1364,21 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       }
       if (accounts.get(runtimeAccountKey(account.consumerScope, account.accountId)) !== account) return null;
       const result = await runSelectedAccount(account, notification.notification_type);
-      if (result.state === 'reconciled' || result.state === 'unchanged') {
+      if (
+        result.state === 'unchanged' ||
+        (result.state === 'reconciled' && !hasUnconfirmedEmptyCommit(result.reconciliation))
+      ) {
         await options.persistence.notifications?.markProcessed(notificationIdentity);
       }
       return result;
     },
   };
+}
+
+function hasUnconfirmedEmptyCommit(result: ReportingReconciliationResult): boolean {
+  return result.consumerStatuses.some(
+    plan => plan.emptyRevisionCommit === 'deferred' || plan.emptyRevisionCommit === 'failed'
+  );
 }
 
 function leaseGuardedCheckpointStore(
@@ -1506,6 +1527,25 @@ function abortableClient(
             params: Parameters<NonNullable<typeof client.syncReportingStatus>>[0],
             options?: { signal?: AbortSignal }
           ) => client.syncReportingStatus!(params, { ...options, signal: signal(options?.signal) }),
+        }
+      : {}),
+    ...(client.commitEmptyRevisions
+      ? {
+          commitEmptyRevisions: async (
+            entries: Parameters<NonNullable<typeof client.commitEmptyRevisions>>[0],
+            options: { signal: AbortSignal }
+          ) => {
+            try {
+              runtimeSignal.throwIfAborted();
+              const results = await client.commitEmptyRevisions!(entries, { signal: signal(options.signal) });
+              runtimeSignal.throwIfAborted();
+              return results;
+            } finally {
+              if (runtimeSignal.aborted && entries.length) {
+                revisionReadObserver?.interrupted(entries[0]!.revision.reporting_revision_id);
+              }
+            }
+          },
         }
       : {}),
     ...(client.getMediaBuyDelivery
