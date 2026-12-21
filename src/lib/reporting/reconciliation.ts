@@ -38,6 +38,7 @@ import {
 const CONSUMER_STATUS_BATCH_MAX = 100;
 const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
 const EMPTY_REVISION_COMMIT_RESERVE_MS = 15_000;
+const EMPTY_REVISION_COMMIT_RESERVE_SHARE = 1 / 12;
 // Share each bounded pass even when the cost of an exact read is unknown.
 const FIRST_READS_PER_RECHECK = 2;
 const DAY_MILLISECONDS = 86_400_000;
@@ -4734,7 +4735,8 @@ export async function reconcileReporting<TCredential = unknown>(
   const revisionBudgetMs = options.ledgerLimits?.maxLoadMs ?? 60_000;
   const revisionDeadline = Date.now() + revisionBudgetMs;
   const readDeadline = options.client.commitEmptyRevisions
-    ? revisionDeadline - Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs / 2)
+    ? revisionDeadline -
+      Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
     : revisionDeadline;
   const plans = evaluated.consumerStatuses;
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
@@ -4884,10 +4886,15 @@ export async function reconcileReporting<TCredential = unknown>(
         revisionDeadline
       )
     : undefined;
+  const flushAtReadCutoff = async () => {
+    if (emptyCommits?.pending() && (budgetExhausted || Date.now() >= readDeadline)) await emptyCommits.flush();
+  };
   for (let position = 0; position < plans.length; position++) {
+    await flushAtReadCutoff();
     if (position === scheduled.length) scheduled = await orderRemainingReads();
     const index = scheduled[position]!;
     await yieldReportingBatch(position);
+    await flushAtReadCutoff();
     const plan = plans[index]!;
     if (!plan.overdue && !(readEarly && plan.requiresConsumption)) continue;
     // A plan suppressed before attestation is not going to be posted whatever
@@ -4940,6 +4947,7 @@ export async function reconcileReporting<TCredential = unknown>(
     if (candidate && emptyCommits && carried.consumerStatus === 'received' && isConsumedRevisionStatement(carried)) {
       if (emptyCommits.enqueue(index, candidate)) await emptyCommits.flush();
     }
+    await flushAtReadCutoff();
   }
   if (emptyCommits?.pending()) await emptyCommits.flush();
   const consumerStatuses = attested;

@@ -407,7 +407,7 @@ function emptyCommitHost(count, maxLoadMs = 180_000) {
 
 describe('empty revision commitments', () => {
   test('aborts an in-flight revision read at the commit reserve', async t => {
-    const { consumer, client, posted, batches } = emptyCommitHost(1, 15_050);
+    const { consumer, client, posted, batches } = emptyCommitHost(1, 600);
     t.after(() => consumer.stop());
     let aborted = false;
     client.getMediaBuyDelivery = async (_request, { signal }) =>
@@ -612,6 +612,48 @@ describe('empty revision commitments', () => {
     assert.equal([...persistence.cursors.values()][0].checkpoint, 'runtime-revision-checkpoint');
   });
 
+  test('flushes before a long unread tail spends the commit reserve', async t => {
+    const { consumer, client, ids, posted, batches, persistence } = emptyCommitHost(257);
+    t.after(() => consumer.stop());
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    const setImmediateBeforeLag = global.setImmediate;
+    let tailYields = 0;
+    let cutoffReachedAt;
+    t.mock.method(global, 'setImmediate', callback => {
+      if (cutoffReachedAt !== undefined) {
+        clock += 16_000;
+        tailYields += 1;
+      }
+      return setImmediateBeforeLag(callback);
+    });
+    const read = client.getMediaBuyDelivery;
+    const reads = [];
+    client.getMediaBuyDelivery = async (...args) => {
+      reads.push(args[0].reporting_revision_id);
+      clock += 165_000;
+      cutoffReachedAt = clock;
+      return read(...args);
+    };
+    const commit = client.commitEmptyRevisions;
+    let commitStartedAt;
+    client.commitEmptyRevisions = async entries => {
+      commitStartedAt = clock;
+      return commit(entries);
+    };
+    const result = await consumer.runAccount(ACCOUNT_ID);
+    assert.deepEqual(reads, [ids[0]]);
+    assert.deepEqual(batches, [[ids[0]]]);
+    assert.equal(commitStartedAt, cutoffReachedAt);
+    assert.ok(tailYields > 0);
+    assert.deepEqual(
+      posted.map(status => status.reporting_revision_id),
+      [ids[0]]
+    );
+    assert.equal(result.changesCheckpoint, 'runtime-revision-checkpoint');
+    assert.equal([...persistence.cursors.values()][0].checkpoint, 'runtime-revision-checkpoint');
+  });
+
   test('defers a slow commit and retains the changes checkpoint', async t => {
     const { consumer, client, posted, persistence } = emptyCommitHost(3);
     t.after(() => consumer.stop());
@@ -635,6 +677,29 @@ describe('empty revision commitments', () => {
       result.reconciliation.consumerStatuses.map(plan => plan.emptyRevisionCommit),
       ['deferred', 'deferred', 'deferred']
     );
+  });
+
+  test('withholds proof when an actual commit exceeds the original deadline', async t => {
+    const { consumer, client, posted, persistence } = emptyCommitHost(1, 600);
+    t.after(() => consumer.stop());
+    let aborted = false;
+    client.commitEmptyRevisions = async (_entries, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            aborted = true;
+            reject(signal.reason);
+          },
+          { once: true }
+        );
+      });
+    const result = await consumer.runAccount(ACCOUNT_ID);
+    assert.equal(aborted, true);
+    assert.equal(result.reconciliation.consumerStatuses[0].emptyRevisionCommit, 'deferred');
+    assert.deepEqual(posted, []);
+    assert.equal(result.changesCheckpoint, undefined);
+    assert.equal(persistence.cursors.size, 0);
   });
 
   test('advances the changes checkpoint when the final empty batch lands within the reserve', async t => {
@@ -661,10 +726,17 @@ describe('empty revision commitments', () => {
     assert.equal([...persistence.cursors.values()][0].checkpoint, 'runtime-revision-checkpoint');
   });
 
-  test('without the hook all empty commits stay serial', async t => {
+  test('without the hook reads keep the full budget and empty commits stay serial', async t => {
     const { consumer, client, posted, ids, serial } = emptyCommitHost(3);
     t.after(() => consumer.stop());
     delete client.commitEmptyRevisions;
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    const read = client.getMediaBuyDelivery;
+    client.getMediaBuyDelivery = async (...args) => {
+      clock += serial.length === 0 ? 170_000 : 1_000;
+      return read(...args);
+    };
     await consumer.runAccount(ACCOUNT_ID);
     assert.deepEqual(serial, ids);
     assert.deepEqual(
