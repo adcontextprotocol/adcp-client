@@ -904,6 +904,7 @@
     "http-message-sig": "0.3.0",
     "jose": "^6.2.10",
     "pg": "^8.23.0",
+    "saxes": "^6.0.0",
     "secure-json-parse": "^4.1.0",
     "semver": "^7.8.5",
     "structured-headers": "2.0.3",
