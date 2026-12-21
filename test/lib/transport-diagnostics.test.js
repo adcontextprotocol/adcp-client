@@ -833,6 +833,23 @@ for (const [format, loadApi] of Object.entries(streamApis)) {
     assert.equal(done.url, 'https://seller.example/mcp', 'query string is stripped');
   });
 
+  test(`${format}: stream duration stays nonnegative when the wall clock moves backward`, async t => {
+    const api = await loadApi();
+    const wallNow = Date.now.bind(Date);
+    let clockOffsetMs = 0;
+    t.mock.method(Date, 'now', () => wallNow() + clockOffsetMs);
+    const { stream, controller } = controlledStream();
+    const { events, response } = await runStreamed(api, async () => new Response(stream, { headers: sseHeaders }));
+    const reader = response.body.getReader();
+    controller().enqueue(new Uint8Array([1]));
+    assert.equal((await reader.read()).value.byteLength, 1);
+    clockOffsetMs = -60_000;
+    controller().close();
+    assert.equal((await reader.read()).done, true);
+    await waitFor(() => completions(events).length === 1);
+    assert.equal(completions(events)[0].durationMs >= events[1].durationMs, true);
+  });
+
   test(`${format}: streamed body error reports errored and rethrows the same error`, async () => {
     const api = await loadApi();
     const boom = new Error('upstream exploded Bearer abc.def https://x.example/p?token=s');
