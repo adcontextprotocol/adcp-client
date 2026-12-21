@@ -1,7 +1,7 @@
 # AdCP Type Summary
 
 > Generated at: 2026-12-21
-> @adcp/sdk v17.5.28
+> @adcp/sdk v17.5.29
 
 Curated reference of the types that matter for using the AdCP client. For full generated types see `src/lib/types/tools.generated.ts` and `src/lib/types/core.generated.ts`.
 
