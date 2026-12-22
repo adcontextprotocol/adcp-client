@@ -752,6 +752,49 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
     assert.equal(pending.entries.size, 0, 'and once confirmed it is forgotten');
   });
 
+  test('an unchanged seller ledger leaf clears its exact pending statement', async () => {
+    const seller = await harness();
+    const expected = [expectedPeriod(seller.request, seller.anchor)];
+    await seller.producer.planObligations(new Date(seller.anchor + DAY).toISOString());
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + DAY + HOUR), maxIterations: 2 });
+    const at = seller.anchor + DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const pending = pendingConsumerStatusStore();
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    await seller.reconcile(at, expected, { pendingConsumerStatusStore: pending });
+    assert.equal(pending.entries.size, 1);
+    seller.client.syncReportingStatus = post;
+    const result = await seller.reconcile(at + HOUR, expected, { pendingConsumerStatusStore: pending });
+    assert.equal(result.consumerStatuses[0].suppressed, 'unchanged');
+    assert.deepEqual(result.failedConsumerStatuses, []);
+    assert.equal(pending.entries.size, 0);
+  });
+
+  test('a seller ledger digest conflict retains and flags its pending statement', async () => {
+    const seller = await harness();
+    const expected = [expectedPeriod(seller.request, seller.anchor)];
+    await seller.producer.planObligations(new Date(seller.anchor + DAY).toISOString());
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + DAY + HOUR), maxIterations: 2 });
+    const at = seller.anchor + DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const pending = pendingConsumerStatusStore();
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    await seller.reconcile(at, expected, { pendingConsumerStatusStore: pending });
+    seller.store.consumerStatements[0].observed_revision_content_sha256 = 'ab'.repeat(32);
+    seller.client.syncReportingStatus = post;
+    const result = await seller.reconcile(at + HOUR, expected, { pendingConsumerStatusStore: pending });
+    assert.equal(result.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+    assert.equal(pending.entries.size, 1);
+  });
+
   test('one pathologically paginating revision does not starve the next one', async () => {
     const seller = await harness();
     await seller.producer.planObligations(new Date(seller.anchor + 2 * DAY).toISOString());
