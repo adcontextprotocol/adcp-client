@@ -425,6 +425,15 @@ describe('auth refusal classifier (parity with the hosted registry)', () => {
     assert.equal(isAuthenticationRejection({ error: '{"error":"signed_out"}' }), true);
     assert.equal(isAuthenticationRejection({ error: 'missing bearer token' }), true);
     assert.equal(isAuthenticationRejection({ error: 'PRODUCT_NOT_FOUND' }), false);
+    assert.equal(isAuthenticationRejection({ error: 'status code: 500 signed_out' }), false);
+    assert.equal(isAuthenticationRejection({ error: '{"statusCode":403}' }), true);
+  });
+
+  test('stays fast on long agent-controlled error text', () => {
+    const started = Date.now();
+    isAuthenticationRejection({ error: 'status' + ' '.repeat(100_000) + 'x' });
+    isAuthenticationRejection({ error: 'status'.repeat(50_000) });
+    assert.ok(Date.now() - started < 1000);
   });
 
   test('credentials come from auth, per-agent auth, or a credential header', () => {
