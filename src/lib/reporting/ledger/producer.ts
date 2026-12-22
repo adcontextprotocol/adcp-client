@@ -417,12 +417,15 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       const existingByAccount = new Map<string, Map<string, number[]>>();
       const schedules = new Map<string, ReturnType<typeof reportingPeriodSchedule>>();
       const localSubdaySchedules = new Map<string, ReturnType<typeof reportingPeriodSchedule>>();
+      let plannedConfigurations = 0;
       // Reserve open sub-day periods before planning elapsed periods and history.
       for (const planningPass of ['open', 'live', 'history'] as const) {
         const historyPass = planningPass === 'history';
         for (const configuration of configurations) {
           if (planOptions.configurationId && configuration.configurationId !== planOptions.configurationId) continue;
-          await new Promise<void>(resolve => setImmediate(resolve));
+          if (configurations.length >= 32 && ++plannedConfigurations % 8 === 0) {
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
           const successor = successors.get(configuration.configurationId);
           const anchor = instant(configuration.schedule.anchor, 'schedule.anchor');
           const effectiveFrom = configuration.historyStart
