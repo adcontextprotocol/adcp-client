@@ -4995,6 +4995,34 @@ export async function reconcileReporting<TCredential = unknown>(
     key: ReportingPendingConsumerStatusKey;
     pending: ReportingPendingConsumerStatus;
   }> = [];
+  const conflictingChains = new Set<string>();
+  if (store) {
+    const recordedById = new Map((ledger.consumerStatuses ?? []).map(status => [status.reporting_status_id, status]));
+    for (const plan of consumerStatuses) {
+      const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+      const pending = await store.get(key);
+      if (!pending) continue;
+      const statusId = pending.statement.reporting_status_id;
+      if (typeof statusId !== 'string') continue;
+      const recorded = recordedById.get(statusId);
+      if (!recorded) continue;
+      if (sameRecordedConsumerStatus(pending.statement, recorded)) {
+        confirmed.push({ key, pending });
+      } else {
+        conflictingChains.add(canonical(key));
+        failedConsumerStatuses.push({
+          plan,
+          reportingStatusId: statusId,
+          errors: [
+            {
+              code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+              message: 'seller recorded different content for the pending reporting status ID',
+            },
+          ],
+        });
+      }
+    }
+  }
   // `batch_identity`: "A batch MUST contain at most one statement for each
   // logical chain ... sellers reject every duplicate-chain entry in that batch
   // without evaluating their supersession order." Two expected periods can
@@ -5017,6 +5045,8 @@ export async function reconcileReporting<TCredential = unknown>(
   const owed: ReportingConsumerStatusPlanV1[] = [];
   const claimedChains = new Set<string>();
   for (const plan of consumerStatuses) {
+    if (conflictingChains.has(canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan))))
+      continue;
     if (!postsNow(plan) || plan.suppressed !== undefined) continue;
     const chain = canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan));
     if (claimedChains.has(chain)) {
@@ -5127,9 +5157,20 @@ export async function reconcileReporting<TCredential = unknown>(
       // buyer that silently loses one believes it discharged a duty it did not.
       posted.forEach((plan, index) => {
         const result = results[index] as
-          | { result?: string; reporting_status_id?: unknown; errors?: unknown }
+          | {
+              result?: string;
+              reporting_status_id?: unknown;
+              consumer_status?: ReportingConsumerStatus;
+              errors?: unknown;
+            }
           | undefined;
-        if (result && ['recorded', 'unchanged'].includes(result.result ?? '')) {
+        if (
+          result &&
+          ['recorded', 'unchanged'].includes(result.result ?? '') &&
+          result.consumer_status &&
+          sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
+          (!Array.isArray(result.errors) || result.errors.length === 0)
+        ) {
           postedConsumerStatuses.push(plan);
           // Confirmed durable at the seller, so it is no longer pending. A
           // failure deliberately leaves it, because the next run must retry
@@ -5142,10 +5183,21 @@ export async function reconcileReporting<TCredential = unknown>(
         }
         failedConsumerStatuses.push({
           plan,
-          ...(typeof result?.reporting_status_id === 'string' ? { reportingStatusId: result.reporting_status_id } : {}),
+          ...(typeof result?.reporting_status_id === 'string'
+            ? { reportingStatusId: result.reporting_status_id }
+            : typeof result?.consumer_status?.reporting_status_id === 'string'
+              ? { reportingStatusId: result.consumer_status.reporting_status_id }
+              : {}),
           // Bounded: seller objects of arbitrary size and shape that land
           // wherever the adopter logs its reconciliation result.
-          errors: Array.isArray(result?.errors) ? result.errors.slice(0, 16) : [],
+          errors: Array.isArray(result?.errors)
+            ? result.errors.slice(0, 16)
+            : [
+                {
+                  code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+                  message: 'seller did not acknowledge the exact submitted reporting status',
+                },
+              ],
         });
       });
     }
@@ -5784,6 +5836,16 @@ const REPLAYABLE_STATEMENT_KEYS = new Set([
   'mismatch_code',
   'failure_code',
 ]);
+
+function sameRecordedConsumerStatus(pending: Record<string, unknown>, recorded: ReportingConsumerStatus): boolean {
+  if (pending.reporting_status_id !== recorded.reporting_status_id) return false;
+  if (Object.keys(pending).some(key => !REPLAYABLE_STATEMENT_KEYS.has(key))) return false;
+  const recordedStatement = recorded as unknown as Record<string, unknown>;
+  const keys = [...REPLAYABLE_STATEMENT_KEYS].filter(
+    key => Object.hasOwn(pending, key) || Object.hasOwn(recordedStatement, key)
+  );
+  return keys.every(key => same(pending[key], recordedStatement[key]));
+}
 
 function replayMatchesPlan(
   statement: Record<string, unknown>,
