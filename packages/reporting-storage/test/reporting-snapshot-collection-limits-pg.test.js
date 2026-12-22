@@ -140,6 +140,56 @@ test(
       const delta = await store.createSnapshot({ ...statusQuery, changes_after: snapshot.changesCheckpoint });
       assert.equal(delta.consumerStatuses.length, 1);
       assert.equal(delta.consumerStatusProjection.length, 10001);
+
+      let boundarySnapshot = expanded;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const microseconds = Number(boundarySnapshot.ledgerAsOf.match(/\.(\d{6})Z$/)?.[1]);
+        if (microseconds > 0 && microseconds < 999999) break;
+        boundarySnapshot = await store.createSnapshot(statusQuery);
+      }
+      const microseconds = Number(boundarySnapshot.ledgerAsOf.match(/\.(\d{6})Z$/)?.[1]);
+      assert.ok(microseconds > 0 && microseconds < 999999);
+      await pool.query(
+        `WITH boundary AS (
+           SELECT step, $1::timestamptz + step * INTERVAL '1 microsecond' AS recorded_at
+             FROM generate_series(-1, 1) AS steps(step)
+         )
+         INSERT INTO adcp_reporting_consumer_statuses
+           (account_id, consumer_id, consumer_status_id, chain_key, obligation_id,
+            semantic_fingerprint, data, created_at, recorded_at)
+         SELECT status.account_id, status.consumer_id, 'limit_boundary_' || boundary.step,
+                'limit_boundary_chain_' || boundary.step, status.obligation_id,
+                'limit_boundary_fingerprint_' || boundary.step,
+                status.data || jsonb_build_object(
+                  'reporting_status_id', 'limit_boundary_' || boundary.step,
+                  'recorded_at', to_char(boundary.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                  'status_as_of', to_char(boundary.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),
+                clock_timestamp(), boundary.recorded_at
+           FROM adcp_reporting_consumer_statuses status CROSS JOIN boundary
+          WHERE status.consumer_status_id = 'limit_status_1'`,
+        [boundarySnapshot.ledgerAsOf]
+      );
+      const fullBoundary = await store.createSnapshot(statusQuery);
+      assert.deepEqual(
+        fullBoundary.consumerStatuses
+          .map(status => status.reporting_status_id)
+          .filter(id => id.startsWith('limit_boundary_'))
+          .sort(),
+        ['limit_boundary_-1', 'limit_boundary_0', 'limit_boundary_1']
+      );
+      const boundaryDelta = await store.createSnapshot({
+        ...statusQuery,
+        changes_after: boundarySnapshot.changesCheckpoint,
+      });
+      assert.deepEqual(
+        boundaryDelta.consumerStatuses.map(status => status.reporting_status_id),
+        ['limit_boundary_1']
+      );
+      assert.equal(boundaryDelta.consumerStatusProjection.length, 10004);
+      await pool.query(
+        `DELETE FROM adcp_reporting_consumer_statuses
+          WHERE consumer_status_id IN ('limit_boundary_-1', 'limit_boundary_0', 'limit_boundary_1')`
+      );
     });
 
     await t.test('combined collections persist and replay across shards', async () => {

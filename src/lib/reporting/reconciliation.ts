@@ -19,6 +19,7 @@ import type {
 import { generateIdempotencyKey } from '../utils/idempotency';
 import { canonicalize } from '../utils/jcs';
 import { reportingMaxPageSize } from './pagination';
+import { compareReportingInstants } from './ledger/instant';
 import { REPORTING_LEDGER_CAPACITY_ERROR_CODE } from './ledger/types';
 import {
   detectReportingContentMismatch,
@@ -1700,7 +1701,7 @@ export async function loadReportingLedgerVerificationScope(
   if (
     ledger.accountId !== previous.accountId ||
     ledger.ledgerSnapshotId === previous.ledgerSnapshotId ||
-    !(Date.parse(ledger.ledgerAsOf) >= Date.parse(previous.ledgerAsOf))
+    compareReportingInstants(ledger.ledgerAsOf, previous.ledgerAsOf) <= 0
   ) {
     throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'verification requires a fresh scoped ledger snapshot');
   }
