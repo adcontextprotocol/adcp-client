@@ -67,10 +67,14 @@ const HTTP_STATUS_IN_TEXT: readonly RegExp[] = [
   // "(HTTP 401)", "HTTP/1.1 403"
   /\bHTTP(?:\/\d(?:\.\d)?)?\s+([1-5]\d\d)\b/i,
   // "status 401", "status code: 500", "\"statusCode\":403"
-  /\bstatus[_\s]?(?:code)?"?\s*[:=]?\s*"?([1-5]\d\d)\b/i,
+  // Bounded whitespace runs keep the match linear on agent-controlled text.
+  /\bstatus(?:[_\s]?code)?"?\s{0,3}[:=]?\s{0,3}"?([1-5]\d\d)\b/i,
   // "401 Unauthorized", "500 Internal Server Error"
   /\b([1-5]\d\d)\s+(?:unauthorized|forbidden|bad request|not found|internal server error|bad gateway|service unavailable|gateway timeout|too many requests)\b/i,
 ];
+
+/** How much of an error message the classifier reads. */
+const MAX_ERROR_TEXT = 4096;
 
 /** Credential-refusal tokens in a transport error body. */
 const AUTH_REJECTION_TOKENS: readonly RegExp[] = [
@@ -137,7 +141,8 @@ export function isAuthenticationRejection(evidence: AuthRejectionEvidence): bool
   const code = adcpErrorCode(evidence);
   if (code) return AUTH_ERROR_CODES.has(code.toUpperCase());
 
-  const text = typeof evidence.error === 'string' ? evidence.error : '';
+  // Agent-controlled text: classify on a bounded prefix.
+  const text = typeof evidence.error === 'string' ? evidence.error.slice(0, MAX_ERROR_TEXT) : '';
   const status = structuredHttpStatus(evidence) ?? httpStatusFromText(text);
   if (status !== undefined && status >= 400) return AUTH_HTTP_STATUSES.has(status);
 
