@@ -1067,6 +1067,20 @@ describe('Reliable Reporting buyer runtime', () => {
       persistence.cursors.set(key, prior);
       const work = revisionWork(1);
       const ledger = revisionLedgerPage(work);
+      if (recovery === 'checkpoint conflict') {
+        ledger.consumer_statuses.push({
+          reporting_status_id: 'runtime-unrelated-status',
+          account_id: ACCOUNT_ID,
+          delivery_config_id: 'other-delivery-config',
+          delivery_config_version: 1,
+          report_definition_id: 'other-report-definition',
+          period: work[0].obligation.period,
+          consumer_status: 'unreadable',
+          reporting_revision_id: 'other-revision',
+          status_as_of: '2026-09-05T00:00:00.000Z',
+          recorded_at: '2026-09-05T00:00:00.000Z',
+        });
+      }
       const interrupted = deferred();
       const calls = [];
       const reads = [];
@@ -1090,8 +1104,12 @@ describe('Reliable Reporting buyer runtime', () => {
             revisions: cursor === 'last' ? ledger.revisions : [],
             pagination:
               cursor === 'last'
-                ? { total_count: 2, has_more: false }
-                : { total_count: 2, has_more: true, cursor: cursor ? 'last' : 'middle' },
+                ? { total_count: 2 + ledger.consumer_statuses.length, has_more: false }
+                : {
+                    total_count: 2 + ledger.consumer_statuses.length,
+                    has_more: true,
+                    cursor: cursor ? 'last' : 'middle',
+                  },
           };
         },
         async getMediaBuyDelivery({ reporting_revision_id }, { signal }) {
@@ -1126,6 +1144,20 @@ describe('Reliable Reporting buyer runtime', () => {
       assert.equal(persistence.revisionReads.get(key).retryRevisionId, work[0].revision.reporting_revision_id);
       assert.equal(duringRead?.ledgerWalk?.cursor, 'last');
       assert.deepEqual(duringRead.ledgerWalk.revisions, []);
+      if (recovery === 'checkpoint conflict') {
+        persistence.pendingConsumerStatusStore.findPending = async keys => ({
+          entries: [
+            {
+              key: keys[0],
+              pending: {
+                statement: { reporting_status_id: 'runtime-unrecorded-status' },
+                claimFingerprint: 'a'.repeat(64),
+              },
+            },
+          ],
+          cursor: 'b'.repeat(64),
+        });
+      }
       if (recovery === 'local callback') {
         seller.reconciliation.expectedPeriods = [
           { ...work[0].expected, currentFigures: { measuredPacing: async () => 'measured' } },
@@ -1169,6 +1201,7 @@ describe('Reliable Reporting buyer runtime', () => {
         assert.equal(processed.mock.callCount(), 0);
         assert.equal(persistence.revisionReads.get(key).ledgerWalk.cursor, 'last');
         assert.equal(persistence.revisionReads.get(key).retryRevisionId, reads[0]);
+        assert.equal(persistence.revisionReads.get(key).pendingStatusCursor, 'b'.repeat(64));
         return;
       }
       const result = await next.runAccount(ACCOUNT_ID, 'reporting.ledger_changed');

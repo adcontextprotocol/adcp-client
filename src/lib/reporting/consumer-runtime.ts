@@ -991,12 +991,17 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         );
         assertLeaseCurrent();
       }
-      const finishRevisionReads = async () => {
+      const finishRevisionReads = async (retainCheckpointState = false) => {
         if (!accounts.has(accountKey)) return;
         assertLeaseCurrent();
         try {
           await persistRevisionReadState({
-            ...(pendingCommit && revisionReadState?.ledgerWalk ? { ledgerWalk: revisionReadState.ledgerWalk } : {}),
+            ...((pendingCommit || retainCheckpointState) && revisionReadState?.ledgerWalk
+              ? { ledgerWalk: revisionReadState.ledgerWalk }
+              : {}),
+            ...(retainCheckpointState && revisionReadState?.retryRevisionId
+              ? { retryRevisionId: revisionReadState.retryRevisionId }
+              : {}),
             ...((reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor)
               ? { pendingStatusCursor: reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor }
               : {}),
@@ -1012,8 +1017,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         }
       };
       const retainedWalk = revisionReadState?.ledgerWalk?.validatedAgainst;
-      if (!retainedWalk || reconciliation.pendingStatusCursor !== revisionReadState?.pendingStatusCursor)
-        await finishRevisionReads();
+      if (!retainedWalk) await finishRevisionReads();
+      else if (reconciliation.pendingStatusCursor !== revisionReadState?.pendingStatusCursor)
+        await finishRevisionReads(true);
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
       if (checkpoint && !pendingCommit) {
