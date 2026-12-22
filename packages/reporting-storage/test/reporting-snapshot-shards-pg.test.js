@@ -35,7 +35,7 @@ test(
     skip: !databaseUrl && 'PostgreSQL URL not set',
     timeout: 600_000,
   },
-  async () => {
+  async t => {
     const source = require('@adcp/sdk/reporting/source');
     const { loadReportingLedger } = require('@adcp/sdk');
     const request = source.redactedReportingSourceRequestV1();
@@ -222,5 +222,82 @@ test(
       [configurationId, 'b'.repeat(8 * 1024 * 1024)]
     );
     await assert.rejects(() => store.createSnapshot(query), /snapshot exceeds the byte limit/);
+    await pool.query(
+      `UPDATE adcp_reporting_configurations
+        SET data = data #- '{sourceScope,shardEvidence}'
+        WHERE configuration_id = $1`,
+      [configurationId]
+    );
+    let largestResultBytes = 0;
+    const measuredPool = {
+      query: (...args) => pool.query(...args),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: async (...args) => {
+            const result = await client.query(...args);
+            if (args[0].includes('SELECT data FROM adcp_reporting_')) {
+              largestResultBytes = Math.max(largestResultBytes, Buffer.byteLength(JSON.stringify(result.rows), 'utf8'));
+            }
+            return result;
+          },
+          release: error => client.release(error),
+        };
+      },
+    };
+    const measuredStore = new ledger.PostgresReportingLedgerStore(measuredPool, { acknowledgeIsolatedDatabase: true });
+    const assertBoundedOverflow = async source => {
+      largestResultBytes = 0;
+      const baseline = process.memoryUsage().heapUsed;
+      let peak = baseline;
+      const sampler = setInterval(() => {
+        peak = Math.max(peak, process.memoryUsage().heapUsed);
+      }, 5);
+      try {
+        await assert.rejects(
+          () => measuredStore.createSnapshot(query),
+          error => {
+            const cause = error.cause ?? error;
+            assert.equal(cause.message, 'Reporting ledger snapshot exceeds the expanded byte limit');
+            return true;
+          }
+        );
+      } finally {
+        clearInterval(sampler);
+      }
+      peak = Math.max(peak, process.memoryUsage().heapUsed);
+      assert.ok(largestResultBytes <= 8 * 1024 * 1024, `${source} result held ${largestResultBytes} bytes`);
+      assert.ok(peak - baseline <= 384 * 1024 * 1024, `${source} heap grew ${peak - baseline} bytes`);
+      process.stdout.write(
+        `${source} overflow: largest result ${largestResultBytes} bytes; peak heap growth ${peak - baseline} bytes\n`
+      );
+    };
+    await t.test('obligation fetch rejects a source above 128 MiB with bounded memory', async () => {
+      await pool.query(
+        `UPDATE adcp_reporting_obligations
+          SET data = data || jsonb_build_object('oversizedEvidence', repeat('o', 1048576))
+          WHERE obligation_id = ANY($1::text[])`,
+        [Array.from({ length: 160 }, (_, index) => `${accountId}-${index}`)]
+      );
+      try {
+        await assertBoundedOverflow('obligation');
+      } finally {
+        await pool.query(
+          `UPDATE adcp_reporting_obligations
+            SET data = data - 'oversizedEvidence'
+            WHERE obligation_id = ANY($1::text[])`,
+          [Array.from({ length: 160 }, (_, index) => `${accountId}-${index}`)]
+        );
+      }
+    });
+    await t.test('issue fetch rejects a source above 128 MiB with bounded memory', async () => {
+      await pool.query(
+        `UPDATE adcp_reporting_issues
+          SET data = jsonb_set(data, '{detail,evidence}', to_jsonb(repeat('i', 1048576)))
+          WHERE issue_id = ANY($1::text[])`,
+        [Array.from({ length: 160 }, (_, index) => `${accountId}-issue-${index}`)]
+      );
+      await assertBoundedOverflow('issue');
+    });
   }
 );
