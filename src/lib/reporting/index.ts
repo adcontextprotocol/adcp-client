@@ -17,6 +17,7 @@ export {
   isReportingRevisionContentRejectedError,
   isReportingRevisionReadDeferredError,
   loadReportingLedger,
+  loadReportingLedgerVerificationScope,
   reconcileReporting,
 } from './reconciliation';
 export {

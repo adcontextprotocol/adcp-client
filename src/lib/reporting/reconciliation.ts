@@ -19,6 +19,7 @@ import type {
 import { generateIdempotencyKey } from '../utils/idempotency';
 import { canonicalize } from '../utils/jcs';
 import { reportingMaxPageSize } from './pagination';
+import { REPORTING_LEDGER_CAPACITY_ERROR_CODE } from './ledger/types';
 import {
   detectReportingContentMismatch,
   type ReportingContractFactsV1,
@@ -1109,7 +1110,7 @@ export class ReportingReconciliationError extends Error {
     if (failure) {
       this.failure_kind = failure.failure_kind;
       this.errors = failure.errors;
-      this.retryable = true;
+      if (code !== REPORTING_LEDGER_CAPACITY_ERROR_CODE) this.retryable = true;
     }
   }
 }
@@ -1678,6 +1679,34 @@ export async function loadReportingLedger(
   });
 }
 
+export async function loadReportingLedgerVerificationScope(
+  client: ReportingReconciliationClient,
+  request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
+  previous: Pick<ReportingLedger, 'accountId' | 'ledgerSnapshotId' | 'ledgerAsOf'>,
+  scope: { deliveryConfigId: string; period: { start: string; end: string } },
+  limits: ReportingLedgerLimits
+): Promise<ReportingLedger> {
+  const ledger = await loadReportingLedger(
+    client,
+    {
+      ...request,
+      delivery_config_ids: [scope.deliveryConfigId],
+      period: scope.period,
+      changes_after: undefined,
+    },
+    0,
+    limits
+  );
+  if (
+    ledger.accountId !== previous.accountId ||
+    ledger.ledgerSnapshotId === previous.ledgerSnapshotId ||
+    !(Date.parse(ledger.ledgerAsOf) >= Date.parse(previous.ledgerAsOf))
+  ) {
+    throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'verification requires a fresh scoped ledger snapshot');
+  }
+  return ledger;
+}
+
 async function walkReportingLedger(
   client: ReportingReconciliationClient,
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
@@ -1787,7 +1816,11 @@ async function walkReportingLedger(
         }
         if (response.status !== 'completed' || response.view !== 'periods') {
           throw new ReportingReconciliationError(
-            'STATUS_READ_FAILED',
+            response.status === 'failed' &&
+              'errors' in response &&
+              response.errors?.some(error => error.code === REPORTING_LEDGER_CAPACITY_ERROR_CODE)
+              ? REPORTING_LEDGER_CAPACITY_ERROR_CODE
+              : 'STATUS_READ_FAILED',
             'get_reporting_status did not return a completed periods view',
             response.status === 'failed' && 'failure_kind' in response && 'errors' in response
               ? { failure_kind: response.failure_kind, errors: response.errors }

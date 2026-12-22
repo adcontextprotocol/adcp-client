@@ -13,11 +13,38 @@ const {
   createReportingManifestInspector,
   evaluateReportingLedger,
   loadReportingLedger,
+  loadReportingLedgerVerificationScope,
   reconcileReporting,
   ReportingInspectionError,
   withMCPConnectionScope,
 } = require('@adcp/sdk');
 const { TOOL_RESPONSE_SCHEMAS, getCanonicalToolValidator } = require('@adcp/sdk/schemas');
+
+test('verification reads one configuration and period from a larger account window', async () => {
+  const requested = [];
+  const client = {
+    async getReportingStatus(request) {
+      requested.push(request);
+      const page = response();
+      page.ledger_snapshot_id = 'verification-snapshot';
+      page.ledger_as_of = '2026-09-02T00:01:00Z';
+      page.pagination.total_count = 3;
+      return page;
+    },
+  };
+  const ledger = await loadReportingLedgerVerificationScope(
+    client,
+    { account: { account_id: 'account-1' } },
+    { accountId: 'account-1', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-09-02T00:00:00Z' },
+    { deliveryConfigId: 'billing-feed', period: { start: period.start, end: period.end } },
+    { maxPages: 12, maxLoadMs: 15_000 }
+  );
+  assert.equal(requested.length, 1);
+  assert.deepEqual(requested[0].delivery_config_ids, ['billing-feed']);
+  assert.deepEqual(requested[0].period, { start: period.start, end: period.end });
+  assert.equal(ledger.ledgerSnapshotId, 'verification-snapshot');
+  assert.equal(ledger.obligations.length, 1);
+});
 
 const period = {
   start: '2026-08-01T00:00:00Z',

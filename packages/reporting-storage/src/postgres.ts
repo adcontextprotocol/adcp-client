@@ -26,6 +26,8 @@ import {
   REPORTING_CONSUMER_STATUS_MAX_BYTES,
   REPORTING_LEDGER_AUTHORITY,
   ReportingLedgerSnapshotUnavailableError,
+  ReportingLedgerCapacityError,
+  isReportingLedgerCapacityError,
   ReportingConsumerStatusConflictError,
   ReportingLedgerContinuityError,
   ReportingLedgerLeaseLostError,
@@ -660,7 +662,7 @@ CREATE TABLE IF NOT EXISTS adcp_reporting_snapshot_shards (
   PRIMARY KEY (snapshot_id, ordinal)
 )`.trim();
 export const REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION = `
-CREATE INDEX IF NOT EXISTS adcp_reporting_consumer_statuses_snapshot_scope
+CREATE INDEX CONCURRENTLY IF NOT EXISTS adcp_reporting_consumer_statuses_snapshot_scope
   ON adcp_reporting_consumer_statuses (account_id, consumer_id, recorded_at, consumer_status_id)
 `.trim();
 const SNAPSHOT_SHARD_TARGET_BYTES = 4 * 1024 * 1024;
@@ -848,7 +850,6 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
     REPORTING_LEDGER_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
     REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
-    REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
   ]);
   /**
    * This store records issue-lifecycle events and serves them to the issue observer (adcp-client#3648).
@@ -4929,7 +4930,7 @@ ${managedDueArm}       )
         const readBudget: SnapshotReadBudget = { bytes: 0 };
         const configurations = await this.listSnapshotConfigurations(client, query, ledgerAsOf);
         if (configurations.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the configuration limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the configuration limit');
         }
         let obligations = await this.listSnapshotObligations(client, query, ledgerAsOf, readBudget, changesAfter);
         if (managedInstalled && changesAfter) {
@@ -5052,7 +5053,7 @@ ${managedDueArm}       )
           ? await this.listTombstonedAcceptedSubjects(client, query, obligationIds, false, ledgerAsOf)
           : { subjects: [], complete: true };
         if (!acceptedTombstones.complete) {
-          throw new Error('Reporting ledger snapshot exceeds the accepted subject limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the accepted subject limit');
         }
         const tombstonedAcceptedSubjects = acceptedTombstones.subjects;
         // Conclusions survive their evidence: a pruned successful
@@ -5089,7 +5090,7 @@ ${managedDueArm}       )
           receiptProjection.length > MAX_SNAPSHOT_ITEMS ||
           adjustmentReceiptProjection.length > MAX_SNAPSHOT_ITEMS
         ) {
-          throw new Error('Reporting ledger snapshot exceeds the managed projection limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the managed projection limit');
         }
         if (
           managedBindings.length > MAX_SNAPSHOT_ITEMS ||
@@ -5098,7 +5099,7 @@ ${managedDueArm}       )
           receipts.length > MAX_SNAPSHOT_ITEMS ||
           adjustmentReceipts.length > MAX_SNAPSHOT_ITEMS
         ) {
-          throw new Error('Reporting ledger snapshot exceeds the managed item limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the managed item limit');
         }
         // Filter the same composite health that the handler emits so cursor
         // counts and pages remain truthful for both Core and Managed stores.
@@ -5242,7 +5243,7 @@ ${managedDueArm}       )
     const snapshotJson = sharded ? JSON.stringify(sharded.root) : compactJson;
     const snapshotBytes = sharded?.bytes ?? compactBytes;
     if (!sharded && snapshotBytes > MAX_SNAPSHOT_BYTES)
-      throw new Error('Reporting ledger snapshot exceeds the byte limit');
+      throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
     if (query.view === 'summary') return snapshot;
     return this.transaction(
       async client => {
@@ -5262,11 +5263,11 @@ ${managedDueArm}       )
           [query.account_id]
         );
         if (Number(active.rows[0]?.count ?? 0) >= MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT) {
-          throw new Error('Reporting ledger snapshot capacity is exhausted');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot capacity is exhausted');
         }
         const activeSnapshotBytes = Number(active.rows[0]?.bytes ?? 0);
         if (activeSnapshotBytes + snapshotBytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
-          throw new Error('Reporting ledger snapshot byte capacity is exhausted');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot byte capacity is exhausted');
         }
         await client.query(
           `INSERT INTO adcp_reporting_snapshots
@@ -6781,6 +6782,7 @@ ${managedDueArm}       )
         error instanceof ReportingLedgerIssueIntegrityError ||
         error instanceof ReportingLedgerPeriodRetiredError ||
         error instanceof ReportingLedgerSnapshotUnavailableError ||
+        isReportingLedgerCapacityError(error) ||
         error instanceof ReportingConsumerStatusConflictError ||
         isReportingRowStoreError(error)
       ) {
@@ -6853,11 +6855,11 @@ async function collectSnapshotRows<Row, Key extends SnapshotRowKey>(
     for (const key of pending) {
       const bytes = Number(key.byte_count);
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_SNAPSHOT_BYTES) {
-        throw new Error('Reporting ledger snapshot exceeds the byte limit');
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
       }
       if (selected.length && selectedBytes + bytes > SNAPSHOT_FETCH_TARGET_BYTES) break;
       if (budget.bytes + selectedBytes + bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-        throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
       }
       selected.push(key);
       selectedBytes += bytes;
@@ -6868,7 +6870,7 @@ async function collectSnapshotRows<Row, Key extends SnapshotRowKey>(
     const actualBytes = rows.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(row), 'utf8'), 0);
     budget.bytes += Math.max(selectedBytes, actualBytes);
     if (budget.bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-      throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+      throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
     }
     collected.push(...rows);
     cursor = selected[selected.length - 1];
@@ -6882,7 +6884,7 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
 } {
   const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
   if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
   }
   const metadata = { ...snapshot } as Record<string, unknown>;
   const shards: Array<{ data: ReportingLedgerSnapshotShardV1; bytes: number }> = [];
@@ -6898,7 +6900,8 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
       if (!group.length) return;
       const data: ReportingLedgerSnapshotShardV1 = { field, values: group };
       const bytes = Buffer.byteLength(JSON.stringify(data), 'utf8');
-      if (bytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+      if (bytes > MAX_SNAPSHOT_BYTES)
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
       shards.push({ data, bytes });
       group = [];
       groupBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
@@ -6908,7 +6911,8 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
       if (group.length && groupBytes + valueBytes > SNAPSHOT_SHARD_TARGET_BYTES) flush();
       group.push(value);
       groupBytes += valueBytes;
-      if (groupBytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+      if (groupBytes > MAX_SNAPSHOT_BYTES)
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
     }
     flush();
   }
@@ -6919,10 +6923,11 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
     fields,
   };
   const rootBytes = Buffer.byteLength(JSON.stringify(root), 'utf8');
-  if (rootBytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+  if (rootBytes > MAX_SNAPSHOT_BYTES)
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
   const bytes = rootBytes + shards.reduce((sum, shard) => sum + shard.bytes, 0);
   if (bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
   }
   return { root, shards, bytes };
 }
@@ -6963,7 +6968,7 @@ function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): St
   if (snapshot.obligations.length < 2) return snapshot;
   const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
   if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
   }
   const indexesByConfiguration = new Map<string, number[]>();
   for (const [index, obligation] of snapshot.obligations.entries()) {

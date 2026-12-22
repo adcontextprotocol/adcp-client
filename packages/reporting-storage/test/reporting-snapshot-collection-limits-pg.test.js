@@ -27,6 +27,7 @@ test(
     });
     await bootstrap.query(`CREATE SCHEMA "${schema}"`);
     await pool.query(reportingLedgerMigrationForTest(ledger));
+    await pool.query(ledger.REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION);
     const store = newReportingLedgerStoreForTest(ledger, pool, { acknowledgeIsolatedDatabase: true });
     const fixture = await createRowStorageFixture({ store, suffix: 'collection_limits' });
     const { configuration, obligation } = fixture;
@@ -229,7 +230,9 @@ test(
       try {
         await assert.rejects(
           () => measuredStore.createSnapshot({ ...query, consumer_id: 'buyer' }),
-          error => error.cause?.message === 'Reporting ledger snapshot exceeds the expanded byte limit'
+          error =>
+            error.code === 'REPORTING_LEDGER_CAPACITY_EXCEEDED' &&
+            error.message === 'Reporting ledger snapshot exceeds the expanded byte limit'
         );
       } finally {
         clearInterval(sampler);

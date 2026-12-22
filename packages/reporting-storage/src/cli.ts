@@ -13,8 +13,8 @@ import type { ReportingPgPool } from './postgres';
 export const REPORTING_STORAGE_CLI_USAGE = `Usage: ${MIGRATE_COMMAND} [--database-url URL] [--schema NAME] [--status | --dry-run]
 
 Apply the reporting storage migrations (@adcp/reporting-storage) to a PostgreSQL database, in order.
-Each migration commits on its own under the reporting schema lock. A stopped-worker upgrade needs
-every reporting worker stopped first.
+Migration versions are serialized under the reporting schema lock. Concurrent indexes build outside
+transactions before their version is recorded. A stopped-worker upgrade needs every reporting worker stopped first.
 
   --database-url URL  PostgreSQL URL. Defaults to $ADCP_DATABASE_URL, then $DATABASE_URL.
   --schema NAME       Schema to migrate (sets search_path). Defaults to the URL's search_path.
