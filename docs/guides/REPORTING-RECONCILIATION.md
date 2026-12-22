@@ -382,9 +382,11 @@ its page reads and durable cursor writes. The callback receives
 cursorId? }` and must run the supplied async function inside the host's logging
 scope. `runId` is a UUID for one account run. `phase` is `run` or `page`;
 `cursorId`, when present, is the first 16 hexadecimal characters of the
-cursor's SHA-256 digest. The hook never receives the raw cursor. A page context
-inherits the same `runId` as its enclosing run. Hosts that omit the hook keep
-the existing behavior and result shape.
+cursor's HMAC-SHA-256 digest using a private random key generated for that run.
+The key and raw cursor never enter the hook context. The same cursor has the
+same ID within a run and a different ID across runs. A page context inherits
+the same `runId` as its enclosing run. Hosts that omit the hook keep the
+existing behavior and result shape.
 
 ```ts
 import { AsyncLocalStorage } from 'node:async_hooks';

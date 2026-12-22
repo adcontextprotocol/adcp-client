@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { GetReportingStatusRequest } from '../types';
 import type {
   PrincipalChangedWebhook,
@@ -381,8 +381,8 @@ function accountRunContext<TCredential>(
   };
 }
 
-function reportingCursorId(cursor: string): string {
-  return createHash('sha256').update(cursor).digest('hex').slice(0, 16);
+function reportingCursorId(cursor: string, key: Uint8Array): string {
+  return createHmac('sha256', key).update(cursor).digest('hex').slice(0, 16);
 }
 
 export function createReliableReportingConsumerV1<TCredential = unknown>(
@@ -657,20 +657,21 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     account: ReliableReportingConsumerAccountV1<TCredential>,
     reason: ReliableReportingConsumerRunReasonV1,
     continuingLedger: boolean,
-    runId?: string
+    runId?: string,
+    cursorIdKey?: Uint8Array
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = { consumerScope: account.consumerScope, accountId: account.accountId };
     const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
     const context = accountRunContext(account, reason);
     const withPageContext = <T>(cursor: string | undefined, work: () => Promise<T>): Promise<T> =>
-      runId === undefined
+      runId === undefined || cursorIdKey === undefined
         ? work()
         : withLogContext(
             {
               ...context,
               runId,
               phase: 'page',
-              ...(cursor === undefined ? {} : { cursorId: reportingCursorId(cursor) }),
+              ...(cursor === undefined ? {} : { cursorId: reportingCursorId(cursor, cursorIdKey) }),
             },
             work
           );
@@ -1109,10 +1110,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       reason === 'reporting.ledger_changed' ||
       reason === 'reporting.status_changed';
     const runId = options.withLogContext ? randomUUID() : undefined;
-    const run = () => runTurns(account, reason, runId);
+    const cursorIdKey = options.withLogContext ? randomBytes(32) : undefined;
+    const run = () => runTurns(account, reason, runId, cursorIdKey);
     const work = (
       runId === undefined ? run() : withLogContext({ ...accountRunContext(account, reason), runId, phase: 'run' }, run)
     ).finally(() => {
+      cursorIdKey?.fill(0);
       active.delete(key);
     });
     active.set(key, { account, work, runId, retryOwner: notification ? 'notification' : 'scheduler' });
@@ -1161,7 +1164,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   const runTurns = async (
     account: ReliableReportingConsumerAccountV1<TCredential>,
     reason: ReliableReportingConsumerRunReasonV1,
-    runId?: string
+    runId?: string,
+    cursorIdKey?: Uint8Array
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = runtimeAccountKey(account.consumerScope, account.accountId);
     let selected = account;
@@ -1176,7 +1180,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
                 ...accountRunContext(selected, reason),
                 state: 'stopping' as const,
               })
-            : execute(selected, reason, turn > 0, runId)
+            : execute(selected, reason, turn > 0, runId, cursorIdKey)
         );
       } catch (error) {
         const current = accounts.get(key);

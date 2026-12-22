@@ -209,12 +209,20 @@ test('run and page log context scopes host reads, persistence, and callbacks', a
   });
   try {
     assert.equal((await consumer.runAccount(ACCOUNT_ID)).state, 'reconciled');
+    const firstRun = [...seen];
     const runId = seen[0].context.runId;
-    const nextCursorId = createHash('sha256').update('next-page').digest('hex').slice(0, 16);
-    const checkpointId = createHash('sha256').update('checkpoint-final').digest('hex').slice(0, 16);
+    const nextCursorIds = firstRun
+      .filter(({ cursor }) => cursor === 'next-page')
+      .map(({ context }) => context.cursorId);
+    const nextCursorId = nextCursorIds[0];
+    const checkpointId = firstRun.find(({ operation }) => operation === 'checkpoint').context.cursorId;
     assert.match(runId, /^[0-9a-f-]{36}$/);
+    assert.equal(new Set(nextCursorIds).size, 1);
+    assert.match(nextCursorId, /^[0-9a-f]{16}$/);
+    assert.match(checkpointId, /^[0-9a-f]{16}$/);
+    assert.notEqual(nextCursorId, createHash('sha256').update('next-page').digest('hex').slice(0, 16));
     assert.deepEqual(
-      seen.map(({ operation, cursor, context }) => ({
+      firstRun.map(({ operation, cursor, context }) => ({
         operation,
         cursor,
         runId: context.runId,
@@ -231,9 +239,28 @@ test('run and page log context scopes host reads, persistence, and callbacks', a
         { operation: 'result', cursor: 'reconciled', runId, phase: 'run', cursorId: undefined },
       ]
     );
-    assert.ok(seen.every(({ context }) => !Object.values(context).includes('next-page')));
     assert.equal((await consumer.runAccount(ACCOUNT_ID)).state, 'reconciled');
-    assert.notEqual(seen.at(-1).context.runId, runId);
+    const secondRun = seen.slice(firstRun.length);
+    const secondCursorIds = secondRun
+      .filter(({ cursor }) => cursor === 'next-page')
+      .map(({ context }) => context.cursorId);
+    assert.notEqual(secondRun[0].context.runId, runId);
+    assert.equal(new Set(secondCursorIds).size, 1);
+    assert.notEqual(secondCursorIds[0], nextCursorId);
+    assert.ok(
+      seen.every(({ context }) => {
+        const fields = Object.keys(context);
+        return (
+          fields.every(field =>
+            ['accountId', 'consumerScope', 'reason', 'accountGenerationToken', 'runId', 'phase', 'cursorId'].includes(
+              field
+            )
+          ) &&
+          !JSON.stringify(context).includes('next-page') &&
+          !JSON.stringify(context).includes('checkpoint-final')
+        );
+      })
+    );
   } finally {
     await consumer.stop();
   }
