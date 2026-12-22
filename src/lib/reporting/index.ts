@@ -61,6 +61,7 @@ export type {
   DrainReportingChangesResultV1,
   ReliableReportingConsumerAccountV1,
   ReliableReportingConsumerErrorContextV1,
+  ReliableReportingConsumerLogContextV1,
   ReliableReportingConsumerPersistenceV1,
   ReliableReportingConsumerRunReasonV1,
   ReliableReportingConsumerRunResultV1,

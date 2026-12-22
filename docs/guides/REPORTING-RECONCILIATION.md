@@ -376,6 +376,31 @@ a third argument. Without `onError`, the worker emits a structured warning for
 background failures. Warnings omit error messages and stacks because they may
 contain credentials or seller response bodies.
 
+Set `withLogContext` to bind host logging context around each consumer run and
+its page reads and durable cursor writes. The callback receives
+`{ consumerScope, accountId, reason, accountGenerationToken?, runId, phase,
+cursorId? }` and must run the supplied async function inside the host's logging
+scope. `runId` is a UUID for one account run. `phase` is `run` or `page`;
+`cursorId`, when present, is the first 16 hexadecimal characters of the
+cursor's SHA-256 digest. The hook never receives the raw cursor. A page context
+inherits the same `runId` as its enclosing run. Hosts that omit the hook keep
+the existing behavior and result shape.
+
+```ts
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const logContext = new AsyncLocalStorage<{
+  runId?: string;
+  cursorId?: string;
+}>();
+
+const consumer = createReliableReportingConsumerV1({
+  ...consumerOptions,
+  withLogContext: (context, work) =>
+    logContext.run({ ...logContext.getStore(), ...context }, work),
+});
+```
+
 See the [existing-app buyer worker](../../examples/reliable-reporting-buyer/README.md)
 for migration, PostgreSQL readiness, signature verification, metrics, and
 shutdown wiring using the public buyer import.
