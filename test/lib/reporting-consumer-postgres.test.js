@@ -763,5 +763,153 @@ describe(
       assert.equal(cursors.at(-1), undefined);
       assert.equal((await persistence.changesCheckpointStore.get(key)).checkpoint, 'after-write');
     });
+
+    test('retains pending status progress with a validated walk across turns and restart', async t => {
+      const account = { consumerScope, accountId: 'account-combined-runtime' };
+      const periodStart = '2026-09-01T00:00:00.000Z';
+      const periodEnd = '2026-09-02T00:00:00.000Z';
+      const expected = {
+        deliveryConfigId: 'delivery-combined',
+        deliveryConfigVersion: 1,
+        reportDefinitionId: 'report-combined',
+        feedPurpose: 'analytics',
+        reportingProfile: 'delivery',
+        mediaBuyIds: ['buy-combined'],
+        requiredFinality: 'snapshot',
+        reconciliationMode: 'delivery_only',
+        coverageRequirement: 'full',
+        coverage: {
+          status: 'full',
+          media_buy_ids: ['buy-combined'],
+          fully_covered_media_buy_ids: ['buy-combined'],
+          partially_covered_media_buy_ids: [],
+          unsupported_media_buy_ids: [],
+          unknown_media_buy_ids: [],
+          package_ids: [],
+          covered_package_ids: [],
+          unsupported_package_ids: [],
+          unknown_package_ids: [],
+        },
+        reportDefinitionUri: 'https://contracts.example/reporting/combined',
+        reportDefinitionSha256: 'b'.repeat(64),
+        schemaVersion: '1.0.0',
+        schemaUri: 'https://contracts.example/reporting/combined/schema',
+        schemaSha256: 'c'.repeat(64),
+        schemaDialect: 'https://json-schema.org/draft/2020-12/schema',
+        schemaRefPolicy: 'local_fragment_only',
+        verificationProfile: 'manifest_checksums',
+        periodStart,
+        periodEnd,
+        deliverySlaSeconds: 3_600,
+        automatedRecoveryWindowSeconds: 3_600,
+      };
+      let now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+      const calls = [];
+      const status = {
+        reporting_status_id: 'unrelated-combined-status',
+        account_id: account.accountId,
+        delivery_config_id: 'other-delivery',
+        delivery_config_version: 1,
+        report_definition_id: 'other-report',
+        period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+        consumer_status: 'unreadable',
+        reporting_revision_id: 'other-revision',
+        status_as_of: periodEnd,
+        recorded_at: periodEnd,
+      };
+      const client = {
+        async getReportingStatus({ pagination }) {
+          const index = Number(pagination.cursor ?? 0);
+          calls.push(index);
+          now += 4;
+          return {
+            ...ledgerPage(index, 6, 'combined-snapshot'),
+            account_id: account.accountId,
+            consumer_statuses: index === 5 ? [status] : [],
+          };
+        },
+        async syncReportingStatus({ statuses }) {
+          return {
+            status: 'completed',
+            results: statuses.map(entry => ({ result: 'recorded', reporting_status_id: entry.reporting_status_id })),
+          };
+        },
+      };
+      const pendingStore = persistence.pendingConsumerStatusStore;
+      let seeded = false;
+      const pendingConsumerStatusStore = {
+        ...pendingStore,
+        async findPending(keys, after, limit) {
+          if (!seeded && keys.length) {
+            seeded = true;
+            await pendingStore.put(keys[0], {
+              statement: { reporting_status_id: 'unrecorded-combined-status' },
+              claimFingerprint: 'a'.repeat(64),
+            });
+          }
+          return pendingStore.findPending(keys, after, limit);
+        },
+      };
+      const create = (ownerToken, maxLoadMs, changesCheckpointStore = persistence.changesCheckpointStore) =>
+        reporting.createReliableReportingConsumerV1({
+          accounts: [
+            {
+              ...account,
+              reconciliation: {
+                client,
+                request: { account: { account_id: account.accountId } },
+                expectedPeriods: [expected],
+                inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+                ledgerLimits: { maxLoadMs },
+                now: new Date('2026-12-22T00:00:00.000Z'),
+              },
+            },
+          ],
+          persistence: { ...persistence, pendingConsumerStatusStore, changesCheckpointStore },
+          ownerToken,
+          runOnStart: false,
+        });
+      await persistence.changesCheckpointStore.compareAndSet(account, null, 'before-combined');
+      const first = create('combined-first', 10);
+      await assert.rejects(first.runAccount(account.accountId), { code: 'LEDGER_LIMIT_EXCEEDED' });
+      await first.stop();
+      const partial = await persistence.revisionReadStateStore.get(account);
+      assert.ok(partial.ledgerWalk);
+      assert.equal(partial.pendingStatusCursor, undefined);
+
+      const secondReadStart = calls.length;
+      const changesCheckpointStore = {
+        ...persistence.changesCheckpointStore,
+        async compareAndSet() {
+          return 'conflict';
+        },
+      };
+      const second = create('combined-second', 1_000, changesCheckpointStore);
+      await assert.rejects(second.runAccount(account.accountId), { code: 'CHANGES_CHECKPOINT_CONFLICT' });
+      await second.stop();
+      const retained = await persistence.revisionReadStateStore.get(account);
+      assert.ok(retained.ledgerWalk.validatedAgainst);
+      assert.match(retained.pendingStatusCursor, /^[a-f0-9]{64}$/);
+      assert.equal(calls[secondReadStart], Number(partial.ledgerWalk.cursor));
+      assert.equal(
+        await persistence.changesCheckpointStore.get(account).then(value => value.checkpoint),
+        'before-combined'
+      );
+
+      const thirdReadStart = calls.length;
+      const third = create('combined-third', 1_000);
+      const result = await third.runAccount(account.accountId);
+      await third.stop();
+      assert.equal(result.state, 'reconciled');
+      assert.equal((await persistence.changesCheckpointStore.get(account)).checkpoint, 'combined-snapshot');
+      assert.equal(
+        (await persistence.revisionReadStateStore.get(account)).pendingStatusCursor,
+        retained.pendingStatusCursor
+      );
+      assert.equal((await persistence.revisionReadStateStore.get(account)).ledgerWalk, undefined);
+      assert.equal(calls[thirdReadStart], Number(retained.ledgerWalk.cursor));
+      assert.ok(calls.length >= 7);
+    });
   }
 );
