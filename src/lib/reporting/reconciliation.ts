@@ -38,6 +38,7 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
+const PENDING_STATUS_CONFIRMATION_MAX = 128;
 const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
 const EMPTY_REVISION_COMMIT_RESERVE_MS = 15_000;
 const EMPTY_REVISION_COMMIT_RESERVE_SHARE = 1 / 12;
@@ -739,6 +740,14 @@ export interface ReportingPendingConsumerStatus {
  */
 export interface ReportingPendingConsumerStatusStore {
   get(key: ReportingPendingConsumerStatusKey): Promise<ReportingPendingConsumerStatus | undefined>;
+  findPending?(
+    keys: ReportingPendingConsumerStatusKey[],
+    after: string | undefined,
+    limit: number
+  ): Promise<{
+    entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+    cursor?: string;
+  }>;
   put(
     key: ReportingPendingConsumerStatusKey,
     pending: ReportingPendingConsumerStatus,
@@ -974,6 +983,7 @@ export interface ReportingReconciliationResult {
     reportingStatusId?: string;
     errors: unknown[];
   }>;
+  pendingStatusCursor?: string;
   /**
    * The seller's own count of obligations past the buyer's posting deadline
    * with no current status from this caller. Surfaced verbatim; it is a
@@ -1003,6 +1013,7 @@ interface ReconcileReportingBaseOptions {
   maxInspectionAttempts?: number;
   inspectionRetryBaseDelayMs?: number;
   ledgerLimits?: ReportingLedgerLimits;
+  pendingStatusCursor?: string;
   /** Durable partial snapshot used when a ledger walk spans consumer runs. */
   ledgerWalk?: ReportingLedgerWalkPersistenceV1;
   now?: Date;
@@ -4773,6 +4784,33 @@ export async function reconcileReporting<TCredential = unknown>(
       Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
     : revisionDeadline;
   const plans = evaluated.consumerStatuses;
+  let pendingStatusBatch: Awaited<ReturnType<typeof findPendingConsumerStatuses>> | undefined;
+  if (options.pendingConsumerStatusStore && ledger.consumerStatuses?.length) {
+    const keys = new Map<string, ReportingPendingConsumerStatusKey>();
+    for (const plan of plans) {
+      const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+      keys.set(canonical(key), key);
+    }
+    const confirmationDeadline = Math.min(
+      revisionDeadline,
+      Date.now() + Math.min(5_000, Math.max(1, Math.floor(revisionBudgetMs / 12)))
+    );
+    try {
+      pendingStatusBatch = await callBeforeDeadline(
+        () =>
+          findPendingConsumerStatuses(
+            options.pendingConsumerStatusStore!,
+            [...keys.values()],
+            options.pendingStatusCursor
+          ),
+        confirmationDeadline,
+        'LEDGER_LIMIT_EXCEEDED',
+        'pending consumer status confirmation exceeded the reporting read deadline'
+      );
+    } catch (error) {
+      if (!(error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED')) throw error;
+    }
+  }
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
   // Rotate the full backlog before reserving reads so each group follows
   // the cursor. The remaining work keeps overdue periods and unfinished
@@ -4996,29 +5034,18 @@ export async function reconcileReporting<TCredential = unknown>(
     pending: ReportingPendingConsumerStatus;
   }> = [];
   const conflictingChains = new Set<string>();
-  if (store && ledger.consumerStatuses?.length) {
+  if (pendingStatusBatch?.entries.length) {
     const recordedById = new Map((ledger.consumerStatuses ?? []).map(status => [status.reporting_status_id, status]));
-    const inspectedChains = new Set<string>();
-    const confirmationDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
-    for (const plan of consumerStatuses) {
-      const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+    const plansByChain = new Map(
+      consumerStatuses.map(plan => [
+        canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan)),
+        plan,
+      ])
+    );
+    for (const { key, pending } of pendingStatusBatch.entries) {
       const chain = canonical(key);
-      if (inspectedChains.has(chain)) continue;
-      inspectedChains.add(chain);
-      if (Date.now() >= confirmationDeadline) break;
-      let pending;
-      try {
-        pending = await callBeforeDeadline(
-          () => store.get(key),
-          confirmationDeadline,
-          'LEDGER_LIMIT_EXCEEDED',
-          'pending consumer status confirmation exceeded the reporting read deadline'
-        );
-      } catch (error) {
-        if (error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED') break;
-        throw error;
-      }
-      if (!pending) continue;
+      const plan = plansByChain.get(chain);
+      if (!plan) continue;
       const statusId = pending.statement.reporting_status_id;
       if (typeof statusId !== 'string') continue;
       const recorded = recordedById.get(statusId);
@@ -5230,6 +5257,7 @@ export async function reconcileReporting<TCredential = unknown>(
   return {
     ...evaluated,
     consumerStatuses,
+    ...(pendingStatusBatch?.cursor ? { pendingStatusCursor: pendingStatusBatch.cursor } : {}),
     submittedReceipts: newReceipts,
     submittedAdjustmentReceipts: newAdjustmentReceipts,
     postedConsumerStatuses,
@@ -5987,6 +6015,33 @@ function pendingConsumerStatusKey(
     reportDefinitionId: plan.reportDefinitionId,
     periodStart: plan.period.start,
     periodEnd: plan.period.end,
+  };
+}
+
+async function findPendingConsumerStatuses(
+  store: ReportingPendingConsumerStatusStore,
+  keys: ReportingPendingConsumerStatusKey[],
+  after: string | undefined
+): Promise<{
+  entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+  cursor?: string;
+}> {
+  if (store.findPending) return store.findPending(keys, after, PENDING_STATUS_CONFIRMATION_MAX);
+  const ordered = keys
+    .map(key => ({ key, hash: createHash('sha256').update(canonical(key)).digest('hex') }))
+    .sort(
+      (left, right) =>
+        Number(left.hash <= (after ?? '')) - Number(right.hash <= (after ?? '')) || left.hash.localeCompare(right.hash)
+    )
+    .slice(0, PENDING_STATUS_CONFIRMATION_MAX);
+  const pending = await Promise.all(ordered.map(({ key }) => store.get(key)));
+  return {
+    entries: ordered.flatMap(({ key }, index) => (pending[index] ? [{ key, pending: pending[index]! }] : [])),
+    ...(pending.some(Boolean) || keys.length > PENDING_STATUS_CONFIRMATION_MAX
+      ? { cursor: ordered[ordered.length - 1]!.hash }
+      : after
+        ? { cursor: after }
+        : {}),
   };
 }
 

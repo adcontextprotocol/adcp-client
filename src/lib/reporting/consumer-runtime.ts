@@ -26,6 +26,7 @@ import {
   type ReportingLedgerWalkCheckpointV1,
   type ReportingLedgerLimits,
   type ReportingPendingConsumerStatusStore,
+  type ReportingPendingConsumerStatusKey,
   type ReportingCheckpointStore,
   type ReportingReconciliationClient,
   type ReportingReconciliationResult,
@@ -767,6 +768,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
       await persistRevisionReadState({
         ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
+        ...(revisionReadState?.pendingStatusCursor
+          ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
+          : {}),
         retryRevisionId: interruptedRevisionRead,
         ...(revisionReadState?.ledgerWalk ? { ledgerWalk: revisionReadState.ledgerWalk } : {}),
       });
@@ -868,6 +872,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         if (!accounts.has(accountKey) || leaseLost) return;
         await persistRevisionReadState({
           ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
+          ...(revisionReadState?.pendingStatusCursor
+            ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
+            : {}),
           ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
           ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
         });
@@ -907,6 +914,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           withPageContext
         ),
         revisionReadAfter: revisionReadState?.revisionReadAfter,
+        pendingStatusCursor: revisionReadState?.pendingStatusCursor,
         revisionReadPriority: revisionReadState?.retryRevisionId,
         revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
         ledgerWalk: {
@@ -989,6 +997,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         try {
           await persistRevisionReadState({
             ...(pendingCommit && revisionReadState?.ledgerWalk ? { ledgerWalk: revisionReadState.ledgerWalk } : {}),
+            ...((reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor)
+              ? { pendingStatusCursor: reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor }
+              : {}),
             ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
               ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
               : {}),
@@ -1001,7 +1012,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         }
       };
       const retainedWalk = revisionReadState?.ledgerWalk?.validatedAgainst;
-      if (!retainedWalk) await finishRevisionReads();
+      if (!retainedWalk || reconciliation.pendingStatusCursor !== revisionReadState?.pendingStatusCursor)
+        await finishRevisionReads();
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
       if (checkpoint && !pendingCommit) {
@@ -1473,6 +1485,16 @@ function leaseGuardedPendingStatusStore(
 ): ReportingPendingConsumerStatusStore {
   return {
     get: key => store.get(key),
+    ...(store.findPending
+      ? {
+          async findPending(keys: ReportingPendingConsumerStatusKey[], after: string | undefined, limit: number) {
+            assertLeaseCurrent();
+            const found = await store.findPending!(keys, after, limit);
+            assertLeaseCurrent();
+            return found;
+          },
+        }
+      : {}),
     async put(key, pending) {
       assertLeaseCurrent();
       await store.put(key, pending, lease);

@@ -2615,7 +2615,7 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
     await seller.reconcile(at, expected, { pendingConsumerStatusStore: runtime.pendingConsumerStatusStore });
     const stalled = {
       ...runtime.pendingConsumerStatusStore,
-      get: () => new Promise(() => {}),
+      findPending: () => new Promise(() => {}),
     };
     const started = Date.now();
     await seller.reconcile(at + HOUR, expected, {
@@ -2721,13 +2721,131 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
       seller.reconcile(at + HOUR, expected, { pendingConsumerStatusStore: interrupted }),
       /process stopped during checkpoint/
     );
-    assert.equal(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
-    assert.ok(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[1])));
+    const remaining = await Promise.all(
+      first.consumerStatuses.map(plan => runtime.pendingConsumerStatusStore.get(key(plan)))
+    );
+    assert.equal(remaining.filter(Boolean).length, 1);
     const restarted = reporting.createPostgresReportingConsumerRuntimeV1({ db: pool, namespace: 'checkpoint-restart' });
     await seller.reconcile(at + 2 * HOUR, expected, {
       pendingConsumerStatusStore: restarted.pendingConsumerStatusStore,
     });
-    assert.equal(await restarted.pendingConsumerStatusStore.get(key(first.consumerStatuses[1])), undefined);
+    for (const plan of first.consumerStatuses) {
+      assert.equal(await restarted.pendingConsumerStatusStore.get(key(plan)), undefined);
+    }
+  });
+
+  test('drains 1500 pending statuses in bounded Postgres turns', async () => {
+    const { performance } = require('node:perf_hooks');
+    const { seller, at, expected } = await setup('large-drain');
+    await seller.reconcile(at, expected);
+    const recorded = seller.store.consumerStatements[0];
+    const namespace = 'large-drain';
+    let queryCount = 0;
+    let queryMilliseconds = 0;
+    const runtime = reporting.createPostgresReportingConsumerRuntimeV1({
+      db: {
+        async query(...args) {
+          const started = performance.now();
+          try {
+            return await pool.query(...args);
+          } finally {
+            queryCount++;
+            queryMilliseconds += performance.now() - started;
+          }
+        },
+      },
+      namespace,
+    });
+    const periods = Array.from({ length: 1500 }, (_, index) => {
+      const start = new Date(seller.anchor + index * DAY).toISOString();
+      const end = new Date(seller.anchor + (index + 1) * DAY).toISOString();
+      const period = expectedPeriod(seller.request, seller.anchor, { periodStart: start, periodEnd: end });
+      const status = {
+        ...recorded,
+        reporting_status_id: `adcp-sdk.batch-${index.toString().padStart(6, '0')}`,
+        period: { start, end, source_timezone: 'UTC' },
+      };
+      return { period, status };
+    });
+    seller.store.consumerStatements.splice(
+      0,
+      seller.store.consumerStatements.length,
+      ...periods.map(item => item.status)
+    );
+    for (const { period, status } of periods) {
+      const { account_id: _accountId, consumerId: _consumerId, recorded_at: _recordedAt, ...statement } = status;
+      await runtime.pendingConsumerStatusStore.put(
+        {
+          consumerScope: 'seller.example|session:buyer-1',
+          accountId: seller.request.account.account_id,
+          deliveryConfigId: period.deliveryConfigId,
+          deliveryConfigVersion: period.deliveryConfigVersion,
+          reportDefinitionId: period.reportDefinitionId,
+          periodStart: period.periodStart,
+          periodEnd: period.periodEnd,
+        },
+        { statement, claimFingerprint: 'a'.repeat(64) }
+      );
+    }
+    delete seller.client.syncReportingStatus;
+    delete seller.client.getMediaBuyDelivery;
+    const remaining = async () =>
+      Number(
+        (
+          await pool.query(
+            'SELECT count(*)::integer AS count FROM adcp_reporting_consumer_statuses WHERE namespace = $1',
+            [namespace]
+          )
+        ).rows[0].count
+      );
+    let cursor;
+    const measurements = [];
+    for (let turn = 0; turn < 15 && (await remaining()) > 0; turn++) {
+      const before = await remaining();
+      queryCount = 0;
+      queryMilliseconds = 0;
+      const started = performance.now();
+      const result = await seller.reconcile(
+        at + 1500 * DAY,
+        periods.map(item => item.period),
+        {
+          pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+          pendingStatusCursor: cursor,
+          ledgerLimits: { maxLoadMs: 10_000 },
+        }
+      );
+      cursor = result.pendingStatusCursor;
+      const after = await remaining();
+      assert.ok(before - after > 0 && before - after <= 128);
+      assert.ok(queryCount <= 129);
+      measurements.push({
+        turn: turn + 1,
+        queries: queryCount,
+        queryMs: Math.round(queryMilliseconds),
+        reconcileMs: Math.round(performance.now() - started),
+        remaining: after,
+      });
+    }
+    assert.equal(await remaining(), 0);
+    queryCount = 0;
+    queryMilliseconds = 0;
+    const started = performance.now();
+    await seller.reconcile(
+      at + 1500 * DAY,
+      periods.map(item => item.period),
+      {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+        pendingStatusCursor: cursor,
+        ledgerLimits: { maxLoadMs: 10_000 },
+      }
+    );
+    const drained = {
+      queries: queryCount,
+      queryMs: Math.round(queryMilliseconds),
+      reconcileMs: Math.round(performance.now() - started),
+    };
+    assert.ok(drained.queries <= 2);
+    process.stdout.write(`pending status drain ${JSON.stringify({ measurements, drained })}\n`);
   });
 });
 

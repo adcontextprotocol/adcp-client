@@ -1,6 +1,7 @@
 /** PostgreSQL durability coverage for buyer-side Reliable Reporting state. */
 const assert = require('node:assert/strict');
 const { after, before, describe, test } = require('node:test');
+require('./reporting-buyer-consumer-status-loop.test.js');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 
