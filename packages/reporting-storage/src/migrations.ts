@@ -11,9 +11,6 @@
  * `--dry-run` prints the plan) or `migrate(pool)`. `postgresStorage({ pool })` refuses to start on a
  * schema that is behind, naming the command and the pending versions.
  *
- * Every migration runs in its own transaction under the reporting schema lock, so concurrent runners
- * serialize and a failure commits nothing of that migration.
- *
  * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
  */
 import { ADCP_STATE_MIGRATION } from '@adcp/sdk/server';
@@ -22,6 +19,7 @@ import { REPORTING_LEDGER_CHANGES_MIGRATION } from './change-feed';
 import { REPORTING_ISSUE_EVENTS_MIGRATION } from './issue-events';
 import { REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION, REPORTING_OBJECT_WRITE_MIGRATION } from './object-writes';
 import {
+  REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
   REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
@@ -57,6 +55,12 @@ export interface Migration {
    * Shown by `migrate --status` and in `REPORTING_SCHEMA_BEHIND`.
    */
   readonly stoppedWorker: boolean;
+  readonly concurrentIndexes?: readonly {
+    name: string;
+    table: string;
+    columns: readonly string[];
+    statement: string;
+  }[];
   /** The SQL this migration runs, in order. */
   statements(): readonly string[];
 }
@@ -81,6 +85,22 @@ function migration(
   stoppedWorker = false
 ): Migration {
   return Object.freeze({ version, name, description, stoppedWorker, statements: () => [...sql] });
+}
+
+function concurrentIndexMigration(
+  version: string,
+  name: string,
+  description: string,
+  indexes: readonly { name: string; table: string; columns: readonly string[]; statement: string }[]
+): Migration {
+  return Object.freeze({
+    version,
+    name,
+    description,
+    stoppedWorker: false,
+    concurrentIndexes: indexes,
+    statements: () => indexes.map(index => index.statement),
+  });
 }
 
 const MIGRATIONS: readonly Migration[] = Object.freeze([
@@ -168,6 +188,19 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
     'Bounded immutable snapshot shards for reporting ledger status reads.',
     [REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION]
   ),
+  concurrentIndexMigration(
+    '0015',
+    'reporting_consumer_status_snapshot_scope',
+    'Index consumer status snapshots by their recorded order within each authenticated account scope.',
+    [
+      {
+        name: 'adcp_reporting_consumer_statuses_snapshot_scope',
+        table: 'adcp_reporting_consumer_statuses',
+        columns: ['account_id', 'consumer_id', 'recorded_at', 'consumer_status_id'],
+        statement: REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
+      },
+    ]
+  ),
 ]);
 
 const TABLE = `CREATE TABLE IF NOT EXISTS adcp_schema_migrations (
@@ -176,6 +209,46 @@ const TABLE = `CREATE TABLE IF NOT EXISTS adcp_schema_migrations (
   applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 )`;
 const LOCK = "SELECT pg_advisory_xact_lock(hashtext('adcp.reporting.schema'), hashtext(current_schema()))";
+const SESSION_LOCK =
+  "SELECT pg_try_advisory_lock(hashtext('adcp.reporting.schema'), hashtext(current_schema())) AS acquired";
+const SESSION_UNLOCK = "SELECT pg_advisory_unlock(hashtext('adcp.reporting.schema'), hashtext(current_schema()))";
+
+async function indexStatus(client: Queryable, name: string, table: string) {
+  const result = await client.query<{ valid: boolean; correct_table: boolean; definition: string; is_unique: boolean }>(
+    `SELECT pg_index.indisvalid AND pg_index.indisready AS valid,
+            pg_index.indrelid = to_regclass($2) AS correct_table,
+            pg_get_indexdef(pg_class.oid) AS definition,
+            pg_index.indisunique AS is_unique
+       FROM pg_class
+       JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+       JOIN pg_index ON pg_index.indexrelid = pg_class.oid
+      WHERE pg_namespace.nspname = current_schema() AND pg_class.relname = $1`,
+    [name, table]
+  );
+  return result.rows[0];
+}
+
+async function applyConcurrentIndexes(
+  client: Queryable,
+  indexes: readonly { name: string; table: string; columns: readonly string[]; statement: string }[]
+) {
+  for (const index of indexes) {
+    const status = await indexStatus(client, index.name, index.table);
+    if (status && !status.valid) {
+      await client.query(`DROP INDEX CONCURRENTLY IF EXISTS "${index.name}"`);
+    }
+    await client.query(index.statement);
+    const verified = await indexStatus(client, index.name, index.table);
+    if (
+      verified?.valid !== true ||
+      verified.correct_table !== true ||
+      verified.is_unique !== false ||
+      !verified.definition.endsWith(`(${index.columns.join(', ')})`)
+    ) {
+      throw new Error(`reporting storage index ${index.name} is invalid`);
+    }
+  }
+}
 
 /**
  * Every migration this release ships, in version order.
@@ -239,18 +312,27 @@ export async function migrate(pool: ReportingPgPool, options: { dryRun?: boolean
   if (options.dryRun || pending.length === 0) return pending;
   const applied: Migration[] = [];
   const client = await pool.connect();
+  let locked = false;
   try {
+    while (!locked) {
+      const result = await client.query<{ acquired: boolean }>(SESSION_LOCK);
+      locked = result.rows[0]?.acquired === true;
+      if (!locked) await new Promise(resolve => setTimeout(resolve, 100));
+    }
     for (const item of pending) {
-      await client.query('BEGIN');
       try {
+        if ((await appliedMigrations(client)).has(item.version)) continue;
+        if (item.concurrentIndexes) await applyConcurrentIndexes(client, item.concurrentIndexes);
+        await client.query('BEGIN');
         await client.query(LOCK);
         await client.query(TABLE);
-        // Another runner may have applied it while this one waited for the lock.
         if ((await appliedMigrations(client)).has(item.version)) {
           await client.query('COMMIT');
           continue;
         }
-        for (const statement of item.statements()) await client.query(statement);
+        if (!item.concurrentIndexes) {
+          for (const statement of item.statements()) await client.query(statement);
+        }
         await client.query('INSERT INTO adcp_schema_migrations (version, name) VALUES ($1, $2)', [
           item.version,
           item.name,
@@ -266,7 +348,15 @@ export async function migrate(pool: ReportingPgPool, options: { dryRun?: boolean
       }
     }
   } finally {
-    client.release();
+    let releaseError: Error | undefined;
+    try {
+      if (locked) await client.query(SESSION_UNLOCK);
+    } catch (error) {
+      releaseError = error instanceof Error ? error : new Error(String(error));
+      throw error;
+    } finally {
+      client.release(releaseError);
+    }
   }
   return applied;
 }

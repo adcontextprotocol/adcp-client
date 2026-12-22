@@ -58,7 +58,10 @@ describe('versioned migrations', () => {
     assert.deepEqual(sql('reporting_issue_events'), [lib.REPORTING_ISSUE_EVENTS_MIGRATION]);
     assert.deepEqual(sql('reporting_revision_slice_history'), [lib.REPORTING_REVISION_SLICE_HISTORY_MIGRATION]);
     assert.deepEqual(sql('reporting_ledger_snapshot_shards'), [lib.REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION]);
-    assert.equal(all.at(-1).version, '0014');
+    assert.deepEqual(sql('reporting_consumer_status_snapshot_scope'), [
+      lib.REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
+    ]);
+    assert.equal(all.at(-1).version, '0015');
     assert.deepEqual(sql('reporting_consumer'), [
       require('@adcp/sdk/reporting/consumer').REPORTING_CONSUMER_POSTGRES_MIGRATION,
     ]);

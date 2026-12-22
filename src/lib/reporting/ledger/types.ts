@@ -1041,6 +1041,25 @@ export class ReportingLedgerSnapshotUnavailableError extends Error {
   }
 }
 
+export const REPORTING_LEDGER_CAPACITY_ERROR_CODE = 'REPORTING_LEDGER_CAPACITY_EXCEEDED' as const;
+
+export class ReportingLedgerCapacityError extends Error {
+  readonly code = REPORTING_LEDGER_CAPACITY_ERROR_CODE;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'ReportingLedgerCapacityError';
+  }
+}
+
+export function isReportingLedgerCapacityError(error: unknown): error is ReportingLedgerCapacityError {
+  return (
+    error instanceof Error &&
+    error.name === 'ReportingLedgerCapacityError' &&
+    (error as { code?: unknown }).code === REPORTING_LEDGER_CAPACITY_ERROR_CODE
+  );
+}
+
 export class ReportingConsumerStatusConflictError extends Error {
   /**
    * The message is diagnostic-only. The protocol handler always returns a

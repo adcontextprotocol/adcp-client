@@ -26,6 +26,8 @@ import {
   REPORTING_CONSUMER_STATUS_MAX_BYTES,
   REPORTING_LEDGER_AUTHORITY,
   ReportingLedgerSnapshotUnavailableError,
+  ReportingLedgerCapacityError,
+  isReportingLedgerCapacityError,
   ReportingConsumerStatusConflictError,
   ReportingLedgerContinuityError,
   ReportingLedgerLeaseLostError,
@@ -621,9 +623,6 @@ END $$;
 `.trim();
 
 const MAX_SNAPSHOT_ITEMS = 10_000;
-const MAX_SNAPSHOT_REVISIONS = 10_000;
-const MAX_SNAPSHOT_ADJUSTMENTS = 10_000;
-const MAX_SNAPSHOT_CONSUMER_STATUSES = 10_000;
 // One receipt leaf per (consumer, subject), which is a product of two
 // dimensions the store admits independently: a consumer may hold
 // MAX_RECEIPTS_PER_CONSUMER receipts, and an obligation may carry a revision
@@ -662,6 +661,10 @@ CREATE TABLE IF NOT EXISTS adcp_reporting_snapshot_shards (
   byte_count BIGINT NOT NULL,
   PRIMARY KEY (snapshot_id, ordinal)
 )`.trim();
+export const REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION = `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS adcp_reporting_consumer_statuses_snapshot_scope
+  ON adcp_reporting_consumer_statuses (account_id, consumer_id, recorded_at, consumer_status_id)
+`.trim();
 const SNAPSHOT_SHARD_TARGET_BYTES = 4 * 1024 * 1024;
 const SHARDED_SNAPSHOT_FIELDS = [
   'configurations',
@@ -4906,10 +4909,10 @@ ${managedDueArm}       )
       query.view === 'periods'
         ? await this.transaction(
             async client => {
-              const clock = await client.query<QueryResultRow & { ledger_as_of: Date }>(
-                'SELECT statement_timestamp() AS ledger_as_of'
+              const clock = await client.query<QueryResultRow & { ledger_as_of: string }>(
+                `SELECT ${rfc3339Microseconds('statement_timestamp()')} AS ledger_as_of`
               );
-              return clock.rows[0]!.ledger_as_of.toISOString();
+              return clock.rows[0]!.ledger_as_of;
             },
             { preBeginAdvisoryLock: accountLock(query.account_id) }
           )
@@ -4918,8 +4921,10 @@ ${managedDueArm}       )
       async client => {
         const clock = checkpointCutoff
           ? undefined
-          : await client.query<QueryResultRow & { ledger_as_of: Date }>('SELECT statement_timestamp() AS ledger_as_of');
-        const ledgerAsOf = checkpointCutoff ?? clock!.rows[0]!.ledger_as_of.toISOString();
+          : await client.query<QueryResultRow & { ledger_as_of: string }>(
+              `SELECT ${rfc3339Microseconds('statement_timestamp()')} AS ledger_as_of`
+            );
+        const ledgerAsOf = checkpointCutoff ?? clock!.rows[0]!.ledger_as_of;
         const changesAfter = query.changes_after
           ? await this.resolveChangesCheckpoint(client, query, query.changes_after)
           : undefined;
@@ -4927,7 +4932,7 @@ ${managedDueArm}       )
         const readBudget: SnapshotReadBudget = { bytes: 0 };
         const configurations = await this.listSnapshotConfigurations(client, query, ledgerAsOf);
         if (configurations.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the configuration limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the configuration limit');
         }
         let obligations = await this.listSnapshotObligations(client, query, ledgerAsOf, readBudget, changesAfter);
         if (managedInstalled && changesAfter) {
@@ -5002,29 +5007,12 @@ ${managedDueArm}       )
           ledgerAsOf
         );
         let consumerStatuses = query.consumer_id
-          ? await this.listSnapshotConsumerStatuses(
-              client,
-              query,
-              ledgerAsOf,
-              changesAfter,
-              MAX_SNAPSHOT_CONSUMER_STATUSES + 1
-            )
+          ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, changesAfter, readBudget)
           : [];
-        if (consumerStatuses.length > MAX_SNAPSHOT_CONSUMER_STATUSES) {
-          throw new Error('Reporting ledger snapshot exceeds the consumer status limit');
-        }
-        const consumerStatusProjection = query.consumer_id
-          ? await this.listSnapshotConsumerStatuses(
-              client,
-              query,
-              ledgerAsOf,
-              undefined,
-              MAX_SNAPSHOT_CONSUMER_STATUSES + 1
-            )
-          : [];
-        if (consumerStatusProjection.length > MAX_SNAPSHOT_CONSUMER_STATUSES) {
-          throw new Error('Reporting ledger snapshot exceeds the consumer status projection limit');
-        }
+        const consumerStatusProjection =
+          query.consumer_id && changesAfter
+            ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, undefined, readBudget)
+            : consumerStatuses;
         const supersededConsumerStatusIds = new Set(
           consumerStatusProjection
             .map(value => value.supersedes_reporting_status_id)
@@ -5041,25 +5029,8 @@ ${managedDueArm}       )
           throw new ReportingLedgerContinuityError('Reporting ledger is missing an elapsed obligation');
         }
         const obligationIds = obligations.map(value => value.reporting_obligation_id);
-        let revisions = await this.listSnapshotRevisions(
-          client,
-          obligationIds,
-          query,
-          ledgerAsOf,
-          MAX_SNAPSHOT_REVISIONS + 1
-        );
-        if (revisions.length > MAX_SNAPSHOT_REVISIONS) {
-          throw new Error('Reporting ledger snapshot exceeds the revision limit');
-        }
-        let adjustments = await this.listSnapshotAdjustments(
-          client,
-          obligationIds,
-          ledgerAsOf,
-          MAX_SNAPSHOT_ADJUSTMENTS + 1
-        );
-        if (adjustments.length > MAX_SNAPSHOT_ADJUSTMENTS) {
-          throw new Error('Reporting ledger snapshot exceeds the adjustment limit');
-        }
+        let revisions = await this.listSnapshotRevisions(client, obligationIds, query, ledgerAsOf, readBudget);
+        let adjustments = await this.listSnapshotAdjustments(client, obligationIds, ledgerAsOf, readBudget);
         let issues = await this.listSnapshotIssues(client, obligationIds, readBudget);
         const managedBindings = managedInstalled
           ? await this.listSnapshotManagedBindings(
@@ -5084,7 +5055,7 @@ ${managedDueArm}       )
           ? await this.listTombstonedAcceptedSubjects(client, query, obligationIds, false, ledgerAsOf)
           : { subjects: [], complete: true };
         if (!acceptedTombstones.complete) {
-          throw new Error('Reporting ledger snapshot exceeds the accepted subject limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the accepted subject limit');
         }
         const tombstonedAcceptedSubjects = acceptedTombstones.subjects;
         // Conclusions survive their evidence: a pruned successful
@@ -5121,7 +5092,7 @@ ${managedDueArm}       )
           receiptProjection.length > MAX_SNAPSHOT_ITEMS ||
           adjustmentReceiptProjection.length > MAX_SNAPSHOT_ITEMS
         ) {
-          throw new Error('Reporting ledger snapshot exceeds the managed projection limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the managed projection limit');
         }
         if (
           managedBindings.length > MAX_SNAPSHOT_ITEMS ||
@@ -5130,7 +5101,7 @@ ${managedDueArm}       )
           receipts.length > MAX_SNAPSHOT_ITEMS ||
           adjustmentReceipts.length > MAX_SNAPSHOT_ITEMS
         ) {
-          throw new Error('Reporting ledger snapshot exceeds the managed item limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the managed item limit');
         }
         // Filter the same composite health that the handler emits so cursor
         // counts and pages remain truthful for both Core and Managed stores.
@@ -5274,7 +5245,7 @@ ${managedDueArm}       )
     const snapshotJson = sharded ? JSON.stringify(sharded.root) : compactJson;
     const snapshotBytes = sharded?.bytes ?? compactBytes;
     if (!sharded && snapshotBytes > MAX_SNAPSHOT_BYTES)
-      throw new Error('Reporting ledger snapshot exceeds the byte limit');
+      throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
     if (query.view === 'summary') return snapshot;
     return this.transaction(
       async client => {
@@ -5294,11 +5265,11 @@ ${managedDueArm}       )
           [query.account_id]
         );
         if (Number(active.rows[0]?.count ?? 0) >= MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT) {
-          throw new Error('Reporting ledger snapshot capacity is exhausted');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot capacity is exhausted');
         }
         const activeSnapshotBytes = Number(active.rows[0]?.bytes ?? 0);
         if (activeSnapshotBytes + snapshotBytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
-          throw new Error('Reporting ledger snapshot byte capacity is exhausted');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot byte capacity is exhausted');
         }
         await client.query(
           `INSERT INTO adcp_reporting_snapshots
@@ -5444,14 +5415,13 @@ ${managedDueArm}       )
     query: ReportingLedgerSnapshotQueryV1,
     ledgerAsOf: string,
     changesAfter: string | undefined,
-    limit: number,
+    budget: SnapshotReadBudget,
     currentOnly = false
   ): Promise<ReportingLedgerConsumerStatementV1[]> {
     const period = reportingLedgerEffectivePeriod(query, ledgerAsOf);
-    const result = await client.query<JsonRow<ReportingLedgerConsumerStatementV1>>(
-      // EXISTS rather than a join: one subscription version owns one generation per resolved
-      // offering, so several visible generations can share a status's (id, version).
-      `SELECT status.data FROM adcp_reporting_consumer_statuses status
+    // EXISTS rather than a join: one subscription version owns one generation per resolved
+    // offering, so several visible generations can share a status's (id, version).
+    const scopeSql = `FROM adcp_reporting_consumer_statuses status
        WHERE status.account_id = $1 AND status.consumer_id = $2
          AND status.recorded_at <= $3
          AND ($4::timestamptz IS NULL OR status.recorded_at > $4)
@@ -5472,27 +5442,58 @@ ${managedDueArm}       )
                 ELSE COALESCE(configuration.data->'owedSet'->'mediaBuyIds', '[]'::jsonb) END) ?| $9::text[])
          )
          AND ($10::text IS NULL OR status.data->>'reporting_revision_id' = $10)
-         AND (NOT $11::boolean OR status.is_current)
-       ORDER BY status.recorded_at, status.consumer_status_id
-       LIMIT $12`,
-      [
-        query.account_id,
-        query.consumer_id,
-        ledgerAsOf,
-        changesAfter ?? null,
-        query.delivery_config_ids ?? null,
-        period.start,
-        period.end,
-        query.feed_purposes ?? null,
-        query.media_buy_ids ?? null,
-        query.reporting_revision_id ?? null,
-        currentOnly,
-        limit,
-        query.subscription_principal?.tenantId ?? null,
-        query.subscription_principal?.principalId ?? null,
-      ]
+         AND (NOT $11::boolean OR status.is_current)`;
+    const scopeParams = [
+      query.account_id,
+      query.consumer_id,
+      ledgerAsOf,
+      changesAfter ?? null,
+      query.delivery_config_ids ?? null,
+      period.start,
+      period.end,
+      query.feed_purposes ?? null,
+      query.media_buy_ids ?? null,
+      query.reporting_revision_id ?? null,
+      currentOnly,
+      SNAPSHOT_FETCH_MAX_ROWS,
+      query.subscription_principal?.tenantId ?? null,
+      query.subscription_principal?.principalId ?? null,
+    ];
+    return collectSnapshotRows<
+      ReportingLedgerConsumerStatementV1,
+      SnapshotRowKey & { consumer_status_id: string; recorded_at: string }
+    >(
+      async cursor => {
+        const result = await client.query<SnapshotRowKey & { consumer_status_id: string; recorded_at: string }>(
+          `WITH keys AS MATERIALIZED (
+              SELECT status.consumer_status_id, status.recorded_at
+                ${scopeSql}
+                AND (status.recorded_at, status.consumer_status_id) > ($15::timestamptz, $16::text)
+              ORDER BY status.recorded_at, status.consumer_status_id
+              LIMIT $12
+            )
+            SELECT keys.consumer_status_id, keys.recorded_at::text AS recorded_at,
+                   octet_length(status.data::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_consumer_statuses status
+                ON status.account_id = $1 AND status.consumer_id = $2
+               AND status.consumer_status_id = keys.consumer_status_id
+             ORDER BY keys.recorded_at, keys.consumer_status_id`,
+          [...scopeParams, cursor?.recorded_at ?? '-infinity', cursor?.consumer_status_id ?? '']
+        );
+        return result.rows;
+      },
+      async keys => {
+        const result = await client.query<JsonRow<ReportingLedgerConsumerStatementV1>>(
+          `SELECT data FROM adcp_reporting_consumer_statuses
+            WHERE account_id = $1 AND consumer_id = $2 AND consumer_status_id = ANY($3::text[])
+            ORDER BY recorded_at, consumer_status_id`,
+          [query.account_id, query.consumer_id, keys.map(key => key.consumer_status_id)]
+        );
+        return result.rows.map(row => clone(row.data));
+      },
+      budget
     );
-    return result.rows.map(row => clone(row.data));
   }
 
   private async listSnapshotObligations(
@@ -5647,15 +5648,15 @@ ${managedDueArm}       )
     checkpointId: string
   ): Promise<string> {
     if (!UUID_PATTERN.test(checkpointId)) throw new ReportingLedgerSnapshotUnavailableError();
-    const result = await client.query<QueryResultRow & { ledger_as_of: Date }>(
-      `SELECT ledger_as_of FROM adcp_reporting_checkpoints
+    const result = await client.query<QueryResultRow & { ledger_as_of: string }>(
+      `SELECT ${rfc3339Microseconds('ledger_as_of')} AS ledger_as_of FROM adcp_reporting_checkpoints
         WHERE checkpoint_id = $1 AND account_id = $2 AND scope_fingerprint = $3
           AND expires_at > clock_timestamp()`,
       [checkpointId, query.account_id, checkpointScopeFingerprint(query)]
     );
     const value = result.rows[0]?.ledger_as_of;
     if (!value) throw new ReportingLedgerSnapshotUnavailableError();
-    return value.toISOString();
+    return value;
   }
 
   private async listSnapshotRevisions(
@@ -5663,18 +5664,54 @@ ${managedDueArm}       )
     obligationIds: string[],
     query: ReportingLedgerSnapshotQueryV1,
     ledgerAsOf: string,
-    limit: number
+    budget: SnapshotReadBudget
   ): Promise<ReportingLedgerRevisionSnapshotV1[]> {
     if (!obligationIds.length) return [];
-    const result = await client.query<JsonRow<ReportingLedgerRevisionSnapshotV1>>(
-      `SELECT data - 'rows' AS data FROM adcp_reporting_revisions
-        WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
-          AND ($3::text IS NULL OR revision_id = $3)
-        ORDER BY obligation_id, revision_number
-        LIMIT $4`,
-      [obligationIds, ledgerAsOf, query.reporting_revision_id ?? null, limit]
+    return collectSnapshotRows<
+      ReportingLedgerRevisionSnapshotV1,
+      SnapshotRowKey & { revision_id: string; obligation_id: string; revision_number: number }
+    >(
+      async cursor => {
+        const result = await client.query<
+          SnapshotRowKey & { revision_id: string; obligation_id: string; revision_number: number }
+        >(
+          `WITH keys AS MATERIALIZED (
+              SELECT revision_id, obligation_id, revision_number
+                FROM adcp_reporting_revisions
+               WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
+                 AND ($3::text IS NULL OR revision_id = $3)
+                 AND (obligation_id, revision_number, revision_id) > ($4::text, $5::integer, $6::text)
+               ORDER BY obligation_id, revision_number, revision_id
+               LIMIT $7
+            )
+            SELECT keys.revision_id, keys.obligation_id, keys.revision_number,
+                   octet_length((revision.data - 'rows')::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_revisions revision USING (revision_id)
+             ORDER BY keys.obligation_id, keys.revision_number, keys.revision_id`,
+          [
+            obligationIds,
+            ledgerAsOf,
+            query.reporting_revision_id ?? null,
+            cursor?.obligation_id ?? '',
+            cursor?.revision_number ?? -1,
+            cursor?.revision_id ?? '',
+            SNAPSHOT_FETCH_MAX_ROWS,
+          ]
+        );
+        return result.rows;
+      },
+      async keys => {
+        const result = await client.query<JsonRow<ReportingLedgerRevisionSnapshotV1>>(
+          `SELECT data - 'rows' AS data FROM adcp_reporting_revisions
+            WHERE revision_id = ANY($1::text[])
+            ORDER BY obligation_id, revision_number, revision_id`,
+          [keys.map(key => key.revision_id)]
+        );
+        return result.rows.map(row => row.data);
+      },
+      budget
     );
-    return result.rows.map(row => row.data);
   }
 
   private async listSnapshotIssues(
@@ -5751,17 +5788,52 @@ ${managedDueArm}       )
     client: ReportingPgClient,
     obligationIds: string[],
     ledgerAsOf: string,
-    limit: number
+    budget: SnapshotReadBudget
   ): Promise<ReportingLedgerAdjustmentSnapshotV1[]> {
     if (!obligationIds.length) return [];
-    const result = await client.query<JsonRow<ReportingLedgerAdjustmentSnapshotV1>>(
-      `SELECT data - 'rows' AS data FROM adcp_reporting_adjustments
-        WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
-        ORDER BY obligation_id, adjustment_number
-        LIMIT $3`,
-      [obligationIds, ledgerAsOf, limit]
+    return collectSnapshotRows<
+      ReportingLedgerAdjustmentSnapshotV1,
+      SnapshotRowKey & { adjustment_id: string; obligation_id: string; adjustment_number: number }
+    >(
+      async cursor => {
+        const result = await client.query<
+          SnapshotRowKey & { adjustment_id: string; obligation_id: string; adjustment_number: number }
+        >(
+          `WITH keys AS MATERIALIZED (
+              SELECT adjustment_id, obligation_id, adjustment_number
+                FROM adcp_reporting_adjustments
+               WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
+                 AND (obligation_id, adjustment_number, adjustment_id) > ($3::text, $4::integer, $5::text)
+               ORDER BY obligation_id, adjustment_number, adjustment_id
+               LIMIT $6
+            )
+            SELECT keys.adjustment_id, keys.obligation_id, keys.adjustment_number,
+                   octet_length((adjustment.data - 'rows')::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_adjustments adjustment USING (adjustment_id)
+             ORDER BY keys.obligation_id, keys.adjustment_number, keys.adjustment_id`,
+          [
+            obligationIds,
+            ledgerAsOf,
+            cursor?.obligation_id ?? '',
+            cursor?.adjustment_number ?? -1,
+            cursor?.adjustment_id ?? '',
+            SNAPSHOT_FETCH_MAX_ROWS,
+          ]
+        );
+        return result.rows;
+      },
+      async keys => {
+        const result = await client.query<JsonRow<ReportingLedgerAdjustmentSnapshotV1>>(
+          `SELECT data - 'rows' AS data FROM adcp_reporting_adjustments
+            WHERE adjustment_id = ANY($1::text[])
+            ORDER BY obligation_id, adjustment_number, adjustment_id`,
+          [keys.map(key => key.adjustment_id)]
+        );
+        return result.rows.map(row => row.data);
+      },
+      budget
     );
-    return result.rows.map(row => row.data);
   }
 
   /**
@@ -6712,6 +6784,7 @@ ${managedDueArm}       )
         error instanceof ReportingLedgerIssueIntegrityError ||
         error instanceof ReportingLedgerPeriodRetiredError ||
         error instanceof ReportingLedgerSnapshotUnavailableError ||
+        isReportingLedgerCapacityError(error) ||
         error instanceof ReportingConsumerStatusConflictError ||
         isReportingRowStoreError(error)
       ) {
@@ -6784,11 +6857,11 @@ async function collectSnapshotRows<Row, Key extends SnapshotRowKey>(
     for (const key of pending) {
       const bytes = Number(key.byte_count);
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_SNAPSHOT_BYTES) {
-        throw new Error('Reporting ledger snapshot exceeds the byte limit');
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
       }
       if (selected.length && selectedBytes + bytes > SNAPSHOT_FETCH_TARGET_BYTES) break;
       if (budget.bytes + selectedBytes + bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-        throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
       }
       selected.push(key);
       selectedBytes += bytes;
@@ -6799,7 +6872,7 @@ async function collectSnapshotRows<Row, Key extends SnapshotRowKey>(
     const actualBytes = rows.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(row), 'utf8'), 0);
     budget.bytes += Math.max(selectedBytes, actualBytes);
     if (budget.bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-      throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+      throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
     }
     collected.push(...rows);
     cursor = selected[selected.length - 1];
@@ -6813,7 +6886,7 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
 } {
   const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
   if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
   }
   const metadata = { ...snapshot } as Record<string, unknown>;
   const shards: Array<{ data: ReportingLedgerSnapshotShardV1; bytes: number }> = [];
@@ -6829,7 +6902,8 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
       if (!group.length) return;
       const data: ReportingLedgerSnapshotShardV1 = { field, values: group };
       const bytes = Buffer.byteLength(JSON.stringify(data), 'utf8');
-      if (bytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+      if (bytes > MAX_SNAPSHOT_BYTES)
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
       shards.push({ data, bytes });
       group = [];
       groupBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
@@ -6839,7 +6913,8 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
       if (group.length && groupBytes + valueBytes > SNAPSHOT_SHARD_TARGET_BYTES) flush();
       group.push(value);
       groupBytes += valueBytes;
-      if (groupBytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+      if (groupBytes > MAX_SNAPSHOT_BYTES)
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
     }
     flush();
   }
@@ -6850,10 +6925,11 @@ function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
     fields,
   };
   const rootBytes = Buffer.byteLength(JSON.stringify(root), 'utf8');
-  if (rootBytes > MAX_SNAPSHOT_BYTES) throw new Error('Reporting ledger snapshot exceeds the byte limit');
+  if (rootBytes > MAX_SNAPSHOT_BYTES)
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
   const bytes = rootBytes + shards.reduce((sum, shard) => sum + shard.bytes, 0);
   if (bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
   }
   return { root, shards, bytes };
 }
@@ -6894,7 +6970,7 @@ function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): St
   if (snapshot.obligations.length < 2) return snapshot;
   const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
   if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new Error('Reporting ledger snapshot exceeds the expanded byte limit');
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
   }
   const indexesByConfiguration = new Map<string, number[]>();
   for (const [index, obligation] of snapshot.obligations.entries()) {

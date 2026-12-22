@@ -16,6 +16,8 @@ describe('PostgreSQL reporting storage facade', { skip: !DATABASE_URL && 'Postgr
     fresh: `adcp_storage_fresh_${process.pid}`,
     race: `adcp_storage_race_${process.pid}`,
     legacy: `adcp_storage_legacy_${process.pid}`,
+    invalid: `adcp_storage_invalid_${process.pid}`,
+    unlock: `adcp_storage_unlock_${process.pid}`,
   };
   let Pool;
   let bootstrap;
@@ -143,6 +145,71 @@ describe('PostgreSQL reporting storage facade', { skip: !DATABASE_URL && 'Postgr
       'each version is applied by exactly one runner'
     );
     assert.deepEqual(await lib.pendingMigrations(poolFor(schemas.race)), []);
+  });
+
+  test('a failed concurrent build leaves an invalid index that the versioned runner rebuilds', async () => {
+    const pool = poolFor(schemas.invalid);
+    await lib.migrate(pool);
+    await pool.query("DELETE FROM adcp_schema_migrations WHERE version = '0015'");
+    await pool.query('DROP INDEX CONCURRENTLY adcp_reporting_consumer_statuses_snapshot_scope');
+    await pool.query('CREATE TABLE invalid_index_source (value INTEGER NOT NULL)');
+    await pool.query('INSERT INTO invalid_index_source (value) VALUES (1), (1)');
+    await assert.rejects(
+      pool.query(
+        'CREATE UNIQUE INDEX CONCURRENTLY adcp_reporting_consumer_statuses_snapshot_scope ON invalid_index_source (value)'
+      ),
+      { code: '23505' }
+    );
+    const invalid = await pool.query(
+      `SELECT pg_index.indisvalid AS valid FROM pg_index
+         JOIN pg_class ON pg_class.oid = pg_index.indexrelid
+         JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+        WHERE pg_namespace.nspname = current_schema()
+          AND pg_class.relname = 'adcp_reporting_consumer_statuses_snapshot_scope'`
+    );
+    assert.equal(invalid.rows[0]?.valid, false);
+    assert.deepEqual(
+      (await lib.migrate(pool)).map(item => item.version),
+      ['0015']
+    );
+    const rebuilt = await pool.query(
+      `SELECT pg_index.indisvalid AS valid, pg_index.indisready AS ready,
+              pg_index.indrelid = 'adcp_reporting_consumer_statuses'::regclass AS correct_table
+         FROM pg_index
+         JOIN pg_class ON pg_class.oid = pg_index.indexrelid
+         JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+        WHERE pg_namespace.nspname = current_schema()
+          AND pg_class.relname = 'adcp_reporting_consumer_statuses_snapshot_scope'`
+    );
+    assert.deepEqual(rebuilt.rows, [{ valid: true, ready: true, correct_table: true }]);
+    assert.deepEqual(await lib.pendingMigrations(pool), []);
+  });
+
+  test('a failed session unlock destroys its pooled connection', async () => {
+    const pool = poolFor(schemas.unlock);
+    const releaseErrors = [];
+    const failedUnlock = new Error('session unlock failed');
+    const faultyPool = {
+      query: (...args) => pool.query(...args),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: (...args) =>
+            args[0].includes('pg_advisory_unlock') ? Promise.reject(failedUnlock) : client.query(...args),
+          release: error => {
+            releaseErrors.push(error);
+            client.release(error);
+          },
+        };
+      },
+    };
+    await assert.rejects(lib.migrate(faultyPool), error => error === failedUnlock);
+    assert.deepEqual(releaseErrors, [failedUnlock]);
+    await pool.query("DELETE FROM adcp_schema_migrations WHERE version = '0015'");
+    assert.deepEqual(
+      (await lib.migrate(pool)).map(item => item.version),
+      ['0015']
+    );
   });
 
   test('a schema set up from the deprecated constants by hand migrates cleanly', async () => {

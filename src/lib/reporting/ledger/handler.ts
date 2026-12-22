@@ -32,7 +32,11 @@ import { canonicalReportingInstant, compareReportingInstants } from './instant';
 import { getRevisionMetadataFromStore, readRevisionRowsFromStore } from './revision-metadata';
 import { isReportingRowStoreError } from './row-storage-errors';
 import { reportingDeliveryExpectedAt, reportingPeriodSchedule } from './schedule';
-import { isReportingLedgerErrorNamed } from './types';
+import {
+  isReportingLedgerCapacityError,
+  isReportingLedgerErrorNamed,
+  REPORTING_LEDGER_CAPACITY_ERROR_CODE,
+} from './types';
 import type {
   ReportingConsumerMismatchEscalationV1,
   ReportingHealthV1,
@@ -210,6 +214,7 @@ export function createReportingStatusHandler<TContext = unknown>(
         try {
           snapshot = await store.createSnapshot(query);
         } catch (error) {
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -225,6 +230,7 @@ export function createReportingStatusHandler<TContext = unknown>(
         try {
           page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit);
         } catch (error) {
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -1713,6 +1719,21 @@ function operationalUnavailable(view: ReportingLedgerSnapshotQueryV1['view']): G
     view,
     failure_kind: 'operational',
     errors: [{ code: 'HISTORY_UNAVAILABLE', message: 'Reporting history is temporarily unavailable.' }],
+  } as GetReportingStatusResponse;
+}
+
+function capacityExceeded(view: ReportingLedgerSnapshotQueryV1['view']): GetReportingStatusResponse {
+  return {
+    status: 'failed',
+    view,
+    failure_kind: 'operational',
+    errors: [
+      {
+        code: REPORTING_LEDGER_CAPACITY_ERROR_CODE,
+        message: 'Reporting status exceeds the supported read capacity.',
+        recovery: 'correctable',
+      },
+    ],
   } as GetReportingStatusResponse;
 }
 
