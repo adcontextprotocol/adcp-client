@@ -36,8 +36,8 @@ Install the repository dependencies and build the SDK and reporting storage pack
 npm ci
 npm run build:lib
 ADCP_DATABASE_URL="$REPORTING_DATABASE_URL" node packages/reporting-storage/bin/adcp-reporting-storage.js migrate
-node examples/listed-reporting-seller/migrate.mjs
-node examples/listed-reporting-seller/run.mjs
+node packages/reporting-storage/examples/listed-reporting-seller/migrate.mjs
+node packages/reporting-storage/examples/listed-reporting-seller/run.mjs
 ```
 
 The fixture checks the reporting and notification schemas at startup and does not migrate them. The migration script also installs the SDK server's durable idempotency, task, and context stores. Keep the database, account and buy IDs, token, signing key, public origins, and metric values stable across restarts. TLS termination must route `/mcp` to the MCP listener and `/reporting/contracts/` to the contract listener. Restrict the database, token, and signing key to this fixture. The contract documents are public, as their URIs are published in capabilities and revisions.

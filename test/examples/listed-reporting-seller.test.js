@@ -17,7 +17,8 @@ const payload = result =>
   JSON.parse(result.content.find(item => item.type === 'text' && item.text.startsWith('{')).text);
 
 test('the runnable seller binds public contract documents to its offerings', async () => {
-  const { createListedReportingSeller } = await import('../../examples/listed-reporting-seller/seller.mjs');
+  const { createListedReportingSeller } =
+    await import('../../packages/reporting-storage/examples/listed-reporting-seller/seller.mjs');
   const seller = createListedReportingSeller({
     buyerId: 'listed-buyer',
     accountId: 'listed-account',

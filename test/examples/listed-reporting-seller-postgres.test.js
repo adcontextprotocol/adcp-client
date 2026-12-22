@@ -41,7 +41,7 @@ test(
     const root = join(__dirname, '../..');
     for (const [file, envName] of [
       ['packages/reporting-storage/bin/adcp-reporting-storage.js', 'ADCP_DATABASE_URL'],
-      ['examples/listed-reporting-seller/migrate.mjs', 'REPORTING_DATABASE_URL'],
+      ['packages/reporting-storage/examples/listed-reporting-seller/migrate.mjs', 'REPORTING_DATABASE_URL'],
     ]) {
       const result = spawnSync(process.execPath, [file, 'migrate'], {
         cwd: root,
@@ -51,8 +51,8 @@ test(
       assert.equal(result.status, 0, result.stderr || result.stdout);
     }
     const [{ createListedReportingSeller }, { createListedNotifications }] = await Promise.all([
-      import('../../examples/listed-reporting-seller/seller.mjs'),
-      import('../../examples/listed-reporting-seller/notifications.mjs'),
+      import('../../packages/reporting-storage/examples/listed-reporting-seller/seller.mjs'),
+      import('../../packages/reporting-storage/examples/listed-reporting-seller/notifications.mjs'),
     ]);
     const suffix = randomUUID().slice(0, 8);
     const buyerId = `listed-buyer-${suffix}`;
