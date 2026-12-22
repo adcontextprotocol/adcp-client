@@ -2492,6 +2492,96 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
     assert.ok(await runtime.pendingConsumerStatusStore.get(key(result.consumerStatuses[0])));
   });
 
+  for (const recordedAt of [undefined, 'invalid']) {
+    test(`retains a pending status when acknowledgement recorded_at is ${String(recordedAt)}`, async () => {
+      const { seller, at, expected, runtime, key } = await setup(`ack-time-${String(recordedAt)}`);
+      const post = seller.client.syncReportingStatus;
+      seller.client.syncReportingStatus = async params => {
+        const response = await post(params);
+        return {
+          ...response,
+          results: response.results.map(result => ({
+            ...result,
+            consumer_status: { ...result.consumer_status, recorded_at: recordedAt },
+          })),
+        };
+      };
+      const result = await seller.reconcile(at, expected, {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+      });
+      assert.equal(result.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+      assert.ok(await runtime.pendingConsumerStatusStore.get(key(result.consumerStatuses[0])));
+    });
+  }
+
+  test('confirms a pending chain only once when expected periods share its key', async () => {
+    const { seller, at, expected, runtime, key } = await setup('duplicate-chain');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    seller.client.syncReportingStatus = post;
+    const originalId = (await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0]))).statement
+      .reporting_status_id;
+    const clearedIds = [];
+    const counted = {
+      ...runtime.pendingConsumerStatusStore,
+      async clear(...args) {
+        clearedIds.push(args[1]?.statement.reporting_status_id);
+        return runtime.pendingConsumerStatusStore.clear(...args);
+      },
+    };
+    await seller.reconcile(at + HOUR, [expected[0], { ...expected[0], destinationRef: 'other-destination' }], {
+      pendingConsumerStatusStore: counted,
+    });
+    assert.equal(clearedIds.filter(id => id === originalId).length, 1);
+    assert.equal(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
+  });
+
+  test('reports one content conflict when expected periods share a pending key', async () => {
+    const { seller, at, expected, runtime, key } = await setup('duplicate-conflict');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    seller.store.consumerStatements[0].observed_revision_content_sha256 = 'ab'.repeat(32);
+    seller.client.syncReportingStatus = post;
+    const second = await seller.reconcile(
+      at + HOUR,
+      [expected[0], { ...expected[0], destinationRef: 'other-destination' }],
+      { pendingConsumerStatusStore: runtime.pendingConsumerStatusStore }
+    );
+    assert.equal(
+      second.failedConsumerStatuses.filter(failure => failure.errors[0]?.code === 'CONSUMER_STATUS_CONTENT_CONFLICT')
+        .length,
+      1
+    );
+    assert.ok(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])));
+  });
+
+  test('bounds a stalled pending-store confirmation read', async () => {
+    const { seller, at, expected, runtime } = await setup('stalled-read');
+    await seller.reconcile(at, expected, { pendingConsumerStatusStore: runtime.pendingConsumerStatusStore });
+    const stalled = {
+      ...runtime.pendingConsumerStatusStore,
+      get: () => new Promise(() => {}),
+    };
+    const started = Date.now();
+    await seller.reconcile(at + HOUR, expected, {
+      pendingConsumerStatusStore: stalled,
+      ledgerLimits: { maxLoadMs: 500 },
+    });
+    assert.ok(Date.now() - started < 2_000);
+  });
+
   test('clears an already recorded ID acknowledged on exact replay', async () => {
     const { seller, at, expected, runtime, key } = await setup('exact-replay');
     const post = seller.client.syncReportingStatus;

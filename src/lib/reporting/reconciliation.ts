@@ -4998,9 +4998,26 @@ export async function reconcileReporting<TCredential = unknown>(
   const conflictingChains = new Set<string>();
   if (store) {
     const recordedById = new Map((ledger.consumerStatuses ?? []).map(status => [status.reporting_status_id, status]));
+    const inspectedChains = new Set<string>();
+    const confirmationDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
     for (const plan of consumerStatuses) {
       const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
-      const pending = await store.get(key);
+      const chain = canonical(key);
+      if (inspectedChains.has(chain)) continue;
+      inspectedChains.add(chain);
+      if (Date.now() >= confirmationDeadline) break;
+      let pending;
+      try {
+        pending = await callBeforeDeadline(
+          () => store.get(key),
+          confirmationDeadline,
+          'LEDGER_LIMIT_EXCEEDED',
+          'pending consumer status confirmation exceeded the reporting read deadline'
+        );
+      } catch (error) {
+        if (error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED') break;
+        throw error;
+      }
       if (!pending) continue;
       const statusId = pending.statement.reporting_status_id;
       if (typeof statusId !== 'string') continue;
@@ -5009,7 +5026,7 @@ export async function reconcileReporting<TCredential = unknown>(
       if (sameRecordedConsumerStatus(pending.statement, recorded)) {
         confirmed.push({ key, pending });
       } else {
-        conflictingChains.add(canonical(key));
+        conflictingChains.add(chain);
         failedConsumerStatuses.push({
           plan,
           reportingStatusId: statusId,
@@ -5169,7 +5186,9 @@ export async function reconcileReporting<TCredential = unknown>(
           ['recorded', 'unchanged'].includes(result.result ?? '') &&
           result.consumer_status &&
           sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
-          (!Array.isArray(result.errors) || result.errors.length === 0)
+          (!Array.isArray(result.errors) || result.errors.length === 0) &&
+          typeof result.consumer_status.recorded_at === 'string' &&
+          Number.isFinite(Date.parse(result.consumer_status.recorded_at))
         ) {
           postedConsumerStatuses.push(plan);
           // Confirmed durable at the seller, so it is no longer pending. A
@@ -5190,14 +5209,15 @@ export async function reconcileReporting<TCredential = unknown>(
               : {}),
           // Bounded: seller objects of arbitrary size and shape that land
           // wherever the adopter logs its reconciliation result.
-          errors: Array.isArray(result?.errors)
-            ? result.errors.slice(0, 16)
-            : [
-                {
-                  code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
-                  message: 'seller did not acknowledge the exact submitted reporting status',
-                },
-              ],
+          errors:
+            Array.isArray(result?.errors) && result.errors.length > 0
+              ? result.errors.slice(0, 16)
+              : [
+                  {
+                    code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+                    message: 'seller did not acknowledge the exact submitted reporting status',
+                  },
+                ],
         });
       });
     }
