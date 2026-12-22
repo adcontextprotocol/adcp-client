@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
 const { describe, test } = require('node:test');
 
@@ -168,6 +169,102 @@ function account(client) {
     },
   };
 }
+
+test('run and page log context scopes host reads, persistence, and callbacks', async () => {
+  const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/consumer/index.js');
+  const storage = new AsyncLocalStorage();
+  const seen = [];
+  const observe = (operation, cursor) => {
+    seen.push({ operation, cursor, context: storage.getStore() });
+  };
+  const persistence = memoryPersistence();
+  const save = persistence.revisionReadStateStore.put;
+  persistence.revisionReadStateStore.put = async (key, state, lease) => {
+    observe('save', state.ledgerWalk?.cursor);
+    return save(key, state, lease);
+  };
+  const advance = persistence.changesCheckpointStore.compareAndSet;
+  persistence.changesCheckpointStore.compareAndSet = async (...args) => {
+    observe('checkpoint', args[2]);
+    return advance(...args);
+  };
+  const client = {
+    async getReportingStatus(request) {
+      observe('read', request.pagination?.cursor);
+      return request.pagination?.cursor
+        ? page({ checkpoint: 'checkpoint-final' })
+        : page({ checkpoint: 'checkpoint-final', cursor: 'next-page', hasMore: true });
+    },
+    async syncReportingReceipts() {
+      return { status: 'completed', results: [] };
+    },
+  };
+  const consumer = createReliableReportingConsumerV1({
+    accounts: [account(client)],
+    persistence,
+    ownerToken: 'consumer-log-context-test',
+    runOnStart: false,
+    withLogContext: (context, work) => storage.run({ ...storage.getStore(), ...context }, work),
+    onResult: async result => observe('result', result.state),
+  });
+  try {
+    assert.equal((await consumer.runAccount(ACCOUNT_ID)).state, 'reconciled');
+    const firstRun = [...seen];
+    const runId = seen[0].context.runId;
+    const nextCursorIds = firstRun
+      .filter(({ cursor }) => cursor === 'next-page')
+      .map(({ context }) => context.cursorId);
+    const nextCursorId = nextCursorIds[0];
+    const checkpointId = firstRun.find(({ operation }) => operation === 'checkpoint').context.cursorId;
+    assert.match(runId, /^[0-9a-f-]{36}$/);
+    assert.equal(new Set(nextCursorIds).size, 1);
+    assert.match(nextCursorId, /^[0-9a-f]{16}$/);
+    assert.match(checkpointId, /^[0-9a-f]{16}$/);
+    assert.notEqual(nextCursorId, createHash('sha256').update('next-page').digest('hex').slice(0, 16));
+    assert.deepEqual(
+      firstRun.map(({ operation, cursor, context }) => ({
+        operation,
+        cursor,
+        runId: context.runId,
+        phase: context.phase,
+        cursorId: context.cursorId,
+      })),
+      [
+        { operation: 'read', cursor: undefined, runId, phase: 'page', cursorId: undefined },
+        { operation: 'save', cursor: 'next-page', runId, phase: 'page', cursorId: nextCursorId },
+        { operation: 'read', cursor: 'next-page', runId, phase: 'page', cursorId: nextCursorId },
+        { operation: 'save', cursor: 'next-page', runId, phase: 'page', cursorId: nextCursorId },
+        { operation: 'checkpoint', cursor: 'checkpoint-final', runId, phase: 'page', cursorId: checkpointId },
+        { operation: 'save', cursor: undefined, runId, phase: 'run', cursorId: undefined },
+        { operation: 'result', cursor: 'reconciled', runId, phase: 'run', cursorId: undefined },
+      ]
+    );
+    assert.equal((await consumer.runAccount(ACCOUNT_ID)).state, 'reconciled');
+    const secondRun = seen.slice(firstRun.length);
+    const secondCursorIds = secondRun
+      .filter(({ cursor }) => cursor === 'next-page')
+      .map(({ context }) => context.cursorId);
+    assert.notEqual(secondRun[0].context.runId, runId);
+    assert.equal(new Set(secondCursorIds).size, 1);
+    assert.notEqual(secondCursorIds[0], nextCursorId);
+    assert.ok(
+      seen.every(({ context }) => {
+        const fields = Object.keys(context);
+        return (
+          fields.every(field =>
+            ['accountId', 'consumerScope', 'reason', 'accountGenerationToken', 'runId', 'phase', 'cursorId'].includes(
+              field
+            )
+          ) &&
+          !JSON.stringify(context).includes('next-page') &&
+          !JSON.stringify(context).includes('checkpoint-final')
+        );
+      })
+    );
+  } finally {
+    await consumer.stop();
+  }
+});
 
 function revisionWork(count = 3, periodMs = 86_400_000, start = Date.parse('2026-09-01T00:00:00.000Z')) {
   const periods = Array.from({ length: count }, (_, index) => {
