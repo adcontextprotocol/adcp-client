@@ -3,6 +3,7 @@ const { describe, test } = require('node:test');
 
 const {
   REPORTING_LEDGER_MIGRATION,
+  REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
   PostgresReportingLedgerStore,
 } = require('@adcp/reporting-storage');
@@ -36,7 +37,11 @@ describe('Reliable Reporting migrations', () => {
         acknowledgeIsolatedDatabase: true,
       }
     );
-    assert.deepEqual(store.migrations, [REPORTING_LEDGER_MIGRATION, REPORTING_REVISION_SLICE_HISTORY_MIGRATION]);
+    assert.deepEqual(store.migrations, [
+      REPORTING_LEDGER_MIGRATION,
+      REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+      REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
+    ]);
     assert.equal(Object.isFrozen(store.migrations), true);
   });
 });

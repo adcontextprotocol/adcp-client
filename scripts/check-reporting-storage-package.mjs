@@ -82,6 +82,7 @@ try {
     assert.deepEqual(store.migrations, [
       storage.REPORTING_LEDGER_MIGRATION,
       storage.REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+      storage.REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
     ]);
     assert.equal(typeof store.sweepRowWriteIntents, 'function');
     assert.equal(typeof managed.PostgresReportingManagedDeliveryStore, 'function');
@@ -140,6 +141,7 @@ try {
     assert.deepEqual(reporting.setup.migrations, [
       storage.REPORTING_LEDGER_MIGRATION,
       storage.REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+      storage.REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
     ]);
     assert.equal(typeof reporting.runMaintenance, 'function');
   `;

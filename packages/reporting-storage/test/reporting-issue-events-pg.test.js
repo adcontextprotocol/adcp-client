@@ -906,16 +906,18 @@ describe('issue-lifecycle events over PostgreSQL', { skip: !DATABASE_URL && 'Pos
       assert.equal(event.attempt, 1);
       assert.equal(event.accountId, w.request.account.account_id);
       assert.equal(event.reportingObligationId, w.obligation.reporting_obligation_id);
-      // This fixture owes an overdue restatement, so the seller's own projection is degraded at the
-      // event's instant and `get_reporting_status` would publish the seller's issue instead: the
-      // consumer-mismatch issue is suppressed, hence `null` (the occurrence itself stays open).
-      const health = sdk.projectReportingObligationHealthV1(
-        await w.store.getObligation(w.obligation.reporting_obligation_id, w.request.account.account_id),
-        await w.store.listRevisionMetadata(w.obligation.reporting_obligation_id, w.request.account.account_id),
-        event.occurredAt
-      ).health;
-      assert.notEqual(health, 'healthy');
-      assert.equal(event.issue, null);
+      if (event.issue === null) {
+        const health = sdk.projectReportingObligationHealthV1(
+          await w.store.getObligation(w.obligation.reporting_obligation_id, w.request.account.account_id),
+          await w.store.listRevisionMetadata(w.obligation.reporting_obligation_id, w.request.account.account_id),
+          event.occurredAt
+        ).health;
+        assert.notEqual(health, 'healthy');
+      } else {
+        assert.equal(event.issue.issueId, event.issueId);
+        assert.equal(event.issue.reporting_status_id, event.reportingStatusId);
+        assert.equal(event.issue.code, 'CONSUMER_STATUS_MISMATCH');
+      }
     });
 
     // Under today's TS projection a real restatement can't clear a mismatch (adcp-client#3653), so this

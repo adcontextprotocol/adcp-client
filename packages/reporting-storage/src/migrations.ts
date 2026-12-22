@@ -24,6 +24,7 @@ import { REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION, REPORTING_OBJECT_WRITE_MIGR
 import {
   REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
+  REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
   type ReportingPgPool,
 } from './postgres';
@@ -160,6 +161,12 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
     'Durable logical-slice commit history for revision notification policy. Stop older reporting workers before applying.',
     [REPORTING_REVISION_SLICE_HISTORY_MIGRATION],
     true
+  ),
+  migration(
+    '0014',
+    'reporting_ledger_snapshot_shards',
+    'Bounded immutable snapshot shards for reporting ledger status reads.',
+    [REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION]
   ),
 ]);
 
