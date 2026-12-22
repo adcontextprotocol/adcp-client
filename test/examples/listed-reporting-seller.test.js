@@ -122,7 +122,10 @@ test('a listed package seller serves source-final revisions over MCP', async () 
       arguments: { account: { account_id: 'listed-account' } },
     });
     assert.notEqual(buys.isError, true, JSON.stringify(buys));
-    assert.deepEqual(payload(buys).media_buys[0].packages.map(item => item.package_id), ['listed-package']);
+    assert.deepEqual(
+      payload(buys).media_buys[0].packages.map(item => item.package_id),
+      ['listed-package']
+    );
     const status = await client.callTool({
       name: 'get_reporting_status',
       arguments: { account: { account_id: 'listed-account' }, view: 'periods' },
@@ -141,7 +144,10 @@ test('a listed package seller serves source-final revisions over MCP', async () 
     assert.notEqual(delivery.isError, true, JSON.stringify(delivery));
     assert.equal(payload(delivery).reporting_revision.reporting_revision_id, official.reporting_revision_id);
     assert.equal(payload(delivery).reporting_revision.finality, 'official');
-    assert.equal(payload(delivery).reporting_revision_binding.control_totals.find(total => total.name === 'spend').unit, 'USD');
+    assert.equal(
+      payload(delivery).reporting_revision_binding.control_totals.find(total => total.name === 'spend').unit,
+      'USD'
+    );
     assert.match(payload(delivery).reporting_revision_binding.content_sha256, /^[a-f0-9]{64}$/);
   } finally {
     await client.close().catch(() => {});

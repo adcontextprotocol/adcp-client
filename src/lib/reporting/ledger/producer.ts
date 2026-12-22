@@ -1970,7 +1970,9 @@ function buildLedgerRevision(
     throw new ReportingSourceConfigurationError('Not-owed constituents cannot have reporting rows');
   }
   const allExcluded = excludedBuys.size > 0 && excludedBuys.size === obligation.mediaBuyIds.length;
-  const controlTotals = allExcluded ? [] : reportingControlTotals(rows, obligation.requestedMetrics, obligation.sourceSettings.currency);
+  const controlTotals = allExcluded
+    ? []
+    : reportingControlTotals(rows, obligation.requestedMetrics, obligation.sourceSettings.currency);
   const contentBytes = Buffer.from(
     canonicalize({
       reporting_revision_id: revisionId,
