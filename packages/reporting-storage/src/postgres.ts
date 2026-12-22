@@ -621,6 +621,9 @@ END $$;
 `.trim();
 
 const MAX_SNAPSHOT_ITEMS = 10_000;
+const MAX_SNAPSHOT_REVISIONS = 10_000;
+const MAX_SNAPSHOT_ADJUSTMENTS = 10_000;
+const MAX_SNAPSHOT_CONSUMER_STATUSES = 10_000;
 // One receipt leaf per (consumer, subject), which is a product of two
 // dimensions the store admits independently: a consumer may hold
 // MAX_RECEIPTS_PER_CONSUMER receipts, and an obligation may carry a revision
@@ -4957,15 +4960,27 @@ ${managedDueArm}       )
           ledgerAsOf
         );
         let consumerStatuses = query.consumer_id
-          ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, changesAfter, MAX_SNAPSHOT_ITEMS + 1)
+          ? await this.listSnapshotConsumerStatuses(
+              client,
+              query,
+              ledgerAsOf,
+              changesAfter,
+              MAX_SNAPSHOT_CONSUMER_STATUSES + 1
+            )
           : [];
-        if (consumerStatuses.length > MAX_SNAPSHOT_ITEMS) {
+        if (consumerStatuses.length > MAX_SNAPSHOT_CONSUMER_STATUSES) {
           throw new Error('Reporting ledger snapshot exceeds the consumer status limit');
         }
         const consumerStatusProjection = query.consumer_id
-          ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, undefined, MAX_SNAPSHOT_ITEMS + 1)
+          ? await this.listSnapshotConsumerStatuses(
+              client,
+              query,
+              ledgerAsOf,
+              undefined,
+              MAX_SNAPSHOT_CONSUMER_STATUSES + 1
+            )
           : [];
-        if (consumerStatusProjection.length > MAX_SNAPSHOT_ITEMS) {
+        if (consumerStatusProjection.length > MAX_SNAPSHOT_CONSUMER_STATUSES) {
           throw new Error('Reporting ledger snapshot exceeds the consumer status projection limit');
         }
         const supersededConsumerStatusIds = new Set(
@@ -4989,13 +5004,18 @@ ${managedDueArm}       )
           obligationIds,
           query,
           ledgerAsOf,
-          MAX_SNAPSHOT_ITEMS + 1
+          MAX_SNAPSHOT_REVISIONS + 1
         );
-        if (revisions.length > MAX_SNAPSHOT_ITEMS) {
+        if (revisions.length > MAX_SNAPSHOT_REVISIONS) {
           throw new Error('Reporting ledger snapshot exceeds the revision limit');
         }
-        let adjustments = await this.listSnapshotAdjustments(client, obligationIds, ledgerAsOf, MAX_SNAPSHOT_ITEMS + 1);
-        if (adjustments.length > MAX_SNAPSHOT_ITEMS) {
+        let adjustments = await this.listSnapshotAdjustments(
+          client,
+          obligationIds,
+          ledgerAsOf,
+          MAX_SNAPSHOT_ADJUSTMENTS + 1
+        );
+        if (adjustments.length > MAX_SNAPSHOT_ADJUSTMENTS) {
           throw new Error('Reporting ledger snapshot exceeds the adjustment limit');
         }
         let issues = await this.listSnapshotIssues(client, obligationIds, MAX_SNAPSHOT_ITEMS + 1);
