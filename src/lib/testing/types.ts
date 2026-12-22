@@ -429,6 +429,12 @@ export interface TestStepResult {
   /** Observed discovery exchange, retained when preflight fails. */
   request?: RunnerRequestRecord;
   response_record?: RunnerResponseRecord;
+  /**
+   * HTTP status of the transport response, when the transport surfaced one
+   * (the storyboard step's `http_status`). Lets a consumer tell an HTTP
+   * 401/403 refusal from a 500 without parsing `error`.
+   */
+  http_status?: number;
   extraction?: RunnerExtractionRecord;
   adcp_error?: import('../core/ConversationTypes').AdcpErrorInfo;
   /** Validated MCP OAuth discovery metadata for an interactive authorization prompt. */
@@ -456,7 +462,9 @@ export interface TestStepResult {
    * `'requirement_unmet'` (per adcp-client#1626). Carries the same value
    * the storyboard authored in `Storyboard.requires`. Lets skip-cause
    * aggregators sub-group not-applicable scenarios per-requirement
-   * without parsing the warning text. Absent for every other skip reason.
+   * without parsing the warning text. `'credentials'` on a
+   * `needs_credentials` skip, whose canonical reason is `requirement_unmet`.
+   * Absent for every other skip reason.
    */
   requirement?: string;
 }
@@ -589,6 +597,11 @@ export interface TaskResult {
   error?: string;
   /** Structured AdCP error forwarded from the transport layer. Mirrors `TaskResultFailure.adcpError`. */
   adcp_error?: import('../core/ConversationTypes').AdcpErrorInfo;
+  /**
+   * HTTP status of the transport response behind a failed call, when the
+   * transport reported one. Mirrors `TaskResultFailure.httpStatus`.
+   */
+  http_status?: number;
   /**
    * Internal: which MCP extraction path produced `data`. Set by the response
    * unwrapper and the raw MCP probe so the storyboard runner can surface it

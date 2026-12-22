@@ -97,7 +97,16 @@ import {
   withPropertyListCredentialRedaction,
 } from './property-list-reference';
 import { ResponseSchemaValidationError } from '../../utils/response-unwrapper';
-import { PreparedFixturesDeniedError, isPreDispatchError } from '../../errors';
+import { PreparedFixturesDeniedError, isPreDispatchError, transportHttpStatusOf } from '../../errors';
+import {
+  NEEDS_CREDENTIALS,
+  NEEDS_CREDENTIALS_DEPENDENT_DETAIL,
+  NEEDS_CREDENTIALS_REQUIREMENT,
+  asHttpStatus,
+  isAnonymousAuthRefusal,
+  storyboardRunHasCredentials,
+  toNeedsCredentialsSkip,
+} from './auth-refusal';
 import { injectLegacyEnvelopeStatus, normalizeLegacyMediaBuyStatusForReturn } from '../../utils/envelope-status-compat';
 import { queryUpstreamTraffic, type UpstreamTrafficSuccess } from '../test-controller';
 import { IDENTIFIER_DIGEST_LIMIT } from '../../upstream-recorder/constants';
@@ -5311,6 +5320,8 @@ async function executeStoryboardPass(
   /** Refused creative-probe context commit, merged into whichever phase attaches. */
   let probeViolationStep: StoryboardStepResult | undefined;
   let seedingFailed = false;
+  /** Pre-flight seeding was refused because the run carried no credentials. */
+  let seedingNeedsCredentials = false;
   let creativeBuildCatalogFailed = false;
   let seedingMissingController = false;
   let seedingUnsupported = false;
@@ -5583,6 +5594,7 @@ async function executeStoryboardPass(
       });
     }
     if (seeding) {
+      regradeAnonymousSeedingRefusals(seeding, storyboard.id, options);
       if (seeding.fixtureUnavailable && seeding.failedCount === 0) {
         if (webhookReceiver) await webhookReceiver.close();
         if (!callerOwnsClients) await closeScopedConnections(options.protocol);
@@ -5608,7 +5620,8 @@ async function executeStoryboardPass(
           seeding.missingController ||
           seeding.seedUnsupported ||
           seeding.fixtureUnsatisfied ||
-          seeding.fixtureUnavailable
+          seeding.fixtureUnavailable ||
+          seeding.needsCredentials
         ) {
           skippedCount += seeding.phase.steps.filter(step => step.skipped).length;
         }
@@ -5723,6 +5736,8 @@ async function executeStoryboardPass(
         seedingMissingController = true;
       } else if (seeding.seedUnsupported) {
         seedingUnsupported = true;
+      } else if (seeding.needsCredentials && seeding.failedCount === 0) {
+        seedingNeedsCredentials = true;
       } else if (!seeding.allPassed) {
         seedingFailed = true;
       }
@@ -5757,6 +5772,7 @@ async function executeStoryboardPass(
     !seedingMissingController &&
     !seedingUnsupported &&
     !seedingFailed &&
+    !seedingNeedsCredentials &&
     !fixtureUnsatisfied
   ) {
     creativeAssetFixtureGap = preflightRemainingCreativeAssetDirectives(
@@ -6066,7 +6082,7 @@ async function executeStoryboardPass(
     // lacks either the controller tool or a required seed_* scenario. Emit
     // full step rows so implementors see which buyer-side operations were
     // elided.
-    if (seedingMissingController || seedingUnsupported || seedingFailed) {
+    if (seedingMissingController || seedingUnsupported || seedingFailed || seedingNeedsCredentials) {
       const cascadeSkip: Pick<StoryboardStepResult, 'skip_reason' | 'skip'> = seedingMissingController
         ? {
             skip_reason: 'missing_test_controller',
@@ -6094,6 +6110,18 @@ async function executeStoryboardPass(
                   skip_reason: 'controller_seeding_failed',
                   skip: { reason: 'prerequisite_failed', detail: CONTROLLER_SEEDING_FAILED_DETAIL },
                 };
+      // Seeding the agent refused because the run carried no credentials is
+      // not graded, so the phases it gates are not graded either.
+      const effectiveCascadeSkip: Pick<StoryboardStepResult, 'skip_reason' | 'skip'> = seedingNeedsCredentials
+        ? {
+            skip_reason: NEEDS_CREDENTIALS,
+            skip: {
+              reason: 'requirement_unmet',
+              detail: NEEDS_CREDENTIALS_DEPENDENT_DETAIL,
+              requirement: NEEDS_CREDENTIALS_REQUIREMENT,
+            },
+          }
+        : cascadeSkip;
       const cascadeSteps: StoryboardStepResult[] = phase.steps.map(step => ({
         storyboard_id: storyboard.id,
         step_id: step.id,
@@ -6102,7 +6130,7 @@ async function executeStoryboardPass(
         task: step.task,
         passed: true,
         skipped: true,
-        ...cascadeSkip,
+        ...effectiveCascadeSkip,
         duration_ms: 0,
         validations: [],
         context,
@@ -6362,14 +6390,18 @@ async function executeStoryboardPass(
         }
         if (capabilityUnavailable) {
           recordUnavailableOutputs(phase.id, step);
-          if (routingContext || trigger?.reason === 'force_scenario_unsupported') {
+          if (
+            routingContext ||
+            trigger?.reason === 'force_scenario_unsupported' ||
+            trigger?.reason === NEEDS_CREDENTIALS
+          ) {
             phaseInheritedCapabilityTrigger ??= trigger ?? undefined;
           }
         } else if (routingContext) {
           recordUnavailableOutputs(phase.id, step, missingPrerequisiteContextKeysByPhase);
           recordHardPrerequisiteFailure(step, trigger === null);
         }
-        stepResults.push({
+        const cascadedStep: StoryboardStepResult = {
           storyboard_id: storyboard.id,
           step_id: step.id,
           phase_id: phase.id,
@@ -6384,7 +6416,12 @@ async function executeStoryboardPass(
           context,
           ...(!capabilityUnavailable && { error: detail }),
           extraction: { path: 'none' },
-        });
+        };
+        stepResults.push(
+          capabilityUnavailable && trigger?.reason === NEEDS_CREDENTIALS
+            ? toNeedsCredentialsSkip(cascadedStep, storyboard.id, NEEDS_CREDENTIALS_DEPENDENT_DETAIL)
+            : cascadedStep
+        );
         skippedCount++;
         if (!capabilityUnavailable) phasePassed = false;
         continue;
@@ -6616,9 +6653,24 @@ async function executeStoryboardPass(
         // (`peer_branch_taken`, `controller_seeding_failed` — handled
         // by phase-level cascade, `oauth_not_advertised` — phase-absent
         // path) deliberately don't trip the flag.
+        // A call the agent refused because the run carried no credentials
+        // never produced its outputs. Later steps that need them skip as
+        // not graded too, never as failures (see the cascade below).
+        if (result.skip_reason === NEEDS_CREDENTIALS) recordUnavailableOutputs(phase.id, step);
         if (step.stateful) {
           if (isHardMissingStateSkipReason(result.skip_reason)) {
             recordHardMissingState(step, result);
+          } else if (result.skip_reason === NEEDS_CREDENTIALS) {
+            // Same neutral cascade as force_scenario_unsupported: the state
+            // never materialized, but nothing the agent did was wrong. The
+            // cascaded steps carry needs_credentials too.
+            if (!phaseStatefulCascades.has(phase.id)) {
+              phaseStatefulCascades.set(phase.id, {
+                stepId: step.id,
+                reason: result.skip_reason,
+                capabilityUnavailable: true,
+              });
+            }
           } else if (result.skip_reason === 'force_scenario_unsupported') {
             // An unsupported force_* call never established the controlled state
             // its observations require. Unlike ordinary implicit-account setup,
@@ -8859,7 +8911,90 @@ export function prepareGovernedStoryboardWireArgs(
   ).args;
 }
 
+/**
+ * On a run that carried no credentials, re-grade the pre-flight seed and
+ * fixture calls the agent refused as unauthenticated as `needs_credentials`
+ * skips, instead of failed setup. Idempotent: multi-pass runs share one
+ * seeding result, and a re-graded step is no longer a failure.
+ */
+function regradeAnonymousSeedingRefusals(
+  seeding: ControllerSeedingResult,
+  storyboardId: string,
+  options: StoryboardRunOptions
+): void {
+  let regraded = 0;
+  seeding.phase.steps = seeding.phase.steps.map(step => {
+    if (!isAnonymousAuthRefusal(step, options)) return step;
+    regraded++;
+    return toNeedsCredentialsSkip(step, storyboardId);
+  });
+  if (regraded === 0) return;
+  seeding.needsCredentials = true;
+  seeding.failedCount -= regraded;
+  seeding.phase.passed = seeding.failedCount === 0;
+}
+
+/** HTTP status a failed SDK call's transport reported, if any. */
+function taskResultHttpStatus(taskResult: TaskResult | undefined): number | undefined {
+  if (!taskResult || taskResult.success) return undefined;
+  return asHttpStatus(taskResult.http_status);
+}
+
+/**
+ * Run one step, then apply the run-wide step post-processing every caller
+ * shares:
+ *
+ * - `http_status` mirrors the transport status the step observed
+ *   (`response_record.status`), so consumers read it without knowing which
+ *   execution path produced the step.
+ * - On a run that carried no credentials, a non-discovery tool call the agent
+ *   refused as unauthenticated (HTTP 401/403, AUTH_REQUIRED / AUTH_MISSING /
+ *   AUTH_INVALID) is re-graded as a `needs_credentials` skip: not graded,
+ *   rather than a failure. Probe, webhook and synthetic tasks, and steps with
+ *   their own `auth` override, keep their grade — they test auth handling.
+ */
 async function executeStep(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- client type varies (TestClient)
+  client: any,
+  step: StoryboardStep,
+  storyboardId: string,
+  phaseId: string,
+  context: StoryboardContext,
+  allSteps: FlatStep[],
+  options: StoryboardRunOptions,
+  state?: ExecutionState
+): Promise<StoryboardStepResult> {
+  const result = await executeStepUnclassified(client, step, storyboardId, phaseId, context, allSteps, options, state);
+  const observedStatus = asHttpStatus(result.response_record?.status);
+  if (result.http_status === undefined && observedStatus !== undefined) result.http_status = observedStatus;
+  // A step whose request needed state from an earlier call the agent refused
+  // without credentials never had a chance to run. Grade it the same way.
+  if (
+    result.skipped === true &&
+    !result.passed &&
+    result.skip_reason === 'prerequisite_failed' &&
+    result.validations.some(validation => validation.check === 'unresolved_substitution') &&
+    state !== undefined &&
+    [...state.priorStepResults.values()].some(prior => prior.skip_reason === NEEDS_CREDENTIALS) &&
+    !storyboardRunHasCredentials(options)
+  ) {
+    const { error: _error, ...withoutError } = result;
+    void _error;
+    return toNeedsCredentialsSkip(withoutError, storyboardId, NEEDS_CREDENTIALS_DEPENDENT_DETAIL);
+  }
+  const agentToolCall =
+    !TRUSTED_MATCH_PUBLISHER_AUTH_TASKS.has(step.task) &&
+    !PROBE_TASKS.has(step.task) &&
+    !WEBHOOK_ASSERTION_TASKS.has(step.task) &&
+    step.task !== REPLAY_WEBHOOK_VECTOR_TASK &&
+    step.task !== VALIDATION_ONLY_TASK;
+  if (agentToolCall && isAnonymousAuthRefusal(result, options, step.auth !== undefined)) {
+    return toNeedsCredentialsSkip(result, storyboardId);
+  }
+  return result;
+}
+
+async function executeStepUnclassified(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- client type varies (TestClient)
   client: any,
   step: StoryboardStep,
@@ -9830,6 +9965,7 @@ async function executeStep(
         ...(allTimedOut && { error: barrierTimeoutError }),
       };
       if (taskResult) {
+        const transportStatus = taskResultHttpStatus(taskResult);
         responseRecord = {
           transport: options.protocol === 'a2a' ? 'a2a' : 'mcp',
           payload: redactSecrets(
@@ -9838,6 +9974,7 @@ async function executeStep(
               taskResult.error ??
               null
           ),
+          ...(transportStatus !== undefined && { status: transportStatus }),
           duration_ms: durationMs,
         };
       }
@@ -9879,6 +10016,7 @@ async function executeStep(
         a2aEnvelope = parseLastA2aMessageSendCapture(a2aCaptures);
       }
       if (taskResult) {
+        const transportStatus = taskResultHttpStatus(taskResult);
         responseRecord = {
           transport: options.protocol === 'a2a' ? 'a2a' : 'mcp',
           payload: redactSecrets(
@@ -9887,8 +10025,22 @@ async function executeStep(
               taskResult.error ??
               null
           ),
+          ...(transportStatus !== undefined && { status: transportStatus }),
           duration_ms: stepResult.duration_ms,
         };
+      } else {
+        // The dispatch threw instead of returning a failed result. Keep the
+        // transport's HTTP status when it reported one, so a 401/403 refusal
+        // stays distinguishable from a 500.
+        const transportStatus = transportHttpStatusOf(caughtError);
+        if (transportStatus !== undefined) {
+          responseRecord = {
+            transport: options.protocol === 'a2a' ? 'a2a' : 'mcp',
+            payload: null,
+            status: transportStatus,
+            duration_ms: stepResult.duration_ms,
+          };
+        }
       }
     }
   }
