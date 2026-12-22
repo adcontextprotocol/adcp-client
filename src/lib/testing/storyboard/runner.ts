@@ -112,6 +112,7 @@ import { resolveAccount, resolveBrand } from '../client';
 import {
   collectPhaseSandboxSkipDetails,
   evaluateStoryboardSandboxGate,
+  isSandboxGateDetail,
   storyboardRootSandboxReason,
 } from './sandbox-applicability';
 import { requestUsesIdempotency, generateIdempotencyKey } from '../../utils/idempotency';
@@ -2207,26 +2208,53 @@ function fixtureOwnerTask(scenario: SeedCall['scenario']): string {
 }
 
 /**
+ * Detailed skip reason for a root or phase applicability gate's detail: the
+ * sandbox gate (`account.sandbox: false`) reports `sandbox_unsupported`, an
+ * authored capability predicate reports `capability_unsupported`. Both map
+ * to canonical `not_applicable`.
+ */
+function rootApplicabilitySkipReason(detail: string): 'sandbox_unsupported' | 'capability_unsupported' {
+  return isSandboxGateDetail(detail) ? 'sandbox_unsupported' : 'capability_unsupported';
+}
+
+/**
+ * Detailed skip reason for a step in a phase an applicability gate took out
+ * of scope: `sandbox_unsupported` for the sandbox gate, the canonical
+ * `not_applicable` (unchanged) for an authored phase capability predicate.
+ */
+function phaseApplicabilitySkipReason(detail: string): 'sandbox_unsupported' | 'not_applicable' {
+  return isSandboxGateDetail(detail) ? 'sandbox_unsupported' : 'not_applicable';
+}
+
+/**
  * Build a minimal StoryboardResult for a storyboard skipped by a
- * root capability predicate. The single synthetic step carries
- * `skip_reason: 'capability_unsupported'` so CLI reports and JUnit
- * consumers render it as a skip rather than a pass or failure.
+ * root applicability gate. The single synthetic step carries
+ * `skip_reason: 'capability_unsupported'` (an authored capability predicate)
+ * or `'sandbox_unsupported'` (the agent declares `account.sandbox: false` and
+ * the storyboard needs a sandbox account) so CLI reports and JUnit consumers
+ * render it as a skip rather than a pass or failure. The phase and step ids
+ * stay `capability_unsupported` for both: they name the root applicability
+ * row, which consumers locate by id.
  */
 function buildCapabilityUnsupportedResult(
   agentUrls: string[],
   storyboard: Storyboard,
   detail: string
 ): StoryboardResult {
+  const skipReason = rootApplicabilitySkipReason(detail);
   const syntheticStep: StoryboardStepResult = {
     storyboard_id: storyboard.id,
     step_id: 'capability_unsupported',
     phase_id: 'capability_unsupported',
-    title: 'Storyboard skipped: capability not supported by this agent',
+    title:
+      skipReason === 'sandbox_unsupported'
+        ? 'Storyboard skipped: the agent declares no sandbox accounts'
+        : 'Storyboard skipped: capability not supported by this agent',
     task: '',
     passed: true,
     skipped: true,
-    skip_reason: 'capability_unsupported',
-    skip: { reason: DETAILED_SKIP_TO_CANONICAL.capability_unsupported, detail },
+    skip_reason: skipReason,
+    skip: { reason: DETAILED_SKIP_TO_CANONICAL[skipReason], detail },
     duration_ms: 0,
     validations: [],
     context: {},
@@ -2241,7 +2269,7 @@ function buildCapabilityUnsupportedResult(
     phases: [
       {
         phase_id: 'capability_unsupported',
-        phase_title: 'Capability unsupported',
+        phase_title: skipReason === 'sandbox_unsupported' ? 'Sandbox accounts unsupported' : 'Capability unsupported',
         passed: true,
         steps: [syntheticStep],
         duration_ms: 0,
@@ -2284,7 +2312,7 @@ function buildPhaseCapabilitySkippedSteps(
     task: step.task,
     passed: true,
     skipped: true,
-    skip_reason: 'not_applicable',
+    skip_reason: phaseApplicabilitySkipReason(detail),
     skip: { reason: 'not_applicable', detail },
     duration_ms: 0,
     validations: [],
@@ -6584,6 +6612,10 @@ async function executeStoryboardPass(
             }
           } else if (
             result.skip_reason === 'not_applicable' ||
+            // A routed step the sandbox gate took out of scope. Same deferral
+            // as the canonical literal it replaced (`buildPhaseCapabilitySkippedSteps`
+            // emitted `not_applicable` for it before `sandbox_unsupported`).
+            result.skip_reason === 'sandbox_unsupported' ||
             result.skip_reason === 'capability_prerequisite_unavailable'
           ) {
             // Defer cascade decision until end of phase. Ordinary missing
@@ -8089,7 +8121,7 @@ async function runStoryboardStepBody(
         task: found.step.task,
         passed: true,
         skipped: true,
-        skip_reason: 'not_applicable',
+        skip_reason: phaseApplicabilitySkipReason(unmetDetail),
         skip: { reason: 'not_applicable', detail: unmetDetail },
         duration_ms: 0,
         validations: [],
@@ -8343,7 +8375,8 @@ async function runStoryboardStepBody(
           task: found.step.task,
           passed: true,
           skipped: true,
-          skip_reason: capabilityDetail === undefined ? 'missing_test_controller' : 'not_applicable',
+          skip_reason:
+            capabilityDetail === undefined ? 'missing_test_controller' : phaseApplicabilitySkipReason(capabilityDetail),
           skip:
             capabilityDetail === undefined
               ? { reason: 'missing_test_controller', requirement: 'controller', detail }

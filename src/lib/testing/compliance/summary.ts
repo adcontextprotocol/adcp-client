@@ -304,6 +304,8 @@ function skipCauseDetail(reason: string): string {
       return 'pre-flight controller seeding failed';
     case 'capability_unsupported':
       return 'agent self-declared capability unsupported';
+    case 'sandbox_unsupported':
+      return 'agent declares no sandbox accounts (account.sandbox: false)';
     case 'signing_transport_unavailable':
       return 'this runner has no request-signing dispatch for the run protocol — grade the MCP/REST binding';
     default:
