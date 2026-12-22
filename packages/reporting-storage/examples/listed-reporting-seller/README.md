@@ -4,6 +4,8 @@ This fixture serves one authenticated buyer and account through the SDK sales an
 
 The reporting definition and row schema are SHA-256 bound documents generated at startup. Their public HTTPS paths are served by the fixture's contract listener. The definition uses AdCP contract version 1.2, package dimensions, and `adjustments_only` after Official.
 
+The fixture declares `unit: 'currency'` for spend in its source offering. Sellers using the shared producer should declare that unit, or the selected currency code, on every currency metric regardless of its name. An offering with no unit declaration produces a unitless control total on future revisions; stored revisions and their digests remain unchanged on replay.
+
 ## Configuration
 
 Set these variables in the seller deployment:
