@@ -46,6 +46,39 @@ test('verification reads one configuration and period from a larger account wind
   assert.equal(ledger.obligations.length, 1);
 });
 
+for (const [name, previous] of [
+  [
+    'a different account',
+    { accountId: 'account-2', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-09-02T00:00:00Z' },
+  ],
+  [
+    'a reused snapshot',
+    { accountId: 'account-1', ledgerSnapshotId: 'snapshot-before-receipt', ledgerAsOf: '2026-09-02T00:00:00Z' },
+  ],
+  [
+    'an earlier ledger timestamp',
+    { accountId: 'account-1', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-09-02T00:00:07Z' },
+  ],
+]) {
+  test(`verification rejects ${name}`, async () => {
+    const client = {
+      async getReportingStatus() {
+        return response();
+      },
+    };
+    await assert.rejects(
+      loadReportingLedgerVerificationScope(
+        client,
+        { account: { account_id: 'account-1' } },
+        previous,
+        { deliveryConfigId: 'billing-feed', period: { start: period.start, end: period.end } },
+        { maxPages: 12, maxLoadMs: 15_000 }
+      ),
+      error => error.code === 'SNAPSHOT_CHANGED'
+    );
+  });
+}
+
 const period = {
   start: '2026-08-01T00:00:00Z',
   end: '2026-09-01T00:00:00Z',
