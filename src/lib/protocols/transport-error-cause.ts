@@ -46,6 +46,25 @@ export interface TransportErrorCause {
 
 /** Wrappers (SDK, MCP client, undici) nest the system error a few levels deep. */
 const MAX_CAUSE_DEPTH = 8;
+/** Happy-eyeballs records one error per address tried; a host rarely has more. */
+const MAX_AGGREGATE_ERRORS = 16;
+/** Bounds the whole walk, since nested aggregates multiply the nodes to visit. */
+const MAX_VISITED_ERRORS = 64;
+/**
+ * Which class wins when sibling errors disagree, e.g. the per-address errors
+ * of one dual-stack connect: ECONNREFUSED on IPv4 and ENETUNREACH on IPv6.
+ * Specific causes an operator can act on come first; the generic `network`
+ * (often just a host without an IPv6 route) comes last.
+ */
+const CLASS_PRECEDENCE: readonly TransportFailureClass[] = [
+  'dns',
+  'tls',
+  'connection_refused',
+  'connect_timeout',
+  'connection_reset',
+  'timeout',
+  'network',
+];
 const SAFE_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 const CODE_CLASSES: ReadonlyMap<string, TransportFailureClass> = new Map([
@@ -100,9 +119,42 @@ function describeNode(node: object): TransportErrorCause | undefined {
   };
 }
 
+function childErrorsOf(node: object): unknown[] {
+  const { cause, errors } = node as { cause?: unknown; errors?: unknown };
+  const aggregated = Array.isArray(errors) ? errors.slice(0, MAX_AGGREGATE_ERRORS) : [];
+  return [cause, ...aggregated];
+}
+
+function precedenceOf(described: TransportErrorCause): number {
+  return CLASS_PRECEDENCE.indexOf(described.classification);
+}
+
+function pickPreferred(
+  current: TransportErrorCause | undefined,
+  candidate: TransportErrorCause | undefined
+): TransportErrorCause | undefined {
+  if (!current || !candidate) return current ?? candidate;
+  return precedenceOf(candidate) < precedenceOf(current) ? candidate : current;
+}
+
+function describeTree(node: unknown, depth: number, seen: Set<object>): TransportErrorCause | undefined {
+  if (!node || typeof node !== 'object' || depth >= MAX_CAUSE_DEPTH) return undefined;
+  if (seen.has(node) || seen.size >= MAX_VISITED_ERRORS) return undefined;
+  seen.add(node);
+  let inner: TransportErrorCause | undefined;
+  for (const child of childErrorsOf(node)) inner = pickPreferred(inner, describeTree(child, depth + 1, seen));
+  // An AggregateError's own code (Node copies errors[0].code) is the fallback.
+  return inner ?? describeNode(node);
+}
+
 /**
- * Describe the transport failure behind `error`, walking its `cause` chain.
- * The innermost recognised code wins: it is the most specific one.
+ * Describe the transport failure behind `error`, walking its `cause` chain
+ * and the `errors` of an `AggregateError` (a dual-stack connect fails with
+ * one error per address). A recognised code deeper in the chain wins over
+ * its wrapper's: it is the most specific one. Among siblings the more
+ * specific class wins, in this order: `dns`, `tls`, `connection_refused`,
+ * `connect_timeout`, `connection_reset`, `timeout`, `network`; on a tie, the
+ * first one listed.
  *
  * Returns `undefined` when no error in the chain carries a known transport
  * code (an HTTP error, a protocol error, a validation error, ...).
@@ -118,13 +170,5 @@ function describeNode(node: object): TransportErrorCause | undefined {
  * ```
  */
 export function describeTransportErrorCause(error: unknown): TransportErrorCause | undefined {
-  const seen = new Set<object>();
-  let described: TransportErrorCause | undefined;
-  let node: unknown = error;
-  for (let depth = 0; depth < MAX_CAUSE_DEPTH && node && typeof node === 'object' && !seen.has(node); depth++) {
-    seen.add(node);
-    described = describeNode(node) ?? described;
-    node = (node as { cause?: unknown }).cause;
-  }
-  return described;
+  return describeTree(error, 0, new Set<object>());
 }

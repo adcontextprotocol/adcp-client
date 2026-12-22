@@ -21,8 +21,9 @@ const { AgentClient, describeTransportErrorCause } = require('../../dist/lib/ind
 const SELLER_URI = 'https://seller.example/mcp';
 const CREDENTIAL = 'transport-cause-credential-do-not-leak';
 const CREDENTIAL_URL = `https://buyer:${CREDENTIAL}@seller.example/mcp?token=${CREDENTIAL}`;
-// Matches the bound inside describeTransportErrorCause.
+// Match the bounds inside describeTransportErrorCause.
 const MAX_CAUSE_DEPTH = 8;
+const MAX_AGGREGATE_ERRORS = 16;
 
 /** undici's shape: `TypeError('fetch failed')` whose `cause` holds the system error. */
 function fetchFailed(code, { name = 'Error', message = `${code} while connecting` } = {}) {
@@ -49,6 +50,37 @@ const CLASSIFIED_CODES = [
   ['UND_ERR_BODY_TIMEOUT', 'timeout'],
   ['EHOSTUNREACH', 'network'],
 ];
+
+function systemError(code) {
+  return Object.assign(new Error(`${code} while connecting`), { code });
+}
+
+/**
+ * A dual-stack connect: one error per address tried. Node copies errors[0]'s
+ * code onto the aggregate; pass `code: undefined` for a runtime that does not.
+ */
+function dualStackFailure(codes, { code = codes[0] } = {}) {
+  const aggregate = new AggregateError(codes.map(systemError));
+  if (code !== undefined) aggregate.code = code;
+  return new TypeError('fetch failed', { cause: aggregate });
+}
+
+/** A real Node connect over both loopback families with autoSelectFamily. */
+function connectDualStack(port) {
+  const lookup = (_host, _options, callback) =>
+    callback(null, [
+      { address: '::1', family: 6 },
+      { address: '127.0.0.1', family: 4 },
+    ]);
+  return new Promise(resolve => {
+    const socket = net.connect({ host: 'dual-stack.test', port, lookup, autoSelectFamily: true });
+    socket.on('connect', () => {
+      socket.destroy();
+      resolve(undefined);
+    });
+    socket.on('error', resolve);
+  });
+}
 
 const agent = () => ({ id: 'seller', name: 'Seller', agent_uri: SELLER_URI, protocol: 'mcp' });
 
@@ -137,6 +169,62 @@ describe('describeTransportErrorCause', () => {
     let deep = fetchFailed('ENOTFOUND').cause;
     for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) deep = new Error('wrapper', { cause: deep });
     assert.equal(describeTransportErrorCause(deep), undefined);
+  });
+});
+
+describe('describeTransportErrorCause over AggregateError (dual-stack connect)', () => {
+  test('reads the per-address codes when the aggregate has none', () => {
+    const error = dualStackFailure(['ECONNREFUSED', 'ECONNREFUSED'], { code: undefined });
+    assert.deepEqual(describeTransportErrorCause(error), {
+      classification: 'connection_refused',
+      code: 'ECONNREFUSED',
+      name: 'Error',
+    });
+  });
+
+  test('prefers the more specific class when the addresses disagree', () => {
+    // IPv6 tried first and unroutable; IPv4 refused or timed out.
+    assert.equal(
+      describeTransportErrorCause(dualStackFailure(['ENETUNREACH', 'ECONNREFUSED'])).classification,
+      'connection_refused'
+    );
+    assert.equal(
+      describeTransportErrorCause(dualStackFailure(['EHOSTUNREACH', 'ETIMEDOUT'])).classification,
+      'connect_timeout'
+    );
+    assert.equal(describeTransportErrorCause(dualStackFailure(['ENETUNREACH', 'EHOSTUNREACH'])).code, 'ENETUNREACH');
+  });
+
+  test('walks a nested aggregate', () => {
+    const inner = new AggregateError([systemError('ETIMEDOUT')]);
+    const error = new TypeError('fetch failed', { cause: new AggregateError([new Error('no code'), inner]) });
+    assert.equal(describeTransportErrorCause(error).classification, 'connect_timeout');
+  });
+
+  test("falls back to the aggregate's own code", () => {
+    const aggregate = Object.assign(new AggregateError([new Error('no code')]), { code: 'ECONNREFUSED' });
+    const error = new TypeError('fetch failed', { cause: aggregate });
+    assert.equal(describeTransportErrorCause(error).code, 'ECONNREFUSED');
+  });
+
+  test('reads at most a bounded number of aggregated errors', () => {
+    const errors = Array.from({ length: MAX_AGGREGATE_ERRORS }, () => new Error('no code'));
+    const aggregate = new AggregateError([...errors, systemError('ECONNREFUSED')]);
+    assert.equal(describeTransportErrorCause(new TypeError('fetch failed', { cause: aggregate })), undefined);
+  });
+
+  test('classifies a real dual-stack connect to a closed port', async t => {
+    const port = await closedPort();
+    const aggregate = await connectDualStack(port);
+    if (!(aggregate instanceof AggregateError)) {
+      // A host without IPv6 loopback may fail with a single error instead.
+      t.skip(`dual-stack connect did not fail with an AggregateError (${aggregate?.code ?? 'connected'})`);
+      return;
+    }
+    // Node 22 copies errors[0].code onto the aggregate; also check without it.
+    delete aggregate.code;
+    const described = describeTransportErrorCause(new TypeError('fetch failed', { cause: aggregate }));
+    assert.equal(described?.classification, 'connection_refused');
   });
 });
 
