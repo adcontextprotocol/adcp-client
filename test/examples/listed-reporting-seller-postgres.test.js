@@ -10,7 +10,6 @@ const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/cli
 const { Pool } = require('pg');
 const { ReportingClient } = require('@adcp/sdk');
 const { PostgresStateStore, serve } = require('@adcp/sdk/server');
-const { postgresStorage } = require('@adcp/reporting-storage');
 
 process.env.NODE_ENV = 'test';
 const databaseUrl = process.env.REPORTING_TEST_DATABASE_URL;
@@ -38,6 +37,7 @@ test(
     timeout: 120_000,
   },
   async () => {
+    const { postgresStorage } = require('@adcp/reporting-storage');
     const root = join(__dirname, '../..');
     for (const [file, envName] of [
       ['packages/reporting-storage/bin/adcp-reporting-storage.js', 'ADCP_DATABASE_URL'],
