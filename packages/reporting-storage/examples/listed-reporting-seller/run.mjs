@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { writeSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { Pool } from 'pg';
 
@@ -53,12 +54,21 @@ const notifications = createListedNotifications({
 });
 await notifications.probe();
 
+let leaseReleased = false;
 const lease = await pool.connect();
+const failOnLeaseLoss = () => {
+  if (leaseReleased) return;
+  writeSync(2, 'RR test seller lock session lost\n');
+  process.exit(1);
+};
+lease.on('error', failOnLeaseLoss);
+lease.on('end', failOnLeaseLoss);
 const lock = await lease.query('SELECT pg_try_advisory_lock(hashtext($1), hashtext($2)) AS acquired', [
   'listed-reporting-seller',
   accountId,
 ]);
 if (lock.rows[0]?.acquired !== true) {
+  leaseReleased = true;
   lease.release();
   await pool.end();
   throw new Error('The reporting database already has a running test seller');
@@ -72,11 +82,13 @@ const installation = await pool.query(
 );
 if (installation.rows[0]?.account_id !== accountId || installation.rows[0]?.buyer_id !== buyerId) {
   await lease.query('SELECT pg_advisory_unlock(hashtext($1), hashtext($2))', ['listed-reporting-seller', accountId]);
+  leaseReleased = true;
   lease.release();
   await pool.end();
   throw new Error('The reporting database belongs to another test seller');
 }
 const buys = await buyStore.list();
+const mediaBuyId = process.env.REPORTING_MEDIA_BUY_ID;
 const seller = createListedReportingSeller({
   storage,
   notifications: notifications.runtime,
@@ -84,12 +96,12 @@ const seller = createListedReportingSeller({
   stateStore: new PostgresStateStore(pool),
   buyerId,
   accountId,
-  buyStore,
+  buyStore: mediaBuyId ? undefined : buyStore,
   buys,
   productId,
   pricingOptionId,
   publisherDomain: required('REPORTING_PUBLISHER_DOMAIN'),
-  mediaBuyId: process.env.REPORTING_MEDIA_BUY_ID,
+  mediaBuyId,
   packageId: process.env.REPORTING_PACKAGE_ID,
   activatedAt: required('REPORTING_ACTIVATED_AT'),
   startsAt: process.env.REPORTING_BUY_START,
@@ -184,6 +196,7 @@ const stop = () => {
           'listed-reporting-seller',
           accountId,
         ]);
+        leaseReleased = true;
       } finally {
         lease.release();
         await pool.end();

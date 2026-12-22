@@ -30,6 +30,9 @@ export function createListedReportingSeller({
   }
   if (!Number.isFinite(Date.parse(activatedAt))) throw new TypeError('Activation must be an instant');
   if (Boolean(mediaBuyId) !== Boolean(packageId)) throw new TypeError('Configured buy and package must be paired');
+  if (mediaBuyId && (buyStore || buys.length > 0)) {
+    throw new TypeError('Configured RR test buys cannot share a seller with live or persisted buys');
+  }
   if (
     mediaBuyId &&
     (![startsAt, endsAt].every(value => Number.isFinite(Date.parse(value))) ||

@@ -387,7 +387,7 @@ test(
 );
 
 test(
-  'a successor loads an incumbent buy after acquiring the PostgreSQL seller lock',
+  'a successor loads an incumbent buy and stops when its PostgreSQL seller lock session dies',
   {
     skip: !localDatabase && 'REPORTING_TEST_DATABASE_URL must name a dedicated localhost adcp_listed_ database',
     timeout: 90_000,
@@ -511,6 +511,21 @@ test(
       });
       assert.notEqual(result.isError, true, JSON.stringify(result));
       assert.equal(payload(result).media_buys[0].media_buy_id, created.buy.media_buy_id);
+      await client.close();
+      client = undefined;
+      const holder = await pool.query(
+        `SELECT locks.pid FROM pg_locks locks
+         JOIN pg_stat_activity activity ON activity.pid = locks.pid
+         WHERE locks.locktype = 'advisory' AND locks.granted AND activity.application_name = $1`,
+        [applicationName]
+      );
+      assert.equal(holder.rows.length, 1);
+      const terminated = await pool.query('SELECT pg_terminate_backend($1) AS terminated', [holder.rows[0].pid]);
+      assert.equal(terminated.rows[0].terminated, true);
+      await eventually(() => successor.exitCode !== null || successor.signalCode !== null);
+      assert.equal(successor.exitCode, 1, stderr);
+      assert.match(stderr, /RR test seller lock session lost/);
+      await assert.rejects(connect(port));
     } finally {
       await client?.close().catch(() => {});
       if (incumbentLocked) {
@@ -526,6 +541,112 @@ test(
         successor.kill('SIGTERM');
         await once(successor, 'exit');
       }
+      await pool.query('DELETE FROM listed_rr_test_media_buys WHERE account_id = $1', [accountId]);
+      await pool.query('DELETE FROM listed_rr_test_installation WHERE account_id = $1 AND buyer_id = $2', [
+        accountId,
+        buyerId,
+      ]);
+      await pool.end();
+      unlinkSync(keyPath);
+    }
+  }
+);
+
+test(
+  'the PostgreSQL runner refuses configured and persisted buys for one seller',
+  {
+    skip: !localDatabase && 'REPORTING_TEST_DATABASE_URL must name a dedicated localhost adcp_listed_ database',
+    timeout: 60_000,
+  },
+  async () => {
+    const root = join(__dirname, '../..');
+    for (const [file, envName] of [
+      ['packages/reporting-storage/bin/adcp-reporting-storage.js', 'ADCP_DATABASE_URL'],
+      ['packages/reporting-storage/examples/listed-reporting-seller/migrate.mjs', 'REPORTING_DATABASE_URL'],
+    ]) {
+      const result = spawnSync(process.execPath, [file, 'migrate'], {
+        cwd: root,
+        env: { ...process.env, [envName]: databaseUrl },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+    }
+    const { createListedBuyStore } =
+      await import('../../packages/reporting-storage/examples/listed-reporting-seller/buys.mjs');
+    const suffix = randomUUID().slice(0, 8);
+    const accountId = `rr-test-mixed-${suffix}`;
+    const buyerId = `rr-test-mixed-buyer-${suffix}`;
+    const pool = new Pool({ connectionString: databaseUrl });
+    const keyPath = join(root, `.context/tmp/listed-mixed-${suffix}.jwk`);
+    mkdirSync(join(root, '.context/tmp'), { recursive: true });
+    writeFileSync(keyPath, JSON.stringify(generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' })), {
+      mode: 0o600,
+    });
+    const port = await availablePort();
+    let contractPort = await availablePort();
+    while (contractPort === port) contractPort = await availablePort();
+    const activatedAt = new Date(Date.now() - 86_400_000).toISOString();
+    let runner;
+    let stderr = '';
+    try {
+      const buyStore = createListedBuyStore({
+        pool,
+        accountId,
+        productId: 'rr-test-product',
+        pricingOptionId: 'rr-test-cpm',
+      });
+      await buyStore.create({
+        idempotency_key: randomUUID(),
+        account: { account_id: accountId },
+        brand: { domain: 'rr-test.example' },
+        start_time: 'asap',
+        end_time: new Date(Date.now() + 86_400_000).toISOString(),
+        packages: [{ product_id: 'rr-test-product', pricing_option_id: 'rr-test-cpm', budget: 100 }],
+      });
+      runner = spawn(
+        process.execPath,
+        [join(root, 'packages/reporting-storage/examples/listed-reporting-seller/run.mjs')],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            REPORTING_DATABASE_URL: databaseUrl,
+            REPORTING_ACKNOWLEDGE_ISOLATED_DATABASE: 'yes',
+            REPORTING_BUYER_TOKEN: 'listed-local-token',
+            REPORTING_BUYER_ID: buyerId,
+            REPORTING_ACCOUNT_ID: accountId,
+            REPORTING_PUBLIC_URL: 'https://listed.example/mcp',
+            REPORTING_CONTRACT_ORIGIN: 'https://listed.example',
+            REPORTING_SIGNER_KEY_ID: 'listed-local',
+            REPORTING_SIGNER_PRIVATE_JWK_PATH: keyPath,
+            REPORTING_PUBLISHER_DOMAIN: 'rr-test.example',
+            REPORTING_ACTIVATED_AT: activatedAt,
+            REPORTING_MEDIA_BUY_ID: `rr-test-configured-buy-${suffix}`,
+            REPORTING_PACKAGE_ID: `rr-test-configured-package-${suffix}`,
+            REPORTING_BUY_START: new Date(Date.now() - 43_200_000).toISOString(),
+            REPORTING_BUY_END: new Date(Date.now() + 86_400_000).toISOString(),
+            REPORTING_DAILY_IMPRESSIONS: '10',
+            REPORTING_DAILY_SPEND: '1.25',
+            REPORTING_ALLOWED_HOSTS: 'localhost,listed.example',
+            REPORTING_CYCLE_MS: '60000',
+            PORT: String(port),
+            REPORTING_CONTRACT_PORT: String(contractPort),
+          },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        }
+      );
+      runner.stderr.on('data', chunk => {
+        stderr += chunk.toString();
+      });
+      await eventually(() => runner.exitCode !== null || runner.signalCode !== null, 5_000);
+      assert.equal(runner.exitCode, 1, stderr);
+      assert.match(stderr, /Configured RR test buys cannot share a seller with live or persisted buys/);
+    } finally {
+      if (runner && runner.exitCode === null && runner.signalCode === null) {
+        runner.kill('SIGTERM');
+        await once(runner, 'exit');
+      }
+      await pool.query('DELETE FROM listed_rr_test_media_buys WHERE account_id = $1', [accountId]);
       await pool.query('DELETE FROM listed_rr_test_installation WHERE account_id = $1 AND buyer_id = $2', [
         accountId,
         buyerId,

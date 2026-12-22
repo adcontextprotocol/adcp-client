@@ -63,6 +63,56 @@ test('the runnable seller binds public contract documents to its offerings', asy
   ]);
 });
 
+test('a configured seller rejects live sales and persisted buys', async () => {
+  const { createListedReportingSeller } =
+    await import('../../packages/reporting-storage/examples/listed-reporting-seller/seller.mjs');
+  const configured = {
+    buyerId: 'listed-buyer',
+    accountId: 'listed-account',
+    mediaBuyId: 'listed-buy',
+    packageId: 'listed-package',
+    publisherDomain: 'rr-test.example',
+    impressions: 10,
+    spend: '1.25',
+    activatedAt: '2026-12-18T00:00:00.000Z',
+    startsAt: '2026-12-19T00:00:00.000Z',
+    endsAt: '2027-01-18T00:00:00.000Z',
+    contractOrigin: 'https://listed.example',
+  };
+  assert.throws(
+    () => createListedReportingSeller({ ...configured, buyStore: {} }),
+    /Configured RR test buys cannot share a seller with live or persisted buys/
+  );
+  assert.throws(
+    () => createListedReportingSeller({ ...configured, buys: [{ media_buy_id: 'persisted-buy' }] }),
+    /Configured RR test buys cannot share a seller with live or persisted buys/
+  );
+  const seller = createListedReportingSeller(configured);
+  const server = serve(seller.createServer, {
+    port: 0,
+    authenticate: request =>
+      request.headers.authorization === 'Bearer listed-token' ? { principal: 'listed-buyer' } : null,
+  });
+  await new Promise(resolve => server.once('listening', resolve));
+  const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.address().port}/mcp`), {
+    requestInit: { headers: { Authorization: 'Bearer listed-token' } },
+  });
+  const client = new Client({ name: 'listed-configured-buyer', version: '1.0.0' }, { capabilities: {} });
+  try {
+    await client.connect(transport);
+    const tools = await client.listTools();
+    assert.equal(
+      tools.tools.some(tool => tool.name === 'create_media_buy'),
+      false
+    );
+    const result = await client.callTool({ name: 'create_media_buy', arguments: {} });
+    assert.equal(result.isError, true);
+  } finally {
+    await client.close().catch(() => {});
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test('a listed package seller serves source-final revisions over MCP', async () => {
   const start = reportingTestStart(4);
   const at = days => new Date(Date.parse(start) + days * 86_400_000).toISOString();
