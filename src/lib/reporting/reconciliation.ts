@@ -5894,7 +5894,9 @@ function sameRecordedConsumerStatus(pending: Record<string, unknown>, recorded: 
   return keys.every(key =>
     key === 'status_as_of'
       ? sameRecordedInstant(pending[key], recordedStatement[key])
-      : same(pending[key], recordedStatement[key])
+      : key === 'period'
+        ? sameRecordedPeriod(pending[key], recordedStatement[key])
+        : same(pending[key], recordedStatement[key])
   );
 }
 
@@ -5905,6 +5907,18 @@ function sameRecordedInstant(left: unknown, right: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+function sameRecordedPeriod(left: unknown, right: unknown): boolean {
+  if (!isReportingPeriodShape(left) || !isReportingPeriodShape(right)) return false;
+  if (!sameRecordedInstant(left.start, right.start) || !sameRecordedInstant(left.end, right.end)) return false;
+  const leftDimensions: Record<string, unknown> = { ...left };
+  const rightDimensions: Record<string, unknown> = { ...right };
+  delete leftDimensions.start;
+  delete leftDimensions.end;
+  delete rightDimensions.start;
+  delete rightDimensions.end;
+  return same(leftDimensions, rightDimensions);
 }
 
 function replayMatchesPlan(

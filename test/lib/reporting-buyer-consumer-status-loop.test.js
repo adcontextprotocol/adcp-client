@@ -2492,20 +2492,49 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
     assert.equal(await restarted.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
   });
 
-  for (const { name, sellerStatusAsOf, clears } of [
+  for (const { name, changeRecorded, clears } of [
     {
       name: 'six-digit seller timestamp',
-      sellerStatusAsOf: value => value.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`),
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`);
+      },
       clears: true,
     },
     {
       name: 'UTC offset seller timestamp',
-      sellerStatusAsOf: value => value.replace(/Z$/, '+00:00'),
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/Z$/, '+00:00');
+      },
       clears: true,
     },
     {
       name: 'different seller microsecond',
-      sellerStatusAsOf: value => value.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}001Z`),
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}001Z`);
+      },
+      clears: false,
+    },
+    {
+      name: 'six-digit seller period',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`);
+        recorded.period.end = recorded.period.end.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`);
+      },
+      clears: true,
+    },
+    {
+      name: 'UTC offset seller period',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/Z$/, '+00:00');
+        recorded.period.end = recorded.period.end.replace(/Z$/, '+00:00');
+      },
+      clears: true,
+    },
+    {
+      name: 'different seller period microsecond',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}001Z`);
+      },
       clears: false,
     },
   ]) {
@@ -2522,9 +2551,9 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
       const pendingKey = key(first.consumerStatuses[0]);
       assert.ok(await runtime.pendingConsumerStatusStore.get(pendingKey));
       const recorded = seller.store.consumerStatements[0];
-      const originalStatusAsOf = recorded.status_as_of;
-      recorded.status_as_of = sellerStatusAsOf(originalStatusAsOf);
-      assert.notEqual(recorded.status_as_of, originalStatusAsOf);
+      const original = structuredClone(recorded);
+      changeRecorded(recorded);
+      assert.notDeepEqual(recorded, original);
       seller.client.syncReportingStatus = post;
       const second = await seller.reconcile(at + HOUR, expected, {
         pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
