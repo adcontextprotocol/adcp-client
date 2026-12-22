@@ -384,26 +384,69 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             left.delivery_config_version - right.delivery_config_version ||
             left.configurationId.localeCompare(right.configurationId)
         );
-      const obligationsByAccount = new Map<string, ReportingLedgerObligationV1[]>();
-      const retiredByAccount = new Map<string, { configurationId: string; periodOrdinal: number }[]>();
+      const generations = new Map<string, ReportingLedgerConfigurationV1[]>();
+      for (const configuration of configurations) {
+        const key = JSON.stringify([configuration.account.account_id, configuration.delivery_config_id]);
+        const group = generations.get(key) ?? [];
+        group.push(configuration);
+        generations.set(key, group);
+      }
+      const successors = new Map<string, ReportingLedgerConfigurationV1>();
+      const predecessors = new Map<string, ReportingLedgerConfigurationV1>();
+      for (const group of generations.values()) {
+        let next: ReportingLedgerConfigurationV1 | undefined;
+        for (let index = group.length - 1; index >= 0; index -= 1) {
+          const current = group[index]!;
+          const following = group[index + 1];
+          if (
+            following &&
+            (Date.parse(following.installedAt) !== Date.parse(current.installedAt) ||
+              following.delivery_config_version !== current.delivery_config_version)
+          ) {
+            next = following;
+          }
+          if (next) successors.set(current.configurationId, next);
+        }
+      }
+      for (const configuration of configurations) {
+        const successor = successors.get(configuration.configurationId);
+        if (successor && !predecessors.has(successor.configurationId)) {
+          predecessors.set(successor.configurationId, configuration);
+        }
+      }
+      const existingByAccount = new Map<string, Map<string, number[]>>();
+      const schedules = new Map<string, ReturnType<typeof reportingPeriodSchedule>>();
+      const localSubdaySchedules = new Map<string, ReturnType<typeof reportingPeriodSchedule>>();
       // Reserve open sub-day periods before planning elapsed periods and history.
       for (const planningPass of ['open', 'live', 'history'] as const) {
         const historyPass = planningPass === 'history';
         for (const configuration of configurations) {
           if (planOptions.configurationId && configuration.configurationId !== planOptions.configurationId) continue;
-          const successor = reportingLedgerSuccessor(configuration, configurations);
+          await new Promise<void>(resolve => setImmediate(resolve));
+          const successor = successors.get(configuration.configurationId);
           const anchor = instant(configuration.schedule.anchor, 'schedule.anchor');
           const effectiveFrom = configuration.historyStart
             ? instant(configuration.historyStart, 'historyStart')
             : Math.max(anchor, instant(configuration.installedAt, 'installedAt'));
           let schedule: ReturnType<typeof reportingPeriodSchedule>;
           try {
-            schedule = reportingPeriodSchedule(configuration);
+            const scheduleKey = isReportingLocalSubday(configuration.schedule, configuration.sourceTimezone)
+              ? JSON.stringify([
+                  configuration.sourceTimezone,
+                  configuration.installedAt,
+                  configuration.schedule.anchor,
+                  configuration.schedule.periodDuration,
+                  configuration.schedule.periodMilliseconds,
+                ])
+              : undefined;
+            schedule =
+              schedules.get(configuration.configurationId) ??
+              (scheduleKey === undefined ? undefined : localSubdaySchedules.get(scheduleKey)) ??
+              reportingPeriodSchedule(configuration);
+            schedules.set(configuration.configurationId, schedule);
+            if (scheduleKey) localSubdaySchedules.set(scheduleKey, schedule);
           } catch (error) {
-            const predecessor = configurations.find(
-              candidate =>
-                reportingLedgerSuccessor(candidate, configurations)?.configurationId === configuration.configurationId
-            );
+            const predecessor = predecessors.get(configuration.configurationId);
             if (
               isFrozenCalendarRulesMismatch(error) &&
               !successor &&
@@ -443,27 +486,22 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               Number.isFinite(ownershipLast) ? Math.min(nowMs, schedule.boundary(ownershipLast + 1)) : nowMs
             ) - 1;
           const last = Math.min(ownershipLast, latestClosed, historyPass ? liveFirst - 1 : Number.POSITIVE_INFINITY);
-          let accountObligations = obligationsByAccount.get(configuration.account.account_id);
-          if (!accountObligations) {
-            accountObligations = await options.store.listObligations(configuration.account.account_id);
-            obligationsByAccount.set(configuration.account.account_id, accountObligations);
-          }
-          let accountRetired = retiredByAccount.get(configuration.account.account_id);
-          if (!accountRetired) {
-            accountRetired =
+          let existingByConfiguration = existingByAccount.get(configuration.account.account_id);
+          if (!existingByConfiguration) {
+            const accountObligations = await options.store.listObligations(configuration.account.account_id);
+            const accountRetired =
               (await options.store.listRetiredObligationOrdinals?.(configuration.account.account_id)) ?? [];
-            retiredByAccount.set(configuration.account.account_id, accountRetired);
+            existingByConfiguration = new Map();
+            // Retired periods count as covered: their records were deleted by
+            // retention and must never be planned again.
+            for (const value of [...accountObligations, ...accountRetired]) {
+              const ordinals = existingByConfiguration.get(value.configurationId) ?? [];
+              ordinals.push(value.periodOrdinal);
+              existingByConfiguration.set(value.configurationId, ordinals);
+            }
+            existingByAccount.set(configuration.account.account_id, existingByConfiguration);
           }
-          // Retired periods count as covered: their records were deleted by
-          // retention and must never be planned again.
-          const existingOrdinals = [
-            ...accountObligations
-              .filter(value => value.configurationId === configuration.configurationId)
-              .map(value => value.periodOrdinal),
-            ...accountRetired
-              .filter(value => value.configurationId === configuration.configurationId)
-              .map(value => value.periodOrdinal),
-          ];
+          const existingOrdinals = existingByConfiguration.get(configuration.configurationId) ?? [];
           const historyRemaining = maxHistory - (historyBySource.get(configuration.offeringId) ?? 0);
           const currentOrdinal = schedule.floor(nowMs);
           const candidates =
@@ -482,9 +520,10 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
                 );
           for (const ordinal of candidates) {
             attempted += 1;
+            if (attempted % 8 === 0) await new Promise<void>(resolve => setImmediate(resolve));
             if (historyPass)
               historyBySource.set(configuration.offeringId, (historyBySource.get(configuration.offeringId) ?? 0) + 1);
-            const obligation = planObligation(configuration, ordinal, now);
+            const obligation = planObligation(configuration, ordinal, now, schedule);
             let written: Awaited<ReturnType<ReportingLedgerStore['putObligation']>>;
             try {
               written = await options.store.putObligation(obligation);
@@ -1269,10 +1308,10 @@ export async function reserveReportingBoundaries(
 function planObligation(
   configuration: ReportingLedgerConfigurationV1,
   periodOrdinal: number,
-  createdAt: string
+  createdAt: string,
+  periodSchedule = reportingPeriodSchedule(configuration)
 ): ReportingLedgerObligationV1 {
-  const schedule = reportingPeriodSchedule(configuration);
-  const { start, end } = schedule.period(periodOrdinal);
+  const { start, end } = periodSchedule.period(periodOrdinal);
   // `reporting-schedule.json` defines expected_at uniformly as period.end +
   // delivery_sla. `officialAfterMilliseconds` is a private source-finality
   // boundary and must not move the public obligation due time.
@@ -1303,7 +1342,7 @@ function planObligation(
     ...(configuration.canonicalization ? { canonicalization: structuredClone(configuration.canonicalization) } : {}),
     periodOrdinal,
     ...(configuration.historyStart !== undefined &&
-    periodOrdinal < Math.max(0, schedule.ceil(Date.parse(configuration.installedAt)))
+    periodOrdinal < Math.max(0, periodSchedule.ceil(Date.parse(configuration.installedAt)))
       ? { history: true as const }
       : {}),
     period: {
