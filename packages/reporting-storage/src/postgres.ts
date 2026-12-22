@@ -5683,23 +5683,32 @@ ${managedDueArm}       )
     budget: SnapshotReadBudget
   ): Promise<ReportingLedgerIssueV1[]> {
     if (!obligationIds.length) return [];
-    return collectSnapshotRows<
-      ReportingLedgerIssueV1,
-      SnapshotRowKey & {
-        issue_id: string;
-        obligation_id: string;
-        observed_at: string;
-      }
-    >(
-      async cursor => {
-        const result = await client.query<
-          SnapshotRowKey & {
-            issue_id: string;
-            obligation_id: string;
-            observed_at: string;
-          }
-        >(
-          `WITH keys AS MATERIALIZED (
+    const issues: ReportingLedgerIssueV1[] = [];
+    const orderedIds = (
+      await client.query<{ obligation_id: string }>(
+        'SELECT obligation_id FROM unnest($1::text[]) AS ids(obligation_id) ORDER BY obligation_id',
+        [obligationIds]
+      )
+    ).rows.map(row => row.obligation_id);
+    for (let start = 0; start < orderedIds.length; start += SNAPSHOT_FETCH_MAX_ROWS) {
+      const scopedIds = orderedIds.slice(start, start + SNAPSHOT_FETCH_MAX_ROWS);
+      const rows = await collectSnapshotRows<
+        ReportingLedgerIssueV1,
+        SnapshotRowKey & {
+          issue_id: string;
+          obligation_id: string;
+          observed_at: string;
+        }
+      >(
+        async cursor => {
+          const result = await client.query<
+            SnapshotRowKey & {
+              issue_id: string;
+              obligation_id: string;
+              observed_at: string;
+            }
+          >(
+            `WITH keys AS MATERIALIZED (
               SELECT issue_id, obligation_id, observed_at
                 FROM adcp_reporting_issues
                WHERE obligation_id = ANY($1::text[])
@@ -5712,27 +5721,30 @@ ${managedDueArm}       )
               FROM keys
               JOIN adcp_reporting_issues issue USING (issue_id)
              ORDER BY keys.obligation_id, keys.observed_at, keys.issue_id`,
-          [
-            obligationIds,
-            cursor?.obligation_id ?? '',
-            cursor?.observed_at ?? '-infinity',
-            cursor?.issue_id ?? '',
-            SNAPSHOT_FETCH_MAX_ROWS,
-          ]
-        );
-        return result.rows;
-      },
-      async keys => {
-        const result = await client.query<JsonRow<ReportingLedgerIssueV1>>(
-          `SELECT data FROM adcp_reporting_issues
+            [
+              scopedIds,
+              cursor?.obligation_id ?? '',
+              cursor?.observed_at ?? '-infinity',
+              cursor?.issue_id ?? '',
+              SNAPSHOT_FETCH_MAX_ROWS,
+            ]
+          );
+          return result.rows;
+        },
+        async keys => {
+          const result = await client.query<JsonRow<ReportingLedgerIssueV1>>(
+            `SELECT data FROM adcp_reporting_issues
             WHERE issue_id = ANY($1::text[])
             ORDER BY obligation_id, observed_at, issue_id`,
-          [keys.map(key => key.issue_id)]
-        );
-        return result.rows.map(row => row.data);
-      },
-      budget
-    );
+            [keys.map(key => key.issue_id)]
+          );
+          return result.rows.map(row => row.data);
+        },
+        budget
+      );
+      for (const row of rows) issues.push(row);
+    }
+    return issues;
   }
 
   private async listSnapshotAdjustments(
