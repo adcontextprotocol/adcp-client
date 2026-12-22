@@ -403,6 +403,48 @@ describe('Postgres reporting consumer runtime', { skip: !DATABASE_URL && 'Postgr
     });
   });
 
+  test('persists pending status progress and a ledger walk in one fenced turn', async () => {
+    const key = {
+      consumerScope: 'seller.example|buyer-agent.example',
+      accountId: 'account-combined-cursors',
+    };
+    const lease = await runtime.workLeases.claim({
+      key,
+      ownerToken: 'buyer-combined-cursors',
+      leaseMilliseconds: 30_000,
+    });
+    assert.ok(lease);
+    const ledgerWalk = {
+      requestSha256: 'a'.repeat(64),
+      cursor: 'page-2',
+      ledgerSnapshotId: 'snapshot-combined',
+      ledgerAsOf: '2026-12-22T00:00:00.000Z',
+      changesCheckpointPresent: true,
+      accountId: key.accountId,
+      scope: { all_accessible_media_buys: true },
+      totalCountPresent: true,
+      pageCount: 1,
+      seenCursors: ['page-2'],
+      obligations: [],
+      revisions: [],
+      materializations: [],
+      receipts: [],
+      adjustments: [],
+      adjustmentReceipts: [],
+      consumerStatuses: [],
+    };
+    const state = { pendingStatusCursor: 'b'.repeat(64), ledgerWalk };
+    await runtime.revisionReadStateStore.put(key, state, lease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), state);
+    const continued = {
+      pendingStatusCursor: 'c'.repeat(64),
+      ledgerWalk: { ...ledgerWalk, cursor: 'page-3', pageCount: 2, seenCursors: ['page-2', 'page-3'] },
+    };
+    await runtime.revisionReadStateStore.put(key, continued, lease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), continued);
+    assert.equal(await runtime.workLeases.release(lease), true);
+  });
+
   test('serializes a blocked pending write before lease takeover', async () => {
     const leaseKey = {
       consumerScope: 'seller.example|buyer-agent.example',
