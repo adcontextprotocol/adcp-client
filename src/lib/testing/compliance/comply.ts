@@ -37,6 +37,12 @@ import {
 } from '../storyboard/runner';
 import { applyNativeA2AComplianceTransportOptions } from '../storyboard/native-a2a-compliance';
 import { collectSandboxDependentPhases, storyboardRootSandboxReason } from '../storyboard/sandbox-applicability';
+import {
+  NO_RESULTS_TRACK_SKIP_REASON,
+  skippedTrackReason,
+  summarizeSkippedTracks,
+  trackSkipReasonLabel,
+} from './skipped-tracks';
 import { validateTestKit, validateTestKitAuthOverlay } from '../storyboard/test-kit';
 import { isProtectedContextKey } from '../storyboard/protected-context';
 import { assertNoPreparationAuthorizer } from '../storyboard/prepared-fixtures';
@@ -1113,6 +1119,13 @@ function carriesApplicabilityOrderRule(adcpVersion: string): boolean {
 const CAPABILITY_UNSUPPORTED_ROW_ID = 'capability_unsupported';
 
 /**
+ * Detailed skip reason of the root applicability row when the sandbox gate
+ * produced it (the agent declares `account.sandbox: false`). The row keeps the
+ * `capability_unsupported` phase and step ids.
+ */
+const SANDBOX_UNSUPPORTED_REASON = 'sandbox_unsupported';
+
+/**
  * Every key `buildCapabilityUnsupportedResult` emits, plus `notices`, which
  * its call sites spread in. A result carrying anything else is not the root
  * applicability skip.
@@ -1186,7 +1199,8 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
   // account is out of scope for an agent declaring `account.sandbox: false`
   // (../storyboard/sandbox-applicability). Same anchor discipline — the
   // storyboard must structurally carry the gate.
-  if (predicates.length === 0 && storyboardRootSandboxReason(storyboard) === null) return false;
+  const hasSandboxGate = storyboardRootSandboxReason(storyboard) !== null;
+  if (predicates.length === 0 && !hasSandboxGate) return false;
   // Version-scoped, fail closed. The "Applicability order" paragraph that
   // makes this grade normative — capability predicates evaluated before
   // `requires`, an unsatisfied predicate keeping the storyboard "out of the
@@ -1267,7 +1281,12 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
     step.step_id === CAPABILITY_UNSUPPORTED_ROW_ID &&
     step.skipped === true &&
     step.passed === true &&
-    step.skip_reason === CAPABILITY_UNSUPPORTED_ROW_ID &&
+    // `sandbox_unsupported` is the same root row produced by the sandbox
+    // gate, so it needs the sandbox anchor; `capability_unsupported` keeps
+    // accepting either anchor, which also covers results recorded before the
+    // sandbox gate had its own reason.
+    (step.skip_reason === CAPABILITY_UNSUPPORTED_ROW_ID ||
+      (step.skip_reason === SANDBOX_UNSUPPORTED_REASON && hasSandboxGate)) &&
     // Canonical reason and a non-blank detail, per the output contract.
     step.skip?.reason === 'not_applicable' &&
     typeof step.skip.detail === 'string' &&
@@ -2785,13 +2804,7 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
     const testedTracks: TestedTrackEntry[] = trackResults
       .filter(t => t.status === 'pass' || t.status === 'fail' || t.status === 'partial' || t.status === 'silent')
       .map(toTestedTrackEntry);
-    const skippedTracks = trackResults
-      .filter(t => t.status === 'skip')
-      .map(t => ({
-        track: t.track,
-        label: t.label,
-        reason: 'No storyboards produced results for this track',
-      }));
+    const skippedTracks = trackResults.filter(t => t.status === 'skip').map(toSkippedTrackEntry);
 
     const overallStatus: OverallStatus = stoppedForTimeoutBudget ? 'partial' : computeOverallStatus(summary);
 
@@ -3151,13 +3164,7 @@ async function runWithDegradedProfile(
   // Scenario detail is canonical under `tracks`; `tested_tracks` is a
   // reference-only projection so full JSON output contains each scenario once.
   for (const t of trackResults) t._view = 'canonical';
-  const skippedTracks = trackResults
-    .filter(t => t.status === 'skip')
-    .map(t => ({
-      track: t.track,
-      label: t.label,
-      reason: 'No storyboards produced results for this track',
-    }));
+  const skippedTracks = trackResults.filter(t => t.status === 'skip').map(toSkippedTrackEntry);
 
   return {
     agent_url: safeAgentUrl,
@@ -3258,7 +3265,27 @@ export function computeOverallStatus(summary: ComplianceSummary): OverallStatus 
   return 'partial';
 }
 
-function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult[] = []): ComplianceSummary {
+/**
+ * `ComplianceResult.skipped_tracks` entry for a `skip` track. `reason` keeps
+ * its historical text when no step says why; otherwise it names the cause,
+ * and `skip_reason` carries the dominant detailed reason.
+ */
+function toSkippedTrackEntry(track: TrackResult): ComplianceResult['skipped_tracks'][number] {
+  const { reason, not_applicable } = skippedTrackReason(track);
+  const label = trackSkipReasonLabel(reason);
+  return {
+    track: track.track,
+    label: track.label,
+    reason:
+      reason === NO_RESULTS_TRACK_SKIP_REASON || label === undefined
+        ? 'No storyboards produced results for this track'
+        : `${not_applicable ? 'Not applicable' : 'Skipped'}: ${label}`,
+    skip_reason: reason,
+  };
+}
+
+/** @internal Exported for tests. */
+export function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult[] = []): ComplianceSummary {
   const passed = tracks.filter(t => t.status === 'pass').length;
   const failed = tracks.filter(t => t.status === 'fail').length;
   const skipped = tracks.filter(t => t.status === 'skip').length;
@@ -3266,21 +3293,30 @@ function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult
   const silent = tracks.filter(t => t.status === 'silent').length;
 
   const attempted = passed + failed + partial + silent;
+  // Skipped tracks are counted in the headline too, with their dominant
+  // reason: a run where most tracks were graded not applicable must not read
+  // as a small clean run ("1 passing, 1 partial" with six tracks skipped).
+  const skippedTracks = summarizeSkippedTracks(tracks);
   let headline: string;
 
   if (attempted === 0) {
     headline = 'No applicable tracks found for this agent';
-  } else if (failed === 0 && partial === 0 && silent === 0) {
-    headline = `All ${passed} track(s) pass`;
-  } else if (passed === 0 && partial === 0 && silent === 0) {
-    headline = `All ${failed} attempted track(s) failing`;
+    if (skippedTracks.parts.length > 0) headline += `: ${skippedTracks.parts.join(', ')}`;
   } else {
-    const parts: string[] = [];
-    if (passed > 0) parts.push(`${passed} passing`);
-    if (partial > 0) parts.push(`${partial} partial`);
-    if (silent > 0) parts.push(`${silent} silent`);
-    if (failed > 0) parts.push(`${failed} failing`);
-    headline = parts.join(', ');
+    let ran: string;
+    if (failed === 0 && partial === 0 && silent === 0) {
+      ran = `All ${passed} track(s) pass`;
+    } else if (passed === 0 && partial === 0 && silent === 0) {
+      ran = `All ${failed} attempted track(s) failing`;
+    } else {
+      const parts: string[] = [];
+      if (passed > 0) parts.push(`${passed} passing`);
+      if (partial > 0) parts.push(`${partial} partial`);
+      if (silent > 0) parts.push(`${silent} silent`);
+      if (failed > 0) parts.push(`${failed} failing`);
+      ran = parts.join(', ');
+    }
+    headline = [ran, ...skippedTracks.parts].join(', ');
   }
 
   // Per the runner-output contract, the top-level summary exposes step-level
@@ -3310,6 +3346,9 @@ function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult
     tracks_skipped: skipped,
     tracks_partial: partial,
     tracks_silent: silent,
+    ...(skipped > 0
+      ? { tracks_not_applicable: skippedTracks.notApplicable, tracks_skipped_by_reason: skippedTracks.byReason }
+      : {}),
     headline,
     total_steps: totalSteps,
     steps_passed: stepsPassed,

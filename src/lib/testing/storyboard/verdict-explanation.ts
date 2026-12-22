@@ -73,6 +73,7 @@ const NEUTRAL_SKIP_REASONS: ReadonlySet<string> = new Set([
   'fixture_unsatisfied',
   'fixture_seed_unsupported',
   'capability_unsupported',
+  'sandbox_unsupported',
 ]);
 
 /** Primary-reason precedence: the first reason with a contributor wins. */

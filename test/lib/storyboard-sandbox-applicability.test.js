@@ -20,7 +20,9 @@ const {
   storyboardRootSandboxReason,
 } = require('../../dist/lib/testing/storyboard/sandbox-applicability.js');
 const { getComplianceStoryboardById, listBundles } = require('../../dist/lib/testing/storyboard/compliance.js');
-const { buildComplianceBundleResults } = require('../../dist/lib/testing/compliance/comply.js');
+const { buildComplianceBundleResults, buildSummary } = require('../../dist/lib/testing/compliance/comply.js');
+const { mapStoryboardResultsToTrackResult } = require('../../dist/lib/testing/compliance/storyboard-tracks.js');
+const { DETAILED_SKIP_TO_CANONICAL } = require('../../dist/lib/testing/storyboard/types.js');
 
 const NO_SANDBOX = { account: { sandbox: false } };
 const SANDBOX = { account: { sandbox: true } };
@@ -164,8 +166,12 @@ function assertRootNotApplicable(result) {
   assert.equal(result.failed_count, 0);
   assert.equal(result.skipped_count, 1);
   const step = result.phases[0].steps[0];
-  assert.equal(step.skip_reason, 'capability_unsupported');
+  assert.equal(step.skip_reason, 'sandbox_unsupported');
   assert.equal(step.skip.reason, 'not_applicable');
+  assert.equal(DETAILED_SKIP_TO_CANONICAL[step.skip_reason], 'not_applicable');
+  // The root applicability row keeps its id; only the reason is specific.
+  assert.equal(result.phases[0].phase_id, 'capability_unsupported');
+  assert.equal(step.step_id, 'capability_unsupported');
   assert.match(step.skip.detail, /account\.sandbox: false/);
   return step.skip.detail;
 }
@@ -247,6 +253,52 @@ describe('sandbox-account applicability: storyboard level', () => {
   });
 });
 
+describe('sandbox-account applicability: other gates keep capability_unsupported', () => {
+  const idempotencyPredicate = { path: 'adcp.idempotency.supported', equals: true };
+
+  test('an authored root capability predicate still reports capability_unsupported', async () => {
+    const storyboard = { ...noSandboxStoryboard, id: 'authored_root_gate', requires_capability: idempotencyPredicate };
+    const raw = { ...NO_SANDBOX, adcp: { idempotency: { supported: false } } };
+    const { result, calls } = await runWith(storyboard, raw, ['get_products']);
+    const step = result.phases[0].steps[0];
+    assert.equal(step.skip_reason, 'capability_unsupported');
+    assert.equal(step.skip.reason, 'not_applicable');
+    assert.doesNotMatch(step.skip.detail, /account\.sandbox/);
+    assert.deepEqual(calls, []);
+  });
+
+  test('an authored predicate failing alongside the sandbox gate keeps capability_unsupported', async () => {
+    const storyboard = {
+      ...sandboxProvisioningStoryboard,
+      id: 'authored_and_sandbox_gate',
+      requires_capability: idempotencyPredicate,
+    };
+    const raw = { ...NO_SANDBOX, adcp: { idempotency: { supported: false } } };
+    const { result } = await runWith(storyboard, raw, ['sync_accounts']);
+    const step = result.phases[0].steps[0];
+    assert.equal(step.skip_reason, 'capability_unsupported');
+    assert.match(step.skip.detail, /account\.sandbox: false/);
+  });
+
+  test('an authored phase capability predicate still reports not_applicable', async () => {
+    const storyboard = base('authored_phase_gate', [
+      noSandboxStoryboard.phases[0],
+      {
+        id: 'gated',
+        title: 'Gated',
+        requires_capability: idempotencyPredicate,
+        steps: [{ id: 'list_buys', title: 'get_media_buys', task: 'get_media_buys', sample_request: {} }],
+      },
+    ]);
+    const raw = { ...NO_SANDBOX, adcp: { idempotency: { supported: false } } };
+    const { result } = await runWith(storyboard, raw, ['get_products', 'get_media_buys']);
+    const step = result.phases.find(phase => phase.phase_id === 'gated').steps[0];
+    assert.equal(step.skipped, true);
+    assert.equal(step.skip_reason, 'not_applicable');
+    assert.equal(step.skip.reason, 'not_applicable');
+  });
+});
+
 describe('sandbox-account applicability: phase level', () => {
   test('the sandbox phase and the phases that build on it are not_applicable; earlier phases run', async () => {
     const { result, calls } = await runWith(mixedStoryboard, NO_SANDBOX, [
@@ -265,6 +317,7 @@ describe('sandbox-account applicability: phase level', () => {
     for (const id of ['buy', 'read_back']) {
       const step = byPhase[id].steps[0];
       assert.equal(step.skipped, true, id);
+      assert.equal(step.skip_reason, 'sandbox_unsupported', id);
       assert.equal(step.skip.reason, 'not_applicable', id);
       assert.match(step.skip.detail, /account\.sandbox: false/, id);
     }
@@ -305,6 +358,43 @@ describe('sandbox-account applicability: bundle rollup', () => {
       [result]
     );
     assert.equal(bundle.status, 'not_applicable');
+  });
+
+  test('a sandbox_unsupported row on a storyboard with no sandbox gate is not neutralized', async () => {
+    const gated = { ...sandboxProvisioningStoryboard, adcp_version: '3.2.8' };
+    const { result } = await runWith(gated, NO_SANDBOX, ['sync_accounts']);
+    const ungated = { ...noSandboxStoryboard, id: gated.id, adcp_version: '3.2.8' };
+    const [bundle] = buildComplianceBundleResults(
+      [{ ref: { kind: 'protocol', id: 'accounts', path: '/unused' }, storyboards: [ungated] }],
+      [result]
+    );
+    assert.equal(bundle.status, 'partial');
+  });
+
+  test('a phase-gated storyboard rolls up as passing coverage for the phases that ran', async () => {
+    const storyboard = mixedStoryboard;
+    const { result } = await runWith(storyboard, NO_SANDBOX, ['get_products', 'create_media_buy', 'get_media_buys']);
+    assert.equal(result.failed_count, 0);
+    const [bundle] = buildComplianceBundleResults(
+      [{ ref: { kind: 'protocol', id: 'media_buy', path: '/unused' }, storyboards: [storyboard] }],
+      [result]
+    );
+    assert.equal(bundle.status, 'passing');
+  });
+});
+
+describe('sandbox-account applicability: summary headline', () => {
+  test('sandbox-gated tracks are counted as not applicable with the reason', async () => {
+    const { result } = await runWith(sandboxProvisioningStoryboard, NO_SANDBOX, ['sync_accounts']);
+    const profile = profileWith(NO_SANDBOX, ['sync_accounts']);
+    const skipTrack = mapStoryboardResultsToTrackResult('core', [result], profile);
+    assert.equal(skipTrack.status, 'skip');
+    const passTrack = { ...skipTrack, track: 'products', status: 'pass', scenarios: [] };
+    const summary = buildSummary([passTrack, skipTrack], [result]);
+    assert.equal(summary.headline, 'All 1 track(s) pass, 1 not applicable (the agent declares no sandbox accounts)');
+    assert.equal(summary.tracks_skipped, 1);
+    assert.equal(summary.tracks_not_applicable, 1);
+    assert.deepEqual(summary.tracks_skipped_by_reason, { sandbox_unsupported: 1 });
   });
 });
 

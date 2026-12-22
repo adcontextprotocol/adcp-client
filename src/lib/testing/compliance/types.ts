@@ -179,8 +179,14 @@ export interface ComplianceResult {
   tracks: TrackResult[];
   /** Reference-only entries for tracks that were tested (status is pass/fail/partial/silent) */
   tested_tracks: TestedTrackEntry[];
-  /** Tracks skipped because no storyboards produced results */
-  skipped_tracks: Array<{ track: ComplianceTrack; label: string; reason: string }>;
+  /**
+   * Tracks that did not run: no storyboard produced results, or every step
+   * was skipped. `skip_reason` is the detailed skip reason most of the
+   * track's skipped scenarios share (e.g. `sandbox_unsupported`), or
+   * `no_results` when no step says why; absent on results produced before
+   * it was added.
+   */
+  skipped_tracks: Array<{ track: ComplianceTrack; label: string; reason: string; skip_reason?: string }>;
   /** Quick summary: how many tracks pass/fail/skip */
   summary: ComplianceSummary;
   /** Advisory observations across all tracks */
@@ -256,7 +262,23 @@ export interface ComplianceSummary {
    * over-crediting silent tracks as real protection.
    */
   tracks_silent: number;
-  /** One-line status */
+  /**
+   * Of `tracks_skipped`, the tracks whose dominant skip reason means the
+   * track does not apply to this agent (canonical `not_applicable`, e.g.
+   * `sandbox_unsupported` or `capability_unsupported`, or no storyboard
+   * produced results). Present when `tracks_skipped > 0`.
+   */
+  tracks_not_applicable?: number;
+  /**
+   * `tracks_skipped` counted by each track's dominant detailed skip reason
+   * (`no_results` when no step says why). Present when `tracks_skipped > 0`.
+   */
+  tracks_skipped_by_reason?: Record<string, number>;
+  /**
+   * One-line status. Counts the tracks that ran, then the tracks that did
+   * not, with their reason when one dominates, e.g. "1 passing, 1 partial,
+   * 6 not applicable (the agent declares no sandbox accounts)".
+   */
   headline: string;
   /** Total storyboard steps executed (per the runner-output contract). */
   total_steps?: number;

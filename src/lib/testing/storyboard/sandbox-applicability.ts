@@ -116,6 +116,20 @@ function describeStep(phase: StoryboardPhase, step: StoryboardStep): string {
 
 const DECLARATION = 'the agent declares account.sandbox: false in get_adcp_capabilities';
 
+/** Every not-applicable detail this module produces starts with this text. */
+const SANDBOX_GATE_DETAIL_PREFIX = `Not applicable: ${DECLARATION}`;
+
+/**
+ * True when `detail` is a not-applicable detail produced by this sandbox
+ * gate, so the runner can report the skip as `sandbox_unsupported` rather
+ * than `capability_unsupported`. Details are only ever built here, so the
+ * prefix is exact; a combined detail that also names an authored capability
+ * predicate does not match and keeps the capability reason.
+ */
+export function isSandboxGateDetail(detail: unknown): boolean {
+  return typeof detail === 'string' && detail.startsWith(SANDBOX_GATE_DETAIL_PREFIX);
+}
+
 /**
  * Static analysis: which phases need a sandbox account (directly, or because
  * an earlier phase did), with a human-readable reason for each. Independent of
@@ -131,7 +145,7 @@ export function collectSandboxDependentPhases(storyboard: Storyboard): Map<strin
       const reason = describeStep(phase, step);
       gated.set(
         phase.id,
-        `Not applicable: ${DECLARATION}, and ${reason}. ` +
+        `${SANDBOX_GATE_DETAIL_PREFIX}, and ${reason}. ` +
           'A seller without sandbox accounts correctly refuses that request.'
       );
       cause ??= `phase "${phase.id}"`;
@@ -140,7 +154,7 @@ export function collectSandboxDependentPhases(storyboard: Storyboard): Map<strin
     if (cause !== undefined) {
       gated.set(
         phase.id,
-        `Not applicable: ${DECLARATION}, and this phase builds on ${cause}, which needs a sandbox account.`
+        `${SANDBOX_GATE_DETAIL_PREFIX}, and this phase builds on ${cause}, which needs a sandbox account.`
       );
     }
   }
@@ -154,7 +168,7 @@ export function collectSandboxDependentPhases(storyboard: Storyboard): Map<strin
 export function storyboardRootSandboxReason(storyboard: Storyboard): string | null {
   if (storyboardFixturesNeedSandboxAccount(storyboard)) {
     return (
-      `Not applicable: ${DECLARATION}, and this storyboard's fixtures provision a sandbox account ` +
+      `${SANDBOX_GATE_DETAIL_PREFIX}, and this storyboard's fixtures provision a sandbox account ` +
       '(fixtures.accounts[] with sandbox: true). A seller without sandbox accounts correctly refuses it.'
     );
   }
@@ -164,7 +178,7 @@ export function storyboardRootSandboxReason(storyboard: Storyboard): string | nu
   if (!executable.every(phase => gated.has(phase.id))) return null;
   const first = executable.find(phase => phaseNeedsSandboxAccount(phase) !== undefined)!;
   return (
-    `Not applicable: ${DECLARATION}, and every phase of this storyboard needs a sandbox account ` +
+    `${SANDBOX_GATE_DETAIL_PREFIX}, and every phase of this storyboard needs a sandbox account ` +
     `(${describeStep(first, phaseNeedsSandboxAccount(first)!)}). A seller without sandbox accounts correctly refuses it.`
   );
 }

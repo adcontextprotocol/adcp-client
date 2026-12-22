@@ -2619,6 +2619,18 @@ export type RunnerDetailedSkipReason =
    */
   | 'capability_unsupported'
   /**
+   * The agent declares `account.sandbox: false` in `get_adcp_capabilities`
+   * and this storyboard, or this phase, needs a sandbox account: its fixtures
+   * provision one, a step targets one (`sandbox: true`), or it calls
+   * `comply_test_controller`, which only operates on sandbox accounts. A
+   * seller without sandbox accounts correctly refuses those requests, so the
+   * storyboard or phase is out of scope rather than failed. Emitted instead
+   * of `capability_unsupported` so reports can tell "declares no sandbox
+   * accounts" apart from an unclaimed capability. Maps to canonical
+   * `not_applicable`, exactly like `capability_unsupported`.
+   */
+  | 'sandbox_unsupported'
+  /**
    * A preceding phase was skipped because the agent explicitly does not
    * support its required capability, so this step's prerequisite state cannot
    * exist. This is a neutral applicability outcome, unlike an ordinary
@@ -2670,6 +2682,7 @@ export const DETAILED_SKIP_TO_CANONICAL: Record<RunnerDetailedSkipReason, Runner
   fixture_unsatisfied: 'fixture_unsatisfied',
   session_probe_ungradable: 'not_applicable',
   capability_unsupported: 'not_applicable',
+  sandbox_unsupported: 'not_applicable',
   capability_prerequisite_unavailable: 'not_applicable',
   rate_abuse_opt_out: 'unsatisfied_contract',
   missing_test_kit_contract: 'unsatisfied_contract',
