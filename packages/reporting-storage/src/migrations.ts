@@ -22,6 +22,7 @@ import { REPORTING_LEDGER_CHANGES_MIGRATION } from './change-feed';
 import { REPORTING_ISSUE_EVENTS_MIGRATION } from './issue-events';
 import { REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION, REPORTING_OBJECT_WRITE_MIGRATION } from './object-writes';
 import {
+  REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
   REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
@@ -167,6 +168,12 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
     'reporting_ledger_snapshot_shards',
     'Bounded immutable snapshot shards for reporting ledger status reads.',
     [REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION]
+  ),
+  migration(
+    '0015',
+    'reporting_consumer_status_snapshot_scope',
+    'Index consumer status snapshots by their recorded order within each authenticated account scope.',
+    [REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION]
   ),
 ]);
 

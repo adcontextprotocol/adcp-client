@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
 
 const {
+  REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
@@ -41,6 +42,7 @@ describe('Reliable Reporting migrations', () => {
       REPORTING_LEDGER_MIGRATION,
       REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
       REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
+      REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
     ]);
     assert.equal(Object.isFrozen(store.migrations), true);
   });

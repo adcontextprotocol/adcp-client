@@ -10,9 +10,10 @@ const {
 const connectionString = process.env.REPORTING_LEDGER_PG_URL;
 
 test(
-  'reporting snapshots bound revisions, adjustments, and consumer statuses at 10,000',
+  'reporting snapshots preserve revisions, adjustments, and consumer statuses beyond 10,000',
   {
     skip: !connectionString && 'PostgreSQL URL not set',
+    timeout: 600_000,
   },
   async t => {
     const ledger = require('./helpers/ledger.js');
@@ -54,10 +55,10 @@ test(
        VALUES ('limit_revision_10001', $1, 10001, 'snapshot', 'snapshot', repeat('a', 64), '{}', clock_timestamp())`,
         [obligation.reporting_obligation_id]
       );
-      await assert.rejects(
-        () => store.createSnapshot(query),
-        error => error.cause?.message === 'Reporting ledger snapshot exceeds the revision limit'
-      );
+      const expanded = await store.createSnapshot(query);
+      assert.equal(expanded.revisions.length, 10001);
+      const replay = await store.readSnapshotPage(expanded.snapshotId, query.account_id, undefined, 500);
+      assert.equal(replay.snapshot.revisions.length, 10001);
       await pool.query('DELETE FROM adcp_reporting_revisions');
     });
 
@@ -88,10 +89,10 @@ test(
        VALUES ('limit_adjustment_10001', $1, 'limit_official', 10001, repeat('a', 64), '{}', clock_timestamp())`,
         [obligation.reporting_obligation_id]
       );
-      await assert.rejects(
-        () => store.createSnapshot(query),
-        error => error.cause?.message === 'Reporting ledger snapshot exceeds the adjustment limit'
-      );
+      const expanded = await store.createSnapshot(query);
+      assert.equal(expanded.adjustments.length, 10001);
+      const replay = await store.readSnapshotPage(expanded.snapshotId, query.account_id, undefined, 500);
+      assert.equal(replay.snapshot.adjustments.length, 10001);
       await pool.query('DELETE FROM adcp_reporting_adjustments');
     });
 
@@ -99,12 +100,15 @@ test(
       const statusQuery = { ...query, consumer_id: 'buyer' };
       await pool.query(
         `INSERT INTO adcp_reporting_consumer_statuses
-         (account_id, consumer_id, consumer_status_id, chain_key, obligation_id, semantic_fingerprint, data, created_at)
+         (account_id, consumer_id, consumer_status_id, chain_key, obligation_id, semantic_fingerprint, data, created_at, recorded_at)
        SELECT $1, 'buyer', 'limit_status_' || n, 'limit_chain_' || n, $2, 'fingerprint_' || n,
               jsonb_build_object('reporting_status_id', 'limit_status_' || n,
                 'delivery_config_id', $3::text, 'delivery_config_version', $4::integer,
-                'period', jsonb_build_object('start', $5::text, 'end', $6::text)),
-              clock_timestamp()
+                'report_definition_id', $7::text, 'consumerId', 'buyer', 'account_id', $1::text,
+                'reporting_obligation_id', $2::text, 'consumer_status', 'revision_missing',
+                'status_as_of', $9::text, 'recorded_at', $9::text,
+                'period', jsonb_build_object('start', $5::text, 'end', $6::text, 'source_timezone', $8::text)),
+              clock_timestamp(), statement_timestamp()
          FROM generate_series(1, 10000) n`,
         [
           configuration.account.account_id,
@@ -113,6 +117,9 @@ test(
           configuration.delivery_config_version,
           obligation.period.start,
           obligation.period.end,
+          configuration.report_definition_id,
+          obligation.period.sourceTimezone,
+          new Date().toISOString(),
         ]
       );
       const snapshot = await store.createSnapshot(statusQuery);
@@ -125,13 +132,113 @@ test(
               'fingerprint_10001', data || '{"reporting_status_id":"limit_status_10001"}'::jsonb, clock_timestamp()
          FROM adcp_reporting_consumer_statuses WHERE consumer_status_id = 'limit_status_1'`
       );
-      await assert.rejects(
-        () => store.createSnapshot(statusQuery),
-        error => error.cause?.message === 'Reporting ledger snapshot exceeds the consumer status limit'
+      const expanded = await store.createSnapshot(statusQuery);
+      assert.equal(expanded.consumerStatuses.length, 10001);
+      assert.equal(expanded.consumerStatusProjection.length, 10001);
+      const delta = await store.createSnapshot({ ...statusQuery, changes_after: snapshot.changesCheckpoint });
+      assert.equal(delta.consumerStatuses.length, 1);
+      assert.equal(delta.consumerStatusProjection.length, 10001);
+    });
+
+    await t.test('combined collections persist and replay across shards', async () => {
+      await pool.query(
+        `INSERT INTO adcp_reporting_revisions
+         (revision_id, obligation_id, revision_number, finality, kind, content_sha256, data, created_at)
+       SELECT 'combined_revision_' || n, $1, n, 'snapshot', 'snapshot', repeat('a', 64),
+              jsonb_build_object('reporting_revision_id', 'combined_revision_' || n,
+                'reporting_obligation_id', $1::text, 'revisionNumber', n, 'finality', 'snapshot', 'kind', 'snapshot',
+                'payload', repeat('x', 256)),
+              clock_timestamp()
+         FROM generate_series(2, 10001) n`,
+        [obligation.reporting_obligation_id]
       );
-      await assert.rejects(
-        () => store.createSnapshot({ ...statusQuery, changes_after: snapshot.changesCheckpoint }),
-        error => error.cause?.message === 'Reporting ledger snapshot exceeds the consumer status projection limit'
+      await pool.query(
+        `INSERT INTO adcp_reporting_adjustments
+         (adjustment_id, obligation_id, adjusts_revision_id, adjustment_number, content_sha256, data, created_at)
+       SELECT 'combined_adjustment_' || n, $1, 'limit_official', n, repeat('a', 64),
+              jsonb_build_object('reporting_adjustment_id', 'combined_adjustment_' || n,
+                'reporting_obligation_id', $1::text, 'adjustmentNumber', n, 'payload', repeat('x', 256)),
+              clock_timestamp()
+         FROM generate_series(1, 10001) n`,
+        [obligation.reporting_obligation_id]
+      );
+      const snapshot = await store.createSnapshot({ ...query, consumer_id: 'buyer' });
+      assert.equal(snapshot.revisions.length, 10001);
+      assert.equal(snapshot.adjustments.length, 10001);
+      assert.equal(snapshot.consumerStatuses.length, 10001);
+      const root = await pool.query('SELECT data FROM adcp_reporting_snapshots WHERE snapshot_id = $1', [
+        snapshot.snapshotId,
+      ]);
+      assert.equal(root.rows[0].data.storageFormat, 'reporting-ledger-shards-v1');
+      const replay = await store.readSnapshotPage(snapshot.snapshotId, query.account_id, undefined, 500);
+      assert.equal(replay.snapshot.revisions.length, 10001);
+      assert.equal(replay.snapshot.adjustments.length, 10001);
+      assert.equal(replay.snapshot.consumerStatuses.length, 10001);
+      const handler = ledger.createReportingStatusHandler(store, { resolveConsumerId: () => 'buyer' });
+      const response = await handler(
+        {
+          account: configuration.account,
+          view: 'periods',
+          period: query.period,
+          pagination: { max_results: 100 },
+        },
+        { account: configuration.account }
+      );
+      assert.equal(response.status, 'completed');
+      assert.equal(response.pagination.total_count, 30004);
+      assert.equal(response.pagination.has_more, true);
+      await pool.query('DELETE FROM adcp_reporting_adjustments');
+      await pool.query('DELETE FROM adcp_reporting_revisions');
+    });
+
+    await t.test('consumer status fetch rejects more than 128 MiB with bounded memory', async () => {
+      await pool.query(
+        `UPDATE adcp_reporting_consumer_statuses
+            SET data = jsonb_set(data, '{payload}', to_jsonb(repeat('x', 1048576)))
+          WHERE consumer_status_id = ANY($1::text[])`,
+        [Array.from({ length: 160 }, (_, index) => `limit_status_${index + 1}`)]
+      );
+      let largestResultBytes = 0;
+      const measuredPool = {
+        query: (...args) => pool.query(...args),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: async (...args) => {
+              const result = await client.query(...args);
+              if (args[0].includes('SELECT data FROM adcp_reporting_consumer_statuses')) {
+                largestResultBytes = Math.max(
+                  largestResultBytes,
+                  Buffer.byteLength(JSON.stringify(result.rows), 'utf8')
+                );
+              }
+              return result;
+            },
+            release: error => client.release(error),
+          };
+        },
+      };
+      const measuredStore = newReportingLedgerStoreForTest(ledger, measuredPool, {
+        acknowledgeIsolatedDatabase: true,
+      });
+      const baseline = process.memoryUsage().heapUsed;
+      let peak = baseline;
+      const sampler = setInterval(() => {
+        peak = Math.max(peak, process.memoryUsage().heapUsed);
+      }, 5);
+      try {
+        await assert.rejects(
+          () => measuredStore.createSnapshot({ ...query, consumer_id: 'buyer' }),
+          error => error.cause?.message === 'Reporting ledger snapshot exceeds the expanded byte limit'
+        );
+      } finally {
+        clearInterval(sampler);
+      }
+      peak = Math.max(peak, process.memoryUsage().heapUsed);
+      assert.ok(largestResultBytes <= 8 * 1024 * 1024, `Largest hydrated batch was ${largestResultBytes} bytes`);
+      assert.ok(peak - baseline <= 384 * 1024 * 1024, `Heap grew ${peak - baseline} bytes`);
+      t.diagnostic(
+        `Consumer status overflow fetched at most ${largestResultBytes} bytes per batch; peak heap growth ${peak - baseline} bytes`
       );
     });
   }

@@ -83,6 +83,7 @@ try {
       storage.REPORTING_LEDGER_MIGRATION,
       storage.REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
       storage.REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
+      storage.REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
     ]);
     assert.equal(typeof store.sweepRowWriteIntents, 'function');
     assert.equal(typeof managed.PostgresReportingManagedDeliveryStore, 'function');
@@ -142,6 +143,7 @@ try {
       storage.REPORTING_LEDGER_MIGRATION,
       storage.REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
       storage.REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
+      storage.REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
     ]);
     assert.equal(typeof reporting.runMaintenance, 'function');
   `;
