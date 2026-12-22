@@ -134,6 +134,7 @@ test(
          FROM adcp_reporting_consumer_statuses WHERE consumer_status_id = 'limit_status_1'`
       );
       const expanded = await store.createSnapshot(statusQuery);
+      assert.match(expanded.ledgerAsOf, /\.\d{6}Z$/);
       assert.equal(expanded.consumerStatuses.length, 10001);
       assert.equal(expanded.consumerStatusProjection.length, 10001);
       const delta = await store.createSnapshot({ ...statusQuery, changes_after: snapshot.changesCheckpoint });

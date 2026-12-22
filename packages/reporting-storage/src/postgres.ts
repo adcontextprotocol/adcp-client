@@ -4909,10 +4909,10 @@ ${managedDueArm}       )
       query.view === 'periods'
         ? await this.transaction(
             async client => {
-              const clock = await client.query<QueryResultRow & { ledger_as_of: Date }>(
-                'SELECT statement_timestamp() AS ledger_as_of'
+              const clock = await client.query<QueryResultRow & { ledger_as_of: string }>(
+                `SELECT ${rfc3339Microseconds('statement_timestamp()')} AS ledger_as_of`
               );
-              return clock.rows[0]!.ledger_as_of.toISOString();
+              return clock.rows[0]!.ledger_as_of;
             },
             { preBeginAdvisoryLock: accountLock(query.account_id) }
           )
@@ -4921,8 +4921,10 @@ ${managedDueArm}       )
       async client => {
         const clock = checkpointCutoff
           ? undefined
-          : await client.query<QueryResultRow & { ledger_as_of: Date }>('SELECT statement_timestamp() AS ledger_as_of');
-        const ledgerAsOf = checkpointCutoff ?? clock!.rows[0]!.ledger_as_of.toISOString();
+          : await client.query<QueryResultRow & { ledger_as_of: string }>(
+              `SELECT ${rfc3339Microseconds('statement_timestamp()')} AS ledger_as_of`
+            );
+        const ledgerAsOf = checkpointCutoff ?? clock!.rows[0]!.ledger_as_of;
         const changesAfter = query.changes_after
           ? await this.resolveChangesCheckpoint(client, query, query.changes_after)
           : undefined;
@@ -5646,15 +5648,15 @@ ${managedDueArm}       )
     checkpointId: string
   ): Promise<string> {
     if (!UUID_PATTERN.test(checkpointId)) throw new ReportingLedgerSnapshotUnavailableError();
-    const result = await client.query<QueryResultRow & { ledger_as_of: Date }>(
-      `SELECT ledger_as_of FROM adcp_reporting_checkpoints
+    const result = await client.query<QueryResultRow & { ledger_as_of: string }>(
+      `SELECT ${rfc3339Microseconds('ledger_as_of')} AS ledger_as_of FROM adcp_reporting_checkpoints
         WHERE checkpoint_id = $1 AND account_id = $2 AND scope_fingerprint = $3
           AND expires_at > clock_timestamp()`,
       [checkpointId, query.account_id, checkpointScopeFingerprint(query)]
     );
     const value = result.rows[0]?.ledger_as_of;
     if (!value) throw new ReportingLedgerSnapshotUnavailableError();
-    return value.toISOString();
+    return value;
   }
 
   private async listSnapshotRevisions(
