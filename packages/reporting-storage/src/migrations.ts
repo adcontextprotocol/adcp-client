@@ -348,10 +348,14 @@ export async function migrate(pool: ReportingPgPool, options: { dryRun?: boolean
       }
     }
   } finally {
+    let releaseError: Error | undefined;
     try {
       if (locked) await client.query(SESSION_UNLOCK);
+    } catch (error) {
+      releaseError = error instanceof Error ? error : new Error(String(error));
+      throw error;
     } finally {
-      client.release();
+      client.release(releaseError);
     }
   }
   return applied;

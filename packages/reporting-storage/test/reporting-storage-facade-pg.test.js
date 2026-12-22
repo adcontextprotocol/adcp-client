@@ -17,6 +17,7 @@ describe('PostgreSQL reporting storage facade', { skip: !DATABASE_URL && 'Postgr
     race: `adcp_storage_race_${process.pid}`,
     legacy: `adcp_storage_legacy_${process.pid}`,
     invalid: `adcp_storage_invalid_${process.pid}`,
+    unlock: `adcp_storage_unlock_${process.pid}`,
   };
   let Pool;
   let bootstrap;
@@ -182,6 +183,33 @@ describe('PostgreSQL reporting storage facade', { skip: !DATABASE_URL && 'Postgr
     );
     assert.deepEqual(rebuilt.rows, [{ valid: true, ready: true, correct_table: true }]);
     assert.deepEqual(await lib.pendingMigrations(pool), []);
+  });
+
+  test('a failed session unlock destroys its pooled connection', async () => {
+    const pool = poolFor(schemas.unlock);
+    const releaseErrors = [];
+    const failedUnlock = new Error('session unlock failed');
+    const faultyPool = {
+      query: (...args) => pool.query(...args),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: (...args) =>
+            args[0].includes('pg_advisory_unlock') ? Promise.reject(failedUnlock) : client.query(...args),
+          release: error => {
+            releaseErrors.push(error);
+            client.release(error);
+          },
+        };
+      },
+    };
+    await assert.rejects(lib.migrate(faultyPool), error => error === failedUnlock);
+    assert.deepEqual(releaseErrors, [failedUnlock]);
+    await pool.query("DELETE FROM adcp_schema_migrations WHERE version = '0015'");
+    assert.deepEqual(
+      (await lib.migrate(pool)).map(item => item.version),
+      ['0015']
+    );
   });
 
   test('a schema set up from the deprecated constants by hand migrates cleanly', async () => {
