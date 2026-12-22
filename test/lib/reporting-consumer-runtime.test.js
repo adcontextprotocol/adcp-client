@@ -2790,6 +2790,7 @@ describe('Reliable Reporting buyer runtime', () => {
         };
       },
     });
+    seller.continueLedgerWithinLease = false;
     seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
     const consumer = createReliableReportingConsumerV1({
       accounts: [seller],
@@ -3062,6 +3063,7 @@ describe('Reliable Reporting buyer runtime', () => {
           return page({ checkpoint: 'after', hasMore, cursor: hasMore ? String(cursors.length) : undefined });
         },
       });
+      seller.continueLedgerWithinLease = false;
       seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
       const key = `${seller.consumerScope}|${ACCOUNT_ID}`;
       persistence.cursors.set(key, { checkpoint: 'before', generation: 1 });
@@ -3136,6 +3138,7 @@ describe('Reliable Reporting buyer runtime', () => {
       },
     });
     first.accountGenerationToken = 'first';
+    first.continueLedgerWithinLease = false;
     first.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
     const second = account({
       async getReportingStatus({ pagination }) {
