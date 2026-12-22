@@ -1970,7 +1970,7 @@ function buildLedgerRevision(
     throw new ReportingSourceConfigurationError('Not-owed constituents cannot have reporting rows');
   }
   const allExcluded = excludedBuys.size > 0 && excludedBuys.size === obligation.mediaBuyIds.length;
-  const controlTotals = allExcluded ? [] : reportingControlTotals(rows, obligation.requestedMetrics);
+  const controlTotals = allExcluded ? [] : reportingControlTotals(rows, obligation.requestedMetrics, obligation.sourceSettings.currency);
   const contentBytes = Buffer.from(
     canonicalize({
       reporting_revision_id: revisionId,
@@ -2158,7 +2158,7 @@ function buildAdjustment(
     throw new Error('Reporting correction creation predates its source observation');
   }
   const createdAt = createdAtValue.toISOString();
-  const correctedTotals = reportingControlTotals(rows, obligation.requestedMetrics);
+  const correctedTotals = reportingControlTotals(rows, obligation.requestedMetrics, obligation.sourceSettings.currency);
   const effectiveTotals = effectiveControlTotals(official, previous);
   const controlTotalDeltas = correctedTotals.flatMap(total => {
     if (total.name === 'row_count') return [];
@@ -2225,7 +2225,8 @@ type Decimal = { coefficient: bigint; scale: number };
 
 function reportingControlTotals(
   rows: readonly Record<string, unknown>[],
-  metrics: readonly string[]
+  metrics: readonly string[],
+  currency: string
 ): ReportingControlTotal[] {
   return [...new Set(metrics)].sort().flatMap(name => {
     let sum: Decimal = { coefficient: 0n, scale: 0 };
@@ -2243,6 +2244,7 @@ function reportingControlTotals(
         name,
         value: formatDecimal(sum),
         value_type: valueType,
+        ...(name === 'spend' ? { unit: currency } : {}),
       } as ReportingControlTotal,
     ];
   });
