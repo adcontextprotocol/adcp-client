@@ -2557,6 +2557,30 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
     });
   }
 
+  test('clears a pending status when acknowledgement recorded_at uses an hour offset', async () => {
+    const { seller, at, expected, runtime, key } = await setup('ack-time-hour-offset');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      const response = await post(params);
+      return {
+        ...response,
+        results: response.results.map(result => ({
+          ...result,
+          consumer_status: {
+            ...result.consumer_status,
+            recorded_at: result.consumer_status.recorded_at.replace(/Z$/, '+00'),
+          },
+        })),
+      };
+    };
+    const result = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(result.postedConsumerStatuses.length, 1);
+    assert.equal(result.failedConsumerStatuses.length, 0);
+    assert.equal(await runtime.pendingConsumerStatusStore.get(key(result.consumerStatuses[0])), undefined);
+  });
+
   test('confirms a pending chain only once when expected periods share its key', async () => {
     const { seller, at, expected, runtime, key } = await setup('duplicate-chain');
     const post = seller.client.syncReportingStatus;

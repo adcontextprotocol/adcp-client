@@ -5214,8 +5214,7 @@ export async function reconcileReporting<TCredential = unknown>(
           result.consumer_status &&
           sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
           (!Array.isArray(result.errors) || result.errors.length === 0) &&
-          typeof result.consumer_status.recorded_at === 'string' &&
-          Number.isFinite(Date.parse(result.consumer_status.recorded_at))
+          normalizedInstant(result.consumer_status.recorded_at) !== undefined
         ) {
           postedConsumerStatuses.push(plan);
           // Confirmed durable at the seller, so it is no longer pending. A
