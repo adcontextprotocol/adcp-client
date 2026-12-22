@@ -4996,7 +4996,7 @@ export async function reconcileReporting<TCredential = unknown>(
     pending: ReportingPendingConsumerStatus;
   }> = [];
   const conflictingChains = new Set<string>();
-  if (store) {
+  if (store && ledger.consumerStatuses?.length) {
     const recordedById = new Map((ledger.consumerStatuses ?? []).map(status => [status.reporting_status_id, status]));
     const inspectedChains = new Set<string>();
     const confirmationDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);

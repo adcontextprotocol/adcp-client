@@ -2084,7 +2084,10 @@ describe('Reliable Reporting buyer runtime', () => {
         ledger.consumer_statuses.push(...statuses);
         return {
           status: 'completed',
-          results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
+          results: statuses.map(status => ({
+            result: 'recorded',
+            consumer_status: { ...status, recorded_at: now.toISOString() },
+          })),
         };
       },
     };
