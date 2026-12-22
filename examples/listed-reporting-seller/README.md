@@ -35,7 +35,7 @@ Install the repository dependencies and build the SDK and reporting storage pack
 ```sh
 npm ci
 npm run build:lib
-ADCP_DATABASE_URL="$REPORTING_DATABASE_URL" npx adcp-reporting-storage migrate
+ADCP_DATABASE_URL="$REPORTING_DATABASE_URL" node packages/reporting-storage/bin/adcp-reporting-storage.js migrate
 node examples/listed-reporting-seller/migrate.mjs
 node examples/listed-reporting-seller/run.mjs
 ```
