@@ -5891,7 +5891,20 @@ function sameRecordedConsumerStatus(pending: Record<string, unknown>, recorded: 
   const keys = [...REPLAYABLE_STATEMENT_KEYS].filter(
     key => Object.hasOwn(pending, key) || Object.hasOwn(recordedStatement, key)
   );
-  return keys.every(key => same(pending[key], recordedStatement[key]));
+  return keys.every(key =>
+    key === 'status_as_of'
+      ? sameRecordedInstant(pending[key], recordedStatement[key])
+      : same(pending[key], recordedStatement[key])
+  );
+}
+
+function sameRecordedInstant(left: unknown, right: unknown): boolean {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  try {
+    return compareReportingInstants(left, right) === 0;
+  } catch {
+    return false;
+  }
 }
 
 function replayMatchesPlan(

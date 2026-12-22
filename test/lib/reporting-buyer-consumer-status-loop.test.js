@@ -2492,6 +2492,53 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
     assert.equal(await restarted.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
   });
 
+  for (const { name, sellerStatusAsOf, clears } of [
+    {
+      name: 'six-digit seller timestamp',
+      sellerStatusAsOf: value => value.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`),
+      clears: true,
+    },
+    {
+      name: 'UTC offset seller timestamp',
+      sellerStatusAsOf: value => value.replace(/Z$/, '+00:00'),
+      clears: true,
+    },
+    {
+      name: 'different seller microsecond',
+      sellerStatusAsOf: value => value.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}001Z`),
+      clears: false,
+    },
+  ]) {
+    test(`${clears ? 'clears' : 'retains'} a pending status with ${name}`, async () => {
+      const { seller, at, expected, runtime, key } = await setup(`instant-${name.replaceAll(' ', '-')}`);
+      const post = seller.client.syncReportingStatus;
+      seller.client.syncReportingStatus = async params => {
+        await post(params);
+        throw new Error('socket hang up');
+      };
+      const first = await seller.reconcile(at, expected, {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+      });
+      const pendingKey = key(first.consumerStatuses[0]);
+      assert.ok(await runtime.pendingConsumerStatusStore.get(pendingKey));
+      const recorded = seller.store.consumerStatements[0];
+      const originalStatusAsOf = recorded.status_as_of;
+      recorded.status_as_of = sellerStatusAsOf(originalStatusAsOf);
+      assert.notEqual(recorded.status_as_of, originalStatusAsOf);
+      seller.client.syncReportingStatus = post;
+      const second = await seller.reconcile(at + HOUR, expected, {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+      });
+      if (clears) {
+        assert.deepEqual(second.failedConsumerStatuses, []);
+        assert.equal(await runtime.pendingConsumerStatusStore.get(pendingKey), undefined);
+      } else {
+        assert.equal(second.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+        assert.ok(await runtime.pendingConsumerStatusStore.get(pendingKey));
+      }
+    });
+  }
+
   test('keeps and flags a recorded ID whose digest differs', async () => {
     const { seller, at, expected, runtime, key } = await setup('content-conflict');
     const post = seller.client.syncReportingStatus;
