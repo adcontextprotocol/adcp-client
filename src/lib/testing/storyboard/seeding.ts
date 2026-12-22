@@ -30,6 +30,7 @@ import { resolveCreativeFormatWireMode } from '../../v2/projection/creative-deli
 import { injectLegacyEnvelopeStatus } from '../../utils/envelope-status-compat';
 import { readExtractionPath, unwrapProtocolResponse } from '../../utils/response-unwrapper';
 import { callControllerRaw } from '../test-controller';
+import { transportHttpStatusOf } from '../../errors';
 import { executeStoryboardTask } from './task-map';
 import { getCapturesFromError, withRawResponseCapture, type RawHttpCapture } from '../../protocols/rawResponseCapture';
 import {
@@ -513,6 +514,13 @@ export interface ControllerSeedingResult {
   fixtureUnsatisfied?: boolean;
   /** Runner exhausted its bounded attempts to enumerate a stable feed. */
   fixtureUnavailable?: string;
+  /**
+   * The run carried no credentials and the agent refused seed or fixture
+   * calls as unauthenticated. The runner re-grades those steps as
+   * `needs_credentials` skips and cascade-skips the remaining phases the same
+   * way, instead of `controller_seeding_failed`.
+   */
+  needsCredentials?: boolean;
   /** Run-scoped bindings pinned for all subsequent storyboard phases. */
   bindings?: FixtureBindingRegistry;
   /** Machine-readable AdCP 3.2 resolution evidence. */
@@ -614,6 +622,7 @@ export async function runControllerSeeding(
     const stepStart = Date.now();
     let passed = false;
     let error: string | undefined;
+    let evidence: Pick<StoryboardStepResult, 'http_status' | 'adcp_error'> = {};
 
     if (call.authoring_error) {
       error = call.authoring_error;
@@ -636,9 +645,11 @@ export async function runControllerSeeding(
           return buildUnsupportedSeedResult(storyboard, calls, context, call.scenario, data.error_detail);
         } else {
           error = formatControllerError(call.scenario, raw, data);
+          evidence = controllerFailureEvidence(raw);
         }
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
+        evidence = controllerFailureEvidence(undefined, err);
       }
     }
 
@@ -653,7 +664,7 @@ export async function runControllerSeeding(
       validations: [],
       context,
       extraction: { path: 'none' },
-      ...(error !== undefined && { error }),
+      ...(error !== undefined && { error, ...evidence }),
     };
     steps.push(step);
     if (passed) {
@@ -1024,6 +1035,7 @@ async function runDeclaredFixtureResolution(
       | undefined;
     let discoverySchemaFailure: Extract<DiscoveryCatalogResult, { ok: false }>['schemaFailure'];
     let failure: string | undefined;
+    let failureEvidence: Pick<StoryboardStepResult, 'http_status' | 'adcp_error'> = {};
     const stepStart = Date.now();
     const parentStatus = spec.parentProductHandle ? productStatuses.get(spec.parentProductHandle) : undefined;
     const parentUnavailable = spec.entityType === 'product_pricing_option' && parentStatus !== 'resolved';
@@ -1150,10 +1162,12 @@ async function runDeclaredFixtureResolution(
             continue;
           }
           failure = formatControllerError(call.scenario, raw, data);
+          failureEvidence = controllerFailureEvidence(raw);
           attempts.push({ strategy, disposition: 'failed', detail: failure });
           break;
         } catch (err) {
           failure = err instanceof Error ? err.message : String(err);
+          failureEvidence = controllerFailureEvidence(undefined, err);
           attempts.push({ strategy, disposition: 'failed', detail: failure });
           break;
         }
@@ -1349,7 +1363,7 @@ async function runDeclaredFixtureResolution(
           request: discoveryFailureEvidence.request,
           ...(discoveryFailureEvidence.response && { response_record: discoveryFailureEvidence.response }),
         }),
-        ...(failure && { error: failure }),
+        ...(failure && { error: failure, ...(status === 'failed' && failureEvidence) }),
       });
     }
     if (status === 'failed' && !unavailableResolutions.has(resolutionSpecKey(spec))) failedCount++;
@@ -1648,7 +1662,7 @@ async function executeLegacySeedCall(
         validations: [],
         context,
         extraction: { path: 'none' },
-        ...(!unknown && { error: detail }),
+        ...(!unknown && { error: detail, ...controllerFailureEvidence(raw) }),
       },
     };
   } catch (err) {
@@ -1666,6 +1680,7 @@ async function executeLegacySeedCall(
         context,
         extraction: { path: 'none' },
         error: detail,
+        ...controllerFailureEvidence(undefined, err),
       },
     };
   }
@@ -2530,6 +2545,36 @@ function formatControllerError(
   if (data?.error_detail) return data.error ? `${data.error}: ${data.error_detail}` : data.error_detail;
   if (data?.error) return data.error;
   return raw.error ?? `comply_test_controller ${scenario} call failed`;
+}
+
+/**
+ * Transport evidence of a failed controller call, so the runner can tell an
+ * auth refusal (HTTP 401/403, AUTH_* error) from any other seed failure.
+ */
+function controllerFailureEvidence(
+  raw: TaskResult | undefined,
+  caught?: unknown
+): Pick<StoryboardStepResult, 'http_status' | 'adcp_error'> {
+  // `callControllerRaw` passes the client's result through, so a failed call
+  // may carry the core result's camelCase fields as well as the testing ones.
+  const failed =
+    raw && !raw.success
+      ? (raw as TaskResult & { httpStatus?: unknown; errorInstance?: unknown; adcpError?: TaskResult['adcp_error'] })
+      : undefined;
+  const status =
+    asStatus(failed?.http_status) ??
+    asStatus(failed?.httpStatus) ??
+    transportHttpStatusOf(failed?.errorInstance) ??
+    transportHttpStatusOf(caught);
+  const adcpError = failed?.adcp_error ?? failed?.adcpError;
+  return {
+    ...(status !== undefined && { http_status: status }),
+    ...(adcpError && { adcp_error: adcpError }),
+  };
+}
+
+function asStatus(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
 }
 
 const MISSING_CONTROLLER_DETAIL =
