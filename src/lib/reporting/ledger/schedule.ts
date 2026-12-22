@@ -365,7 +365,6 @@ export function assertReportingUtcAlignedSourceTimezone(sourceTimezone: string, 
 
 function reportingLocalSubdaySchedule(configuration: ReportingLedgerConfigurationV1): PeriodSchedule {
   const { schedule, sourceTimezone } = configuration;
-  assertReportingLocalSubdaySchedule(schedule, sourceTimezone);
   const calendar = createReportingPeriodCalendarV1({
     period_duration: schedule.periodDuration!,
     alignment: 'source_timezone',
