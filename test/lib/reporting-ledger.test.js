@@ -2153,14 +2153,19 @@ describe('seller reporting ledger', () => {
     assert.equal(revisions[0].binding.rowCount, 2);
     assert.equal(revisions[0].rows[0].impressions, 3);
     assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').value, '1.25');
-    assert.equal(
-      Object.hasOwn(
-        revisions[0].wireRevision.control_totals.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').unit, 'USD');
     assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'impressions').unit, undefined);
+    const legacyContent = canonicalJsonV1({
+      reporting_revision_id: revisions[0].reporting_revision_id,
+      row_count: revisions[0].rows.length,
+      control_totals: [
+        { name: 'impressions', value: '3', value_type: 'integer' },
+        { name: 'spend', value: '1.25', value_type: 'decimal', unit: 'USD' },
+      ],
+      reporting_rows: revisions[0].rows,
+    });
+    const legacyDigest = createHash('sha256').update(legacyContent).digest('hex');
+    assert.equal(revisions[0].binding.sha256, legacyDigest);
     assert.equal(completeNotificationAttempts, 2);
     assert.equal((await store.listPendingTransitions()).length, 0);
 
@@ -2169,6 +2174,7 @@ describe('seller reporting ledger', () => {
     replayObligation.state = 'pending';
     replayObligation.nextAttemptAt = new Date(anchor + 86_400_000).toISOString();
     await producer.runWorker({ now: () => new Date(anchor + 86_400_000 + 120_000), maxIterations: 1 });
+    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id))[0].binding.sha256, legacyDigest);
     assert.equal(
       (await store.listTransitions(planned[0].reporting_obligation_id)).at(-1).health,
       'complete',
@@ -3281,13 +3287,7 @@ describe('seller reporting ledger', () => {
     const adjustments = await store.listAdjustments(obligation.reporting_obligation_id);
     assert.equal(revisions.length, 1);
     assert.equal(revisions[0].finality, 'official');
-    assert.equal(
-      Object.hasOwn(
-        revisions[0].wireRevision.control_totals.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').unit, 'USD');
     assert.equal(revisions[0].supersedes_reporting_revision_id, undefined);
     const canonicalRowsDigest = createHash('sha256').update(canonicalJsonV1(revisions[0].rows)).digest('hex');
     assert.equal(revisions[0].wireRevision.canonical_content_digest.value, canonicalRowsDigest);
@@ -3295,13 +3295,7 @@ describe('seller reporting ledger', () => {
     assert.equal(adjustments.length, 1);
     assert.equal(adjustments[0].adjusts_reporting_revision_id, revisions[0].reporting_revision_id);
     assert.equal(adjustments[0].binding.rowCount, 1);
-    assert.equal(
-      Object.hasOwn(
-        adjustments[0].wireAdjustment.control_total_deltas.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(adjustments[0].wireAdjustment.control_total_deltas.find(value => value.name === 'spend').unit, 'USD');
     const { canonical_adjustment_sha256: adjustmentDigest, ...unsignedAdjustment } = adjustments[0].wireAdjustment;
     assert.equal(adjustmentDigest, sha(unsignedAdjustment));
     assert.equal(
@@ -3538,42 +3532,23 @@ describe('seller reporting ledger', () => {
     assert.equal(replay.revisionsCommitted, 0);
   });
 
-  test('correction deltas retain the unit of an immutable earlier official revision', async () => {
+  test('control totals use declared currency units rather than metric names', async () => {
     const store = new MemoryLedgerStore();
-    const request = redactedReportingSourceRequestV1();
-    const { cadence, ...base } = redactedReportingSourceOfferingV1;
+    const baseRequest = redactedReportingSourceRequestV1();
+    const spend = redactedReportingSourceOfferingV1.metrics.find(metric => metric.name === 'spend');
     const offering = {
-      ...base,
-      publicationClass: 'AUTHORITATIVE',
-      revisionSemantics: 'official_with_declared_correction_policy',
-      finalization: {
-        schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
-        expectedAvailabilityLag: 'PT0S',
-        worstCaseAvailabilityLag: 'P1D',
-        triggerSupport: cadence.triggerSupport,
-        correctionWindow: 'P3D',
-        correctionPolicy: 'immutable_correction',
-      },
+      ...redactedReportingSourceOfferingV1,
+      metrics: [
+        { ...spend, name: 'media_cost', unit: 'currency' },
+        { ...spend, name: 'spend', unit: 'events' },
+        { ...spend, name: 'spend_events', unit: 'events' },
+      ],
     };
-    const anchor = Date.parse(request.period.start);
-    let publication = 0;
-    const source = createInlineReportingSourceExecutor(input => {
-      publication += 1;
-      return {
-        reporting_period: { start: input.start_date, end: input.end_date },
-        currency: 'USD',
-        media_buy_deliveries: [
-          {
-            media_buy_id: request.coverage.mediaBuyIds[0],
-            totals: { impressions: publication, spend: `0.${publication}0` },
-          },
-        ],
-        data_through: input.end_date,
-        observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
-        is_final: true,
-        notification_type: publication === 1 ? 'final' : 'adjusted',
-      };
-    }, offering);
+    const request = { ...baseRequest, requestedMetrics: ['media_cost', 'spend', 'spend_events'] };
+    const source = createInlineReportingSourceExecutor(
+      () => [{ media_buy_id: 'fixture-media-buy', media_cost: '1.25', spend: 2, spend_events: 3 }],
+      offering
+    );
     const producer = createReportingProducer({
       store,
       source,
@@ -3585,21 +3560,10 @@ describe('seller reporting ledger', () => {
       sourceScope: request.sourceScope,
       delivery_config_id: request.delivery_config_id,
       delivery_config_version: request.delivery_config_version,
-      offeringId: offering.offeringId,
+      offeringId: request.offeringId,
       report_definition_id: request.report_definition_id,
-      feedPurpose: 'billing',
-      requiredFinality: 'official',
-      finalityPolicy: {
-        policyId: 'fixture-source-final-v1',
-        basis: 'source_final',
-        sourceSignal: 'get_media_buy_delivery.is_final',
-      },
-      canonicalization: {
-        id: 'fixture-jcs-v1',
-        uri: request.contract.schemaUri,
-        sha256: request.contract.schemaSha256,
-        primaryKeys: ['media_buy_id'],
-      },
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
       requestedMetrics: request.requestedMetrics,
       requestedDimensions: request.requestedDimensions,
       constituents: request.coverage.constituents,
@@ -3609,40 +3573,134 @@ describe('seller reporting ledger', () => {
         anchor: request.period.start,
         periodMilliseconds: 86_400_000,
         deliverySlaMilliseconds: 0,
-        recoveryWindowMilliseconds: 3 * 86_400_000,
-        officialAfterMilliseconds: 0,
-        restatementMilliseconds: [2 * 86_400_000],
+        recoveryWindowMilliseconds: 86_400_000,
       },
       sourceSettings: request.sourceSettings,
       contract: request.contract,
     });
+    const anchor = Date.parse(request.period.start);
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
     const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
-    const officialOutcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
-    assert.equal(officialOutcome.revisionsCommitted, 1);
+    const outcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+    assert.equal(outcome.revisionsCommitted, 1);
+    const [revision] = await store.listRevisions(obligation.reporting_obligation_id);
+    const totals = Object.fromEntries(revision.wireRevision.control_totals.map(total => [total.name, total]));
+    assert.equal(totals.media_cost.unit, 'USD');
+    assert.equal(totals.spend.unit, undefined);
+    assert.equal(totals.spend_events.unit, undefined);
+  });
 
-    // The persisted official revision defines the correction unit. Its EUR
-    // value also proves the source's USD currency is not substituted.
-    const official = [...store.revisions.values()][0];
-    official.wireRevision.control_totals.find(total => total.name === 'spend').unit = 'EUR';
-    const content = canonicalJsonV1({
-      reporting_revision_id: official.reporting_revision_id,
-      row_count: official.rows.length,
-      control_totals: official.wireRevision.control_totals,
-      reporting_rows: official.rows,
-    });
-    const digest = createHash('sha256').update(content).digest('hex');
-    official.binding.sha256 = digest;
-    official.binding.byteCount = Buffer.byteLength(content);
-    official.wireRevision.revision_content_sha256 = digest;
+  test('correction deltas retain both unitless and currency-stamped official revisions', async () => {
+    for (const priorUnit of ['EUR', undefined]) {
+      const store = new MemoryLedgerStore();
+      const request = redactedReportingSourceRequestV1();
+      const { cadence, ...base } = redactedReportingSourceOfferingV1;
+      const offering = {
+        ...base,
+        publicationClass: 'AUTHORITATIVE',
+        revisionSemantics: 'official_with_declared_correction_policy',
+        finalization: {
+          schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
+          expectedAvailabilityLag: 'PT0S',
+          worstCaseAvailabilityLag: 'P1D',
+          triggerSupport: cadence.triggerSupport,
+          correctionWindow: 'P3D',
+          correctionPolicy: 'immutable_correction',
+        },
+      };
+      const anchor = Date.parse(request.period.start);
+      let publication = 0;
+      const source = createInlineReportingSourceExecutor(input => {
+        publication += 1;
+        return {
+          reporting_period: { start: input.start_date, end: input.end_date },
+          currency: 'USD',
+          media_buy_deliveries: [
+            {
+              media_buy_id: request.coverage.mediaBuyIds[0],
+              totals: { impressions: publication, spend: `0.${publication}0` },
+            },
+          ],
+          data_through: input.end_date,
+          observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
+          is_final: true,
+          notification_type: publication === 1 ? 'final' : 'adjusted',
+        };
+      }, offering);
+      const producer = createReportingProducer({
+        store,
+        source,
+        offerings: [offering],
+        contact: { name: 'Reporting operations' },
+      });
+      await producer.installConfiguration({
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: request.delivery_config_id,
+        delivery_config_version: request.delivery_config_version,
+        offeringId: offering.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'billing',
+        requiredFinality: 'official',
+        finalityPolicy: {
+          policyId: 'fixture-source-final-v1',
+          basis: 'source_final',
+          sourceSignal: 'get_media_buy_delivery.is_final',
+        },
+        canonicalization: {
+          id: 'fixture-jcs-v1',
+          uri: request.contract.schemaUri,
+          sha256: request.contract.schemaSha256,
+          primaryKeys: ['media_buy_id'],
+        },
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: {
+          anchor: request.period.start,
+          periodMilliseconds: 86_400_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 3 * 86_400_000,
+          officialAfterMilliseconds: 0,
+          restatementMilliseconds: [2 * 86_400_000],
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      });
+      [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+      const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
+      const officialOutcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+      assert.equal(officialOutcome.revisionsCommitted, 1);
 
-    const correctionOutcome = await producer.runWorker({
-      now: () => new Date(anchor + 3 * 86_400_000),
-      maxIterations: 2,
-    });
-    assert.equal(correctionOutcome.revisionsCommitted, 1);
-    const [adjustment] = await store.listAdjustments(obligation.reporting_obligation_id);
-    assert.equal(adjustment.wireAdjustment.control_total_deltas.find(total => total.name === 'spend').unit, 'EUR');
+      const official = [...store.revisions.values()][0];
+      const spendTotal = official.wireRevision.control_totals.find(total => total.name === 'spend');
+      if (priorUnit === undefined) delete spendTotal.unit;
+      else spendTotal.unit = priorUnit;
+      const content = canonicalJsonV1({
+        reporting_revision_id: official.reporting_revision_id,
+        row_count: official.rows.length,
+        control_totals: official.wireRevision.control_totals,
+        reporting_rows: official.rows,
+      });
+      const digest = createHash('sha256').update(content).digest('hex');
+      official.binding.sha256 = digest;
+      official.binding.byteCount = Buffer.byteLength(content);
+      official.wireRevision.revision_content_sha256 = digest;
+
+      const correctionOutcome = await producer.runWorker({
+        now: () => new Date(anchor + 3 * 86_400_000),
+        maxIterations: 2,
+      });
+      assert.equal(correctionOutcome.revisionsCommitted, 1);
+      const [adjustment] = await store.listAdjustments(obligation.reporting_obligation_id);
+      assert.equal(
+        adjustment.wireAdjustment.control_total_deltas.find(total => total.name === 'spend').unit,
+        priorUnit
+      );
+      assert.equal((await store.listRevisions(obligation.reporting_obligation_id))[0].binding.sha256, digest);
+    }
   });
 });
 test('obligation claims can isolate and exclude a contended configuration generation', async () => {

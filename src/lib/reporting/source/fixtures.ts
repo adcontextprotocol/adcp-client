@@ -99,6 +99,7 @@ export const redactedReportingSourceOfferingV1: ReportingSourceOfferingV1 = {
     },
     {
       name: 'spend',
+      unit: 'currency',
       support: 'exact',
       semanticContractId: 'delivery.spend',
       semanticContractVersion: '1',

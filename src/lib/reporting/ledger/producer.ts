@@ -1024,6 +1024,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               const official = previous.find(value => value.finality === 'official')!;
               const adjustment = buildAdjustment(
                 obligation,
+                offering,
                 official,
                 result.response.manifest,
                 manifest,
@@ -1034,7 +1035,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               if (committed.inserted) counts.revisionsCommitted += 1;
               if (committed.inserted) committedPublicationCount += 1;
             } else {
-              const revision = buildRevision(obligation, result.response.manifest, manifest, rows, previous);
+              const revision = buildRevision(obligation, offering, result.response.manifest, manifest, rows, previous);
               const committed = await options.store.commitRevision(revision, lease);
               if (committed.inserted) counts.revisionsCommitted += 1;
               if (committed.inserted) committedPublicationCount += 1;
@@ -1897,6 +1898,7 @@ function buildZeroBuyOfficialRevision(
   );
   return buildLedgerRevision(
     obligation,
+    offering,
     {
       manifest: {
         stagedCommitRef: publicationId,
@@ -1922,6 +1924,7 @@ function buildZeroBuyOfficialRevision(
 
 function buildRevision(
   obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
   manifestReference: ReportingLedgerRevisionV1['manifest'],
   manifest: ReportingSourceManifestV1,
   rows: Record<string, unknown>[],
@@ -1930,6 +1933,7 @@ function buildRevision(
   const finality = manifest.publication.publicationClass === 'AUTHORITATIVE' ? 'official' : 'snapshot';
   return buildLedgerRevision(
     obligation,
+    offering,
     {
       manifest: manifestReference,
       coverageManifest: manifest,
@@ -1953,6 +1957,7 @@ function buildRevision(
 
 function buildLedgerRevision(
   obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
   publication: RevisionPublication,
   rows: Record<string, unknown>[],
   previous: readonly ReportingLedgerRevisionMetadataV1[]
@@ -1970,7 +1975,9 @@ function buildLedgerRevision(
     throw new ReportingSourceConfigurationError('Not-owed constituents cannot have reporting rows');
   }
   const allExcluded = excludedBuys.size > 0 && excludedBuys.size === obligation.mediaBuyIds.length;
-  const controlTotals = allExcluded ? [] : reportingControlTotals(rows, obligation.requestedMetrics);
+  const controlTotals = allExcluded
+    ? []
+    : reportingControlTotals(rows, obligation.requestedMetrics, offering.metrics, obligation.sourceSettings.currency);
   const contentBytes = Buffer.from(
     canonicalize({
       reporting_revision_id: revisionId,
@@ -2131,6 +2138,7 @@ function canonicalRowsSha256(rows: readonly Record<string, unknown>[], primaryKe
 
 function buildAdjustment(
   obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
   official: ReportingLedgerRevisionMetadataV1,
   manifestReference: ReportingLedgerAdjustmentV1['manifest'],
   manifest: ReportingSourceManifestV1,
@@ -2158,7 +2166,12 @@ function buildAdjustment(
     throw new Error('Reporting correction creation predates its source observation');
   }
   const createdAt = createdAtValue.toISOString();
-  const correctedTotals = reportingControlTotals(rows, obligation.requestedMetrics);
+  const correctedTotals = reportingControlTotals(
+    rows,
+    obligation.requestedMetrics,
+    offering.metrics,
+    obligation.sourceSettings.currency
+  );
   const effectiveTotals = effectiveControlTotals(official, previous);
   const controlTotalDeltas = correctedTotals.flatMap(total => {
     if (total.name === 'row_count') return [];
@@ -2225,8 +2238,11 @@ type Decimal = { coefficient: bigint; scale: number };
 
 function reportingControlTotals(
   rows: readonly Record<string, unknown>[],
-  metrics: readonly string[]
+  metrics: readonly string[],
+  declarations: ReportingSourceOfferingV1['metrics'],
+  currency: string
 ): ReportingControlTotal[] {
+  const metricUnits = new Map(declarations.map(metric => [metric.name, metric.unit]));
   return [...new Set(metrics)].sort().flatMap(name => {
     let sum: Decimal = { coefficient: 0n, scale: 0 };
     let valueType: 'integer' | 'decimal' = 'integer';
@@ -2243,6 +2259,7 @@ function reportingControlTotals(
         name,
         value: formatDecimal(sum),
         value_type: valueType,
+        ...(metricUnits.get(name) === 'currency' || metricUnits.get(name) === currency ? { unit: currency } : {}),
       } as ReportingControlTotal,
     ];
   });
