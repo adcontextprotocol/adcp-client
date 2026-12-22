@@ -1,9 +1,10 @@
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { generateKeyPairSync, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { mkdirSync, unlinkSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { createServer } = require('node:net');
 const { test } = require('node:test');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
@@ -28,6 +29,30 @@ async function connect(port) {
   const client = new Client({ name: 'listed-local-buyer', version: '1.0.0' }, { capabilities: {} });
   await client.connect(transport);
   return client;
+}
+
+async function availablePort() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+async function eventually(check, timeoutMilliseconds = 15_000) {
+  const deadline = Date.now() + timeoutMilliseconds;
+  let failure;
+  while (Date.now() < deadline) {
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (error) {
+      failure = error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw failure ?? new Error('Timed out waiting for the listed seller');
 }
 
 test(
@@ -356,6 +381,156 @@ test(
     } finally {
       await client?.close().catch(() => {});
       if (current) await stop(current);
+      unlinkSync(keyPath);
+    }
+  }
+);
+
+test(
+  'a successor loads an incumbent buy after acquiring the PostgreSQL seller lock',
+  {
+    skip: !localDatabase && 'REPORTING_TEST_DATABASE_URL must name a dedicated localhost adcp_listed_ database',
+    timeout: 90_000,
+  },
+  async () => {
+    const root = join(__dirname, '../..');
+    for (const [file, envName] of [
+      ['packages/reporting-storage/bin/adcp-reporting-storage.js', 'ADCP_DATABASE_URL'],
+      ['packages/reporting-storage/examples/listed-reporting-seller/migrate.mjs', 'REPORTING_DATABASE_URL'],
+    ]) {
+      const result = spawnSync(process.execPath, [file, 'migrate'], {
+        cwd: root,
+        env: { ...process.env, [envName]: databaseUrl },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+    }
+    const { createListedBuyStore } =
+      await import('../../packages/reporting-storage/examples/listed-reporting-seller/buys.mjs');
+    const suffix = randomUUID().slice(0, 8);
+    const accountId = `rr-test-handover-${suffix}`;
+    const buyerId = `rr-test-handover-buyer-${suffix}`;
+    const applicationName = `rr-test-handover-successor-${suffix}`;
+    const pool = new Pool({ connectionString: databaseUrl });
+    const incumbent = await pool.connect();
+    const blocker = await pool.connect();
+    const keyPath = join(root, `.context/tmp/listed-handover-${suffix}.jwk`);
+    mkdirSync(join(root, '.context/tmp'), { recursive: true });
+    writeFileSync(keyPath, JSON.stringify(generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' })), {
+      mode: 0o600,
+    });
+    const port = await availablePort();
+    let contractPort = await availablePort();
+    while (contractPort === port) contractPort = await availablePort();
+    const successorDatabase = new URL(databaseUrl);
+    successorDatabase.searchParams.set('application_name', applicationName);
+    let successor;
+    let client;
+    let incumbentLocked = false;
+    let blockerOpen = false;
+    let stderr = '';
+    try {
+      const lock = await incumbent.query('SELECT pg_try_advisory_lock(hashtext($1), hashtext($2)) AS acquired', [
+        'listed-reporting-seller',
+        accountId,
+      ]);
+      assert.equal(lock.rows[0].acquired, true);
+      incumbentLocked = true;
+      await blocker.query('BEGIN');
+      blockerOpen = true;
+      await blocker.query('LOCK TABLE listed_rr_notification_activity IN ACCESS EXCLUSIVE MODE');
+      successor = spawn(
+        process.execPath,
+        [join(root, 'packages/reporting-storage/examples/listed-reporting-seller/run.mjs')],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            REPORTING_DATABASE_URL: successorDatabase.toString(),
+            REPORTING_ACKNOWLEDGE_ISOLATED_DATABASE: 'yes',
+            REPORTING_BUYER_TOKEN: 'listed-local-token',
+            REPORTING_BUYER_ID: buyerId,
+            REPORTING_ACCOUNT_ID: accountId,
+            REPORTING_PUBLIC_URL: 'https://listed.example/mcp',
+            REPORTING_CONTRACT_ORIGIN: 'https://listed.example',
+            REPORTING_SIGNER_KEY_ID: 'listed-local',
+            REPORTING_SIGNER_PRIVATE_JWK_PATH: keyPath,
+            REPORTING_PUBLISHER_DOMAIN: 'rr-test.example',
+            REPORTING_ACTIVATED_AT: new Date(Date.now() - 86_400_000).toISOString(),
+            REPORTING_DAILY_IMPRESSIONS: '10',
+            REPORTING_DAILY_SPEND: '1.25',
+            REPORTING_ALLOWED_HOSTS: 'localhost,listed.example',
+            REPORTING_CYCLE_MS: '60000',
+            PORT: String(port),
+            REPORTING_CONTRACT_PORT: String(contractPort),
+          },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        }
+      );
+      successor.stderr.on('data', chunk => {
+        stderr += chunk.toString();
+      });
+      await eventually(async () => {
+        if (successor.exitCode !== null) throw new Error(stderr || `Successor exited ${successor.exitCode}`);
+        const waiting = await pool.query(
+          `SELECT count(*)::integer AS count FROM pg_stat_activity
+           WHERE application_name = $1 AND wait_event_type = 'Lock' AND wait_event = 'relation'`,
+          [applicationName]
+        );
+        return waiting.rows[0].count > 0;
+      });
+      assert.equal(successor.exitCode, null, stderr);
+      const buyStore = createListedBuyStore({
+        pool,
+        accountId,
+        productId: 'rr-test-product',
+        pricingOptionId: 'rr-test-cpm',
+      });
+      const created = await buyStore.create({
+        idempotency_key: randomUUID(),
+        account: { account_id: accountId },
+        brand: { domain: 'rr-test.example' },
+        start_time: 'asap',
+        end_time: new Date(Date.now() + 86_400_000).toISOString(),
+        packages: [{ product_id: 'rr-test-product', pricing_option_id: 'rr-test-cpm', budget: 100 }],
+      });
+      await incumbent.query('SELECT pg_advisory_unlock(hashtext($1), hashtext($2))', [
+        'listed-reporting-seller',
+        accountId,
+      ]);
+      incumbentLocked = false;
+      await blocker.query('ROLLBACK');
+      blockerOpen = false;
+      client = await eventually(async () => {
+        if (successor.exitCode !== null) throw new Error(stderr || `Successor exited ${successor.exitCode}`);
+        return connect(port);
+      });
+      const result = await client.callTool({
+        name: 'get_media_buys',
+        arguments: { account: { account_id: accountId } },
+      });
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      assert.equal(payload(result).media_buys[0].media_buy_id, created.buy.media_buy_id);
+    } finally {
+      await client?.close().catch(() => {});
+      if (incumbentLocked) {
+        await incumbent.query('SELECT pg_advisory_unlock(hashtext($1), hashtext($2))', [
+          'listed-reporting-seller',
+          accountId,
+        ]);
+      }
+      if (blockerOpen) await blocker.query('ROLLBACK');
+      incumbent.release();
+      blocker.release();
+      if (successor && successor.exitCode === null && successor.signalCode === null) {
+        successor.kill('SIGTERM');
+        await once(successor, 'exit');
+      }
+      await pool.query('DELETE FROM listed_rr_test_installation WHERE account_id = $1 AND buyer_id = $2', [
+        accountId,
+        buyerId,
+      ]);
+      await pool.end();
       unlinkSync(keyPath);
     }
   }

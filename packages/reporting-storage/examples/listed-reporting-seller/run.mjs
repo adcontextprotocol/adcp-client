@@ -41,7 +41,6 @@ const accountId = required('REPORTING_ACCOUNT_ID');
 const productId = process.env.REPORTING_PRODUCT_ID ?? 'rr-test-product';
 const pricingOptionId = process.env.REPORTING_PRICING_OPTION_ID ?? 'rr-test-cpm';
 const buyStore = createListedBuyStore({ pool, accountId, productId, pricingOptionId });
-const buys = await buyStore.list();
 const storage = postgresStorage({ pool, acknowledgeIsolatedDatabase: true, namespace: 'listed-reporting-seller' });
 await storage.checkSchema();
 const notifications = createListedNotifications({
@@ -54,28 +53,6 @@ const notifications = createListedNotifications({
 });
 await notifications.probe();
 
-const seller = createListedReportingSeller({
-  storage,
-  notifications: notifications.runtime,
-  serverPool: pool,
-  stateStore: new PostgresStateStore(pool),
-  buyerId,
-  accountId,
-  buyStore,
-  buys,
-  productId,
-  pricingOptionId,
-  publisherDomain: required('REPORTING_PUBLISHER_DOMAIN'),
-  mediaBuyId: process.env.REPORTING_MEDIA_BUY_ID,
-  packageId: process.env.REPORTING_PACKAGE_ID,
-  activatedAt: required('REPORTING_ACTIVATED_AT'),
-  startsAt: process.env.REPORTING_BUY_START,
-  endsAt: process.env.REPORTING_BUY_END,
-  contractOrigin: required('REPORTING_CONTRACT_ORIGIN'),
-  agentUrl: publicUrl,
-  impressions: Number(required('REPORTING_DAILY_IMPRESSIONS')),
-  spend: required('REPORTING_DAILY_SPEND'),
-});
 const lease = await pool.connect();
 const lock = await lease.query('SELECT pg_try_advisory_lock(hashtext($1), hashtext($2)) AS acquired', [
   'listed-reporting-seller',
@@ -99,6 +76,29 @@ if (installation.rows[0]?.account_id !== accountId || installation.rows[0]?.buye
   await pool.end();
   throw new Error('The reporting database belongs to another test seller');
 }
+const buys = await buyStore.list();
+const seller = createListedReportingSeller({
+  storage,
+  notifications: notifications.runtime,
+  serverPool: pool,
+  stateStore: new PostgresStateStore(pool),
+  buyerId,
+  accountId,
+  buyStore,
+  buys,
+  productId,
+  pricingOptionId,
+  publisherDomain: required('REPORTING_PUBLISHER_DOMAIN'),
+  mediaBuyId: process.env.REPORTING_MEDIA_BUY_ID,
+  packageId: process.env.REPORTING_PACKAGE_ID,
+  activatedAt: required('REPORTING_ACTIVATED_AT'),
+  startsAt: process.env.REPORTING_BUY_START,
+  endsAt: process.env.REPORTING_BUY_END,
+  contractOrigin: required('REPORTING_CONTRACT_ORIGIN'),
+  agentUrl: publicUrl,
+  impressions: Number(required('REPORTING_DAILY_IMPRESSIONS')),
+  spend: required('REPORTING_DAILY_SPEND'),
+});
 
 const documents = new Map(seller.contracts.documents.map(document => [document.path, document]));
 const contractServer = createServer((request, response) => {
