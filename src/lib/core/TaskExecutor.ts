@@ -73,6 +73,7 @@ import { getLatestA2ADataPartFromResponse } from '../utils/a2a-artifacts';
 import type { AdcpCapabilities } from '../utils/capabilities';
 import { cancelA2ATask } from '../protocols/a2a';
 import { isAbortOrTimeoutError, throwIfAborted, withAbortSignal } from '../protocols/abort';
+import { describeTransportErrorCause, type TransportErrorCause } from '../protocols/transport-error-cause';
 import type {
   Message,
   InputRequest,
@@ -121,6 +122,9 @@ function abortActivityIdentity(reason: unknown, defaultName?: string) {
     ...(typeof code === 'number' && Number.isFinite(code) && { error_code: code }),
   };
 }
+
+/** Error identifiers a status_change activity carries next to `error`. */
+type StatusActivityErrorDetails = ReturnType<typeof abortActivityIdentity> | { transport_cause: TransportErrorCause };
 
 /**
  * Custom errors for task execution
@@ -2192,7 +2196,13 @@ export class TaskExecutor {
         );
       }
       const failed = this.createErrorResult<T>(taskId, agent, error, debugLogs, startTime);
-      this.updateTaskStatus(taskId, 'failed', undefined, failed.error);
+      this.updateTaskStatus(
+        taskId,
+        'failed',
+        undefined,
+        failed.error,
+        failed.transportCause && { transport_cause: failed.transportCause }
+      );
       return attachMatch(failed);
     } finally {
       if (taskAbortListener) options.signal!.removeEventListener('abort', taskAbortListener);
@@ -6456,6 +6466,7 @@ export class TaskExecutor {
       (('adcp_error' in transportData && transportData.adcp_error) || Array.isArray(transportData.errors))
         ? transportData
         : undefined;
+    const transportCause = describeTransportErrorCause(error);
 
     return {
       success: false as const,
@@ -6463,6 +6474,7 @@ export class TaskExecutor {
       ...(sellerErrorBody !== undefined && { data: sellerErrorBody as T }),
       error: error.message || String(error),
       adcpError: adcpErrorInfo,
+      ...(transportCause && { transportCause }),
       errorInstance:
         authenticationErrorInstance(error, agent.agent_uri) ??
         this.buildErrorInstance(taskId, adcpErrorInfo) ??
@@ -6860,7 +6872,7 @@ export class TaskExecutor {
     status: TaskStatus,
     result?: any,
     error?: string,
-    identity?: ReturnType<typeof abortActivityIdentity>
+    identity?: StatusActivityErrorDetails
   ): void {
     const task = this.activeTasks.get(taskId);
     if (task) {

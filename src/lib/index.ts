@@ -1925,6 +1925,7 @@ export {
   OBSERVER_FLUSH_TIMEOUT_MS,
   sanitizeTransportHeaders,
   sanitizeTransportUrl,
+  describeTransportErrorCause,
   DEFAULT_MAX_RESPONSE_BYTES,
   SSE_CUMULATIVE_BUDGET_MULTIPLIER,
 } from './protocols';
@@ -1937,6 +1938,8 @@ export type {
   TransportActivityType,
   TransportResponseOutcome,
   TransportOptions,
+  TransportErrorCause,
+  TransportFailureClass,
   A2ALegacyCompatOptions,
 } from './protocols';
 
