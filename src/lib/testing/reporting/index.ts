@@ -41,6 +41,7 @@ import { createReportingPeriodCalendarV1 } from '../../reporting/subscriptions/c
 import { diffCoverageTraces } from '../../reporting/subscriptions/explain';
 import { REPORTING_WIND_DOWN_TASKS } from '../../server/decisioning/account';
 import { createAdcpServerFromPlatform } from '../../server/decisioning/runtime/from-platform';
+import type { SalesPlatform } from '../../server/decisioning/specialisms/sales';
 import type { PersistentNotificationRuntime } from '../../server/notification-subscriptions';
 import type { PgQueryable } from '../../server/postgres-task-store';
 import type { AdcpStateStore } from '../../server/state-store';
@@ -76,11 +77,18 @@ export interface ReportingTestBuy {
   confirmed_at: string | null;
   start_time: string;
   end_time: string;
+  total_budget?: number;
   /**
    * Defaults to one package listing every offering. `added_at` marks a package added after
    * `confirmed_at`; `get_media_buys` serves it, as sellers advertising subscriptions must (adcp#8718).
    */
-  packages?: Array<{ package_id: string; reporting_delivery_offering_ids?: string[]; added_at?: string }>;
+  packages?: Array<{
+    package_id: string;
+    budget?: number;
+    buyer_ref?: string;
+    reporting_delivery_offering_ids?: string[];
+    added_at?: string;
+  }>;
 }
 
 /** Options for {@link createReportingTestKit} and {@link createReferenceReportingSeller}. */
@@ -108,6 +116,7 @@ export interface ReportingTestKitOptions {
   }) => Array<Record<string, string | number>>;
   sourceContract?: typeof redactedReportingSourceOfferingV1.contract;
   agentUrl?: string;
+  sales?: Required<Pick<SalesPlatform, 'getProducts' | 'createMediaBuy'>>;
 }
 
 /** A buyer bound to the kit's seller: the task methods `client.reporting` needs, plus `reporting`. */
@@ -213,6 +222,7 @@ export function createReferenceReportingSeller(
   const tenantId = options.tenantId ?? 'reference';
   if (options.packageReporting && !options.reportRows) throw new TypeError('Package reporting needs reportRows');
   const deliveryOfferings = options.offerings ?? [offerings.dailyAnalytics()];
+  const fullGrant = options.sales ? [...FULL_GRANT, 'get_products', 'create_media_buy'] : FULL_GRANT;
   const state: ReferenceReportingSeller['state'] = {
     accounts: new Map(
       (options.accounts ?? []).map(account => [
@@ -220,7 +230,7 @@ export function createReferenceReportingSeller(
         {
           ...account,
           grants: new Map<string, { allowed_tasks: string[] } | null>(
-            (account.grants ?? []).map(buyer => [buyer, { allowed_tasks: [...FULL_GRANT] }])
+            (account.grants ?? []).map(buyer => [buyer, { allowed_tasks: [...fullGrant] }])
           ),
         },
       ])
@@ -478,14 +488,21 @@ export function createReferenceReportingSeller(
       }),
     },
     sales: {
+      ...options.sales,
       getMediaBuys: async (input: { account?: { account_id?: string } }) => ({
         media_buys: [...state.buys.values()]
           .filter(buy => buy.account_id === input.account?.account_id)
           .map(buy => ({
             media_buy_id: buy.media_buy_id,
-            status: buy.canceled_at ? 'canceled' : buy.completed_at ? 'completed' : 'active',
+            status: buy.canceled_at
+              ? 'canceled'
+              : buy.completed_at || now() >= new Date(buy.end_time)
+                ? 'completed'
+                : now() < new Date(buy.start_time)
+                  ? 'pending_start'
+                  : 'active',
             currency: 'USD',
-            total_budget: 1000,
+            total_budget: buy.total_budget ?? 1000,
             revision: 1,
             confirmed_at: buy.confirmed_at,
             start_time: buy.start_time,
@@ -494,6 +511,8 @@ export function createReferenceReportingSeller(
             ...(buy.completed_at ? { completed_at: buy.completed_at } : {}),
             packages: (buy.packages ?? (options.packageReporting ? [] : [{ package_id: 'pkg-1' }])).map(pkg => ({
               package_id: pkg.package_id,
+              ...(pkg.budget !== undefined ? { budget: pkg.budget } : {}),
+              ...(pkg.buyer_ref !== undefined ? { buyer_ref: pkg.buyer_ref } : {}),
               reporting_delivery_offering_ids:
                 pkg.reporting_delivery_offering_ids ?? deliveryOfferings.map(offering => offering.offering_id),
               ...(pkg.added_at !== undefined ? { added_at: pkg.added_at } : {}),

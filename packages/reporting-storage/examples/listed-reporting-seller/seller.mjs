@@ -1,4 +1,5 @@
 import { createReferenceReportingSeller, offerings } from '@adcp/sdk/testing/reporting';
+import { DEFAULT_REPORTING_CAPABILITIES } from '@adcp/sdk/server';
 import { createListedReportingContracts } from './contracts.mjs';
 
 export function createListedReportingSeller({
@@ -10,6 +11,11 @@ export function createListedReportingSeller({
   accountId,
   mediaBuyId,
   packageId,
+  buyStore,
+  buys = [],
+  productId = 'rr-test-product',
+  pricingOptionId = 'rr-test-cpm',
+  publisherDomain,
   impressions,
   spend,
   activatedAt,
@@ -22,12 +28,16 @@ export function createListedReportingSeller({
   if (!Number.isSafeInteger(impressions) || impressions < 0 || !/^(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(spend)) {
     throw new TypeError('Daily impressions and spend must be nonnegative exact values');
   }
+  if (!Number.isFinite(Date.parse(activatedAt))) throw new TypeError('Activation must be an instant');
+  if (Boolean(mediaBuyId) !== Boolean(packageId)) throw new TypeError('Configured buy and package must be paired');
   if (
-    ![activatedAt, startsAt, endsAt].every(value => Number.isFinite(Date.parse(value))) ||
-    !(Date.parse(activatedAt) <= Date.parse(startsAt) && Date.parse(startsAt) < Date.parse(endsAt))
+    mediaBuyId &&
+    (![startsAt, endsAt].every(value => Number.isFinite(Date.parse(value))) ||
+      !(Date.parse(activatedAt) <= Date.parse(startsAt) && Date.parse(startsAt) < Date.parse(endsAt)))
   ) {
     throw new TypeError('Reporting dates must be ordered instants');
   }
+  if (buyStore && !publisherDomain) throw new TypeError('A publisher domain is required for live sales');
   if (new URL(contractOrigin).protocol !== 'https:') throw new TypeError('Contract origin must use HTTPS');
   const contracts = createListedReportingContracts(contractOrigin);
   const deliveryOfferings = [offerings.dailyAnalytics(), offerings.dailyOfficial()].map(offering => ({
@@ -45,7 +55,40 @@ export function createListedReportingSeller({
       schema_ref_policy: contracts.sourceContract.schemaRefPolicy,
     },
   }));
-  const seller = createReferenceReportingSeller({
+  let seller;
+  const sales = buyStore
+    ? {
+        getProducts: async () => ({
+          cache_scope: 'public',
+          products: [
+            {
+              product_id: productId,
+              name: 'RR test fixture daily package',
+              description: 'Synthetic listed-storefront reporting proof inventory',
+              delivery_type: 'non_guaranteed',
+              format_options: [
+                {
+                  format_option_id: 'rr-test-display-300x250',
+                  format_kind: 'display_tag',
+                  params: { width: 300, height: 250 },
+                },
+              ],
+              publisher_properties: [{ publisher_domain: publisherDomain, selection_type: 'all' }],
+              pricing_options: [
+                { pricing_option_id: pricingOptionId, pricing_model: 'cpm', fixed_price: 1, currency: 'USD' },
+              ],
+              reporting_capabilities: DEFAULT_REPORTING_CAPABILITIES,
+            },
+          ],
+        }),
+        createMediaBuy: async request => {
+          const created = await buyStore.create(request);
+          seller.state.buys.set(created.buy.media_buy_id, created.buy);
+          return created.response;
+        },
+      }
+    : undefined;
+  seller = createReferenceReportingSeller({
     tenantId: 'listed-reporting-seller',
     start: activatedAt,
     storage,
@@ -58,20 +101,26 @@ export function createListedReportingSeller({
     agentUrl,
     accounts: [{ account_id: accountId, timezone: 'UTC', grants: [buyerId] }],
     buys: [
-      {
-        media_buy_id: mediaBuyId,
-        account_id: accountId,
-        confirmed_at: activatedAt,
-        start_time: startsAt,
-        end_time: endsAt,
-        packages: [
-          {
-            package_id: packageId,
-            reporting_delivery_offering_ids: ['fixture-daily-snapshot', 'fixture-daily-official'],
-          },
-        ],
-      },
+      ...buys,
+      ...(mediaBuyId
+        ? [
+            {
+              media_buy_id: mediaBuyId,
+              account_id: accountId,
+              confirmed_at: activatedAt,
+              start_time: startsAt,
+              end_time: endsAt,
+              packages: [
+                {
+                  package_id: packageId,
+                  reporting_delivery_offering_ids: ['fixture-daily-snapshot', 'fixture-daily-official'],
+                },
+              ],
+            },
+          ]
+        : []),
     ],
+    ...(sales ? { sales } : {}),
     reportRows: ({ packageBindings }) =>
       packageBindings.map(({ mediaBuyId, packageId }) => ({
         media_buy_id: mediaBuyId,
