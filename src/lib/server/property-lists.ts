@@ -10,7 +10,7 @@ import {
   listToolError,
   pickOwnFields,
   type ListChangedEvent,
-} from './inventory-list-shared';
+} from './list-serving-shared';
 
 const PROPERTY_LIST_FIELDS = [
   'list_id',

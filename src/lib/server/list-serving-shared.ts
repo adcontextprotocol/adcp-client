@@ -10,21 +10,18 @@ import { z } from 'zod';
 import type { WebhookEmitter, WebhookEmitParams, WebhookEmitResult } from './webhook-emitter';
 
 /** Spec default for `pagination.max_results` on `get_property_list` and `get_collection_list`. */
-export const DEFAULT_LIST_PAGE_MAX_RESULTS = 1000;
+const DEFAULT_LIST_PAGE_MAX_RESULTS = 1000;
 const LIST_TOKEN_HEADERS = ['authorization', 'x-adcp-auth'] as const;
 const BEARER_TOKEN_PATTERN = /^Bearer ([^\s]+)$/i;
 const LIST_CHANGE_SIGNING_PROFILE = 'adcp/webhook-signing/v1';
 const LIST_CHANGE_SIGNATURE_MARKER = 'rfc9421';
 
-export type ListTokenVerifier<TPrincipal> = (input: {
+type ListTokenVerifier<TPrincipal> = (input: {
   listId: string;
   token: string;
 }) => TPrincipal | null | false | Promise<TPrincipal | null | false>;
 
-export type ListToolRequestExtra = Pick<
-  RequestHandlerExtra<ServerRequest, ServerNotification>,
-  'authInfo' | 'requestInfo'
->;
+type ListToolRequestExtra = Pick<RequestHandlerExtra<ServerRequest, ServerNotification>, 'authInfo' | 'requestInfo'>;
 
 type HeaderValue = string | string[] | undefined;
 
@@ -116,7 +113,7 @@ export function listToolError(code: string, message: string, context?: unknown) 
   };
 }
 
-export interface ListChangedNotificationShape {
+interface ListChangedNotificationShape {
   list_id: string;
   list_name?: string;
   resolved_at: string;
@@ -124,10 +121,7 @@ export interface ListChangedNotificationShape {
   change_summary?: object;
 }
 
-export type ListChangedDelivery = Pick<
-  WebhookEmitParams,
-  'url' | 'delivery_id' | 'retries' | 'attemptAuthorizationContext'
->;
+type ListChangedDelivery = Pick<WebhookEmitParams, 'url' | 'delivery_id' | 'retries' | 'attemptAuthorizationContext'>;
 
 export interface ListChangedEvent {
   event: 'property_list_changed' | 'collection_list_changed';

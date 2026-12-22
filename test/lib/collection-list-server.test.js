@@ -169,6 +169,20 @@ test('storage-only fields on lists, collections, ratings, and coverage gaps neve
   assert.equal(GetCollectionListResponseSchema.safeParse(valid.structuredContent).success, true);
 });
 
+test('coverage-gap dimensions left undefined by the loader are dropped instead of failing the read', async () => {
+  const handler = captureHandler(async () => ({
+    list: { list_id: LIST_ID, name: 'Kids safe' },
+    collections: [FIRST_COLLECTION],
+    coverage_gaps: { genre: [{ type: 'imdb_id', value: 'tt0000001' }], content_rating: undefined },
+  }));
+  const result = await handler(
+    { list_id: LIST_ID },
+    { requestInfo: { headers: { authorization: `Bearer ${LIST_TOKEN}` } } }
+  );
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent.coverage_gaps, { genre: [{ type: 'imdb_id', value: 'tt0000001' }] });
+});
+
 test('pages that break list identity, page size, or cursor rules fail closed', async () => {
   const pages = [
     { list: { list_id: 'other', name: 'Other' }, collections: [] },

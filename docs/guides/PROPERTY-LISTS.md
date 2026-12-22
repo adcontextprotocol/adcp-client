@@ -1,4 +1,4 @@
-# Property lists: matching, registry contribution, and serving
+# Property and collection lists: matching, registry contribution, and serving
 
 ## Buyer enforcement
 

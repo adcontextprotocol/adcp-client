@@ -11,7 +11,7 @@ import {
   listToolError,
   pickOwnFields,
   type ListChangedEvent,
-} from './inventory-list-shared';
+} from './list-serving-shared';
 
 const COLLECTION_LIST_FIELDS = [
   'list_id',
@@ -78,9 +78,12 @@ function toWireCollection(collection: ResolvedCollectionEntry): Record<string, u
   };
 }
 
+/** Undefined dimensions are allowed by the generated type but not by the wire schema, so they are dropped. */
 function toWireCoverageGaps(gaps: NonNullable<CollectionListPage['coverage_gaps']>): Record<string, unknown> {
   return Object.fromEntries(
-    Object.entries(gaps).map(([dimension, identifiers]) => [dimension, identifiers?.map(toWireDistributionId)])
+    Object.entries(gaps)
+      .filter((entry): entry is [string, DistributionIdentifier[]] => entry[1] !== undefined)
+      .map(([dimension, identifiers]) => [dimension, identifiers.map(toWireDistributionId)])
   );
 }
 
