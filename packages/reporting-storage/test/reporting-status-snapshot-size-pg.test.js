@@ -189,7 +189,7 @@ test(
       `${pages} pages in ${elapsed} ms, ${stored.rows[0].byte_count} stored bytes, ${expanded} expanded bytes${gzipBytes ? `, ${gzipBytes} gzip bytes` : ''}`
     );
 
-    await t.test('rejects 10,001 revisions rather than returning a truncated page', async () => {
+    await t.test('captures 10,001 revisions in a fresh snapshot', async () => {
       await pool.query(
         `INSERT INTO adcp_reporting_revisions
            (revision_id, obligation_id, revision_number, finality, kind, content_sha256, data, created_at)
@@ -197,24 +197,20 @@ test(
            FROM generate_series(2, 9998) n`,
         [fixture.obligation.reporting_obligation_id]
       );
-      await assert.rejects(
-        () => read(query, { account }),
-        error => error.cause?.message === 'Reporting ledger snapshot exceeds the revision limit'
-      );
+      const expanded = await store.createSnapshot({ account_id: account.account_id, view: 'periods', period });
+      assert.equal(expanded.revisions.length, 10_001);
     });
 
-    await t.test('rejects a stored snapshot over 8 MiB even with few items', async () => {
+    await t.test('returns a capacity failure for an item over 8 MiB', async () => {
       await pool.query(
         `UPDATE adcp_reporting_configurations
             SET data = jsonb_set(data, '{sourceScope,evidence}', to_jsonb($2::text))
           WHERE configuration_id = $1`,
         [configuration.configurationId, randomBytes(7 * 1024 * 1024).toString('base64')]
       );
-      const lastHour = { start: new Date(end - hour).toISOString(), end: period.end };
-      await assert.rejects(
-        () => read({ ...query, period: lastHour }, { account }),
-        error => (error.cause ?? error).message === 'Reporting ledger snapshot exceeds the byte limit'
-      );
+      const response = await read(query, { account });
+      assert.equal(response.status, 'failed');
+      assert.equal(response.errors[0]?.code, 'REPORTING_LEDGER_CAPACITY_EXCEEDED');
     });
   }
 );
