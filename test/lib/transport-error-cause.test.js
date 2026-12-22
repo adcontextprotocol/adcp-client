@@ -15,6 +15,7 @@ const net = require('node:net');
 const { TaskExecutor } = require('../../dist/lib/core/TaskExecutor.js');
 const { AgentCollection } = require('../../dist/lib/core/ADCPMultiAgentClient.js');
 const { ProtocolClient } = require('../../dist/lib/protocols/index.js');
+const { keepTransportFailureAsCause } = require('../../dist/lib/protocols/mcp.js');
 const { AgentClient, describeTransportErrorCause } = require('../../dist/lib/index.js');
 
 const SELLER_URI = 'https://seller.example/mcp';
@@ -39,11 +40,13 @@ const CLASSIFIED_CODES = [
   ['DEPTH_ZERO_SELF_SIGNED_CERT', 'tls'],
   ['ERR_TLS_CERT_ALTNAME_INVALID', 'tls'],
   ['UND_ERR_CONNECT_TIMEOUT', 'connect_timeout'],
+  ['ETIMEDOUT', 'connect_timeout'],
+  ['ERR_SOCKET_CONNECTION_TIMEOUT', 'connect_timeout'],
   ['ECONNREFUSED', 'connection_refused'],
   ['ECONNRESET', 'connection_reset'],
   ['UND_ERR_SOCKET', 'connection_reset'],
-  ['ETIMEDOUT', 'timeout'],
   ['UND_ERR_HEADERS_TIMEOUT', 'timeout'],
+  ['UND_ERR_BODY_TIMEOUT', 'timeout'],
   ['EHOSTUNREACH', 'network'],
 ];
 
@@ -111,7 +114,17 @@ describe('describeTransportErrorCause', () => {
   test('returns undefined for failures that are not transport failures', () => {
     const httpError = Object.assign(new Error('Error POSTing to endpoint (HTTP 404)'), { code: 404 });
     const argError = Object.assign(new TypeError('bad argument'), { code: 'ERR_INVALID_ARG_TYPE' });
-    for (const error of [new Error('fetch failed'), httpError, argError, 'fetch failed', null, undefined]) {
+    // undici's ClientClosedError: the local client was closed, not a peer reset.
+    const closedClient = fetchFailed('UND_ERR_CLOSED');
+    for (const error of [
+      new Error('fetch failed'),
+      httpError,
+      argError,
+      closedClient,
+      'fetch failed',
+      null,
+      undefined,
+    ]) {
       assert.equal(describeTransportErrorCause(error), undefined);
     }
   });
@@ -124,6 +137,39 @@ describe('describeTransportErrorCause', () => {
     let deep = fetchFailed('ENOTFOUND').cause;
     for (let depth = 0; depth < MAX_CAUSE_DEPTH; depth++) deep = new Error('wrapper', { cause: deep });
     assert.equal(describeTransportErrorCause(deep), undefined);
+  });
+});
+
+describe('MCP SSE fallback cause', () => {
+  const sseError = (fields = {}) => Object.assign(new Error('SSE error: TypeError: fetch failed'), fields);
+
+  test('attaches a StreamableHTTP transport failure as a non-enumerable cause', () => {
+    const streamable = fetchFailed('ECONNREFUSED');
+    const error = sseError();
+    keepTransportFailureAsCause(error, streamable);
+    assert.equal(error.cause, streamable);
+    assert.equal(Object.getOwnPropertyDescriptor(error, 'cause').enumerable, false);
+  });
+
+  test('keeps an existing cause', () => {
+    const own = new Error('own cause');
+    const error = sseError({ cause: own });
+    keepTransportFailureAsCause(error, fetchFailed('ECONNREFUSED'));
+    assert.equal(error.cause, own);
+  });
+
+  test('leaves an SSE error that got an HTTP answer alone', () => {
+    for (const fields of [{ code: 405 }, { status: 401 }]) {
+      const error = sseError(fields);
+      keepTransportFailureAsCause(error, fetchFailed('ECONNRESET'));
+      assert.equal(error.cause, undefined);
+    }
+  });
+
+  test('does not attach a StreamableHTTP failure that is not a transport failure', () => {
+    const error = sseError();
+    keepTransportFailureAsCause(error, Object.assign(new Error('Error POSTing to endpoint (HTTP 404)'), { code: 404 }));
+    assert.equal(error.cause, undefined);
   });
 });
 
@@ -190,6 +236,21 @@ describe('refused connection end to end', () => {
     );
     assert.match(error.message, /Failed to discover MCP endpoint/);
     assert.equal(describeTransportErrorCause(error)?.classification, refused.classification);
+  });
+
+  test('AgentClient pre-flight failed result carries transportCause', async () => {
+    // listCreativeFormats discovers the MCP endpoint inside the task's
+    // try/catch, so the discovery failure comes back as a failed result.
+    const client = new AgentClient({
+      id: 'preflight',
+      name: 'preflight',
+      agent_uri: `http://127.0.0.1:${port}/mcp`,
+      protocol: 'mcp',
+    });
+    const result = await client.listCreativeFormats({});
+    assert.equal(result.success, false);
+    assert.match(result.error, /Failed to discover MCP endpoint/);
+    assert.equal(result.transportCause?.code, refused.code);
   });
 
   test('AgentCollection failed results carry transportCause', async () => {

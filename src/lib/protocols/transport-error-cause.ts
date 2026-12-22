@@ -1,18 +1,22 @@
 /**
  * Coarse class of a transport failure, for retry and reporting decisions.
  *
+ * The request was not delivered:
  * - `dns`: the agent host name did not resolve (`ENOTFOUND`, `EAI_AGAIN`).
  * - `tls`: the TLS handshake or certificate check failed (`CERT_HAS_EXPIRED`,
  *   `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `ERR_TLS_CERT_ALTNAME_INVALID`, ...).
  * - `connect_timeout`: the TCP connection was not established in time
- *   (`UND_ERR_CONNECT_TIMEOUT`).
+ *   (`UND_ERR_CONNECT_TIMEOUT`, `ETIMEDOUT`, `ERR_SOCKET_CONNECTION_TIMEOUT`).
  * - `connection_refused`: the host refused the connection (`ECONNREFUSED`).
- * - `connection_reset`: the connection was closed or reset mid-request
- *   (`ECONNRESET`, `EPIPE`, `UND_ERR_SOCKET`).
- * - `timeout`: an established connection timed out (`ETIMEDOUT`,
- *   `UND_ERR_HEADERS_TIMEOUT`, `UND_ERR_BODY_TIMEOUT`).
  * - `network`: the host or network was unreachable (`EHOSTUNREACH`,
  *   `ENETUNREACH`, ...).
+ *
+ * The request may have been delivered, and the agent may have acted on it.
+ * Retry a mutation only with the same idempotency key:
+ * - `connection_reset`: the connection was closed or reset mid-request
+ *   (`ECONNRESET`, `EPIPE`, `UND_ERR_SOCKET`).
+ * - `timeout`: the response did not arrive in time (`UND_ERR_HEADERS_TIMEOUT`,
+ *   `UND_ERR_BODY_TIMEOUT`).
  */
 export type TransportFailureClass =
   | 'dns'
@@ -51,13 +55,15 @@ const CODE_CLASSES: ReadonlyMap<string, TransportFailureClass> = new Map([
   ['EAI_NODATA', 'dns'],
   ['EAI_NONAME', 'dns'],
   ['UND_ERR_CONNECT_TIMEOUT', 'connect_timeout'],
+  // Under fetch, ETIMEDOUT comes from the connect phase (happy-eyeballs
+  // reports AggregateError [ETIMEDOUT]); response timeouts are UND_ERR_*.
+  ['ETIMEDOUT', 'connect_timeout'],
+  ['ERR_SOCKET_CONNECTION_TIMEOUT', 'connect_timeout'],
   ['ECONNREFUSED', 'connection_refused'],
   ['ECONNRESET', 'connection_reset'],
   ['ECONNABORTED', 'connection_reset'],
   ['EPIPE', 'connection_reset'],
   ['UND_ERR_SOCKET', 'connection_reset'],
-  ['UND_ERR_CLOSED', 'connection_reset'],
-  ['ETIMEDOUT', 'timeout'],
   ['UND_ERR_HEADERS_TIMEOUT', 'timeout'],
   ['UND_ERR_BODY_TIMEOUT', 'timeout'],
   ['EHOSTUNREACH', 'network'],

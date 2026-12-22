@@ -809,13 +809,13 @@ export interface TaskResultFailure<T> extends TaskResultBase<T> {
    */
   errorInstance?: import('../errors').ADCPError;
   /**
-   * Why the request did not reach the agent, when it failed at the transport
+   * Code and class of the failure, when the call failed at the transport
    * layer. Node's `fetch` reports every such failure as `fetch failed`; this
-   * carries the code from the error's `cause` chain and a coarse
-   * classification (`dns`, `tls`, `connect_timeout`, `connection_refused`,
-   * `connection_reset`, `timeout`, `network`) so callers can decide whether to
-   * retry. Holds identifiers only, never the cause's message. Absent when the
-   * failure is not a recognised transport failure.
+   * carries the code from the error's `cause` chain and a
+   * {@link import('../protocols/transport-error-cause').TransportFailureClass},
+   * which says whether the request may have been delivered. Holds identifiers
+   * only, never the cause's message. Absent when the failure is not a
+   * recognised transport failure.
    */
   transportCause?: import('../protocols/transport-error-cause').TransportErrorCause;
   /** Correlation ID from the error response context, for tracing across agents */

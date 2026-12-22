@@ -772,8 +772,10 @@ function httpStatusOf(error: unknown, depth = 0): number | undefined {
  * against the same URL failed at the transport layer and SSE got no HTTP
  * answer either, keep that failure as the SSE error's `cause` so callers can
  * still read the code (adcp-client#3905).
+ *
+ * @internal Exported for tests. Not part of the public API.
  */
-function keepTransportFailureAsCause(sseError: unknown, streamableError: unknown): void {
+export function keepTransportFailureAsCause(sseError: unknown, streamableError: unknown): void {
   if (!(sseError instanceof Error) || sseError.cause !== undefined) return;
   if (httpStatusOf(sseError) !== undefined || !describeTransportErrorCause(streamableError)) return;
   try {
