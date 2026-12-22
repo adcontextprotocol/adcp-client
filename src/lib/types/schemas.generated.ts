@@ -1,5 +1,5 @@
 // Generated Zod v4 schemas from TypeScript types
-// Generated at: 2026-12-22T08:06:30.005Z
+// Generated at: 2026-12-16T01:52:31.234Z
 // Sources:
 //   - core.generated.ts (core types)
 //   - tools.generated.ts (tool types)
@@ -23137,19 +23137,9 @@ export const ComplyTestControllerResponseSchema = /* @__PURE__ */ (() => (z.obje
     payload: z.object({}).passthrough().optional()
 }).passthrough().and(z.union([ListScenariosSuccessSchema, StateTransitionSuccessSchema, SimulationSuccessSchema, ForcedDirectiveSuccessSchema, SeedSuccessSchema, ProvenanceAuditObservationsSuccessSchema, UpstreamTrafficSuccessSchema, ControllerErrorSchema]).describe("Must also satisfy at least one of these alternatives."))))();
 
-/**
- * Untagged union of every async task result: it accepts the first arm that parses, whatever task sent it.
- * To validate a webhook body, parse the envelope with {@link MCPWebhookPayloadSchema}, which selects
- * the arms for its `task_type`.
- */
 export const AdCPAsyncResponseDataSchema: z.ZodType = /* @__PURE__ */ (() => (z.union([GetProductsResponseSchema, GetProductsRejectedSchema, GetProductsAsyncWorkingSchema, GetProductsAsyncInputRequiredSchema, GetProductsAsyncSubmittedSchema, RequestProposalsResponseSchema, RequestProposalsAsyncSubmittedSchema, RefineProposalsResponseSchema, RefineProposalsAsyncSubmittedSchema, DeclineProposalsResponseSchema, MediaBuyCommitmentResponseSchema, ControlMediaBuyResponseSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema, GetSignalsResponseSchema, GetSignalsAsyncWorkingSchema, GetSignalsAsyncSubmittedSchema, CreateMediaBuyResponseSchema, CreateMediaBuyAsyncWorkingSchema, CreateMediaBuyAsyncInputRequiredSchema, CreateMediaBuyAsyncSubmittedSchema, UpdateMediaBuyResponseSchema, UpdateMediaBuyAsyncWorkingSchema, UpdateMediaBuyAsyncInputRequiredSchema, UpdateMediaBuyAsyncSubmittedSchema, MediaBuyDeliveryWebhookResultSchema, BuildCreativeResponseSchema, PreviewCreativeResponseSchema, BuildCreativeAsyncWorkingSchema, BuildCreativeAsyncInputRequiredSchema, BuildCreativeAsyncSubmittedSchema, GetCreativeFeaturesResponseSchema, GetCreativeFeaturesAsyncSubmittedSchema, SyncCreativesResponseSchema, SyncCreativesAsyncWorkingSchema, SyncCreativesAsyncInputRequiredSchema, SyncCreativesAsyncSubmittedSchema, SyncCatalogsResponseSchema, SyncCatalogsAsyncWorkingSchema, SyncCatalogsAsyncInputRequiredSchema, SyncCatalogsAsyncSubmittedSchema])))();
 
-/**
- * MCP webhook envelope. `result` is validated against the async result schemas of the envelope's
- * `task_type` only. Task types without async result schemas accept any {@link AdCPAsyncResponseDataSchema} arm.
- */
-export const MCPWebhookPayloadSchema: z.ZodType = /* @__PURE__ */ (() => ((() => {
-    const envelopeSchema = z.object({
+export const MCPWebhookPayloadSchema: z.ZodType = /* @__PURE__ */ (() => (z.object({
     idempotency_key: z.string().min(16).max(255).regex(/^[A-Za-z0-9_.:-]{16,255}$/),
     notification_id: z.string().min(1).max(255).regex(/^[A-Za-z0-9_.:-]{1,255}$/).optional(),
     operation_id: z.string(),
@@ -23162,27 +23152,7 @@ export const MCPWebhookPayloadSchema: z.ZodType = /* @__PURE__ */ (() => ((() =>
     context_id: z.string().optional(),
     token: z.string().min(16).max(4096).optional(),
     result: AdCPAsyncResponseDataSchema.optional()
-}).passthrough();
-    return z.discriminatedUnion("task_type", [
-        envelopeSchema.extend({ task_type: z.literal("create_media_buy"), result: z.union([CreateMediaBuyResponseSchema, CreateMediaBuyAsyncWorkingSchema, CreateMediaBuyAsyncInputRequiredSchema, CreateMediaBuyAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("update_media_buy"), result: z.union([UpdateMediaBuyResponseSchema, UpdateMediaBuyAsyncWorkingSchema, UpdateMediaBuyAsyncInputRequiredSchema, UpdateMediaBuyAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("buy_products"), result: z.union([MediaBuyCommitmentResponseSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("accept_proposal"), result: z.union([MediaBuyCommitmentResponseSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("control_media_buy"), result: z.union([ControlMediaBuyResponseSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("media_buy_delivery"), result: MediaBuyDeliveryWebhookResultSchema.optional() }),
-        envelopeSchema.extend({ task_type: z.literal("sync_creatives"), result: z.union([SyncCreativesResponseSchema, SyncCreativesAsyncWorkingSchema, SyncCreativesAsyncInputRequiredSchema, SyncCreativesAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("build_creative"), result: z.union([BuildCreativeResponseSchema, BuildCreativeAsyncWorkingSchema, BuildCreativeAsyncInputRequiredSchema, BuildCreativeAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("preview_creative"), result: PreviewCreativeResponseSchema.optional() }),
-        envelopeSchema.extend({ task_type: z.literal("get_creative_features"), result: z.union([GetCreativeFeaturesResponseSchema, GetCreativeFeaturesAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("get_products"), result: z.union([GetProductsResponseSchema, GetProductsRejectedSchema, GetProductsAsyncWorkingSchema, GetProductsAsyncInputRequiredSchema, GetProductsAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("request_proposals"), result: z.union([RequestProposalsResponseSchema, RequestProposalsAsyncSubmittedSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("refine_proposals"), result: z.union([RefineProposalsResponseSchema, RefineProposalsAsyncSubmittedSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("decline_proposals"), result: z.union([DeclineProposalsResponseSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("get_signals"), result: z.union([GetSignalsResponseSchema, GetSignalsAsyncWorkingSchema, GetSignalsAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.literal("sync_catalogs"), result: z.union([SyncCatalogsResponseSchema, SyncCatalogsAsyncWorkingSchema, SyncCatalogsAsyncInputRequiredSchema, SyncCatalogsAsyncSubmittedSchema]).optional() }),
-        envelopeSchema.extend({ task_type: z.enum(["activate_signal","create_property_list","update_property_list","get_property_list","list_property_lists","delete_property_list","sync_accounts","get_account_financials","get_creative_delivery","sync_event_sources","sync_audiences","log_event","get_brand_identity","search_brands","get_rights","acquire_rights","update_rights","sync_agent_notification_configs","sync_principal","get_principal","sync_reporting_status","sync_reporting_receipts"]) })
-    ]);
-})()))();
+}).passthrough()))();
 
 export const PlacementDefinitionSchema = /* @__PURE__ */ (() => (z.object({}).passthrough().merge(z.object({
     placement_id: z.string(),

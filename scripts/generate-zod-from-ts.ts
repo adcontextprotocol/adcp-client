@@ -23,15 +23,6 @@ const TOOLS_SOURCE_FILE = path.join(__dirname, '../src/lib/types/tools.generated
 const OUTPUT_FILE = path.join(__dirname, '../src/lib/types/schemas.generated.ts');
 const SOURCE_SCHEMA_CACHE_ROOT = path.join(__dirname, '../schemas/cache/latest');
 
-// Sources the webhook `result` dispatch is derived from (adcp-client#3846).
-const ASYNC_RESPONSE_DATA_SOURCE = 'core/async-response-data.json';
-const MCP_WEBHOOK_PAYLOAD_SOURCE = 'core/mcp-webhook-payload.json';
-const TASK_TYPE_SOURCE = 'enums/task-type.json';
-const SCHEMA_MANIFEST_SOURCE = 'manifest.json';
-const MCP_WEBHOOK_PAYLOAD_SCHEMA = 'MCPWebhookPayloadSchema';
-const ASYNC_RESPONSE_DATA_SCHEMA = 'AdCPAsyncResponseDataSchema';
-const UNTAGGED_WEBHOOK_RESULT_PROPERTY = `result: ${ASYNC_RESPONSE_DATA_SCHEMA}.optional()`;
-
 type SourceSchemaReader = (file: string, pointer?: string) => Record<string, unknown>;
 
 /**
@@ -2127,173 +2118,6 @@ function postProcessExactSchema(content: string, schemaName: string, exactSchema
   const target = findSchemaExportExpressions(content).find(entry => entry.name === schemaName);
   if (!target) throw new Error(`postProcessExactSchema: unable to locate ${schemaName}.`);
   return content.slice(0, target.expressionStart) + exactSchemaExpression + content.slice(target.expressionEnd);
-}
-
-/** Which arms of the untagged async result union each webhook `task_type` may carry. */
-interface WebhookResultDispatch {
-  /** Union arm schema names per task type the union covers, in union order. */
-  readonly armsByTaskType: ReadonlyMap<string, readonly string[]>;
-  /** Task types the union does not cover. Their `result` keeps the whole union. */
-  readonly uncoveredTaskTypes: readonly string[];
-}
-
-interface SourceArm {
-  readonly file: string;
-  readonly schemaName: string;
-}
-
-/** Every `$ref` string below a source schema node. */
-function sourceSchemaRefs(node: unknown, refs: string[] = []): string[] {
-  if (!node || typeof node !== 'object') return refs;
-  for (const [key, value] of Object.entries(node)) {
-    if (key === '$ref' && typeof value === 'string') refs.push(value);
-    else sourceSchemaRefs(value, refs);
-  }
-  return refs;
-}
-
-/**
- * The cache-relative path of an absolute `$ref` into the same release, so a
- * reference can be compared with manifest paths. `sourceBase` is the release
- * prefix of the union's `$id`.
- */
-function sourceRefPath(ref: unknown, sourceBase: string): string | undefined {
-  return typeof ref === 'string' && ref.startsWith(sourceBase) ? ref.slice(sourceBase.length) : undefined;
-}
-
-/** The union's arms, each with its source file and the generated schema named after its title. */
-function asyncResponseDataArms(union: Record<string, unknown>, sourceBase: string): SourceArm[] {
-  if (!Array.isArray(union.anyOf)) throw new Error(`${ASYNC_RESPONSE_DATA_SOURCE}: expected a top-level anyOf.`);
-  return union.anyOf.map((arm: { title?: unknown; $ref?: unknown }) => {
-    const file = sourceRefPath(arm.$ref, sourceBase);
-    if (!file || typeof arm.title !== 'string') {
-      throw new Error(`${ASYNC_RESPONSE_DATA_SOURCE}: every arm needs a title and a $ref into the same release.`);
-    }
-    return { file, schemaName: `${arm.title}Schema` };
-  });
-}
-
-/**
- * The source files that define one task's async results: its terminal
- * schema (the manifest's resolution override, else the tool's response
- * schema) and its status-specific schemas.
- */
-function taskResultSourceFiles(manifest: Record<string, any>, taskType: string): string[] {
-  const tool = manifest.tools?.[taskType];
-  const terminal = manifest.task_result_resolution?.terminal_schema_overrides?.[taskType] ?? tool?.response_schema;
-  return [terminal, ...(tool?.async_response_schemas ?? [])].filter((file): file is string => typeof file === 'string');
-}
-
-/** Fail generation unless the webhook envelope still tags an untagged-union `result` with the task-type enum. */
-function assertWebhookEnvelopeSource(readSource: SourceSchemaReader, sourceBase: string): void {
-  const taskType = sourceRefPath(readSource(MCP_WEBHOOK_PAYLOAD_SOURCE, '/properties/task_type').$ref, sourceBase);
-  const result = sourceRefPath(readSource(MCP_WEBHOOK_PAYLOAD_SOURCE, '/properties/result').$ref, sourceBase);
-  if (taskType !== TASK_TYPE_SOURCE || result !== ASYNC_RESPONSE_DATA_SOURCE) {
-    throw new Error(
-      `${MCP_WEBHOOK_PAYLOAD_SOURCE}: expected task_type -> ${TASK_TYPE_SOURCE} and result -> ` +
-        `${ASYNC_RESPONSE_DATA_SOURCE}; the webhook result dispatch needs review.`
-    );
-  }
-}
-
-/**
- * Derive which arms of `core/async-response-data.json` belong to each
- * webhook task type. The union is untagged and the source says a result
- * MUST also be validated against its task's own schema, which the manifest
- * names. An arm belongs to a task when one of the task's result files is
- * that arm or references it: the files alias shared arms (`buy_products`
- * terminal results use the media-buy commitment response, compact tasks the
- * compact lifecycle bodies) and the `get_products` response references its
- * rejected outcome. An arm no task claims fails generation, because the
- * dispatch would silently stop offering it.
- */
-function webhookResultDispatchFromSource(readSource: SourceSchemaReader = sourceSchemaAt): WebhookResultDispatch {
-  const union = readSource(ASYNC_RESPONSE_DATA_SOURCE);
-  const unionId = String(union.$id);
-  if (!unionId.endsWith(ASYNC_RESPONSE_DATA_SOURCE)) {
-    throw new Error(`${ASYNC_RESPONSE_DATA_SOURCE}: unexpected $id ${unionId}.`);
-  }
-  const sourceBase = unionId.slice(0, -ASYNC_RESPONSE_DATA_SOURCE.length);
-  assertWebhookEnvelopeSource(readSource, sourceBase);
-  const arms = asyncResponseDataArms(union, sourceBase);
-  const manifest = readSource(SCHEMA_MANIFEST_SOURCE);
-  const taskTypes = readSource(TASK_TYPE_SOURCE).enum;
-  if (!Array.isArray(taskTypes)) throw new Error(`${TASK_TYPE_SOURCE}: expected an enum.`);
-
-  const armsByTaskType = new Map<string, readonly string[]>();
-  const uncoveredTaskTypes: string[] = [];
-  for (const taskType of taskTypes as string[]) {
-    const referenced = new Set<string | undefined>();
-    for (const file of taskResultSourceFiles(manifest, taskType)) {
-      referenced.add(file);
-      for (const ref of sourceSchemaRefs(readSource(file))) referenced.add(sourceRefPath(ref, sourceBase));
-    }
-    const taskArms = arms.filter(arm => referenced.has(arm.file)).map(arm => arm.schemaName);
-    if (taskArms.length > 0) armsByTaskType.set(taskType, taskArms);
-    else uncoveredTaskTypes.push(taskType);
-  }
-
-  const claimed = new Set([...armsByTaskType.values()].flat());
-  const unclaimed = arms.filter(arm => !claimed.has(arm.schemaName)).map(arm => arm.file);
-  if (unclaimed.length > 0) {
-    throw new Error(
-      `${ASYNC_RESPONSE_DATA_SOURCE}: no task type claims ${unclaimed.join(', ')}; the webhook result dispatch needs review.`
-    );
-  }
-  return { armsByTaskType, uncoveredTaskTypes };
-}
-
-/**
- * A Zod union stops at the first arm that parses, and Zod does not enforce
- * the source's if/then/else, so the untagged result union read a failed
- * `create_media_buy` result as a `get_products` response and accepted
- * results that are invalid for the task that sent them (adcp-client#3846).
- * Rebuild the exported webhook envelope as a discriminated union on its
- * required `task_type`: a covered task validates `result` against its own
- * arms only, and an uncovered task keeps the whole union as before.
- */
-function postProcessWebhookResultDispatch(content: string, dispatch: WebhookResultDispatch): string {
-  const target = findSchemaExportExpressions(content).find(entry => entry.name === MCP_WEBHOOK_PAYLOAD_SCHEMA);
-  if (!target?.expression.includes(UNTAGGED_WEBHOOK_RESULT_PROPERTY)) {
-    throw new Error(
-      `postProcessWebhookResultDispatch: ${MCP_WEBHOOK_PAYLOAD_SCHEMA} no longer has an untagged result.`
-    );
-  }
-  const options = [...dispatch.armsByTaskType].map(([taskType, arms]) => {
-    const result = arms.length === 1 ? arms[0] : `z.union([${arms.join(', ')}])`;
-    return `envelopeSchema.extend({ task_type: z.literal(${JSON.stringify(taskType)}), result: ${result}.optional() })`;
-  });
-  if (dispatch.uncoveredTaskTypes.length > 0) {
-    options.push(`envelopeSchema.extend({ task_type: z.enum(${JSON.stringify(dispatch.uncoveredTaskTypes)}) })`);
-  }
-  const expression = `(() => {
-    const envelopeSchema = ${target.expression};
-    return z.discriminatedUnion("task_type", [
-        ${options.join(',\n        ')}
-    ]);
-})()`;
-  const dispatched = content.slice(0, target.expressionStart) + expression + content.slice(target.expressionEnd);
-  return documentWebhookResultSchemas(dispatched);
-}
-
-/** JSDoc for adopters choosing between the untagged union and the dispatching envelope. */
-function documentWebhookResultSchemas(content: string): string {
-  const docs: Array<[string, string]> = [
-    [
-      ASYNC_RESPONSE_DATA_SCHEMA,
-      `/**\n * Untagged union of every async task result: it accepts the first arm that parses, whatever task sent it.\n * To validate a webhook body, parse the envelope with {@link ${MCP_WEBHOOK_PAYLOAD_SCHEMA}}, which selects\n * the arms for its \`task_type\`.\n */\n`,
-    ],
-    [
-      MCP_WEBHOOK_PAYLOAD_SCHEMA,
-      `/**\n * MCP webhook envelope. \`result\` is validated against the async result schemas of the envelope's\n * \`task_type\` only. Task types without async result schemas accept any {@link ${ASYNC_RESPONSE_DATA_SCHEMA}} arm.\n */\n`,
-    ],
-  ];
-  return docs.reduce((result, [schemaName, doc]) => {
-    const declaration = `export const ${schemaName} = `;
-    const start = result.indexOf(declaration);
-    if (start < 0) throw new Error(`documentWebhookResultSchemas: unable to locate ${schemaName}.`);
-    return result.slice(0, start) + doc + result.slice(start);
-  }, content);
 }
 
 /** Restore canonical cardinality constraints for signal expressions. */
@@ -7134,10 +6958,6 @@ async function generateZodSchemas() {
     zodSchemas = postProcessRejectedProductSuggestions(zodSchemas);
     zodSchemas = `import { nonemptyArray } from '../validation/nonempty-array';\n` + zodSchemas;
 
-    // Validate a webhook `result` against its envelope's task_type, not the
-    // first arm of the untagged async union that happens to parse.
-    zodSchemas = postProcessWebhookResultDispatch(zodSchemas, webhookResultDispatchFromSource());
-
     // Post-process: Add explicit z.ZodType annotations to schemas that trip TS7056.
     zodSchemas = postProcessTS7056Annotations(zodSchemas);
 
@@ -7232,8 +7052,6 @@ export const __test__ = {
   postProcessTrustedMatchResponseSchemas,
   postProcessPlacementPresentationRuntimeConstraints,
   postProcessBeta6ReportingConstraints,
-  webhookResultDispatchFromSource,
-  postProcessWebhookResultDispatch,
 };
 
 export { generateZodSchemas };
