@@ -906,7 +906,14 @@ describe('issue-lifecycle events over PostgreSQL', { skip: !DATABASE_URL && 'Pos
       assert.equal(event.attempt, 1);
       assert.equal(event.accountId, w.request.account.account_id);
       assert.equal(event.reportingObligationId, w.obligation.reporting_obligation_id);
-      if (event.issue) {
+      if (event.issue === null) {
+        const health = sdk.projectReportingObligationHealthV1(
+          await w.store.getObligation(w.obligation.reporting_obligation_id, w.request.account.account_id),
+          await w.store.listRevisionMetadata(w.obligation.reporting_obligation_id, w.request.account.account_id),
+          event.occurredAt
+        ).health;
+        assert.notEqual(health, 'healthy');
+      } else {
         assert.equal(event.issue.issueId, event.issueId);
         assert.equal(event.issue.reporting_status_id, event.reportingStatusId);
         assert.equal(event.issue.code, 'CONSUMER_STATUS_MISMATCH');
