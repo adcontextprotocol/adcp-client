@@ -492,7 +492,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         completedWalkKeys.delete(key);
         pausedWalkKeys.delete(key);
       }
-      if (!account.continueLedgerWithinLease) pausedWalkKeys.delete(key);
+      if (account.continueLedgerWithinLease === false) pausedWalkKeys.delete(key);
       nextAccounts.set(key, account);
       const sameId = nextById.get(account.accountId) ?? [];
       sameId.push(account);
@@ -891,7 +891,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       if (
         run &&
         !continuingLedger &&
-        account.continueLedgerWithinLease === true &&
+        account.continueLedgerWithinLease !== false &&
         (run.retryOwner === 'notification' || (reason === 'manual' && revisionReadState?.ledgerWalk))
       ) {
         run.retryOwner = 'lease';
@@ -1095,7 +1095,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         return { ...context, state: 'lease_lost' };
       }
       if (
-        account.continueLedgerWithinLease === true &&
+        account.continueLedgerWithinLease !== false &&
         accounts.get(accountKey) === account &&
         active.get(accountKey)?.savedLedgerPage &&
         isLedgerLoadDeadline(error)
