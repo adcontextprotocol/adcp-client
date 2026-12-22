@@ -129,6 +129,10 @@ test(
         () => store.createSnapshot(statusQuery),
         error => error.cause?.message === 'Reporting ledger snapshot exceeds the consumer status limit'
       );
+      await assert.rejects(
+        () => store.createSnapshot({ ...statusQuery, changes_after: snapshot.changesCheckpoint }),
+        error => error.cause?.message === 'Reporting ledger snapshot exceeds the consumer status projection limit'
+      );
     });
   }
 );
