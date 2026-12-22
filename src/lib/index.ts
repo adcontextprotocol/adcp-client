@@ -2741,7 +2741,7 @@ export { parseMCPWebhookPayload } from './webhooks/mcp-webhook-payload';
 export type {
   MCPWebhookPayloadParseErrorCode,
   MCPWebhookPayloadParseResult,
-  MCPWebhookResultSchema,
+  MCPWebhookResultValidation,
   ParseMCPWebhookPayloadOptions,
 } from './webhooks/mcp-webhook-payload';
 export { parseMediaBuyDeliveryWebhook } from './webhooks/media-buy-delivery';

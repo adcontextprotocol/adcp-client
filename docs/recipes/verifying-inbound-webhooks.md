@@ -101,10 +101,13 @@ on the shape of `result`.
 does that for you. It validates the selected release's envelope schema,
 including its rules such as a rejected `get_products` result matching
 `get-products-rejected.json`. A `completed` or `failed` result must also match
-the response schema of the envelope's `task_type`. Interim results
-(`working`, `submitted`, `input-required`) are accepted as the envelope schema
-accepts them, and `resultSchema: 'async_response_data'` tells you that only
-the structural union checked them.
+the response schema of the envelope's `task_type`. A `media_buy_delivery`
+result is a delivery report at every status, including the usual `working`, so
+it is always checked against the delivery webhook result schema, as
+`parseMediaBuyDeliveryWebhook` does. A result under any other status is
+accepted as the envelope schema accepts it, and
+`resultValidation: 'async_response_data'` tells you that only the structural
+union checked it.
 
 ```ts
 import { parseMCPWebhookPayload } from '@adcp/sdk/webhooks';
@@ -117,15 +120,16 @@ function parseAuthenticatedTaskWebhook(verifiedRawBody: Uint8Array, negotiatedVe
     // webhook_envelope_invalid | webhook_unknown_task_type | webhook_result_invalid
     return { status: 400, error: parsed.message, errors: parsed.errors };
   }
-  // A completed or failed result matched the response schema of parsed.taskType.
+  // resultValidation 'task_response': result matched the schema of parsed.taskType.
   return { status: 200, taskType: parsed.taskType, result: parsed.result };
 }
 ```
 
 Like the delivery parser, it accepts raw bytes, a JSON string or a parsed
 object, performs no authentication, and throws `ConfigurationError` for an
-invalid or unbundled `adcpVersion`. A `task_type` the release defines no
-response schema for returns `webhook_unknown_task_type`.
+invalid or unbundled `adcpVersion`. A `task_type` outside the release's
+task-type enum returns `webhook_unknown_task_type`. For bare delivery reports
+and AdCP 3.0 delivery envelopes, use `parseMediaBuyDeliveryWebhook`.
 
 ## Recommended RFC 9421 Setup
 
