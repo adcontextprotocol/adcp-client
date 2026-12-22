@@ -83,6 +83,7 @@ for (const [name, ledgerAsOf, advances] of [
   ['equal within one millisecond', '2026-09-02T00:00:00.000900Z', false],
   ['reversed within one millisecond', '2026-09-02T00:00:00.000100Z', false],
   ['advanced within one millisecond', '2026-09-02T00:00:00.000901Z', true],
+  ['advanced with a bare offset', '2026-09-02T00:00:00.000901+00', true],
 ]) {
   test(`verification ${advances ? 'accepts' : 'rejects'} ${name} timestamp`, async () => {
     const client = {
@@ -106,6 +107,24 @@ for (const [name, ledgerAsOf, advances] of [
     }
   });
 }
+
+test('verification refuses an invalid previous calendar instant', async () => {
+  const client = {
+    async getReportingStatus() {
+      return response();
+    },
+  };
+  await assert.rejects(
+    loadReportingLedgerVerificationScope(
+      client,
+      { account: { account_id: 'account-1' } },
+      { accountId: 'account-1', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-02-30T00:00:00Z' },
+      { deliveryConfigId: 'billing-feed', period: { start: period.start, end: period.end } },
+      { maxPages: 12, maxLoadMs: 15_000 }
+    ),
+    TypeError
+  );
+});
 
 const period = {
   start: '2026-08-01T00:00:00Z',

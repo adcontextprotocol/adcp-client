@@ -40,9 +40,11 @@ async function harness({
   restatementMilliseconds,
   periodMilliseconds = DAY,
   feedPurpose = 'analytics',
+  periodStart,
 } = {}) {
   const store = new MemoryLedgerStore();
   const request = redactedReportingSourceRequestV1();
+  if (periodStart) request.period.start = periodStart;
   let currentRows = rows;
   const offering = structuredClone(redactedReportingSourceOfferingV1);
   if (periodMilliseconds < DAY) {
@@ -62,6 +64,7 @@ async function harness({
     contact: { name: 'Reporting operations' },
   });
   const anchor = Date.parse(request.period.start);
+  if (periodStart) request.period.end = new Date(anchor + periodMilliseconds).toISOString();
   await producer.installConfiguration({
     account: request.account,
     sourceScope: request.sourceScope,
@@ -2443,8 +2446,8 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
     }
   });
 
-  async function setup(namespace, periods = 1) {
-    const seller = await harness();
+  async function setup(namespace, periods = 1, periodStart) {
+    const seller = await harness({ periodStart });
     await seller.producer.planObligations(new Date(seller.anchor + periods * DAY).toISOString());
     await seller.producer.runWorker({
       now: () => new Date(seller.anchor + periods * DAY + HOUR),
@@ -2492,7 +2495,7 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
     assert.equal(await restarted.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
   });
 
-  for (const { name, changeRecorded, clears } of [
+  for (const { name, changeRecorded, changeReadback, clears, periodStart } of [
     {
       name: 'six-digit seller timestamp',
       changeRecorded: recorded => {
@@ -2513,6 +2516,21 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
         recorded.status_as_of = recorded.status_as_of.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}001Z`);
       },
       clears: false,
+    },
+    {
+      name: 'invalid seller calendar timestamp',
+      periodStart: '2026-03-01T00:00:00Z',
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace('2026-03-02', '2026-02-30');
+      },
+      clears: false,
+    },
+    {
+      name: 'bare UTC offset seller timestamp',
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/Z$/, '+00');
+      },
+      clears: true,
     },
     {
       name: 'six-digit seller period',
@@ -2537,9 +2555,29 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
       },
       clears: false,
     },
+    {
+      name: 'invalid seller calendar period',
+      periodStart: '2026-03-01T00:00:00Z',
+      changeReadback: status => {
+        status.period.end = status.period.end.replace('2026-03-02', '2026-02-30');
+      },
+      clears: false,
+    },
+    {
+      name: 'bare UTC offset seller period',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/Z$/, '+00');
+        recorded.period.end = recorded.period.end.replace(/Z$/, '+00');
+      },
+      clears: true,
+    },
   ]) {
     test(`${clears ? 'clears' : 'retains'} a pending status with ${name}`, async () => {
-      const { seller, at, expected, runtime, key } = await setup(`instant-${name.replaceAll(' ', '-')}`);
+      const { seller, at, expected, runtime, key } = await setup(
+        `instant-${name.replaceAll(' ', '-')}`,
+        1,
+        periodStart
+      );
       const post = seller.client.syncReportingStatus;
       seller.client.syncReportingStatus = async params => {
         await post(params);
@@ -2550,10 +2588,25 @@ describe('PostgreSQL pending consumer status reconciliation', { skip: !process.e
       });
       const pendingKey = key(first.consumerStatuses[0]);
       assert.ok(await runtime.pendingConsumerStatusStore.get(pendingKey));
-      const recorded = seller.store.consumerStatements[0];
-      const original = structuredClone(recorded);
-      changeRecorded(recorded);
-      assert.notDeepEqual(recorded, original);
+      if (changeReadback) {
+        const read = seller.client.getReportingStatus;
+        seller.client.getReportingStatus = async params => {
+          const page = await read(params);
+          return {
+            ...page,
+            consumer_statuses: page.consumer_statuses.map(status => {
+              const changed = structuredClone(status);
+              changeReadback(changed);
+              return changed;
+            }),
+          };
+        };
+      } else {
+        const recorded = seller.store.consumerStatements[0];
+        const original = structuredClone(recorded);
+        changeRecorded(recorded);
+        assert.notDeepEqual(recorded, original);
+      }
       seller.client.syncReportingStatus = post;
       const second = await seller.reconcile(at + HOUR, expected, {
         pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
