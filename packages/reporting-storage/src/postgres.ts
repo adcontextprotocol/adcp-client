@@ -2151,6 +2151,16 @@ ${managedDueArm}       )
         : cursor && !legacy
           ? input.cursor!
           : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
+      page = {
+        records: result.rows.map(row => ({
+          kind: row.record_kind,
+          record_id: row.record_id,
+          reporting_obligation_id: row.obligation_id,
+          account_id: row.account_id,
+          recorded_at: row.recorded_at,
+        })),
+        cursor: next,
+      };
       if (result.rows.length < limit) {
         const scopeKey = JSON.stringify([account, kinds ? [...new Set(kinds)].sort() : null]);
         if (this.reserveSnapshotStallProbe(scopeKey)) {
@@ -2167,17 +2177,7 @@ ${managedDueArm}       )
           }
         }
       }
-      page = {
-        records: result.rows.map(row => ({
-          kind: row.record_kind,
-          record_id: row.record_id,
-          reporting_obligation_id: row.obligation_id,
-          account_id: row.account_id,
-          recorded_at: row.recorded_at,
-        })),
-        cursor: next,
-        ...(stalledBySnapshot ? { stalled_by_snapshot: stalledBySnapshot } : {}),
-      };
+      if (stalledBySnapshot) page.stalled_by_snapshot = stalledBySnapshot;
     } finally {
       client.release(releaseError);
     }
@@ -2197,12 +2197,13 @@ ${managedDueArm}       )
 
   private reserveSnapshotStallProbe(scopeKey: string): boolean {
     const now = Date.now();
-    const nextAt = this.snapshotStallProbeNextAt.get(scopeKey);
-    if (nextAt === null || (nextAt !== undefined && nextAt > now)) return false;
-    if (nextAt !== undefined) this.snapshotStallProbeNextAt.delete(scopeKey);
+    for (const [key, nextAt] of this.snapshotStallProbeNextAt) {
+      if (nextAt !== null && nextAt <= now) this.snapshotStallProbeNextAt.delete(key);
+    }
+    if (this.snapshotStallProbeNextAt.has(scopeKey)) return false;
     if (this.snapshotStallProbeNextAt.size >= SNAPSHOT_STALL_SCOPE_LIMIT) {
-      for (const [key, candidateNextAt] of this.snapshotStallProbeNextAt) {
-        if (candidateNextAt !== null && candidateNextAt <= now) {
+      for (const [key, nextAt] of this.snapshotStallProbeNextAt) {
+        if (nextAt !== null) {
           this.snapshotStallProbeNextAt.delete(key);
           break;
         }
@@ -2215,6 +2216,7 @@ ${managedDueArm}       )
 
   private finishSnapshotStallProbe(scopeKey: string): void {
     if (this.snapshotStallProbeNextAt.get(scopeKey) === null) {
+      this.snapshotStallProbeNextAt.delete(scopeKey);
       this.snapshotStallProbeNextAt.set(scopeKey, Date.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS);
     }
   }
@@ -2243,7 +2245,7 @@ ${managedDueArm}       )
     });
     const probe = (async (): Promise<ReportingSnapshotStallV1 | undefined> => {
       try {
-        await query('BEGIN READ ONLY');
+        await query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
         await query("SELECT set_config('statement_timeout', $1, true)", [
           `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
         ]);

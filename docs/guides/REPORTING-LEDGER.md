@@ -1344,11 +1344,14 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   `onSnapshotStallMetric` with the same name when the hold exceeds
   `snapshotStallThresholdMilliseconds` (default 60,000). These signals are
   rate limited once per store per minute or threshold interval, whichever is
-  longer, and carry no account label. A reader probes an account and kind scope
-  at most once per minute, including after a failed check. A page read during
-  that cooldown carries no cached stall state. The reader tracks at most 64
-  scopes and skips new probes when all tracked scopes are cooling or in flight.
-  The page and diagnostic share one pooled connection, with a 500 ms deadline
+  longer, and carry no account label. A reader cools a tracked account and kind
+  scope for one minute after a probe completes, including after a failed check.
+  A page read during that cooldown carries no cached stall state. The reader tracks at most 64
+  scopes, removes expired entries, and replaces the oldest completed scope to
+  admit a new one. An evicted scope can be probed again before its minute ends.
+  If every tracked scope is in flight, a new probe is skipped.
+  The page and diagnostic share one pooled connection. The diagnostic uses a
+  read-only repeatable-read transaction and a 500 ms deadline
   across the complete diagnostic and transaction cleanup. A client is discarded
   if cleanup is uncertain. Telemetry runs after release and its failures never
   reject a page. The account scan is served by the
