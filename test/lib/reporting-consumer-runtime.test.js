@@ -1789,6 +1789,102 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.stop();
   });
 
+  function versionedSeller() {
+    const calls = [];
+    const state = { calls, upgraded: false, hang: false, walks: 0 };
+    state.client = {
+      async getReportingStatus(params, { signal } = {}) {
+        const cursor = params.pagination?.cursor;
+        calls.push(cursor);
+        if (!cursor) {
+          state.walks++;
+          return {
+            ...page({ checkpoint: 'checkpoint-a', total: 0, cursor: `cursor-${state.walks}`, hasMore: true }),
+            ledger_snapshot_id: `snapshot-${state.walks}`,
+          };
+        }
+        if (state.hang) {
+          return await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        if (!state.upgraded) {
+          return {
+            status: 'failed',
+            view: 'periods',
+            failure_kind: 'lookup_unavailable',
+            errors: [{ code: 'NOT_FOUND', message: 'Reporting status resource is unavailable.' }],
+          };
+        }
+        return { ...page({ checkpoint: 'checkpoint-a' }), ledger_snapshot_id: `snapshot-${state.walks}` };
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+    };
+    return state;
+  }
+
+  test('drops a saved cursor that an instance cannot find and recovers once every instance can', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const seller = versionedSeller();
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [
+        {
+          ...account(seller.client),
+          reconciliation: { ...account(seller.client).reconciliation, ledgerLimits: { maxLoadMs: 100 } },
+        },
+      ],
+      persistence,
+      ownerToken: 'buyer-worker-ledger-walk-mixed-versions',
+      runOnStart: false,
+    });
+
+    seller.hang = true;
+    await assert.rejects(consumer.runAccount(ACCOUNT_ID), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
+    assert.deepEqual(seller.calls.splice(0), [undefined, 'cursor-1']);
+
+    seller.hang = false;
+    await assert.rejects(consumer.runAccount(ACCOUNT_ID), error => error.code === 'SNAPSHOT_CHANGED');
+    assert.deepEqual(seller.calls.splice(0), ['cursor-1', undefined, 'cursor-2', undefined, 'cursor-3']);
+
+    seller.upgraded = true;
+    const completed = await consumer.runAccount(ACCOUNT_ID);
+    assert.equal(completed.reconciliation.ledger.ledgerSnapshotId, 'snapshot-4');
+    assert.deepEqual(seller.calls.splice(0), [undefined, 'cursor-4']);
+    await consumer.stop();
+  });
+
+  test('does not restart a ledger walk whose first page is not found', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const calls = [];
+    const client = {
+      async getReportingStatus(params) {
+        calls.push(params.pagination?.cursor);
+        return {
+          status: 'failed',
+          view: 'periods',
+          failure_kind: 'lookup_unavailable',
+          errors: [{ code: 'NOT_FOUND', message: 'Reporting status resource is unavailable.' }],
+        };
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [account(client)],
+      persistence: memoryPersistence(),
+      ownerToken: 'buyer-worker-ledger-walk-unknown-account',
+      runOnStart: false,
+    });
+
+    await assert.rejects(consumer.runAccount(ACCOUNT_ID), error => error.code === 'STATUS_READ_FAILED');
+    assert.deepEqual(calls, [undefined]);
+    await consumer.stop();
+  });
+
   test('finishes a scheduled ledger walk after three seller conflicts across deadlines and a roster refresh', async t => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     const persistence = memoryPersistence();

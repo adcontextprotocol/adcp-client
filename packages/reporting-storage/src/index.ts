@@ -21,4 +21,5 @@ export * from './change-feed';
 export * from './maintenance';
 export * from './migrations';
 export { REPORTING_ISSUE_EVENTS_MIGRATION } from './issue-events';
+export { setReportingSnapshotConcurrency } from './snapshot-work-budget';
 export * from './storage';

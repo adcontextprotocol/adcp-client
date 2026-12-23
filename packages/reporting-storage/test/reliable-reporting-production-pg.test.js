@@ -206,7 +206,8 @@ describe(
                     'end', to_char((period_end + n * INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
                     'sourceTimezone', 'UTC'),
                   'semanticFingerprint', semantic_fingerprint || '-' || n,
-                  'sizeEvidence', repeat(md5(n::text), 3072)),
+                  'sizeEvidence',
+                    (SELECT string_agg(md5(n::text || '-' || part::text), '') FROM generate_series(1, 4096) part)),
                 created_at
            FROM adcp_reporting_obligations, generate_series(1, $2::int - 1) n
           WHERE obligation_id = $1`,

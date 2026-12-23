@@ -1173,6 +1173,42 @@ describe('ReliableReportingService', () => {
     assert.equal(unauthenticated.structuredContent.adcp_error.code, 'AUTH_MISSING');
   });
 
+  test("hands a status read's cancel signal to the ledger store", async () => {
+    const { service, store } = serviceFixture();
+    const createSnapshot = store.createSnapshot.bind(store);
+    const received = [];
+    store.createSnapshot = async (query, options) => {
+      received.push(options?.signal);
+      return createSnapshot(query);
+    };
+    const server = createAdcpServerFromPlatform(
+      service.install({
+        capabilities: { specialisms: [], config: {} },
+        accounts: {
+          resolution: 'explicit',
+          resolve: async ref => ({ id: ref?.account_id ?? 'account-a', ctx_metadata: {} }),
+          upsert: async () => [],
+        },
+      }),
+      { name: 'reporting-cancel-test', version: '1.0.0', adcpVersion: '3.2.1' }
+    );
+    const request = new AbortController();
+
+    const status = await server.dispatchTestRequest(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'get_reporting_status',
+          arguments: { account: { account_id: 'account-a' }, view: 'summary' },
+        },
+      },
+      { authInfo: { clientId: 'buyer-a' }, signal: request.signal }
+    );
+
+    assert.equal(status.structuredContent.status, 'completed');
+    assert.deepEqual(received, [request.signal]);
+  });
+
   test('refuses to advertise a configuration task without the native account handler', () => {
     const { service } = serviceFixture();
     assert.throws(

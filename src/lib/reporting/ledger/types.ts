@@ -1045,10 +1045,12 @@ export const REPORTING_LEDGER_CAPACITY_ERROR_CODE = 'REPORTING_LEDGER_CAPACITY_E
 
 export class ReportingLedgerCapacityError extends Error {
   readonly code = REPORTING_LEDGER_CAPACITY_ERROR_CODE;
+  readonly snapshotTooLarge: boolean;
 
-  constructor(message: string) {
+  constructor(message: string, options: { snapshotTooLarge?: boolean } = {}) {
     super(message);
     this.name = 'ReportingLedgerCapacityError';
+    this.snapshotTooLarge = options.snapshotTooLarge ?? false;
   }
 }
 
@@ -1082,6 +1084,7 @@ export function isReportingLedgerErrorNamed(
   error: unknown,
   name:
     | 'ReportingLedgerSnapshotUnavailableError'
+    | 'ReportingLedgerSnapshotBusyError'
     | 'ReportingConsumerStatusConflictError'
     | 'ReportingLedgerIssueIntegrityError'
     | 'ReportingLedgerLeaseLostError'
@@ -1359,13 +1362,17 @@ export interface ReportingLedgerStore {
   refreshObligatedConsumerRosterVersions?(input: { account_id?: string; limit: number }): Promise<number>;
   listTransitions(reporting_obligation_id: string): Promise<ReportingLedgerStatusTransitionV1[]>;
   listPendingTransitions(input?: { account_id?: string; limit?: number }): Promise<ReportingLedgerStatusTransitionV1[]>;
-  createSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1>;
+  createSnapshot(
+    query: ReportingLedgerSnapshotQueryV1,
+    options?: { signal?: AbortSignal }
+  ): Promise<ReportingLedgerSnapshotV1>;
   /** Throw ReportingLedgerSnapshotUnavailableError for unknown, expired, or mismatched cursors and snapshots. */
   readSnapshotPage(
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1>;
 }
 
@@ -1425,7 +1432,8 @@ export interface ReportingConsumerStatusLedgerStore {
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1>;
   getConsumerStatusBatchReplay(
     input: ReportingConsumerStatusReplayInputV1

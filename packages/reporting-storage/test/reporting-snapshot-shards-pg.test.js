@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 const { after, before, test } = require('node:test');
 const { Pool } = require('pg');
 const { reportingLedgerMigrationForTest } = require('./helpers/reporting-row-storage-mode.js');
@@ -146,11 +146,12 @@ test(
               'severity', 'action_required',
               'responsibleParty', 'seller',
               'recommendedAction', 'contact_seller',
-              'detail', jsonb_build_object('evidence', $4::text),
+              'detail', jsonb_build_object('evidence', (
+                SELECT string_agg(md5(random()::text || ordinal || part), '') FROM generate_series(1, 64) part)),
               'openedAt', $2::text),
             $2::timestamptz
        FROM generate_series(0, $3::integer - 1) ordinal`,
-      [accountId, anchor, count, 'e'.repeat(128)]
+      [accountId, anchor, count]
     );
     const query = { account_id: accountId, view: 'periods', period: { start: anchor, end: periodEnd } };
     const snapshot = await store.createSnapshot(query);
@@ -177,8 +178,12 @@ test(
     };
     const firstStatus = await handler(statusRequest, { account: configuration.account });
     await pool.query('DELETE FROM adcp_reporting_issues WHERE issue_id = $1', [`${accountId}-issue-100`]);
-    const replay = await store.readSnapshotPage(snapshot.snapshotId, accountId, undefined, 500);
-    assert.deepEqual(replay, first);
+    const otherProcess = new ledger.PostgresReportingLedgerStore(
+      { query: (...args) => pool.query(...args), connect: () => pool.connect() },
+      { acknowledgeIsolatedDatabase: true }
+    );
+    const replay = await otherProcess.readSnapshotPage(snapshot.snapshotId, accountId, undefined, 500);
+    assert.deepEqual(JSON.parse(JSON.stringify(replay)), JSON.parse(JSON.stringify(first)));
     const nextRequest = { ...statusRequest, pagination: { max_results: 100, cursor: firstStatus.pagination.cursor } };
     const nextStatus = await handler(nextRequest, { account: configuration.account });
     assert.deepEqual(await handler(nextRequest, { account: configuration.account }), nextStatus);
@@ -193,7 +198,7 @@ test(
       `UPDATE adcp_reporting_configurations
         SET data = jsonb_set(data, '{sourceScope,shardEvidence}', to_jsonb($2::text))
       WHERE configuration_id = $1`,
-      [configurationId, 'b'.repeat(8 * 1024 * 1024 - 16_384)]
+      [configurationId, randomBytes(6 * 1024 * 1024 - 12_288).toString('base64')]
     );
     const nearLimit = await store.createSnapshot(query);
     const nearLimitShards = await pool.query(
@@ -205,7 +210,7 @@ test(
       `UPDATE adcp_reporting_configurations
         SET data = jsonb_set(data, '{sourceScope,shardEvidence}', to_jsonb($2::text))
       WHERE configuration_id = $1`,
-      [configurationId, 'b'.repeat(8 * 1024 * 1024)]
+      [configurationId, randomBytes(6 * 1024 * 1024).toString('base64')]
     );
     await assert.rejects(() => store.createSnapshot(query), /snapshot exceeds the byte limit/);
     await pool.query(
@@ -258,12 +263,12 @@ test(
         `${source} overflow: largest result ${largestResultBytes} bytes; peak heap growth ${peak - baseline} bytes\n`
       );
     };
-    await t.test('obligation fetch rejects a source above 128 MiB with bounded memory', async () => {
+    await t.test('obligation fetch rejects a source above 256 MiB with bounded memory', async () => {
       await pool.query(
         `UPDATE adcp_reporting_obligations
           SET data = data || jsonb_build_object('oversizedEvidence', repeat('o', 1048576))
           WHERE obligation_id = ANY($1::text[])`,
-        [Array.from({ length: 160 }, (_, index) => `${accountId}-${index}`)]
+        [Array.from({ length: 270 }, (_, index) => `${accountId}-${index}`)]
       );
       try {
         await assertBoundedOverflow('obligation');
@@ -272,16 +277,16 @@ test(
           `UPDATE adcp_reporting_obligations
             SET data = data - 'oversizedEvidence'
             WHERE obligation_id = ANY($1::text[])`,
-          [Array.from({ length: 160 }, (_, index) => `${accountId}-${index}`)]
+          [Array.from({ length: 270 }, (_, index) => `${accountId}-${index}`)]
         );
       }
     });
-    await t.test('issue fetch rejects a source above 128 MiB with bounded memory', async () => {
+    await t.test('issue fetch rejects a source above 256 MiB with bounded memory', async () => {
       await pool.query(
         `UPDATE adcp_reporting_issues
           SET data = jsonb_set(data, '{detail,evidence}', to_jsonb(repeat('i', 1048576)))
           WHERE issue_id = ANY($1::text[])`,
-        [Array.from({ length: 160 }, (_, index) => `${accountId}-issue-${index}`)]
+        [Array.from({ length: 270 }, (_, index) => `${accountId}-issue-${index}`)]
       );
       await assertBoundedOverflow('issue');
     });
