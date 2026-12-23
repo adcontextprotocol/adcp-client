@@ -135,8 +135,10 @@ export interface ReportingSnapshotStallV1 {
   backend_xid?: string;
   backend_xmin?: string;
   xact_start?: string;
-  withheld_count: number;
-  oldest_withheld_age_seconds: number;
+  withheld_count?: number;
+  withheld_count_at_least?: boolean;
+  oldest_withheld_age_seconds?: number;
+  snapshot_check_timed_out?: boolean;
 }
 
 interface ChangeCursorV1 {

@@ -1329,15 +1329,21 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   database, holds every feed back until it ends; keep transactions short. An
   empty page can therefore be caught up or held back. When committed changes
   are held back, the page has `stalled_by_snapshot` with `xmin`, `xmin_age`
-  (transaction IDs), `withheld_count`, `oldest_withheld_age_seconds`, and,
-  when visible in `pg_stat_activity`, `holding_transaction_age_seconds`,
+  (transaction IDs), up to 128 sampled withheld changes in `withheld_count`,
+  `withheld_count_at_least: true` when more exist, and the age of the first
+  withheld change by sequence in `oldest_withheld_age_seconds`. When the
+  diagnostic reaches its 250 ms statement timeout, the page can instead carry
+  `snapshot_check_timed_out` and only the fields obtained before the timeout.
+  When visible in `pg_stat_activity`, it also includes `holding_transaction_age_seconds`,
   `backend_xid`, `backend_xmin`, and `xact_start`. Without that field, poll
   again as usual. The store emits the structured
   `reporting_change_feed_snapshot_stalled` warning and calls
   `onSnapshotStallMetric` with the same name when the hold exceeds
   `snapshotStallThresholdMilliseconds` (default 60,000). These signals are
   rate limited once per store per minute or threshold interval, whichever is
-  longer, and carry no account label. The account scan is served by the
+  longer, and carry no account label. Diagnostic scans are reused for one second
+  per reader while the PostgreSQL snapshot and page position are unchanged;
+  telemetry failures never reject a page. The account scan is served by the
   `(account_id, xid, seq)` index that `REPORTING_LEDGER_CHANGES_MIGRATION`
   creates.
 - If the snapshot diagnostic query fails, `changesAfter` still returns the

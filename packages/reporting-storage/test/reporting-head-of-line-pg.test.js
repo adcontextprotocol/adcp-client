@@ -549,6 +549,195 @@ describe('account change feed ordering', { skip }, () => {
     }
   });
 
+  test('a bounded snapshot sample reports a lower bound and drains after the hold', async () => {
+    const accountId = 'acct_snapshot_sample';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    let sampleQueries = 0;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => {
+              if (sql.includes('SELECT COUNT(*)::int AS count')) sampleQueries += 1;
+              return client.query(sql, values);
+            },
+            release: () => client.release(),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await pool.query(
+        `INSERT INTO adcp_reporting_changes (account_id, record_kind, record_id, obligation_id)
+         SELECT $1, 'revision', 'rrev_snapshot_sample_' || number, 'robl_hol_feed'
+           FROM generate_series(1, 129) number`,
+        [accountId]
+      );
+      const stalled = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.deepEqual(ids(stalled), []);
+      assert.equal(stalled.stalled_by_snapshot?.withheld_count, 128);
+      assert.equal(stalled.stalled_by_snapshot?.withheld_count_at_least, true);
+      const repeated = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.equal(repeated.stalled_by_snapshot?.withheld_count, 128);
+      assert.equal(sampleQueries, 1);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor }),
+        Array.from({ length: 129 }, (_, index) => `rrev_snapshot_sample_${index + 1}`)
+      );
+      assert.equal(drained.records.length, 129);
+      assert.equal(drained.stalled_by_snapshot, undefined);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('a timed out oldest-row lookup retains xmin age and the page cursor', async () => {
+    const accountId = 'acct_snapshot_timeout';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) =>
+              sql.includes('ORDER BY seq LIMIT 1')
+                ? Promise.reject(Object.assign(new Error('statement timeout'), { code: '57014' }))
+                : client.query(sql, values),
+            release: () => client.release(),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_timeout', accountId);
+      const page = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.deepEqual(ids(page), []);
+      assert.equal(page.cursor, cursor);
+      assert.ok(page.stalled_by_snapshot.xmin_age >= 1);
+      assert.equal(page.stalled_by_snapshot.withheld_count, 1);
+      assert.equal(page.stalled_by_snapshot.oldest_withheld_age_seconds, undefined);
+      assert.equal(page.stalled_by_snapshot.snapshot_check_timed_out, true);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor }),
+        ['rrev_snapshot_timeout']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_timeout']);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('telemetry exceptions preserve a partial page and its cursor', async () => {
+    const accountId = 'acct_snapshot_telemetry';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    await insert(pool, 'rrev_snapshot_telemetry_visible', accountId);
+    const blocker = await bootstrapPool.connect();
+    const originalWarn = console.warn;
+    const reader = new ledger.PostgresReportingLedgerStore(pool, {
+      acknowledgeIsolatedDatabase: true,
+      changeFeed: true,
+      snapshotStallThresholdMilliseconds: 0,
+      onSnapshotStallMetric: () => {
+        throw new Error('metric sink unavailable');
+      },
+    });
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_telemetry_withheld', accountId);
+      console.warn = () => {
+        throw new Error('warning sink unavailable');
+      };
+      const page = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+      assert.deepEqual(ids(page), ['rrev_snapshot_telemetry_visible']);
+      assert.notEqual(page.cursor, cursor);
+      assert.equal(page.stalled_by_snapshot?.withheld_count, 1);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor: page.cursor }),
+        ['rrev_snapshot_telemetry_withheld']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_telemetry_withheld']);
+    } finally {
+      console.warn = originalWarn;
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('a restricted role receives xmin age without hidden activity details', async t => {
+    const privilege = await bootstrapPool.query(
+      'SELECT rolcreaterole OR rolsuper AS can_create FROM pg_roles WHERE rolname = current_user'
+    );
+    if (!privilege.rows[0].can_create) {
+      t.skip('database role cannot create restricted readers');
+      return;
+    }
+    const { Pool } = require('pg');
+    const role = `adcp_snapshot_reader_${process.pid}`;
+    const accountId = 'acct_snapshot_restricted';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    const blocker = await bootstrapPool.connect();
+    let restrictedPool;
+    await bootstrapPool.query(`CREATE ROLE "${role}"`);
+    try {
+      await bootstrapPool.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${role}"`);
+      await bootstrapPool.query(
+        `GRANT SELECT ON "${schema}".adcp_reporting_changes,
+          "${schema}".adcp_reporting_change_horizon,
+          "${schema}".adcp_reporting_change_account_horizon TO "${role}"`
+      );
+      restrictedPool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"`, max: 1 });
+      await restrictedPool.query(`SET ROLE "${role}"`);
+      await blocker.query('BEGIN');
+      const held = await blocker.query('SELECT pg_current_xact_id()::text AS xid');
+      await insert(pool, 'rrev_snapshot_restricted', accountId);
+      const activity = await restrictedPool.query(
+        'SELECT xact_start FROM pg_stat_activity WHERE backend_xid::text = $1',
+        [held.rows[0].xid]
+      );
+      assert.equal(activity.rows[0].xact_start, null);
+      const reader = new ledger.PostgresReportingLedgerStore(restrictedPool, {
+        acknowledgeIsolatedDatabase: true,
+        changeFeed: true,
+      });
+      const page = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.deepEqual(ids(page), []);
+      assert.equal(page.stalled_by_snapshot?.xmin, held.rows[0].xid);
+      assert.ok(page.stalled_by_snapshot.xmin_age >= 1);
+      assert.equal(page.stalled_by_snapshot.holding_transaction_age_seconds, undefined);
+      assert.equal(page.stalled_by_snapshot.backend_xid, undefined);
+      assert.equal(page.stalled_by_snapshot.xact_start, undefined);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor }),
+        ['rrev_snapshot_restricted']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_restricted']);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+      if (restrictedPool) await restrictedPool.end();
+      await bootstrapPool.query(`DROP OWNED BY "${role}"`);
+      await bootstrapPool.query(`DROP ROLE "${role}"`);
+    }
+  });
+
   test('a failed snapshot check preserves committed page records and warns once', async () => {
     const accountId = 'acct_snapshot_check_failure';
     await insert(pool, 'rrev_snapshot_check_failure', accountId);
