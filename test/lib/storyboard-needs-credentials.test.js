@@ -110,7 +110,7 @@ function rpcResult(res, id, data, isError = false) {
  * for an AdCP error on a 200, or `undefined` to serve the call.
  */
 async function startAgent() {
-  const state = { refusal: undefined, served: new Set() };
+  const state = { refusal: undefined, served: new Set(), perTool: {} };
   const calls = [];
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -169,7 +169,7 @@ async function startAgent() {
       });
       return;
     }
-    const refusal = state.served.has(tool) ? undefined : state.refusal;
+    const refusal = state.served.has(tool) ? undefined : (state.perTool[tool] ?? state.refusal);
     if (refusal?.status) {
       res.writeHead(refusal.status, { 'content-type': 'application/json' }).end(refusal.body);
       return;
@@ -215,8 +215,9 @@ describe('comply(): anonymous auth refusals are not graded (needs_credentials)',
   function run(refusal, extra = {}) {
     agent.state.refusal = refusal;
     agent.state.served = new Set(extra.served ?? []);
+    agent.state.perTool = extra.perTool ?? {};
     agent.calls.splice(0);
-    const { served: _served, ...options } = extra;
+    const { served: _served, perTool: _perTool, ...options } = extra;
     return comply(agent.url, { allow_http: true, complianceDir, ...options });
   }
 
@@ -296,6 +297,21 @@ describe('comply(): anonymous auth refusals are not graded (needs_credentials)',
       assert.equal(step.http_status, 500);
     }
     assert.ok(result.summary.steps_failed >= 2);
+  });
+
+  test('a genuine failure alongside refusals keeps the run graded', async () => {
+    const result = await run(
+      { status: 401, body: JSON.stringify({ error: 'signed_out' }) },
+      { perTool: { __test_probe: { status: 500, body: JSON.stringify({ error: 'boom' }) } } }
+    );
+    assert.notEqual(result.overall_status, 'auth_required', 'a refusal must not hide the 500');
+    assert.equal(result.not_graded_reason, undefined);
+    const [failed] = stepsFor(result, '__test_probe');
+    assert.equal(failed.passed, false);
+    assert.equal(failed.http_status, 500);
+    assert.equal(stepsFor(result, '__test_other')[0].skip_reason, 'needs_credentials');
+    assert.ok(result.summary.steps_failed >= 1);
+    assert.match(result.summary.headline, /; 1 step\(s\) not graded \(needs credentials\)$/);
   });
 
   test('an agent that serves one protected call anonymously keeps its grade', async () => {
