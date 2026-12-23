@@ -356,9 +356,10 @@ function projectAdcpErrorEntry(entry: WireErrorEntry, body: unknown): AdcpErrorI
   if (field !== undefined) info.field = field;
   const suggestion = asString(entry.suggestion);
   if (suggestion !== undefined) info.suggestion = suggestion;
-  if (isRetryAfterSeconds(entry.retry_after)) {
-    info.retry_after = entry.retry_after;
-    info.retryAfterMs = entry.retry_after * MS_PER_SECOND;
+  const retryAfter = toRetryAfterSeconds(entry.retry_after);
+  if (retryAfter !== undefined) {
+    info.retry_after = retryAfter;
+    info.retryAfterMs = retryAfter * MS_PER_SECOND;
   }
   if (isPlainObject(entry.details)) info.details = entry.details;
   const mappedIssues = mapValidationIssues(entry.issues);
@@ -375,11 +376,16 @@ function asString(value: unknown): string | undefined {
 }
 
 /**
- * A usable `retry_after`: a finite, non-negative number of seconds. A string,
- * NaN or negative value would turn into a NaN or negative retry delay.
+ * A usable `retry_after` in seconds: a finite, non-negative number. A numeric
+ * string such as `"30"` is converted, as the envelope path always honoured it;
+ * anything else (`"soon"`, a blank string, NaN, a negative value) is dropped
+ * rather than turned into a NaN or negative retry delay.
  */
-function isRetryAfterSeconds(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+function toRetryAfterSeconds(value: unknown): number | undefined {
+  if (typeof value === 'string' && value.trim().length === 0) return undefined;
+  if (typeof value !== 'number' && typeof value !== 'string') return undefined;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

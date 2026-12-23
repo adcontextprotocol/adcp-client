@@ -14,12 +14,17 @@ const {
   ActionNotAllowedError,
   IdempotencyConflictError,
   IdempotencyExpiredError,
+  AccountNotFoundError,
 } = require('../../dist/lib/index.js');
 
 const MS_PER_SECOND = 1000;
 const RETRY_AFTER_SECONDS = 30;
 const RETRY_AFTER_MS = RETRY_AFTER_SECONDS * MS_PER_SECOND;
-const MALFORMED_RETRY_AFTER_VALUES = ['soon', -5, '30', Number.NaN, Number.POSITIVE_INFINITY];
+const MALFORMED_RETRY_AFTER_VALUES = ['soon', '', -5, '-5', Number.NaN, Number.POSITIVE_INFINITY];
+const NUMERIC_STRING_RETRY_AFTER = String(RETRY_AFTER_SECONDS);
+
+// Every field has the wrong type for `core/error.json`; none may reach adcpError.
+const WRONGLY_TYPED_ERROR = { code: 'CONFLICT', message: 42, field: 7, suggestion: {}, details: ['x'] };
 
 const ACTION_NOT_ALLOWED_ERROR = {
   code: 'ACTION_NOT_ALLOWED',
@@ -137,6 +142,25 @@ describe('extractAdcpErrorInfo — errors[] matches adcp_error (#3473)', () => {
     });
   }
 
+  test('a numeric-string retry_after is converted to seconds in both forms', () => {
+    const error = { code: 'RATE_LIMITED', message: 'slow down', retry_after: NUMERIC_STRING_RETRY_AFTER };
+    for (const body of [{ errors: [error] }, { adcp_error: error }]) {
+      const info = extractAdcpErrorInfo(body);
+      assert.strictEqual(info.retry_after, RETRY_AFTER_SECONDS);
+      assert.strictEqual(info.retryAfterMs, RETRY_AFTER_MS);
+    }
+  });
+
+  test('wrongly typed message, field, suggestion and details are not copied in both forms', () => {
+    for (const body of [{ errors: [WRONGLY_TYPED_ERROR] }, { adcp_error: WRONGLY_TYPED_ERROR }]) {
+      const info = extractAdcpErrorInfo(body);
+      assert.strictEqual(info.message, 'CONFLICT');
+      assert.ok(!('field' in info));
+      assert.ok(!('suggestion' in info));
+      assert.ok(!('details' in info));
+    }
+  });
+
   test('a zero retry_after is kept', () => {
     const info = extractAdcpErrorInfo({ errors: [{ code: 'RATE_LIMITED', message: 'm', retry_after: 0 }] });
     assert.strictEqual(info.retry_after, 0);
@@ -196,11 +220,12 @@ describe('TaskExecutor — failed result keeps errors[0] fields (#3473)', () => 
     assert.strictEqual(getRetryDelay(result), RETRY_AFTER_MS);
   });
 
-  const idempotencyCases = [
+  const typedGuidanceCases = [
     { code: 'IDEMPOTENCY_CONFLICT', ErrorClass: IdempotencyConflictError, guidance: /Reconcile the prior operation/ },
     { code: 'IDEMPOTENCY_EXPIRED', ErrorClass: IdempotencyExpiredError, guidance: /replay window/ },
+    { code: 'ACCOUNT_NOT_FOUND', ErrorClass: AccountNotFoundError, guidance: /has not been provisioned/ },
   ];
-  for (const { code, ErrorClass, guidance } of idempotencyCases) {
+  for (const { code, ErrorClass, guidance } of typedGuidanceCases) {
     test(`a message-less ${code} keeps the SDK guidance on errorInstance in both forms`, async () => {
       for (const body of [{ errors: [{ code }] }, { adcp_error: { code } }]) {
         const result = await runWithBody(body);

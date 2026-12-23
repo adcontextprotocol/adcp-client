@@ -1467,6 +1467,9 @@ export function is401Error(error: unknown, got401Flag = false): boolean {
  * for the caller's recovery logic. The server intentionally omits the key
  * from error bodies (it's a read-oracle), so the transport-layer caller is
  * the authoritative source.
+ *
+ * A message that is empty or equal to the code is ignored, so the typed
+ * class's own guidance message is used instead.
  */
 export function adcpErrorToTypedError(
   adcpError: { code: string; message?: string; details?: unknown },
