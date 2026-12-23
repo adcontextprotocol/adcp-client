@@ -7,10 +7,25 @@ const { test, describe, beforeEach, afterEach, mock } = require('node:test');
 const assert = require('node:assert');
 
 const { extractAdcpErrorInfo } = require('../../dist/lib/utils/error-extraction.js');
-const { TaskExecutor, ProtocolClient } = require('../../dist/lib/index.js');
+const { getRetryDelay } = require('../../dist/lib/utils/retry.js');
+const {
+  TaskExecutor,
+  ProtocolClient,
+  ActionNotAllowedError,
+  IdempotencyConflictError,
+  IdempotencyExpiredError,
+} = require('../../dist/lib/index.js');
 
+const MS_PER_SECOND = 1000;
 const RETRY_AFTER_SECONDS = 30;
-const RETRY_AFTER_MS = 30000;
+const RETRY_AFTER_MS = RETRY_AFTER_SECONDS * MS_PER_SECOND;
+const MALFORMED_RETRY_AFTER_VALUES = ['soon', -5, '30', Number.NaN, Number.POSITIVE_INFINITY];
+
+const ACTION_NOT_ALLOWED_ERROR = {
+  code: 'ACTION_NOT_ALLOWED',
+  message: 'Cannot pause a completed media buy',
+  details: { attempted_action: 'pause', reason: 'wrong_status' },
+};
 
 const MCP_AGENT = { id: 'seller-mcp', name: 'Seller', agent_uri: 'https://seller.test/mcp', protocol: 'mcp' };
 const CONTROL_REQUEST = {
@@ -110,6 +125,23 @@ describe('extractAdcpErrorInfo — errors[] matches adcp_error (#3473)', () => {
     assert.deepStrictEqual(fromErrors.issues, [{ pointer: '/ok', message: 'kept', keyword: 'type' }]);
     assert.deepStrictEqual(fromErrors, extractAdcpErrorInfo({ adcp_error: error }));
   });
+
+  for (const retryAfter of MALFORMED_RETRY_AFTER_VALUES) {
+    test(`a malformed retry_after (${String(retryAfter)}) is dropped in both forms`, () => {
+      const error = { code: 'RATE_LIMITED', message: 'slow down', retry_after: retryAfter };
+      for (const body of [{ errors: [error] }, { adcp_error: error }]) {
+        const info = extractAdcpErrorInfo(body);
+        assert.ok(!('retry_after' in info));
+        assert.ok(!('retryAfterMs' in info));
+      }
+    });
+  }
+
+  test('a zero retry_after is kept', () => {
+    const info = extractAdcpErrorInfo({ errors: [{ code: 'RATE_LIMITED', message: 'm', retry_after: 0 }] });
+    assert.strictEqual(info.retry_after, 0);
+    assert.strictEqual(info.retryAfterMs, 0);
+  });
 });
 
 describe('TaskExecutor — failed result keeps errors[0] fields (#3473)', () => {
@@ -148,4 +180,34 @@ describe('TaskExecutor — failed result keeps errors[0] fields (#3473)', () => 
     assert.deepStrictEqual(fromErrors.adcpError, EXPECTED_FULL_INFO);
     assert.deepStrictEqual(fromErrors.adcpError, fromEnvelope.adcpError);
   });
+
+  test('an errors[] ACTION_NOT_ALLOWED with valid details gets a typed errorInstance', async () => {
+    const result = await runWithBody({ errors: [ACTION_NOT_ALLOWED_ERROR] });
+    assert.ok(result.errorInstance instanceof ActionNotAllowedError);
+    assert.strictEqual(result.errorInstance.attemptedAction, 'pause');
+    assert.strictEqual(result.errorInstance.reason, 'wrong_status');
+    assert.strictEqual(result.errorInstance.message, ACTION_NOT_ALLOWED_ERROR.message);
+  });
+
+  test("getRetryDelay honours the seller's errors[0].retry_after", async () => {
+    const result = await runWithBody({
+      errors: [{ code: 'RATE_LIMITED', message: 'slow down', retry_after: RETRY_AFTER_SECONDS }],
+    });
+    assert.strictEqual(getRetryDelay(result), RETRY_AFTER_MS);
+  });
+
+  const idempotencyCases = [
+    { code: 'IDEMPOTENCY_CONFLICT', ErrorClass: IdempotencyConflictError, guidance: /Reconcile the prior operation/ },
+    { code: 'IDEMPOTENCY_EXPIRED', ErrorClass: IdempotencyExpiredError, guidance: /replay window/ },
+  ];
+  for (const { code, ErrorClass, guidance } of idempotencyCases) {
+    test(`a message-less ${code} keeps the SDK guidance on errorInstance in both forms`, async () => {
+      for (const body of [{ errors: [{ code }] }, { adcp_error: { code } }]) {
+        const result = await runWithBody(body);
+        assert.strictEqual(result.adcpError.message, code);
+        assert.ok(result.errorInstance instanceof ErrorClass);
+        assert.match(result.errorInstance.message, guidance);
+      }
+    });
+  }
 });

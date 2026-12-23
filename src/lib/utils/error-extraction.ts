@@ -327,16 +327,17 @@ export function extractAdcpErrorInfo(data: any): AdcpErrorInfo | undefined {
 
 /**
  * One `core/error.json` object as the seller sent it. Only `code` has been
- * checked; the other fields are unvalidated seller data.
+ * checked; every other field is unvalidated seller data and is narrowed
+ * before it reaches `AdcpErrorInfo`.
  */
 interface WireErrorEntry {
   code: string;
-  message?: string;
-  recovery?: string;
-  field?: string;
-  suggestion?: string;
-  retry_after?: number;
-  details?: Record<string, unknown>;
+  message?: unknown;
+  recovery?: unknown;
+  field?: unknown;
+  suggestion?: unknown;
+  retry_after?: unknown;
+  details?: unknown;
   issues?: unknown;
   buyer_reason?: unknown;
   mutation_outcome?: unknown;
@@ -348,15 +349,18 @@ interface WireErrorEntry {
  * `mutation_outcome` fallback to `errors[0]`.
  */
 function projectAdcpErrorEntry(entry: WireErrorEntry, body: unknown): AdcpErrorInfo {
-  const info: AdcpErrorInfo = { code: entry.code, message: entry.message || entry.code };
-  info.recovery = resolveRecovery(entry);
-  if (entry.field != null) info.field = entry.field;
-  if (entry.suggestion != null) info.suggestion = entry.suggestion;
-  if (entry.retry_after != null) {
+  const message = typeof entry.message === 'string' && entry.message.length > 0 ? entry.message : entry.code;
+  const info: AdcpErrorInfo = { code: entry.code, message };
+  info.recovery = resolveRecovery({ code: entry.code, recovery: asString(entry.recovery) });
+  const field = asString(entry.field);
+  if (field !== undefined) info.field = field;
+  const suggestion = asString(entry.suggestion);
+  if (suggestion !== undefined) info.suggestion = suggestion;
+  if (isRetryAfterSeconds(entry.retry_after)) {
     info.retry_after = entry.retry_after;
     info.retryAfterMs = entry.retry_after * MS_PER_SECOND;
   }
-  if (entry.details != null) info.details = entry.details;
+  if (isPlainObject(entry.details)) info.details = entry.details;
   const mappedIssues = mapValidationIssues(entry.issues);
   if (mappedIssues) info.issues = mappedIssues;
   const buyerReason = mapBuyerReason(entry.buyer_reason);
@@ -364,6 +368,22 @@ function projectAdcpErrorEntry(entry: WireErrorEntry, body: unknown): AdcpErrorI
   const mutationOutcome = selectMutationOutcome(entry, body);
   if (mutationOutcome) info.mutation_outcome = mutationOutcome;
   return info;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * A usable `retry_after`: a finite, non-negative number of seconds. A string,
+ * NaN or negative value would turn into a NaN or negative retry delay.
+ */
+function isRetryAfterSeconds(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**

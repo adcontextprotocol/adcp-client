@@ -1472,21 +1472,24 @@ export function adcpErrorToTypedError(
   adcpError: { code: string; message?: string; details?: unknown },
   idempotencyKey?: string
 ): ADCPError | undefined {
+  // `extractAdcpErrorInfo` fills a missing seller message with the code; the
+  // typed class's own guidance says more than the bare code does.
+  const sellerMessage = adcpError.message && adcpError.message !== adcpError.code ? adcpError.message : undefined;
   switch (adcpError.code) {
     case 'ACCOUNT_NOT_FOUND':
-      return new AccountNotFoundError(adcpError.message);
+      return new AccountNotFoundError(sellerMessage);
     case 'ACCOUNT_SETUP_REQUIRED':
-      return new AccountSetupRequiredError(adcpError.message);
+      return new AccountSetupRequiredError(sellerMessage);
     case 'ACCOUNT_PAYMENT_REQUIRED':
-      return new AccountPaymentRequiredError(adcpError.message);
+      return new AccountPaymentRequiredError(sellerMessage);
     case 'IDEMPOTENCY_CONFLICT':
-      return new IdempotencyConflictError(idempotencyKey, adcpError.message);
+      return new IdempotencyConflictError(idempotencyKey, sellerMessage);
     case 'IDEMPOTENCY_EXPIRED':
-      return new IdempotencyExpiredError(idempotencyKey, adcpError.message);
+      return new IdempotencyExpiredError(idempotencyKey, sellerMessage);
     case 'ACTION_NOT_ALLOWED': {
       const parsed = parseActionNotAllowedDetails(adcpError.details);
       if (!parsed) return undefined;
-      return new ActionNotAllowedError(parsed, adcpError.message);
+      return new ActionNotAllowedError(parsed, sellerMessage);
     }
     default:
       return undefined;
