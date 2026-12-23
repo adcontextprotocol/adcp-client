@@ -1340,6 +1340,9 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   longer, and carry no account label. The account scan is served by the
   `(account_id, xid, seq)` index that `REPORTING_LEDGER_CHANGES_MIGRATION`
   creates.
+- If the snapshot diagnostic query fails, `changesAfter` still returns the
+  original page and emits a rate limited
+  `reporting_change_feed_snapshot_check_failed` warning.
 - **A ledger database has exactly one writer SDK.** The store writes each change
   row under the account advisory lock. The feed no longer needs that lock for
   its order, but a second SDK is still unsupported: it can write rows the first

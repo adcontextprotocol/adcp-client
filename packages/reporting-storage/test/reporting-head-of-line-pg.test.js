@@ -549,6 +549,35 @@ describe('account change feed ordering', { skip }, () => {
     }
   });
 
+  test('a failed snapshot check preserves committed page records and warns once', async () => {
+    const accountId = 'acct_snapshot_check_failure';
+    await insert(pool, 'rrev_snapshot_check_failure', accountId);
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) =>
+          sql.includes('WITH snapshot AS')
+            ? Promise.reject(new Error('snapshot check unavailable'))
+            : pool.query(sql, values),
+        connect: () => pool.connect(),
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const warnings = [];
+    const originalWarn = console.warn;
+    try {
+      console.warn = value => warnings.push(JSON.parse(value));
+      const page = await reader.changesAfter({ account_id: accountId, limit: 2 });
+      assert.deepEqual(ids(page), ['rrev_snapshot_check_failure']);
+      assert.equal(page.stalled_by_snapshot, undefined);
+      const caughtUp = await reader.changesAfter({ account_id: accountId, cursor: page.cursor });
+      assert.deepEqual(ids(caughtUp), []);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].event, 'reporting_change_feed_snapshot_check_failed');
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
   test('a change with a lower xid and a higher seq is returned first, and the held-back one after it', async () => {
     const start = await store.changesAfter({ account_id: account });
     const early = await pool.connect();

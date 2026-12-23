@@ -867,6 +867,7 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly snapshotStallThresholdMilliseconds: number;
   private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
   private lastSnapshotStallWarningAt = 0;
+  private lastSnapshotStallCheckWarningAt = 0;
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
   private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
@@ -2135,8 +2136,23 @@ ${managedDueArm}       )
       : cursor && !legacy
         ? input.cursor!
         : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
-    const stalledBySnapshot =
-      result.rows.length < limit ? await this.readSnapshotStall(account, position, kinds) : undefined;
+    let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
+    if (result.rows.length < limit) {
+      try {
+        stalledBySnapshot = await this.readSnapshotStall(account, position, kinds);
+      } catch (error) {
+        const now = Date.now();
+        if (now - this.lastSnapshotStallCheckWarningAt >= 60_000) {
+          this.lastSnapshotStallCheckWarningAt = now;
+          console.warn(
+            JSON.stringify({
+              event: 'reporting_change_feed_snapshot_check_failed',
+              error: error instanceof Error ? error.message : String(error),
+            })
+          );
+        }
+      }
+    }
     if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
     return {
       records: result.rows.map(row => ({
