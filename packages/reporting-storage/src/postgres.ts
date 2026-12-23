@@ -769,7 +769,9 @@ export interface PostgresReportingLedgerStoreOptions {
    */
   changeFeed?: boolean;
   snapshotStallThresholdMilliseconds?: number;
-  onSnapshotStallMetric?: (event: { name: 'reporting_change_feed_snapshot_stalled' }) => void | Promise<void>;
+  onSnapshotStallMetric?: (event: {
+    name: 'reporting_change_feed_snapshot_stalled' | 'reporting_change_feed_snapshot_scope_untracked';
+  }) => void | Promise<void>;
 }
 
 /** Account publication could not enter its transaction within the configured producer wait. */
@@ -783,10 +785,9 @@ const SNAPSHOT_STALL_SAMPLE_LIMIT = 128;
 const SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS = 60_000;
 const SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS = 250;
 const SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS = 500;
-const SNAPSHOT_STALL_SCOPE_LIMIT = 64;
-const SNAPSHOT_STALL_WAITING_LIMIT = 1_024;
-const SNAPSHOT_STALL_WAITING_EXPIRY_MILLISECONDS = 900_000;
-const SNAPSHOT_STALL_HASH_RANGE = BigInt(2 ** 32);
+const SNAPSHOT_STALL_SLOT_LIMIT = 64;
+const SNAPSHOT_STALL_SCOPE_LIMIT = 1_024;
+const SNAPSHOT_STALL_SCOPE_EXPIRY_MILLISECONDS = 600_000;
 
 /**
  * SQL interval for retrying after `attemptsExpr` consecutive failures: one minute, doubling
@@ -877,10 +878,7 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
   private lastSnapshotStallWarningAt = 0;
   private lastSnapshotStallCheckWarningAt = 0;
-  private readonly snapshotStallSlots = new Map<string, number>();
-  private readonly snapshotStallWaiting = new Map<string, { turn: bigint; poll: number; polledAt: number }>();
-  private snapshotStallServedTurn = BigInt(0);
-  private snapshotStallPolls = 0;
+  private readonly snapshotStallScopes = new Map<string, { polledAt: number; slotFreeAt: number }>();
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
   private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
@@ -2125,6 +2123,7 @@ ${managedDueArm}       )
     let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
     let snapshotCheckError: unknown;
     let releaseError: Error | undefined;
+    let scopeUntracked = false;
     try {
       const result =
         account !== null
@@ -2170,7 +2169,9 @@ ${managedDueArm}       )
       };
       if (result.rows.length < limit) {
         const scopeKey = JSON.stringify([account, kinds ? [...new Set(kinds)].sort() : null]);
-        if (this.reserveSnapshotStallProbe(scopeKey)) {
+        const admission = this.reserveSnapshotStallProbe(scopeKey);
+        scopeUntracked = admission === 'untracked';
+        if (admission === 'reserved') {
           try {
             const probe = await this.readSnapshotStall(client, account, position, kinds);
             stalledBySnapshot = probe.stall;
@@ -2198,60 +2199,42 @@ ${managedDueArm}       )
         });
       }
     }
+    if (scopeUntracked) this.emitSnapshotStallMetric('reporting_change_feed_snapshot_scope_untracked');
     if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
     return page;
   }
 
-  private reserveSnapshotStallProbe(scopeKey: string): boolean {
+  private reserveSnapshotStallProbe(scopeKey: string): 'reserved' | 'refused' | 'untracked' {
     const now = performance.now();
-    for (const [key, expiresAt] of this.snapshotStallSlots) {
-      if (expiresAt <= now) this.snapshotStallSlots.delete(key);
-    }
-    if (this.snapshotStallSlots.has(scopeKey)) return false;
-    const previous = this.snapshotStallWaiting.get(scopeKey);
-    if (previous) this.dropDepartedSnapshotStallScopes(previous.poll, now);
-    const turn = previous?.turn ?? this.nextSnapshotStallTurn(scopeKey);
+    let scope: { polledAt: number; slotFreeAt: number } | undefined;
+    let occupied = 0;
     let ahead = 0;
-    for (const waiting of this.snapshotStallWaiting.values()) {
-      if (waiting.turn < turn) ahead += 1;
-    }
-    if (ahead < SNAPSHOT_STALL_SCOPE_LIMIT - this.snapshotStallSlots.size) {
-      this.snapshotStallWaiting.delete(scopeKey);
-      this.snapshotStallSlots.set(scopeKey, Number.POSITIVE_INFINITY);
-      if (turn > this.snapshotStallServedTurn) this.snapshotStallServedTurn = turn;
-      return true;
-    }
-    this.snapshotStallWaiting.set(scopeKey, { turn, poll: ++this.snapshotStallPolls, polledAt: now });
-    if (this.snapshotStallWaiting.size > SNAPSHOT_STALL_WAITING_LIMIT) this.evictSnapshotStallScope(now);
-    return false;
-  }
-
-  private dropDepartedSnapshotStallScopes(since: number, now: number): void {
-    for (const [key, waiting] of this.snapshotStallWaiting) {
-      if (waiting.poll < since && now - waiting.polledAt >= SNAPSHOT_STALL_WAITING_EXPIRY_MILLISECONDS) {
-        this.snapshotStallWaiting.delete(key);
+    for (const [key, entry] of this.snapshotStallScopes) {
+      const holdsSlot = entry.slotFreeAt > now;
+      if (!holdsSlot && now - entry.polledAt > SNAPSHOT_STALL_SCOPE_EXPIRY_MILLISECONDS) {
+        this.snapshotStallScopes.delete(key);
+        continue;
       }
+      if (holdsSlot) occupied += 1;
+      if (key === scopeKey) scope = entry;
+      else if (!scope && !holdsSlot) ahead += 1;
     }
-  }
-
-  private nextSnapshotStallTurn(scopeKey: string): bigint {
-    const position = BigInt(createHash('sha256').update(scopeKey).digest().readUInt32BE(0));
-    const served = this.snapshotStallServedTurn;
-    const turn = served - (served % SNAPSHOT_STALL_HASH_RANGE) + position;
-    return turn > served ? turn : turn + SNAPSHOT_STALL_HASH_RANGE;
-  }
-
-  private evictSnapshotStallScope(now: number): void {
-    let evicted: { key: string; silent: boolean; turn: bigint } | undefined;
-    for (const [key, { turn, polledAt }] of this.snapshotStallWaiting) {
-      const silent = now - polledAt >= SNAPSHOT_STALL_WAITING_EXPIRY_MILLISECONDS;
-      if (!evicted || (silent === evicted.silent ? turn > evicted.turn : silent)) evicted = { key, silent, turn };
+    if (!scope) {
+      if (this.snapshotStallScopes.size >= SNAPSHOT_STALL_SCOPE_LIMIT) return 'untracked';
+      scope = { polledAt: now, slotFreeAt: 0 };
+      this.snapshotStallScopes.set(scopeKey, scope);
     }
-    if (evicted) this.snapshotStallWaiting.delete(evicted.key);
+    scope.polledAt = now;
+    if (scope.slotFreeAt > now || ahead >= SNAPSHOT_STALL_SLOT_LIMIT - occupied) return 'refused';
+    scope.slotFreeAt = Number.POSITIVE_INFINITY;
+    return 'reserved';
   }
 
   private finishSnapshotStallProbe(scopeKey: string): void {
-    this.snapshotStallSlots.set(scopeKey, performance.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS);
+    const scope = this.snapshotStallScopes.get(scopeKey)!;
+    scope.slotFreeAt = performance.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS;
+    this.snapshotStallScopes.delete(scopeKey);
+    this.snapshotStallScopes.set(scopeKey, scope);
   }
 
   private async readSnapshotStall(
@@ -2395,8 +2378,14 @@ ${managedDueArm}       )
       return;
     this.lastSnapshotStallWarningAt = now;
     this.emitSnapshotWarning({ event: 'reporting_change_feed_snapshot_stalled', ...stall });
+    this.emitSnapshotStallMetric('reporting_change_feed_snapshot_stalled');
+  }
+
+  private emitSnapshotStallMetric(
+    name: 'reporting_change_feed_snapshot_stalled' | 'reporting_change_feed_snapshot_scope_untracked'
+  ): void {
     try {
-      const metric = this.onSnapshotStallMetric?.({ name: 'reporting_change_feed_snapshot_stalled' });
+      const metric = this.onSnapshotStallMetric?.({ name });
       if (metric) void Promise.resolve(metric).catch(() => undefined);
     } catch {
       return;

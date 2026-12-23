@@ -430,6 +430,22 @@ describe('account change feed ordering', { skip }, () => {
 
   const emptyResult = async () => ({ rows: [] });
   const emptyFeed = { query: emptyResult, connect: async () => ({ query: emptyResult, release: () => undefined }) };
+  const changeRow = {
+    seq: '1',
+    xid: '1',
+    account_id: account,
+    record_kind: 'revision',
+    record_id: 'rrev_snapshot_full_page',
+    obligation_id: 'robl_hol_feed',
+    recorded_at: '2026-01-01T00:00:00.000000Z',
+  };
+  const oneChangeResult = async sql => ({
+    rows: sql.includes('ORDER BY adcp_reporting_changes.xid') ? [changeRow] : [],
+  });
+  const oneChangeFeed = {
+    query: oneChangeResult,
+    connect: async () => ({ query: oneChangeResult, release: () => undefined }),
+  };
   const checkOutcomes = [
     { outcome: 'succeed', diagnostic: () => undefined },
     {
@@ -444,8 +460,19 @@ describe('account change feed ordering', { skip }, () => {
           ? Promise.reject(Object.assign(new Error('statement timeout'), { code: '57014' }))
           : undefined,
     },
+    {
+      outcome: 'are aborted',
+      diagnostic: sql =>
+        sql.includes('WITH snapshot AS')
+          ? Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          : undefined,
+    },
   ];
-  function countingReader(diagnostic = () => undefined, backend = pool) {
+  const deadlineOutcome = {
+    outcome: 'miss the deadline',
+    diagnostic: sql => (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' ? new Promise(() => {}) : undefined),
+  };
+  function countingReader(diagnostic = () => undefined, backend = pool, options = {}) {
     const counts = { begins: 0 };
     const reader = new ledger.PostgresReportingLedgerStore(
       {
@@ -461,7 +488,7 @@ describe('account change feed ordering', { skip }, () => {
           };
         },
       },
-      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+      { acknowledgeIsolatedDatabase: true, changeFeed: true, ...options }
     );
     const checked = async accountIds => {
       const found = [];
@@ -475,8 +502,40 @@ describe('account change feed ordering', { skip }, () => {
     return { reader, counts, checked };
   }
   const scopes = (prefix, count) => Array.from({ length: count }, (_, index) => `${prefix}_${index}`);
+  async function checkTimes(t, groups, until, diagnostic) {
+    const advance = monotonicClock(t);
+    const { checked } = countingReader(diagnostic, emptyFeed);
+    const polls = [];
+    for (const { accounts, start = 0, period, stop = until } of groups) {
+      for (let second = start; second <= stop; second += period) {
+        for (const accountId of accounts) polls.push({ second, accountId });
+      }
+    }
+    polls.sort((left, right) => left.second - right.second);
+    const times = new Map();
+    let elapsed = 0;
+    for (const { second, accountId } of polls) {
+      advance((second - elapsed) * 1_000);
+      elapsed = second;
+      if ((await checked([accountId])).length) times.set(accountId, [...(times.get(accountId) ?? []), second]);
+    }
+    const all = [...times.values()].flat().sort((left, right) => left - right);
+    assert.ok(
+      all.every((second, index) => index < 64 || second - all[index - 64] >= 60),
+      'more than 64 checks ran within one cooldown'
+    );
+    return accountId => times.get(accountId) ?? [];
+  }
+  function assertCheckedRepeatedly(checkedAt, accounts, until, longestWait) {
+    for (const accountId of accounts) {
+      const times = [0, ...checkedAt(accountId), until];
+      const waited = Math.max(...times.slice(1).map((second, index) => second - times[index]));
+      assert.ok(waited <= longestWait, `${accountId} waited ${waited} s, more than ${longestWait} s`);
+    }
+  }
+  const longestWait = (tracked, period) => Math.ceil(tracked / 64) * (60.5 + period);
   function monotonicClock(t) {
-    let now = performance.now();
+    let now = Math.ceil(performance.now());
     t.mock.method(performance, 'now', () => now);
     return milliseconds => {
       now += milliseconds;
@@ -884,69 +943,165 @@ describe('account change feed ordering', { skip }, () => {
     }
   });
 
-  test('snapshot probe scope tracking stays bounded across many accounts', async () => {
-    const { reader, counts } = countingReader();
-    const pages = await Promise.all(
-      scopes('acct_snapshot_bounded', 1_100).map(accountId => reader.changesAfter({ account_id: accountId }))
-    );
-    assert.ok(pages.every(page => page.records.length === 0));
-    assert.equal(counts.begins, 64);
-    assert.equal(reader.snapshotStallSlots.size, 64);
-    assert.equal(reader.snapshotStallWaiting.size, 1_024);
-  });
-
-  for (const { outcome, diagnostic, together } of [
-    ...checkOutcomes,
-    {
-      outcome: 'miss the deadline',
-      diagnostic: sql =>
-        sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' ? new Promise(() => {}) : undefined,
-      together: true,
-    },
-  ]) {
-    test(`65 scopes polled in fixed-order rounds run 64 snapshot checks when checks ${outcome}`, async t => {
+  for (const { outcome, diagnostic } of [...checkOutcomes, deadlineOutcome]) {
+    test(`65 scopes run 64 snapshot checks, then the refused one goes first, when checks ${outcome}`, async t => {
+      const advance = monotonicClock(t);
       t.mock.method(console, 'warn', () => undefined);
-      const { reader, counts } = countingReader(diagnostic);
+      const { reader, counts } = countingReader(diagnostic, emptyFeed);
       const accountIds = scopes(`acct_snapshot_rounds_${outcome}`, 65);
-      const poll = accountId => reader.changesAfter({ account_id: accountId });
-      for (let round = 0; round < 3; round += 1) {
-        if (together) {
-          await Promise.all(accountIds.map(poll));
-        } else {
-          for (const accountId of accountIds) await poll(accountId);
-        }
-      }
-      assert.equal(counts.begins, 64);
+      const round = async () => {
+        const before = counts.begins;
+        await Promise.all(accountIds.map(accountId => reader.changesAfter({ account_id: accountId })));
+        return counts.begins - before;
+      };
+      assert.equal(await round(), 64);
+      advance(30_000);
+      assert.equal(await round(), 0);
+      advance(31_000);
+      assert.equal(await round(), 64);
+      assert.equal(reader.snapshotStallScopes.keys().next().value, JSON.stringify([accountIds[63], null]));
     });
   }
 
-  for (const { size, pace, between, pause } of [
-    { size: 129, pace: 'in rounds 61 s apart', between: 0, pause: 61_000 },
-    { size: 300, pace: 'in rounds 61 s apart', between: 0, pause: 61_000 },
-    { size: 1_300, pace: 'in rounds 61 s apart', between: 0, pause: 61_000 },
-    { size: 129, pace: 'one a second', between: 1_000, pause: 0 },
-    { size: 300, pace: 'one a second', between: 1_000, pause: 0 },
-  ]) {
+  test('129 scopes polling every 70 s reach the single late scope at 271 s', async t => {
+    const first = scopes('acct_snapshot_first', 64);
+    const second = scopes('acct_snapshot_second', 64);
+    const late = 'acct_snapshot_late';
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: first, period: 70 },
+        { accounts: second, start: 10, period: 70 },
+        { accounts: [late], start: 61, period: 70 },
+      ],
+      3_600
+    );
+    assert.equal(checkedAt(late)[0], 271);
+    assertCheckedRepeatedly(checkedAt, [...first, ...second, late], 3_600, longestWait(129, 70));
+  });
+
+  test('a second batch of 64 scopes is checked at 130 s', async t => {
+    const first = scopes('acct_snapshot_first', 64);
+    const second = scopes('acct_snapshot_second', 64);
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: first, period: 60 },
+        { accounts: second, start: 10, period: 60 },
+      ],
+      3_600
+    );
+    for (const accountId of second) assert.equal(checkedAt(accountId)[0], 130);
+    assertCheckedRepeatedly(checkedAt, [...first, ...second], 3_600, longestWait(128, 60));
+  });
+
+  for (const size of [129, 300, 1_000]) {
     for (const { outcome, diagnostic } of checkOutcomes) {
-      test(`${size} scopes polled in a fixed order ${pace} are all checked when checks ${outcome}`, async t => {
-        const advance = monotonicClock(t);
+      test(`${size} scopes are each checked repeatedly when checks ${outcome}`, async t => {
         t.mock.method(console, 'warn', () => undefined);
-        const { checked } = countingReader(diagnostic, emptyFeed);
-        const accountIds = scopes(`acct_snapshot_fair_${size}`, size);
-        const unchecked = new Set(accountIds);
-        for (let round = 0; round < 2 * Math.ceil(size / 64) && unchecked.size > 0; round += 1) {
-          for (const accountId of accountIds) {
-            for (const found of await checked([accountId])) unchecked.delete(found);
-            advance(between);
-          }
-          advance(pause);
+        const accounts = scopes(`acct_snapshot_fair_${size}`, size);
+        const groups = [];
+        for (let index = 0; index < size; index += 64) {
+          groups.push({ accounts: accounts.slice(index, index + 64), start: (index / 64) * 13, period: 70 });
         }
-        assert.equal(unchecked.size, 0, `${unchecked.size} of ${size} scopes were never checked`);
+        const until = 3 * longestWait(size, 70);
+        const checkedAt = await checkTimes(t, groups, until, diagnostic);
+        assertCheckedRepeatedly(checkedAt, accounts, until, longestWait(size, 70));
       });
     }
   }
 
-  test('an overflow scope gets its stall on its next turn', async t => {
+  test('scopes polling at the same instant are each checked repeatedly', async t => {
+    const accounts = scopes('acct_snapshot_instant', 500);
+    const checkedAt = await checkTimes(t, [{ accounts, period: 60 }], 4_000);
+    assertCheckedRepeatedly(checkedAt, accounts, 4_000, longestWait(500, 60));
+  });
+
+  test('a scope that polls less often than the others is still checked repeatedly', async t => {
+    const busy = scopes('acct_snapshot_busy', 64);
+    const slow = 'acct_snapshot_slow';
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: busy, period: 61 },
+        { accounts: [slow], period: 549 },
+      ],
+      5_490
+    );
+    assertCheckedRepeatedly(checkedAt, [...busy, slow], 5_490, longestWait(65, 549));
+  });
+
+  test('scopes that stop polling hold others back for no more than 10 minutes', async t => {
+    const steady = scopes('acct_snapshot_steady', 64);
+    const departed = scopes('acct_snapshot_departed', 64);
+    const behind = scopes('acct_snapshot_behind', 64);
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: steady, period: 60 },
+        { accounts: departed, start: 10, stop: 10, period: 60 },
+        { accounts: behind, start: 20, period: 60 },
+      ],
+      1_800
+    );
+    for (const accountId of departed) assert.deepEqual(checkedAt(accountId), []);
+    for (const accountId of behind) assert.equal(checkedAt(accountId)[0], 620);
+    assertCheckedRepeatedly(checkedAt, [...steady, ...behind], 1_800, 600 + longestWait(128, 60));
+  });
+
+  test('persistent scopes are still checked while new scopes keep arriving', async t => {
+    const persistent = scopes('acct_snapshot_persistent_scope', 128);
+    const churn = Array.from({ length: 360 }, (_, wave) => ({
+      accounts: scopes(`acct_snapshot_churn_${wave}`, 4),
+      start: wave * 10,
+      stop: wave * 10,
+      period: 10,
+    }));
+    const checkedAt = await checkTimes(t, [{ accounts: persistent, period: 60 }, ...churn], 3_600);
+    assertCheckedRepeatedly(checkedAt, persistent, 3_600, longestWait(128 + 244, 60));
+  });
+
+  test('a full page takes no slot and does not keep a scope tracked', async t => {
+    const advance = monotonicClock(t);
+    const { reader, counts, checked } = countingReader(undefined, oneChangeFeed);
+    const fullPage = accountId => reader.changesAfter({ account_id: accountId, limit: 1 });
+    for (const accountId of scopes('acct_snapshot_full', 64)) await fullPage(accountId);
+    assert.equal(counts.begins, 0);
+    assert.equal(reader.snapshotStallScopes.size, 0);
+    assert.equal((await checked(scopes('acct_snapshot_short', 64))).length, 64);
+    assert.deepEqual(await checked(['acct_snapshot_waiting']), []);
+    for (let minute = 0; minute < 11; minute += 1) {
+      advance(60_000);
+      await fullPage('acct_snapshot_waiting');
+    }
+    assert.equal((await checked(scopes('acct_snapshot_next', 64))).length, 64);
+  });
+
+  test('a reader tracks 1,024 scopes and counts a new one it cannot track', async t => {
+    const advance = monotonicClock(t);
+    const metrics = [];
+    const { reader, counts, checked } = countingReader(undefined, emptyFeed, {
+      onSnapshotStallMetric: event => {
+        metrics.push(event.name);
+        throw new Error('metrics unavailable');
+      },
+    });
+    const poll = accountId => reader.changesAfter({ account_id: accountId });
+    await Promise.all(scopes('acct_snapshot_tracked', 1_024).map(poll));
+    assert.equal(counts.begins, 64);
+    assert.deepEqual(metrics, []);
+    advance(61_000);
+    assert.deepEqual((await poll('acct_snapshot_untracked')).records, []);
+    assert.deepEqual(metrics, ['reporting_change_feed_snapshot_scope_untracked']);
+    assert.equal(counts.begins, 64);
+    assert.equal(reader.snapshotStallScopes.size, 1_024);
+    advance(539_000);
+    assert.deepEqual(await checked(['acct_snapshot_untracked']), []);
+    advance(1);
+    assert.deepEqual(await checked(['acct_snapshot_untracked']), ['acct_snapshot_untracked']);
+  });
+
+  test('an overflow scope gets its stall once it has waited longest', async t => {
     const advance = monotonicClock(t);
     const { reader, checked } = countingReader();
     const accountIds = scopes('acct_snapshot_next_turn', 65);
@@ -958,72 +1113,20 @@ describe('account change feed ordering', { skip }, () => {
       await blocker.query('BEGIN');
       await blocker.query('SELECT pg_current_xact_id()');
       await insert(pool, 'rrev_snapshot_next_turn', last);
-      assert.deepEqual(await checked(first), first);
-      const skipped = await reader.changesAfter({ account_id: last, cursor });
-      assert.deepEqual(ids(skipped), []);
-      assert.equal(skipped.cursor, cursor);
-      assert.equal(skipped.stalled_by_snapshot, undefined);
-      advance(61_000);
-      await checked(first);
-      const served = await reader.changesAfter({ account_id: last, cursor });
-      assert.equal(served.stalled_by_snapshot?.withheld_count, 1);
+      const stalls = [];
+      for (let round = 0; round < 3; round += 1) {
+        await checked(first);
+        const page = await reader.changesAfter({ account_id: last, cursor });
+        assert.deepEqual(ids(page), []);
+        assert.equal(page.cursor, cursor);
+        stalls.push(page.stalled_by_snapshot?.withheld_count);
+        advance(61_000);
+      }
+      assert.deepEqual(stalls, [undefined, undefined, 1]);
     } finally {
       await blocker.query('ROLLBACK').catch(() => undefined);
       blocker.release();
     }
-  });
-
-  test('waiting scopes that stop polling give up their turns', async t => {
-    const advance = monotonicClock(t);
-    const { checked } = countingReader(undefined, emptyFeed);
-    const live = scopes('acct_snapshot_live', 64);
-    assert.deepEqual(await checked(live), live);
-    assert.deepEqual(await checked(scopes('acct_snapshot_departed', 64)), []);
-    for (let round = 0; round < 17; round += 1) {
-      advance(61_000);
-      await checked(live);
-    }
-    advance(61_000);
-    assert.deepEqual(await checked(live), live);
-  });
-
-  test('a scope turned away by a full list is checked after the waiting scopes leave', async t => {
-    const advance = monotonicClock(t);
-    const { reader, checked } = countingReader(undefined, emptyFeed);
-    await checked(scopes('acct_snapshot_gone', 1_088));
-    let late;
-    for (let index = 0; late === undefined; index += 1) {
-      const waiting = [...reader.snapshotStallWaiting.keys()];
-      await checked([`acct_snapshot_late_${index}`]);
-      if (waiting.every(key => reader.snapshotStallWaiting.has(key))) late = `acct_snapshot_late_${index}`;
-    }
-    advance(16 * 60_000);
-    await checked([late]);
-    assert.deepEqual(await checked([late]), [late]);
-  });
-
-  test('a scope polled every ten minutes is still checked among busier ones', async t => {
-    const advance = monotonicClock(t);
-    const { checked } = countingReader(undefined, emptyFeed);
-    const busy = scopes('acct_snapshot_busy', 64);
-    await checked(busy);
-    let slowChecks = 0;
-    for (let minute = 0; minute < 60; minute += 1) {
-      if (minute % 10 === 0) slowChecks += (await checked(['acct_snapshot_slow'])).length;
-      advance(61_000);
-      await checked(busy);
-    }
-    assert.ok(slowChecks >= 2, `the slow scope was checked ${slowChecks} times in an hour`);
-  });
-
-  test('sweeps an hour apart still reach every scope', async t => {
-    const advance = monotonicClock(t);
-    const { checked } = countingReader(undefined, emptyFeed);
-    const accountIds = scopes('acct_snapshot_sweep', 100);
-    const first = await checked(accountIds);
-    advance(3_600_000);
-    const second = await checked(accountIds);
-    assert.equal(new Set([...first, ...second]).size, 100);
   });
 
   test('a wall clock jump does not reopen a snapshot check', async t => {

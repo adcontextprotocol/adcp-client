@@ -1346,19 +1346,22 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   rate limited once per store per minute or threshold interval, whichever is
   longer, and carry no account label. A reader cools a tracked account and kind
   scope for one minute after a probe completes, including after a failed check.
-  A page read during that cooldown carries no cached stall state. The reader has
-  64 slots and frees one only when its cooldown expires, measured with a
-  monotonic clock, so it starts at most 64 diagnostics in any one-minute window.
-  A short page whose scope cannot take a slot returns without diagnostic SQL,
-  and the scope joins a waiting list of up to 1,024 scopes. Waiting scopes take
-  turns in the order of a stable hash of the scope, continuing from the last
-  turn served, and free slots are held for the earliest turns until those scopes
-  next read a short page. A scope is silent after 15 minutes without a short
-  page. When the list is full, the latest turn among silent scopes is dropped,
-  or the latest turn if none is silent. A silent scope is also dropped once
-  another waiting scope has read two short pages since its last one. A scope that keeps
-  polling in a fixed order gets a turn at any pace with up to 1,088 scopes, and
-  with more when each round of polls takes less than 15 minutes.
+  A page read during that cooldown carries no cached stall state. The check is a
+  best-effort diagnostic. Only a short page can start one; a full page changes
+  nothing. A reader has 64 slots, and a slot is taken while a check runs and for
+  60 seconds after it completes, measured with a monotonic clock. The reader
+  tracks up to 1,024 account and kind scopes, oldest first: a new scope joins at
+  the end, a refused scope keeps its place, and a checked scope moves to the end.
+  A scope gets a check only when the scopes without a slot ahead of it are fewer
+  than the free slots; otherwise its page returns without diagnostic SQL. A scope
+  that holds no slot and has read no short page for more than 10 minutes is
+  dropped. When 1,024 scopes are tracked, a new one gets no check and
+  `onSnapshotStallMetric` receives
+  `reporting_change_feed_snapshot_scope_untracked`. The guarantee covers tracked
+  scopes: with N of them, each is admitted within about `ceil(N/64) × (H + P)`,
+  where H is 60 seconds plus the 500 ms check limit and P is the longest time to
+  a scope's next short page or expiry. Scopes that stop polling can hold others
+  back for up to 10 minutes.
   The page and diagnostic share one pooled connection. The diagnostic uses a
   read-only repeatable-read transaction and a 500 ms deadline
   across the complete diagnostic and transaction cleanup. A client is discarded
