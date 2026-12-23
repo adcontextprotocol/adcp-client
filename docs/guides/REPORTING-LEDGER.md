@@ -1332,8 +1332,11 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   (transaction IDs), up to 128 sampled withheld changes in `withheld_count`,
   `withheld_count_at_least: true` when more exist, and the age of the first
   withheld change by sequence in `oldest_withheld_age_seconds`. When the
-  diagnostic reaches its 250 ms statement timeout, the page can instead carry
-  `snapshot_check_timed_out` and only the fields obtained before the timeout.
+  oldest-row lookup reaches its 250 ms statement timeout after a withheld row
+  was confirmed, the page can carry `snapshot_check_timed_out` and only the
+  fields obtained before the timeout. If the count cannot confirm a withheld
+  row, the page has no stall state and the store emits
+  `reporting_change_feed_snapshot_check_failed`.
   When visible in `pg_stat_activity`, it also includes `holding_transaction_age_seconds`,
   `backend_xid`, `backend_xmin`, and `xact_start`. Without that field, poll
   again as usual. The store emits the structured
@@ -1343,9 +1346,10 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   rate limited once per store per minute or threshold interval, whichever is
   longer, and carry no account label. Diagnostic scans are reused for one second
   per reader while the PostgreSQL snapshot and page position are unchanged;
-  the page and diagnostic share one pooled connection, with the 250 ms statement
-  timeout active before the snapshot query. Telemetry failures never reject a
-  page. The account scan is served by the
+  the page and diagnostic share one pooled connection, with a 500 ms deadline
+  across the complete diagnostic and transaction cleanup. A client is discarded
+  if cleanup is uncertain. Telemetry runs after release and its failures never
+  reject a page. The account scan is served by the
   `(account_id, xid, seq)` index that `REPORTING_LEDGER_CHANGES_MIGRATION`
   creates.
 - If the snapshot diagnostic query fails, `changesAfter` still returns the

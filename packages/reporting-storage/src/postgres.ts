@@ -768,7 +768,7 @@ export interface PostgresReportingLedgerStoreOptions {
    */
   changeFeed?: boolean;
   snapshotStallThresholdMilliseconds?: number;
-  onSnapshotStallMetric?: (event: { name: 'reporting_change_feed_snapshot_stalled' }) => void;
+  onSnapshotStallMetric?: (event: { name: 'reporting_change_feed_snapshot_stalled' }) => void | Promise<void>;
 }
 
 /** Account publication could not enter its transaction within the configured producer wait. */
@@ -781,6 +781,7 @@ const REPORTING_PERSISTENT_FAILURE_ATTEMPTS = 5;
 const SNAPSHOT_STALL_SAMPLE_LIMIT = 128;
 const SNAPSHOT_STALL_CHECK_INTERVAL_MILLISECONDS = 1_000;
 const SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS = 250;
+const SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS = 500;
 const SNAPSHOT_STALL_CACHE_LIMIT = 64;
 
 /**
@@ -2116,6 +2117,10 @@ ${managedDueArm}       )
     // a writer took or the order it drew `seq` in. The account scan is served by the
     // (account_id, xid, seq) index.
     const client = await this.pool.connect();
+    let page: ReportingChangesPageV1;
+    let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
+    let snapshotCheckError: unknown;
+    let releaseError: Error | undefined;
     try {
       const result =
         account !== null
@@ -2149,25 +2154,20 @@ ${managedDueArm}       )
         : cursor && !legacy
           ? input.cursor!
           : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
-      let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
       if (result.rows.length < limit) {
         const pageKey = last ? `${last.xid}:${last.seq}:${result.rows.length}` : 'empty';
         const cacheKey = JSON.stringify([account, position.xid, position.seq, kinds]);
         try {
-          stalledBySnapshot = await this.readSnapshotStall(client, account, position, kinds, pageKey, cacheKey);
+          const probe = await this.readSnapshotStall(client, account, position, kinds, pageKey, cacheKey);
+          stalledBySnapshot = probe.stall;
+          snapshotCheckError = probe.error;
+          if (probe.discardClient) releaseError = new Error('Snapshot stall probe did not clean up');
         } catch (error) {
-          const now = Date.now();
-          if (now - this.lastSnapshotStallCheckWarningAt >= 60_000) {
-            this.lastSnapshotStallCheckWarningAt = now;
-            this.emitSnapshotWarning({
-              event: 'reporting_change_feed_snapshot_check_failed',
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
+          snapshotCheckError = error;
+          releaseError = new Error('Snapshot stall probe did not clean up');
         }
       }
-      if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
-      return {
+      page = {
         records: result.rows.map(row => ({
           kind: row.record_kind,
           record_id: row.record_id,
@@ -2179,8 +2179,20 @@ ${managedDueArm}       )
         ...(stalledBySnapshot ? { stalled_by_snapshot: stalledBySnapshot } : {}),
       };
     } finally {
-      client.release();
+      client.release(releaseError);
     }
+    if (snapshotCheckError !== undefined) {
+      const now = Date.now();
+      if (now - this.lastSnapshotStallCheckWarningAt >= 60_000) {
+        this.lastSnapshotStallCheckWarningAt = now;
+        this.emitSnapshotWarning({
+          event: 'reporting_change_feed_snapshot_check_failed',
+          error: snapshotCheckError instanceof Error ? snapshotCheckError.message : String(snapshotCheckError),
+        });
+      }
+    }
+    if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
+    return page;
   }
 
   private async readSnapshotStall(
@@ -2190,14 +2202,31 @@ ${managedDueArm}       )
     kinds: ReportingChangeKindV1[] | null,
     pageKey: string,
     cacheKey: string
-  ): Promise<ReportingSnapshotStallV1 | undefined> {
-    await client.query('BEGIN READ ONLY');
-    try {
-      await client.query("SELECT set_config('statement_timeout', $1, true)", [
-        `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
-      ]);
-      const snapshot = await client.query<{ xmin: string; xmin_age: number; signature: string }>(
-        `WITH snapshot AS (
+  ): Promise<{ stall?: ReportingSnapshotStallV1; error?: unknown; discardClient: boolean }> {
+    let timedOut = false;
+    let cleanupFailed = false;
+    const deadlineError = new Error('Snapshot stall probe deadline exceeded');
+    const query = async <Row extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]) => {
+      if (timedOut) throw deadlineError;
+      const result = await client.query<Row>(text, values);
+      if (timedOut) throw deadlineError;
+      return result;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(deadlineError);
+      }, SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS);
+    });
+    const probe = (async (): Promise<ReportingSnapshotStallV1 | undefined> => {
+      try {
+        await query('BEGIN READ ONLY');
+        await query("SELECT set_config('statement_timeout', $1, true)", [
+          `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
+        ]);
+        const snapshot = await query<{ xmin: string; xmin_age: number; signature: string }>(
+          `WITH snapshot AS (
          SELECT value, pg_snapshot_xmin(value) AS xmin, pg_snapshot_xmax(value) AS xmax
            FROM (SELECT pg_current_snapshot() AS value) current_snapshot
        )
@@ -2205,102 +2234,118 @@ ${managedDueArm}       )
               GREATEST(0, snapshot.xmax::text::numeric - snapshot.xmin::text::numeric)::float8 AS xmin_age,
               snapshot.value::text AS signature
          FROM snapshot`
-      );
-      const row = snapshot.rows[0];
-      if (!row) return undefined;
-      const cached = this.snapshotStallCache.get(cacheKey);
-      const now = Date.now();
-      if (
-        cached &&
-        cached.pageKey === pageKey &&
-        cached.signature === row.signature &&
-        now - cached.checkedAt < SNAPSHOT_STALL_CHECK_INTERVAL_MILLISECONDS
-      )
-        return cached.stall;
-      const stall: ReportingSnapshotStallV1 = {
-        xmin: row.xmin,
-        xmin_age: row.xmin_age,
-      };
-      const params: unknown[] = [position.xid, position.seq, row.xmin];
-      let predicate = `(xid, seq) > ($1::text::xid8, $2::bigint) AND xid >= $3::text::xid8`;
-      if (account !== null) {
-        params.push(account);
-        predicate += ` AND account_id = $${params.length}`;
-      }
-      if (kinds !== null) {
-        params.push(kinds);
-        predicate += ` AND record_kind = ANY($${params.length}::text[])`;
-      }
-      let hasWithheld = false;
-      try {
-        const count = await client.query<{ count: number }>(
-          `SELECT COUNT(*)::int AS count FROM (
+        );
+        const row = snapshot.rows[0];
+        if (!row) return undefined;
+        const cached = this.snapshotStallCache.get(cacheKey);
+        const now = Date.now();
+        if (
+          cached &&
+          cached.pageKey === pageKey &&
+          cached.signature === row.signature &&
+          now - cached.checkedAt < SNAPSHOT_STALL_CHECK_INTERVAL_MILLISECONDS
+        )
+          return cached.stall;
+        const stall: ReportingSnapshotStallV1 = {
+          xmin: row.xmin,
+          xmin_age: row.xmin_age,
+        };
+        const params: unknown[] = [position.xid, position.seq, row.xmin];
+        let predicate = `(xid, seq) > ($1::text::xid8, $2::bigint) AND xid >= $3::text::xid8`;
+        if (account !== null) {
+          params.push(account);
+          predicate += ` AND account_id = $${params.length}`;
+        }
+        if (kinds !== null) {
+          params.push(kinds);
+          predicate += ` AND record_kind = ANY($${params.length}::text[])`;
+        }
+        let hasWithheld = false;
+        try {
+          const count = await query<{ count: number }>(
+            `SELECT COUNT(*)::int AS count FROM (
              SELECT 1 FROM adcp_reporting_changes
               WHERE ${predicate}
               ORDER BY xid, seq LIMIT ${SNAPSHOT_STALL_SAMPLE_LIMIT + 1}
            ) bounded`,
-          params
-        );
-        const observed = count.rows[0]?.count ?? 0;
-        if (observed > 0) {
-          hasWithheld = true;
-          stall.withheld_count = Math.min(observed, SNAPSHOT_STALL_SAMPLE_LIMIT);
-          if (observed > SNAPSHOT_STALL_SAMPLE_LIMIT) stall.withheld_count_at_least = true;
-          const oldest = await client.query<{ age_seconds: number }>(
-            `SELECT EXTRACT(EPOCH FROM clock_timestamp() - recorded_at)::float8 AS age_seconds
+            params
+          );
+          const observed = count.rows[0]?.count ?? 0;
+          if (observed > 0) {
+            hasWithheld = true;
+            stall.withheld_count = Math.min(observed, SNAPSHOT_STALL_SAMPLE_LIMIT);
+            if (observed > SNAPSHOT_STALL_SAMPLE_LIMIT) stall.withheld_count_at_least = true;
+            const oldest = await query<{ age_seconds: number }>(
+              `SELECT EXTRACT(EPOCH FROM clock_timestamp() - recorded_at)::float8 AS age_seconds
                FROM adcp_reporting_changes
               WHERE ${predicate}
               ORDER BY seq LIMIT 1`,
-            params
-          );
-          if (oldest.rows[0]) stall.oldest_withheld_age_seconds = Math.max(0, oldest.rows[0].age_seconds);
+              params
+            );
+            if (oldest.rows[0]) stall.oldest_withheld_age_seconds = Math.max(0, oldest.rows[0].age_seconds);
+          }
+        } catch (error) {
+          if (!hasWithheld || (error as { code?: string }).code !== '57014') throw error;
+          stall.snapshot_check_timed_out = true;
         }
-      } catch (error) {
-        if ((error as { code?: string }).code !== '57014') throw error;
-        stall.snapshot_check_timed_out = true;
-      }
-      if (hasWithheld && !stall.snapshot_check_timed_out) {
-        try {
-          const activity = await client.query<{
-            backend_xid: string | null;
-            backend_xmin: string | null;
-            xact_start: Date | null;
-            age_seconds: number | null;
-          }>(
-            `SELECT backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin,
+        if (hasWithheld && !stall.snapshot_check_timed_out) {
+          try {
+            const activity = await query<{
+              backend_xid: string | null;
+              backend_xmin: string | null;
+              xact_start: Date | null;
+              age_seconds: number | null;
+            }>(
+              `SELECT backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin,
                   xact_start, EXTRACT(EPOCH FROM clock_timestamp() - xact_start)::float8 AS age_seconds
              FROM pg_stat_activity
             WHERE pid <> pg_backend_pid()
               AND (backend_xid::text = (($1::numeric % 4294967296)::bigint)::text
                 OR backend_xmin::text = (($1::numeric % 4294967296)::bigint)::text)
             ORDER BY xact_start NULLS LAST LIMIT 1`,
-            [row.xmin]
-          );
-          const holder = activity.rows[0];
-          if (holder?.xact_start && holder.age_seconds !== null) {
-            if (holder.backend_xid) stall.backend_xid = holder.backend_xid;
-            if (holder.backend_xmin) stall.backend_xmin = holder.backend_xmin;
-            stall.xact_start = holder.xact_start.toISOString();
-            stall.holding_transaction_age_seconds = Math.max(0, holder.age_seconds);
+              [row.xmin]
+            );
+            const holder = activity.rows[0];
+            if (holder?.xact_start && holder.age_seconds !== null) {
+              if (holder.backend_xid) stall.backend_xid = holder.backend_xid;
+              if (holder.backend_xmin) stall.backend_xmin = holder.backend_xmin;
+              stall.xact_start = holder.xact_start.toISOString();
+              stall.holding_transaction_age_seconds = Math.max(0, holder.age_seconds);
+            }
+          } catch {
+            stall.holding_transaction_age_seconds = undefined;
           }
-        } catch {
-          stall.holding_transaction_age_seconds = undefined;
+        }
+        if (timedOut) throw deadlineError;
+        this.snapshotStallCache.delete(cacheKey);
+        if (this.snapshotStallCache.size >= SNAPSHOT_STALL_CACHE_LIMIT) {
+          this.snapshotStallCache.delete(this.snapshotStallCache.keys().next().value!);
+        }
+        const observedStall = hasWithheld ? stall : undefined;
+        this.snapshotStallCache.set(cacheKey, {
+          checkedAt: now,
+          pageKey,
+          signature: row.signature,
+          stall: observedStall,
+        });
+        return observedStall;
+      } finally {
+        if (!timedOut) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (error) {
+            cleanupFailed = true;
+            throw error;
+          }
         }
       }
-      this.snapshotStallCache.delete(cacheKey);
-      if (this.snapshotStallCache.size >= SNAPSHOT_STALL_CACHE_LIMIT) {
-        this.snapshotStallCache.delete(this.snapshotStallCache.keys().next().value!);
-      }
-      const observedStall = hasWithheld || stall.snapshot_check_timed_out ? stall : undefined;
-      this.snapshotStallCache.set(cacheKey, {
-        checkedAt: now,
-        pageKey,
-        signature: row.signature,
-        stall: observedStall,
-      });
-      return observedStall;
+    })();
+    try {
+      return { stall: await Promise.race([probe, deadline]), discardClient: false };
+    } catch (error) {
+      return { error, discardClient: timedOut || cleanupFailed };
     } finally {
-      await client.query('ROLLBACK');
+      clearTimeout(timer);
     }
   }
 
@@ -2315,7 +2360,8 @@ ${managedDueArm}       )
     this.lastSnapshotStallWarningAt = now;
     this.emitSnapshotWarning({ event: 'reporting_change_feed_snapshot_stalled', ...stall });
     try {
-      this.onSnapshotStallMetric?.({ name: 'reporting_change_feed_snapshot_stalled' });
+      const metric = this.onSnapshotStallMetric?.({ name: 'reporting_change_feed_snapshot_stalled' });
+      if (metric) void Promise.resolve(metric).catch(() => undefined);
     } catch {
       return;
     }
