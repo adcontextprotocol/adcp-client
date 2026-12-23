@@ -2,9 +2,9 @@
 /**
  * Test runner for `@adcp/reporting-storage`. It groups the suites the way CI runs them against PostgreSQL.
  *
- *   node scripts/run-tests.mjs                     parallel group, then the serial group
- *   node scripts/run-tests.mjs --group parallel    every file except the serial set, in parallel (capped)
- *   node scripts/run-tests.mjs --group serial      the change-feed ordering files, one at a time
+ *   node scripts/run-tests.mjs                     parallel group, then the serial group, then the slow files
+ *   node scripts/run-tests.mjs --group parallel    every file except the serial and slow sets, in parallel (capped)
+ *   node scripts/run-tests.mjs --group serial      the change-feed ordering files, then the slow files, one at a time
  *   node scripts/run-tests.mjs --group chunked     the chunked-row-storage pass (REPORTING_ROW_STORAGE=chunked)
  *   node scripts/run-tests.mjs --list              print the groups and exit
  *   node scripts/run-tests.mjs test/a.test.js ...  run just those files in one process
@@ -46,6 +46,13 @@ export const SERIAL_TESTS = [
   'reporting-row-retention-pg.test.js',
 ];
 
+/**
+ * Files that set their own long timeout because they write and read 10,000-row collections. The runner's
+ * 120-second per-file timeout would cut them off whenever the parallel group is busy, so they run one at a
+ * time, after the serial group, with a 10-minute per-file timeout instead.
+ */
+export const SLOW_TESTS = ['reporting-snapshot-collection-limits-pg.test.js'];
+
 /** Re-run with `REPORTING_ROW_STORAGE=chunked`, which stores rows as verified chunks instead of inline. */
 export const CHUNKED_TESTS = [
   'reliable-reporting-production-pg.test.js',
@@ -65,12 +72,13 @@ const PARALLEL_FILES = Math.max(
 const allTests = readdirSync(testDirectory)
   .filter(name => name.endsWith('.test.js'))
   .sort();
-const missing = [...SERIAL_TESTS, ...CHUNKED_TESTS].filter(name => !allTests.includes(name));
+const missing = [...SERIAL_TESTS, ...SLOW_TESTS, ...CHUNKED_TESTS].filter(name => !allTests.includes(name));
 if (missing.length > 0) throw new Error(`run-tests.mjs names files that do not exist: ${missing.join(', ')}`);
 
 const groups = {
-  parallel: allTests.filter(name => !SERIAL_TESTS.includes(name)),
+  parallel: allTests.filter(name => !SERIAL_TESTS.includes(name) && !SLOW_TESTS.includes(name)),
   serial: SERIAL_TESTS,
+  slow: SLOW_TESTS,
   chunked: CHUNKED_TESTS,
 };
 
@@ -95,13 +103,13 @@ function requireBuild() {
   }
 }
 
-function run(files, { concurrency, env = {} } = {}) {
+function run(files, { concurrency, timeout = 120_000, env = {} } = {}) {
   if (files.length === 0) return 0;
   const result = spawnSync(
     process.execPath,
     [
       '--test',
-      '--test-timeout=120000',
+      `--test-timeout=${timeout}`,
       ...(concurrency ? [`--test-concurrency=${concurrency}`] : []),
       ...files.map(file => path.join('test', file)),
     ],
@@ -142,11 +150,15 @@ if (explicit.length > 0) {
   // Both groups always run, so one failure does not hide the other's result.
   const parallel = run(groups.parallel, { concurrency: PARALLEL_FILES });
   const serial = run(groups.serial, { concurrency: 1 });
-  status = parallel || serial;
+  const slow = run(groups.slow, { concurrency: 1, timeout: 600_000 });
+  status = parallel || serial || slow;
 } else if (group === 'parallel') {
   status = run(groups.parallel, { concurrency: PARALLEL_FILES });
 } else if (group === 'serial') {
-  status = run(groups.serial, { concurrency: 1 });
+  // The slow files run here too, so CI's existing serial step picks them up.
+  const serial = run(groups.serial, { concurrency: 1 });
+  const slow = run(groups.slow, { concurrency: 1, timeout: 600_000 });
+  status = serial || slow;
 } else {
   status = run(groups.chunked, { concurrency: PARALLEL_FILES, env: { REPORTING_ROW_STORAGE: 'chunked' } });
 }
