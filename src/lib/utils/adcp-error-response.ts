@@ -59,11 +59,11 @@ export interface AdcpErrorOptions {
   details?: Record<string, unknown>;
   /**
    * Schema validation issues surfaced at the top level of `adcp_error`
-   * so operators see JSON Pointers on the first render. Primary use is
-   * `VALIDATION_ERROR`; framework validation hooks populate this
-   * automatically and also mirror the same array to `details.issues`
-   * for buyers that already index into `details` per AdCP spec
-   * convention.
+   * so operators see JSON Pointers on the first render. Framework
+   * validation hooks populate this automatically on `INVALID_REQUEST`
+   * (request schema) and `VALIDATION_ERROR` (response schema), and also
+   * mirror the same array to `details.issues` for buyers that already
+   * index into `details` per AdCP spec convention.
    */
   issues?: Array<Omit<ValidationIssue, 'schemaPath'> & { schemaPath?: string }>;
   /**
@@ -106,7 +106,8 @@ export interface AdcpErrorPayload {
   retry_after?: number;
   details?: Record<string, unknown>;
   /**
-   * Schema validation issues (`VALIDATION_ERROR`) exposed at the top
+   * Schema validation issues (`INVALID_REQUEST` for the request schema,
+   * `VALIDATION_ERROR` for the response schema) exposed at the top
    * level so the list is the first thing a reader sees when inspecting
    * the envelope. Also mirrored at `details.issues` for spec-convention
    * compatibility.

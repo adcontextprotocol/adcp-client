@@ -41,7 +41,8 @@ export interface ValidationIssueVariant {
 /**
  * A single validation failure with a JSON Pointer to the offending field,
  * the AJV message, and the schema path that rejected it. Mirrors the
- * format a `VALIDATION_ERROR` carries at `adcp_error.issues` (top level)
+ * format a schema-validation error (`INVALID_REQUEST` or `VALIDATION_ERROR`)
+ * carries at `adcp_error.issues` (top level)
  * and `adcp_error.details.issues` (spec-convention mirror).
  */
 export interface ValidationIssue {
@@ -883,7 +884,7 @@ export function formatDiscriminator(
  * One-line render of a validation issue with `(schema: <$id>)`,
  * `(discriminator: <field>='<value>')`, and `(hint: …)` suffixes when
  * the issue carries them. Used by both {@link formatIssues} and the
- * prose `message` field on `VALIDATION_ERROR` envelopes (issue #1283
+ * prose `message` field on schema-validation envelopes (issue #1283
  * for schema/discriminator, #1309 for hint), so adopters debugging from
  * the wire envelope alone see the rejecting schema, union discriminator,
  * and curated mistake-recipe without having to walk `issues[]`.

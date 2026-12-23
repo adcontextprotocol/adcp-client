@@ -1,7 +1,7 @@
 /**
  * `pagination.max_results` on the reporting handlers is AdCP's: an integer from 1 to 100, 50 when absent. The bounds
- * come from `core/pagination-request.json`, and anything else is a VALIDATION_ERROR, so the same request behaves the
- * same on every seller.
+ * come from `core/pagination-request.json`, and anything else is an INVALID_REQUEST, the code framework request
+ * validation gives a schema-invalid field, so the same request behaves the same on every seller.
  */
 const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
@@ -52,7 +52,7 @@ function deliveryStore() {
 
 const isValidation = field => error => {
   assert.ok(error instanceof AdcpError, String(error));
-  assert.equal(error.code, 'VALIDATION_ERROR');
+  assert.equal(error.code, 'INVALID_REQUEST');
   assert.equal(error.field, field);
   assert.match(error.message, new RegExp(`${minimum} to ${maximum}`));
   return true;
@@ -79,7 +79,7 @@ const invalid = [
 ];
 const isPaginationShape = field => error => {
   assert.ok(error instanceof AdcpError, String(error));
-  assert.equal(error.code, 'VALIDATION_ERROR');
+  assert.equal(error.code, 'INVALID_REQUEST');
   assert.equal(error.field, field);
   return true;
 };
@@ -104,7 +104,7 @@ describe('get_media_buy_delivery exact revision reads', () => {
     assert.deepEqual(store.seen.limits, [schemaDefault, schemaDefault, schemaDefault, minimum, maximum]);
   });
 
-  test('refuse a value outside the schema with VALIDATION_ERROR before reading anything', async () => {
+  test('refuse a value outside the schema with INVALID_REQUEST before reading anything', async () => {
     const store = deliveryStore();
     const handler = createReportingDeliveryHandler(store);
     for (const max_results of invalid) {
@@ -198,7 +198,7 @@ describe('the rest of pagination', () => {
           },
         });
         assert.equal(wire.isError, true, `${name} (${requests})`);
-        assert.equal(wire.structuredContent.adcp_error.code, 'VALIDATION_ERROR', `${name} (${requests})`);
+        assert.equal(wire.structuredContent.adcp_error.code, 'INVALID_REQUEST', `${name} (${requests})`);
         assert.equal(wire.structuredContent.adcp_error.field, 'pagination.max_results', `${name} (${requests})`);
       }
     }
@@ -237,7 +237,7 @@ describe('get_reporting_status paged views', () => {
     assert.deepEqual(store.limits, [schemaDefault, schemaDefault, minimum, maximum, schemaDefault]);
   });
 
-  test('refuse a value outside the schema with VALIDATION_ERROR before reading anything', async () => {
+  test('refuse a value outside the schema with INVALID_REQUEST before reading anything', async () => {
     const store = statusStore();
     const handler = createReportingStatusHandler(store);
     for (const max_results of invalid) {

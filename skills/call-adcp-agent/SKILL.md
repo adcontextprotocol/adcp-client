@@ -54,7 +54,7 @@ Required on: `buy_products`, `request_proposals`, `refine_proposals`,
 `report_usage`, `provide_performance_feedback`, `report_plan_outcome`, and the
 other mutating tools declared by the current schema.
 
-Missing the key → `adcp_error.code: 'VALIDATION_ERROR'` with `/idempotency_key` in `issues`.
+Missing the key → `adcp_error.code: 'INVALID_REQUEST'` with `/idempotency_key` in `issues`. Older sellers may answer `VALIDATION_ERROR` instead; treat both codes as "fix the request and retry".
 
 ### `account` is a `oneOf` — pick ONE variant, send ONLY its fields
 
@@ -105,12 +105,12 @@ When you see `status: 'submitted'`, the work is NOT complete. Poll via `tasks/ge
 
 ## Error envelope — read `issues[]` to recover
 
-Every validation failure produces:
+Every request that fails its schema produces the envelope below. Older sellers may send `VALIDATION_ERROR` with the same `issues[]`; `VALIDATION_ERROR` otherwise means the request passed the schema but broke a business rule.
 
 ```json
 {
   "adcp_error": {
-    "code": "VALIDATION_ERROR",
+    "code": "INVALID_REQUEST",
     "recovery": "correctable",
     "field": "account",
     "issues": [

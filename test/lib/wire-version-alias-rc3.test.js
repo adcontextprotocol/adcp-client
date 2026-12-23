@@ -89,7 +89,7 @@ describe('a GA seller serving the 3.3-rc.3 alias', () => {
     const result = await getProducts(server, ALIAS, { buying_mode: 'not-a-mode' });
 
     assert.equal(result.isError, true);
-    assert.equal(result.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+    assert.equal(result.structuredContent.adcp_error.code, 'INVALID_REQUEST');
     assert.equal(seen.length, 0);
   });
 
