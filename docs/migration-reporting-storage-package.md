@@ -198,6 +198,26 @@ See [Orphaned object collection](guides/REPORTING-OPERATIONS.md#adopting-row-sto
 
 The Python SDK ships the same outbox as its migration `0008` (adcp-client-python#1874). The version numbers differ because the two packages' migration lists already differ, and neither moves a storage contract: the Python storage contract stays `2`, and this package has no contract version.
 
+### Slice history and older workers (storage `0.6`, migrations `0013`, `0016` and `0017`)
+
+Releases 0.4.0 to 0.5.3 decide whether a first empty snapshot needs a notification from `adcp_reporting_revision_slice_history`. This release reads the revisions and retirement tombstones instead, so it neither needs nor creates that table.
+
+1. Run `npx adcp-reporting-storage migrate` before starting this release; `checkSchema()` refuses a schema without every version. No worker has to stop and nothing is backfilled. `0013` is a version marker. `0016` adds a trigger where the table exists and does nothing where it does not. It waits for running commits in short, bounded attempts, so it does not queue new commits behind a long transaction. `0017` builds an index concurrently and rebuilds one that an interrupted run left invalid.
+2. Where the table exists, the trigger records every new revision in it, so 0.4.0 to 0.5.3 workers can run beside this release. They may notify a first empty snapshot that needed no notification; they do not skip one that did. The trigger protects revisions written after it is installed, and does not repair history from an earlier unsupported overlap.
+3. A database that has only the `0013` marker has no table. Running 0.4.0 to 0.5.3 against it, including as a rollback, is not supported: they expect the table, and one their raw-SQL setup recreates has neither history nor the trigger.
+4. 0.3.7 and earlier never read the table and are unaffected.
+5. Hosts that apply the exported SQL themselves get the `0016` statement from `service.setup.migrations`, and run `REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION` themselves, outside a transaction.
+
+Once no 0.4.0 to 0.5.3 worker can run again, including as a rollback, you may drop the trigger, its function and the table. Drop the trigger first, or in the same transaction; revision commits fail while the trigger outlives the table.
+
+```sql
+BEGIN;
+DROP TRIGGER IF EXISTS adcp_reporting_revisions_slice_history ON adcp_reporting_revisions;
+DROP FUNCTION IF EXISTS adcp_reporting_record_revision_slice();
+DROP TABLE IF EXISTS adcp_reporting_revision_slice_history;
+COMMIT;
+```
+
 ### `service.setup.migrations` comes from the store
 
 `createReliableReportingService` no longer names the PostgreSQL migration. `service.setup.migrations` is the store's own `migrations` list (`ReportingLedgerStore.migrations`, optional). `PostgresReportingLedgerStore` lists `[REPORTING_LEDGER_MIGRATION]`. A store with nothing to install (an in-memory test double), or a decorator over the PostgreSQL store that does not forward `migrations`, gives an empty list.

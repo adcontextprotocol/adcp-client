@@ -23,7 +23,9 @@ import {
   REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
+  REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
   type ReportingPgPool,
 } from './postgres';
 import {
@@ -197,6 +199,25 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
         table: 'adcp_reporting_consumer_statuses',
         columns: ['account_id', 'consumer_id', 'recorded_at', 'consumer_status_id'],
         statement: REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
+      },
+    ]
+  ),
+  migration(
+    '0016',
+    'reporting_revision_slice_history_trigger',
+    'Where the slice-history table exists, a trigger records every revision so 0.4.0 to 0.5.3 workers keep notifying. Waits a bounded time for running commits; online-safe.',
+    [REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION]
+  ),
+  concurrentIndexMigration(
+    '0017',
+    'reporting_obligation_tombstone_period_scope',
+    'Index retired obligations by account and period for the revision notification lookup. Online-safe.',
+    [
+      {
+        name: 'adcp_reporting_obligation_tombstones_account_period',
+        table: 'adcp_reporting_obligation_tombstones',
+        columns: ['account_id', 'period_start', 'period_end', 'obligation_id'],
+        statement: REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION,
       },
     ]
   ),

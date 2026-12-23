@@ -485,6 +485,83 @@ $tombstone_retry$;
 
 export const REPORTING_REVISION_SLICE_HISTORY_MIGRATION = 'SELECT 1';
 
+export const REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION = `
+DO $slice_history_trigger$
+DECLARE
+  attempts INTEGER := 0;
+  previous_lock_timeout TEXT := current_setting('lock_timeout');
+BEGIN
+  IF to_regclass('adcp_reporting_revision_slice_history') IS NULL THEN
+    RETURN;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_trigger
+     WHERE tgrelid = to_regclass('adcp_reporting_revisions') AND tgname = 'adcp_reporting_revisions_slice_history'
+  ) THEN
+    RETURN;
+  END IF;
+  PERFORM set_config('lock_timeout', '200ms', true);
+  LOOP
+    BEGIN
+      LOCK TABLE adcp_reporting_revisions IN SHARE ROW EXCLUSIVE MODE;
+      EXIT;
+    EXCEPTION WHEN lock_not_available THEN
+      attempts := attempts + 1;
+      IF attempts >= 150 THEN
+        RAISE;
+      END IF;
+      PERFORM pg_sleep(0.2 + random() * 0.2);
+    END;
+  END LOOP;
+  PERFORM set_config('lock_timeout', previous_lock_timeout, true);
+  IF EXISTS (
+    SELECT 1 FROM pg_trigger
+     WHERE tgrelid = to_regclass('adcp_reporting_revisions') AND tgname = 'adcp_reporting_revisions_slice_history'
+  ) THEN
+    RETURN;
+  END IF;
+  CREATE OR REPLACE FUNCTION adcp_reporting_record_revision_slice() RETURNS trigger
+  LANGUAGE plpgsql SET search_path FROM CURRENT AS $record_slice$
+  BEGIN
+    INSERT INTO adcp_reporting_revision_slice_history AS history (slice_key, slice_identity, revision_count)
+    SELECT md5(slice.identity::text) || md5('adcp.reporting.slice:' || slice.identity::text), slice.identity, 2
+      FROM (
+        SELECT jsonb_build_object(
+                 'account_id', obligation.account_id,
+                 'report_definition_id', obligation.data->>'report_definition_id',
+                 'reporting_profile', obligation.data#>>'{contract,reportingProfile}',
+                 'media_buy_ids', to_jsonb(ARRAY(
+                   SELECT member.value
+                     FROM jsonb_array_elements_text(obligation.data->'mediaBuyIds') member(value)
+                    ORDER BY member.value COLLATE "C"
+                 )),
+                 'period', jsonb_build_object(
+                   'start', to_char(obligation.period_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                   'end', to_char(obligation.period_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                   'source_timezone', obligation.data#>>'{period,sourceTimezone}'
+                 )
+               ) AS identity
+          FROM adcp_reporting_obligations obligation
+         WHERE obligation.obligation_id = NEW.obligation_id
+      ) slice
+    ON CONFLICT (slice_key) DO UPDATE
+      SET revision_count = GREATEST(history.revision_count, 2)
+      WHERE history.slice_identity = EXCLUDED.slice_identity;
+    RETURN NULL;
+  END
+  $record_slice$;
+  CREATE TRIGGER adcp_reporting_revisions_slice_history
+    AFTER INSERT ON adcp_reporting_revisions
+    FOR EACH ROW EXECUTE FUNCTION adcp_reporting_record_revision_slice();
+END
+$slice_history_trigger$;
+`.trim();
+
+export const REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION = `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS adcp_reporting_obligation_tombstones_account_period
+  ON adcp_reporting_obligation_tombstones (account_id, period_start, period_end, obligation_id)
+`.trim();
+
 /**
  * Constraint installed by {@link REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION}.
  *
@@ -758,6 +835,7 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   readonly migrations: readonly string[] = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+    REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
     REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   ]);
   /**

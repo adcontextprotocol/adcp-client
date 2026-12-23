@@ -5,6 +5,7 @@ const {
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
   PostgresReportingLedgerStore,
 } = require('@adcp/reporting-storage');
 const { REPORTING_NOTIFICATION_ACTIVITY_MIGRATION } = require('@adcp/reporting-storage/notifications');
@@ -41,6 +42,7 @@ describe('Reliable Reporting migrations', () => {
     assert.deepEqual(store.migrations, [
       REPORTING_LEDGER_MIGRATION,
       REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+      REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
       REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
     ]);
     assert.equal(Object.isFrozen(store.migrations), true);

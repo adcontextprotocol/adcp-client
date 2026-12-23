@@ -41,6 +41,7 @@ export const SERIAL_TESTS = [
   'reporting-head-of-line-pg.test.js',
   'reporting-host-reads-pg.test.js',
   'reporting-orphan-collector-fence-pg.test.js',
+  'reporting-revision-slice-pg.test.js',
   'reporting-row-orphan-collector-pg.test.js',
   'reporting-row-retention-pg.test.js',
 ];
