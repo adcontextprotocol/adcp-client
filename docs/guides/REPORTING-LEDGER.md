@@ -1327,8 +1327,8 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   is simply returned on a later page, after the cursor. The cost is that any
   older open transaction on the cluster, including an idle one in another
   database, holds every feed back until it ends; keep transactions short. An
-  empty page can therefore be caught up or held back. When committed changes
-  are held back, the page has `stalled_by_snapshot` with `xmin`, `xmin_age`
+  empty page can therefore be caught up or held back. When a probe confirms
+  committed changes are held back, the page has `stalled_by_snapshot` with `xmin`, `xmin_age`
   (transaction IDs), up to 128 sampled withheld changes in `withheld_count`,
   `withheld_count_at_least: true` when more exist, and the age of the first
   withheld change by sequence in `oldest_withheld_age_seconds`. When the
@@ -1344,9 +1344,11 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   `onSnapshotStallMetric` with the same name when the hold exceeds
   `snapshotStallThresholdMilliseconds` (default 60,000). These signals are
   rate limited once per store per minute or threshold interval, whichever is
-  longer, and carry no account label. Diagnostic scans are reused for one second
-  per reader while the PostgreSQL snapshot and page position are unchanged;
-  the page and diagnostic share one pooled connection, with a 500 ms deadline
+  longer, and carry no account label. A reader probes an account and kind scope
+  at most once per minute, including after a failed check. A page read during
+  that cooldown carries no cached stall state. The reader tracks at most 64
+  scopes and skips new probes when all tracked scopes are cooling or in flight.
+  The page and diagnostic share one pooled connection, with a 500 ms deadline
   across the complete diagnostic and transaction cleanup. A client is discarded
   if cleanup is uncertain. Telemetry runs after release and its failures never
   reject a page. The account scan is served by the

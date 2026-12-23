@@ -779,10 +779,10 @@ export class ReportingProducerLockContentionError extends Error {
 /** Attempts after which a still-failing retirement or sweep is reported as persistent. */
 const REPORTING_PERSISTENT_FAILURE_ATTEMPTS = 5;
 const SNAPSHOT_STALL_SAMPLE_LIMIT = 128;
-const SNAPSHOT_STALL_CHECK_INTERVAL_MILLISECONDS = 1_000;
+const SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS = 60_000;
 const SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS = 250;
 const SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS = 500;
-const SNAPSHOT_STALL_CACHE_LIMIT = 64;
+const SNAPSHOT_STALL_SCOPE_LIMIT = 64;
 
 /**
  * SQL interval for retrying after `attemptsExpr` consecutive failures: one minute, doubling
@@ -873,10 +873,7 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
   private lastSnapshotStallWarningAt = 0;
   private lastSnapshotStallCheckWarningAt = 0;
-  private readonly snapshotStallCache = new Map<
-    string,
-    { checkedAt: number; pageKey: string; signature: string; stall?: ReportingSnapshotStallV1 }
-  >();
+  private readonly snapshotStallProbeNextAt = new Map<string, number | null>();
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
   private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
@@ -2155,16 +2152,19 @@ ${managedDueArm}       )
           ? input.cursor!
           : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
       if (result.rows.length < limit) {
-        const pageKey = last ? `${last.xid}:${last.seq}:${result.rows.length}` : 'empty';
-        const cacheKey = JSON.stringify([account, position.xid, position.seq, kinds]);
-        try {
-          const probe = await this.readSnapshotStall(client, account, position, kinds, pageKey, cacheKey);
-          stalledBySnapshot = probe.stall;
-          snapshotCheckError = probe.error;
-          if (probe.discardClient) releaseError = new Error('Snapshot stall probe did not clean up');
-        } catch (error) {
-          snapshotCheckError = error;
-          releaseError = new Error('Snapshot stall probe did not clean up');
+        const scopeKey = JSON.stringify([account, kinds ? [...new Set(kinds)].sort() : null]);
+        if (this.reserveSnapshotStallProbe(scopeKey)) {
+          try {
+            const probe = await this.readSnapshotStall(client, account, position, kinds);
+            stalledBySnapshot = probe.stall;
+            snapshotCheckError = probe.error;
+            if (probe.discardClient) releaseError = new Error('Snapshot stall probe did not clean up');
+          } catch (error) {
+            snapshotCheckError = error;
+            releaseError = new Error('Snapshot stall probe did not clean up');
+          } finally {
+            this.finishSnapshotStallProbe(scopeKey);
+          }
         }
       }
       page = {
@@ -2195,13 +2195,35 @@ ${managedDueArm}       )
     return page;
   }
 
+  private reserveSnapshotStallProbe(scopeKey: string): boolean {
+    const now = Date.now();
+    const nextAt = this.snapshotStallProbeNextAt.get(scopeKey);
+    if (nextAt === null || (nextAt !== undefined && nextAt > now)) return false;
+    if (nextAt !== undefined) this.snapshotStallProbeNextAt.delete(scopeKey);
+    if (this.snapshotStallProbeNextAt.size >= SNAPSHOT_STALL_SCOPE_LIMIT) {
+      for (const [key, candidateNextAt] of this.snapshotStallProbeNextAt) {
+        if (candidateNextAt !== null && candidateNextAt <= now) {
+          this.snapshotStallProbeNextAt.delete(key);
+          break;
+        }
+      }
+      if (this.snapshotStallProbeNextAt.size >= SNAPSHOT_STALL_SCOPE_LIMIT) return false;
+    }
+    this.snapshotStallProbeNextAt.set(scopeKey, null);
+    return true;
+  }
+
+  private finishSnapshotStallProbe(scopeKey: string): void {
+    if (this.snapshotStallProbeNextAt.get(scopeKey) === null) {
+      this.snapshotStallProbeNextAt.set(scopeKey, Date.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS);
+    }
+  }
+
   private async readSnapshotStall(
     client: ReportingPgClient,
     account: string | null,
     position: { seq: string; xid: string },
-    kinds: ReportingChangeKindV1[] | null,
-    pageKey: string,
-    cacheKey: string
+    kinds: ReportingChangeKindV1[] | null
   ): Promise<{ stall?: ReportingSnapshotStallV1; error?: unknown; discardClient: boolean }> {
     let timedOut = false;
     let cleanupFailed = false;
@@ -2225,27 +2247,17 @@ ${managedDueArm}       )
         await query("SELECT set_config('statement_timeout', $1, true)", [
           `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
         ]);
-        const snapshot = await query<{ xmin: string; xmin_age: number; signature: string }>(
+        const snapshot = await query<{ xmin: string; xmin_age: number }>(
           `WITH snapshot AS (
          SELECT value, pg_snapshot_xmin(value) AS xmin, pg_snapshot_xmax(value) AS xmax
            FROM (SELECT pg_current_snapshot() AS value) current_snapshot
        )
        SELECT snapshot.xmin::text AS xmin,
-              GREATEST(0, snapshot.xmax::text::numeric - snapshot.xmin::text::numeric)::float8 AS xmin_age,
-              snapshot.value::text AS signature
+              GREATEST(0, snapshot.xmax::text::numeric - snapshot.xmin::text::numeric)::float8 AS xmin_age
          FROM snapshot`
         );
         const row = snapshot.rows[0];
         if (!row) return undefined;
-        const cached = this.snapshotStallCache.get(cacheKey);
-        const now = Date.now();
-        if (
-          cached &&
-          cached.pageKey === pageKey &&
-          cached.signature === row.signature &&
-          now - cached.checkedAt < SNAPSHOT_STALL_CHECK_INTERVAL_MILLISECONDS
-        )
-          return cached.stall;
         const stall: ReportingSnapshotStallV1 = {
           xmin: row.xmin,
           xmin_age: row.xmin_age,
@@ -2317,18 +2329,7 @@ ${managedDueArm}       )
           }
         }
         if (timedOut) throw deadlineError;
-        this.snapshotStallCache.delete(cacheKey);
-        if (this.snapshotStallCache.size >= SNAPSHOT_STALL_CACHE_LIMIT) {
-          this.snapshotStallCache.delete(this.snapshotStallCache.keys().next().value!);
-        }
-        const observedStall = hasWithheld ? stall : undefined;
-        this.snapshotStallCache.set(cacheKey, {
-          checkedAt: now,
-          pageKey,
-          signature: row.signature,
-          stall: observedStall,
-        });
-        return observedStall;
+        return hasWithheld ? stall : undefined;
       } finally {
         if (!timedOut) {
           try {
