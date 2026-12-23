@@ -1,5 +1,5 @@
 ---
-'@adcp/sdk': patch
+'@adcp/sdk': minor
 ---
 
 Reporting buyers now alternate reads between the newest and the oldest revisions still waiting to be consumed, so a fresh report is read in the next bounded run instead of waiting behind the backlog. This is the default for every feed and replaces the jump that only the newest pacing report had. The oldest side reads overdue revisions before ones not yet due, which stops a backlog from stalling behind them. See "Read order" in `docs/guides/REPORTING-RECONCILIATION.md`.
