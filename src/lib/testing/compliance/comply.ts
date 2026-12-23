@@ -2817,10 +2817,13 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
     // `needs_credentials`. When no protected call was served at all, nothing
     // the run graded says anything about the agent, so the run is not graded
     // (`auth_required` with `not_graded_reason`), never `passing` on the
-    // strength of anonymous discovery alone.
+    // strength of anonymous discovery alone. A step that genuinely failed (a
+    // 500, say) is still graded: the refusals never hide a real failure.
     const credentials = assessAnonymousAuthRefusals(storyboardResults, runOptions);
     const notGradedReason =
-      !stoppedForTimeoutBudget && credentials.refused > 0 && !credentials.served ? NEEDS_CREDENTIALS : undefined;
+      !stoppedForTimeoutBudget && credentials.refused > 0 && !credentials.served && (summary.steps_failed ?? 0) === 0
+        ? NEEDS_CREDENTIALS
+        : undefined;
     if (notGradedReason) {
       summary.headline = needsCredentialsHeadline(credentials.refused);
     } else if (credentials.refused > 0) {
