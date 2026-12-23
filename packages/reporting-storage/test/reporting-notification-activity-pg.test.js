@@ -2418,7 +2418,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
       // takeover used to be able to slip past.
       await makeClaimEligible(recovery.namespace, transition.transitionId);
       const inFlight = recovery.activity.recoverOnce({ ownerToken: 'inflight-holder', limit: 1 });
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await untilSessionWaitsOn(blocker);
 
       // A takeover attempted while that statement is in flight must not win.
       const thief = await pool.connect();
@@ -2443,6 +2443,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
       await blocker.query('COMMIT');
       settled = await inFlight;
     } finally {
+      await blocker.query('ROLLBACK');
       blocker.release();
     }
     assert.equal(
@@ -4685,6 +4686,19 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
 
   function notificationCalls(reportingRevisionId) {
     return fetchCalls.filter(call => call.body.reporting_revision_id === reportingRevisionId);
+  }
+
+  async function untilSessionWaitsOn(holder) {
+    const {
+      rows: [{ pid }],
+    } = await holder.query('SELECT pg_backend_pid() AS pid');
+    const deadline = performance.now() + 30_000;
+    while (performance.now() < deadline) {
+      const waiting = await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]);
+      if (waiting.rowCount) return;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.fail('no session ever waited on the held recipient row');
   }
 
   /** Makes a released claim immediately claimable without depending on wall-clock slack. */
