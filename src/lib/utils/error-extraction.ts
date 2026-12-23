@@ -13,6 +13,9 @@ import {
 } from '../types/error-codes';
 import type { AdcpErrorInfo, AdcpValidationIssue } from '../core/ConversationTypes';
 
+/** Milliseconds per second, for the `retry_after` (seconds) to `retryAfterMs` conversion. */
+const MS_PER_SECOND = 1000;
+
 export interface ExtractedAdcpError {
   code: string;
   message: string;
@@ -295,53 +298,72 @@ function matchStandardCode(text: string): StandardErrorCode | null {
 
 /**
  * Extract normalized AdcpErrorInfo from unwrapped response data.
- * Handles both `{ adcp_error: {...} }` and `{ errors: [...] }` shapes.
+ * Handles both `{ adcp_error: {...} }` and `{ errors: [...] }` shapes; for the
+ * latter, the first entry is projected. Both shapes carry the same `core/error.json`
+ * object, so the same error yields the same `AdcpErrorInfo` either way
+ * (adcp-client#3473).
  */
 export function extractAdcpErrorInfo(data: any): AdcpErrorInfo | undefined {
   if (!data) return undefined;
 
   if (data.adcp_error && typeof data.adcp_error.code === 'string') {
-    const ae = data.adcp_error;
-    const info: AdcpErrorInfo = { code: ae.code, message: ae.message || ae.code };
-    const recovery = resolveRecovery(ae);
-    if (recovery) info.recovery = recovery;
-    if (ae.field != null) info.field = ae.field;
-    if (ae.suggestion != null) info.suggestion = ae.suggestion;
-    if (ae.retry_after != null) {
-      info.retry_after = ae.retry_after;
-      info.retryAfterMs = ae.retry_after * 1000;
-    }
-    if (ae.details != null) info.details = ae.details;
-    const mappedIssues = mapValidationIssues(ae.issues);
-    if (mappedIssues) info.issues = mappedIssues;
-    const buyerReason = mapBuyerReason(ae.buyer_reason);
-    if (buyerReason) info.buyer_reason = buyerReason;
-    const mutationOutcome = selectMutationOutcome(ae, data);
-    if (mutationOutcome) info.mutation_outcome = mutationOutcome;
-    if (ae.synthetic) info.synthetic = true;
+    const info = projectAdcpErrorEntry(data.adcp_error, data);
+    // The SDK marks only the `adcp_error` it synthesizes from raw text; an
+    // `errors[]` entry always comes from the seller.
+    if (data.adcp_error.synthetic) info.synthetic = true;
     return info;
   }
 
-  // Legacy `{ errors: [...] }` envelope — L1 compat only. Extracts code/message/recovery
-  // (and `buyer_reason` / `mutation_outcome` when the seller populated them on the first entry) from errors[0];
-  // does not forward issues[], field, suggestion, or details since this path is only
-  // reached for non-standard envelopes that are unlikely to carry them.
   if (Array.isArray(data.errors) && data.errors.length > 0) {
     const first = data.errors[0];
     // Seller data is untrusted: a malformed entry must not throw here.
     if (first !== null && typeof first === 'object' && typeof first.code === 'string') {
-      const info: AdcpErrorInfo = { code: first.code, message: first.message || '' };
-      const recovery = resolveRecovery(first);
-      if (recovery) info.recovery = recovery;
-      const buyerReason = mapBuyerReason(first.buyer_reason);
-      if (buyerReason) info.buyer_reason = buyerReason;
-      const mutationOutcome = mapMutationOutcome(first.mutation_outcome);
-      if (mutationOutcome) info.mutation_outcome = mutationOutcome;
-      return info;
+      return projectAdcpErrorEntry(first, data);
     }
   }
 
   return undefined;
+}
+
+/**
+ * One `core/error.json` object as the seller sent it. Only `code` has been
+ * checked; the other fields are unvalidated seller data.
+ */
+interface WireErrorEntry {
+  code: string;
+  message?: string;
+  recovery?: string;
+  field?: string;
+  suggestion?: string;
+  retry_after?: number;
+  details?: Record<string, unknown>;
+  issues?: unknown;
+  buyer_reason?: unknown;
+  mutation_outcome?: unknown;
+}
+
+/**
+ * Project one wire error object (`adcp_error` or an `errors[]` entry) onto
+ * `AdcpErrorInfo`. `body` is the response that carries it, read only for the
+ * `mutation_outcome` fallback to `errors[0]`.
+ */
+function projectAdcpErrorEntry(entry: WireErrorEntry, body: unknown): AdcpErrorInfo {
+  const info: AdcpErrorInfo = { code: entry.code, message: entry.message || entry.code };
+  info.recovery = resolveRecovery(entry);
+  if (entry.field != null) info.field = entry.field;
+  if (entry.suggestion != null) info.suggestion = entry.suggestion;
+  if (entry.retry_after != null) {
+    info.retry_after = entry.retry_after;
+    info.retryAfterMs = entry.retry_after * MS_PER_SECOND;
+  }
+  if (entry.details != null) info.details = entry.details;
+  const mappedIssues = mapValidationIssues(entry.issues);
+  if (mappedIssues) info.issues = mappedIssues;
+  const buyerReason = mapBuyerReason(entry.buyer_reason);
+  if (buyerReason) info.buyer_reason = buyerReason;
+  const mutationOutcome = selectMutationOutcome(entry, body);
+  if (mutationOutcome) info.mutation_outcome = mutationOutcome;
+  return info;
 }
 
 /**
