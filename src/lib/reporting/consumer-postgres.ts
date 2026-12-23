@@ -10,6 +10,7 @@ import type {
   ReportingPendingConsumerStatusKey,
   ReportingPendingConsumerStatusStore,
   ReportingPersistenceLeaseFenceV1,
+  ReportingRevisionReadRotationV1,
 } from './reconciliation';
 
 const DEFAULT_PREFIX = 'adcp_reporting_consumer';
@@ -55,6 +56,8 @@ export interface ReportingChangesCheckpointV1 {
 
 export interface ReportingRevisionReadStateV1 {
   revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
   pendingStatusCursor?: string;
   retryRevisionId?: string;
   ledgerWalk?: ReportingLedgerWalkCheckpointV1;
@@ -795,6 +798,20 @@ function revisionReadState(value: ReportingRevisionReadStateV1): ReportingRevisi
   const state = jsonObject(value, 'revision read state', MAX_LEDGER_WALK_STATE_BYTES);
   if (state.revisionReadAfter !== undefined) {
     assertBoundedString(state.revisionReadAfter, 'revisionReadAfter', 512);
+  }
+  if (state.revisionReadNewest !== undefined) {
+    assertBoundedString(state.revisionReadNewest, 'revisionReadNewest', 512);
+  }
+  if (state.revisionReadRotation !== undefined) {
+    const { phase, unreadableAfter, integrityAfter } = state.revisionReadRotation;
+    if (!Number.isSafeInteger(phase) || phase < 0) {
+      throw new TypeError('revisionReadRotation.phase is invalid');
+    }
+    for (const position of [unreadableAfter, integrityAfter]) {
+      if (position === undefined) continue;
+      assertBoundedString(position.periodEnd, 'revisionReadRotation.periodEnd', 64);
+      assertBoundedString(position.reportingRevisionId, 'revisionReadRotation.reportingRevisionId', 512);
+    }
   }
   if (state.pendingStatusCursor !== undefined && !/^[a-f0-9]{64}$/.test(state.pendingStatusCursor)) {
     throw new TypeError('pendingStatusCursor is invalid');

@@ -3824,13 +3824,13 @@ describe('the buyer reads a revision when the seller lists it, not at the consum
         const runReads = reads.slice(firstRead);
 
         assert.equal(runReads.length, hourlyReadCapacity);
-        assert.equal(runReads[0], latestRevisionId, 'the newest PT5M revision owns the reserved read');
         assert.equal(
-          runReads[1],
+          runReads[0],
           revisions.get(expected[nextHistoricalPeriod].periodStart),
-          'the oldest pending revision follows the reserved read'
+          'the oldest pending revision takes the first read'
         );
-        nextHistoricalPeriod += hourlyReadCapacity - 1;
+        assert.equal(runReads[1], latestRevisionId, 'the newest PT5M revision takes the second read');
+        nextHistoricalPeriod += Math.ceil(hourlyReadCapacity / 2);
         assert.ok(
           result.postedConsumerStatuses.some(status => status.reportingRevisionId === latestRevisionId),
           'the newest PT5M revision is committed during its current hour'

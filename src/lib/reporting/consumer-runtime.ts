@@ -751,7 +751,6 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
     let probeTimedOut = false;
     let revisionReadState: ReportingRevisionReadStateV1 | undefined;
-    let lastRevisionRead: string | undefined;
     let interruptedRevisionRead: string | undefined;
     const persistRevisionReadState = async (state: ReportingRevisionReadStateV1): Promise<void> => {
       revisionReadState = state;
@@ -767,7 +766,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     const persistInterruptedRevisionRead = async (): Promise<void> => {
       if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
       await persistRevisionReadState({
-        ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
+        ...revisionReadPosition(revisionReadState),
         ...(revisionReadState?.pendingStatusCursor
           ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
           : {}),
@@ -871,7 +870,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const saveWalk = async (checkpoint: ReportingLedgerWalkCheckpointV1 | undefined) => {
         if (!accounts.has(accountKey) || leaseLost) return;
         await persistRevisionReadState({
-          ...(revisionReadState?.revisionReadAfter ? { revisionReadAfter: revisionReadState.revisionReadAfter } : {}),
+          ...revisionReadPosition(revisionReadState),
           ...(revisionReadState?.pendingStatusCursor
             ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
             : {}),
@@ -904,9 +903,6 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           runSignal,
           account.accountId,
           {
-            started(reportingRevisionId) {
-              lastRevisionRead = reportingRevisionId;
-            },
             interrupted(reportingRevisionId) {
               interruptedRevisionRead ??= reportingRevisionId;
             },
@@ -914,6 +910,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           withPageContext
         ),
         revisionReadAfter: revisionReadState?.revisionReadAfter,
+        revisionReadNewest: revisionReadState?.revisionReadNewest,
+        revisionReadRotation: revisionReadState?.revisionReadRotation,
         pendingStatusCursor: revisionReadState?.pendingStatusCursor,
         revisionReadPriority: revisionReadState?.retryRevisionId,
         revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
@@ -1005,9 +1003,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             ...((reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor)
               ? { pendingStatusCursor: reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor }
               : {}),
-            ...((lastRevisionRead ?? revisionReadState?.revisionReadAfter)
-              ? { revisionReadAfter: lastRevisionRead ?? revisionReadState?.revisionReadAfter }
-              : {}),
+            ...revisionReadPosition(reconciliation),
           });
         } catch (error) {
           if (isReportingConsumerPersistenceConflict(error)) {
@@ -1586,12 +1582,21 @@ function accountIdFromRequest(request: Pick<GetReportingStatusRequest, 'account'
   return accountId;
 }
 
+function revisionReadPosition(
+  source: Pick<ReportingRevisionReadStateV1, 'revisionReadAfter' | 'revisionReadNewest' | 'revisionReadRotation'> = {}
+): ReportingRevisionReadStateV1 {
+  return {
+    ...(source.revisionReadAfter ? { revisionReadAfter: source.revisionReadAfter } : {}),
+    ...(source.revisionReadNewest ? { revisionReadNewest: source.revisionReadNewest } : {}),
+    ...(source.revisionReadRotation ? { revisionReadRotation: source.revisionReadRotation } : {}),
+  };
+}
+
 function abortableClient(
   client: ReportingReconciliationClient,
   runtimeSignal: AbortSignal,
   expectedAccountId: string,
   revisionReadObserver?: {
-    started(reportingRevisionId: string): void;
     interrupted(reportingRevisionId: string): void;
   },
   withPageContext?: <T>(cursor: string | undefined, work: () => Promise<T>) => Promise<T>
@@ -1647,7 +1652,6 @@ function abortableClient(
             options?: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[1]
           ) => {
             runtimeSignal.throwIfAborted();
-            revisionReadObserver?.started(params.reporting_revision_id);
             try {
               return await client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) });
             } finally {
