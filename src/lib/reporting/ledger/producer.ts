@@ -75,6 +75,28 @@ const MAX_REVISION_OBJECTS = 10_000;
 const MAX_REVISION_BYTES = 64 * 1024 * 1024;
 const MAX_REVISION_ROWS = 1_000_000;
 
+const warnedUnitlessSpendOfferings = new Set<string>();
+
+function warnSpendWithoutCurrencyUnit(offerings: readonly ReportingSourceOfferingV1[]): void {
+  for (const offering of offerings) {
+    const spend = offering.metrics.find(metric => metric.name === 'spend');
+    if (!spend || spend.support === 'unavailable' || isCurrencyUnit(spend.unit)) continue;
+    const warningKey = `${offering.offeringId}\0${offering.contract.reportDefinitionSha256}`;
+    if (warnedUnitlessSpendOfferings.has(warningKey)) continue;
+    warnedUnitlessSpendOfferings.add(warningKey);
+    console.warn(
+      `[adcp/reporting] Reporting offering ${JSON.stringify(offering.offeringId)} declares no currency unit on its ` +
+        'spend metric, so its spend totals are published without a currency and buyers will refuse these reports. ' +
+        "After confirming which currency the source reports in, declare unit: 'currency' or the matching ISO 4217 " +
+        'code on that metric.'
+    );
+  }
+}
+
+function isCurrencyUnit(unit: string | undefined): boolean {
+  return unit === 'currency' || /^[A-Z]{3}$/.test(unit ?? '');
+}
+
 class ReportingSourceConfigurationError extends Error {}
 
 type ReportingPeriodRunResult = {
@@ -117,6 +139,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
     if (count > 64) throw new Error('Reporting status subscriber fanout exceeds 64');
     subscribersByAccount.set(subscriber.account_id, count);
   }
+  warnSpendWithoutCurrencyUnit(options.offerings);
 
   let producer: ReportingProducerV1;
   const runScheduledSubdayPeriod = async (input: {

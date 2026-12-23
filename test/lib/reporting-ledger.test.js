@@ -3703,6 +3703,195 @@ describe('seller reporting ledger', () => {
     }
   });
 });
+
+function offeringDeclaringSpend(offeringId, declaration, base = redactedReportingSourceOfferingV1) {
+  const metrics = base.metrics.map(metric => {
+    if (metric.name !== 'spend') return metric;
+    const { unit: _unit, ...undeclared } = metric;
+    return { ...undeclared, ...declaration };
+  });
+  return { ...base, offeringId, metrics };
+}
+
+function captureSpendWarnings(t) {
+  const warn = t.mock.method(console, 'warn', () => {});
+  return () => warn.mock.calls.map(call => String(call.arguments[0])).filter(message => message.includes('spend'));
+}
+
+async function publishOfficialThenCorrection(offeringId) {
+  const store = new MemoryLedgerStore();
+  const request = redactedReportingSourceRequestV1();
+  const { cadence, ...base } = redactedReportingSourceOfferingV1;
+  const offering = offeringDeclaringSpend(
+    offeringId,
+    {},
+    {
+      ...base,
+      publicationClass: 'AUTHORITATIVE',
+      revisionSemantics: 'official_with_declared_correction_policy',
+      finalization: {
+        schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
+        expectedAvailabilityLag: 'PT0S',
+        worstCaseAvailabilityLag: 'P1D',
+        triggerSupport: cadence.triggerSupport,
+        correctionWindow: 'P3D',
+        correctionPolicy: 'immutable_correction',
+      },
+    }
+  );
+  const anchor = Date.parse(request.period.start);
+  let publication = 0;
+  const source = createInlineReportingSourceExecutor(input => {
+    publication += 1;
+    return {
+      reporting_period: { start: input.start_date, end: input.end_date },
+      currency: 'USD',
+      media_buy_deliveries: [
+        {
+          media_buy_id: request.coverage.mediaBuyIds[0],
+          totals: { impressions: publication, spend: `${publication}.25` },
+        },
+      ],
+      data_through: input.end_date,
+      observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
+      is_final: true,
+      notification_type: publication === 1 ? 'final' : 'adjusted',
+    };
+  }, offering);
+  const producer = createReportingProducer({
+    store,
+    source,
+    offerings: [offering],
+    contact: { name: 'Reporting operations' },
+  });
+  await producer.installConfiguration({
+    account: request.account,
+    sourceScope: request.sourceScope,
+    delivery_config_id: request.delivery_config_id,
+    delivery_config_version: request.delivery_config_version,
+    offeringId: offering.offeringId,
+    report_definition_id: request.report_definition_id,
+    feedPurpose: 'billing',
+    requiredFinality: 'official',
+    finalityPolicy: {
+      policyId: 'fixture-source-final-v1',
+      basis: 'source_final',
+      sourceSignal: 'get_media_buy_delivery.is_final',
+    },
+    canonicalization: {
+      id: 'fixture-jcs-v1',
+      uri: request.contract.schemaUri,
+      sha256: request.contract.schemaSha256,
+      primaryKeys: ['media_buy_id'],
+    },
+    requestedMetrics: request.requestedMetrics,
+    requestedDimensions: request.requestedDimensions,
+    constituents: request.coverage.constituents,
+    mediaBuyIds: request.coverage.mediaBuyIds,
+    sourceTimezone: 'UTC',
+    schedule: {
+      anchor: request.period.start,
+      periodMilliseconds: 86_400_000,
+      deliverySlaMilliseconds: 0,
+      recoveryWindowMilliseconds: 3 * 86_400_000,
+      officialAfterMilliseconds: 0,
+      restatementMilliseconds: [2 * 86_400_000],
+    },
+    sourceSettings: request.sourceSettings,
+    contract: request.contract,
+  });
+  [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+  const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
+  await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+  await producer.runWorker({ now: () => new Date(anchor + 3 * 86_400_000), maxIterations: 2 });
+  const revisions = await store.listRevisions(obligation.reporting_obligation_id);
+  const adjustments = await store.listAdjustments(obligation.reporting_obligation_id);
+  return { revisions, adjustments };
+}
+
+describe('spend declared without a currency unit', () => {
+  test('warns once per offering at setup and says how to declare the currency', t => {
+    const spendWarnings = captureSpendWarnings(t);
+    const offerings = [
+      offeringDeclaringSpend('spend-without-unit', {}),
+      offeringDeclaringSpend('spend-with-a-non-currency-unit', { unit: 'dollars' }),
+    ];
+    for (let start = 0; start < 2; start += 1) {
+      createReportingProducer({
+        store: new MemoryLedgerStore(),
+        source: createInlineReportingSourceExecutor(() => [], offerings[0]),
+        offerings,
+        contact: { name: 'Reporting operations' },
+      });
+    }
+    const messages = spendWarnings();
+    assert.equal(messages.length, 2);
+    assert.match(messages[0], /"spend-without-unit"/);
+    assert.match(messages[0], /buyers will refuse/);
+    assert.match(messages[0], /unit: 'currency'/);
+    assert.match(messages[0], /ISO 4217/);
+    assert.match(messages[0], /confirming which currency the source reports in/);
+    assert.match(messages[1], /"spend-with-a-non-currency-unit"/);
+  });
+
+  test('stays quiet for a declared currency and for spend the source cannot report', t => {
+    const spendWarnings = captureSpendWarnings(t);
+    for (const offering of [
+      offeringDeclaringSpend('spend-in-obligation-currency', { unit: 'currency' }),
+      offeringDeclaringSpend('spend-in-a-named-currency', { unit: 'ZAR' }),
+      offeringDeclaringSpend('spend-unavailable', { support: 'unavailable', reason: 'The source has no spend' }),
+    ]) {
+      createReportingProducer({
+        store: new MemoryLedgerStore(),
+        source: createInlineReportingSourceExecutor(() => [], offering),
+        offerings: [offering],
+        contact: { name: 'Reporting operations' },
+      });
+    }
+    assert.deepEqual(spendWarnings(), []);
+  });
+
+  test('keeps the published totals, digests and correction references unitless', async t => {
+    captureSpendWarnings(t);
+    const { revisions, adjustments } = await publishOfficialThenCorrection('unitless-spend-published');
+    assert.equal(revisions.length, 1);
+    assert.equal(adjustments.length, 1);
+    const [official] = revisions;
+    const [correction] = adjustments;
+    const totals = [
+      { name: 'impressions', value: '1', value_type: 'integer' },
+      { name: 'spend', value: '1.25', value_type: 'decimal' },
+    ];
+    const digest = createHash('sha256')
+      .update(
+        canonicalJsonV1({
+          reporting_revision_id: official.reporting_revision_id,
+          row_count: 1,
+          control_totals: totals,
+          reporting_rows: official.rows,
+        })
+      )
+      .digest('hex');
+    assert.deepEqual(official.wireRevision.control_totals, totals);
+    assert.equal(official.binding.sha256, digest);
+    assert.equal(official.wireRevision.revision_content_sha256, digest);
+    assert.equal(correction.adjusts_reporting_revision_id, official.reporting_revision_id);
+    assert.equal(correction.wireAdjustment.adjusts_reporting_revision_id, official.reporting_revision_id);
+    assert.deepEqual(correction.wireAdjustment.control_total_deltas, [
+      { name: 'row_count', value: '0', value_type: 'integer' },
+      { name: 'impressions', value: '1', value_type: 'integer' },
+      { name: 'spend', value: '1', value_type: 'decimal' },
+    ]);
+  });
+
+  test('does not repeat the warning for each published report', async t => {
+    const spendWarnings = captureSpendWarnings(t);
+    const published = await publishOfficialThenCorrection('unitless-spend-warned-at-setup');
+    assert.equal(published.revisions.length + published.adjustments.length, 2);
+    assert.equal(spendWarnings().length, 1);
+  });
+});
+
 test('obligation claims can isolate and exclude a contended configuration generation', async () => {
   const store = new MemoryLedgerStore();
   const now = '2026-12-08T00:00:00.000Z';
