@@ -13,9 +13,7 @@
     "obligation-96edfce1e77916018f4d2c0db22822a0",
     "obligation-0ce1723093dd2f2b3053c5b5583204d0"
   ],
-  "secondPageObligationIds": [
-    "obligation-8b46585b180b8b71341d7020bb278ada"
-  ],
+  "secondPageObligationIds": ["obligation-8b46585b180b8b71341d7020bb278ada"],
   "expandedSnapshot": {
     "snapshotId": "dcccd00f-1a4c-4f30-bc9a-7d09df47b9d2",
     "ledgerAsOf": "2026-12-23T13:06:07.894Z",
@@ -57,10 +55,7 @@
         "offeringId": "fixture-daily-snapshot",
         "feedPurpose": "analytics",
         "installedAt": "2026-12-23T12:50:05.144Z",
-        "mediaBuyIds": [
-          "media-buy-0-8cfb6b7ca4bba5ed",
-          "media-buy-1-493581896a6a685a"
-        ],
+        "mediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
         "sourceScope": {
           "region": "test",
           "connection": "fixture-redacted"
@@ -107,15 +102,10 @@
         },
         "sourceTimezone": "UTC",
         "configurationId": "configuration-account-written-by-0-3-7",
-        "requestedMetrics": [
-          "impressions",
-          "spend"
-        ],
+        "requestedMetrics": ["impressions", "spend"],
         "requiredFinality": "snapshot",
         "delivery_config_id": "fixture-delivery-config",
-        "requestedDimensions": [
-          "media_buy_id"
-        ],
+        "requestedDimensions": ["media_buy_id"],
         "semanticFingerprint": "configuration-account-written-by-0-3-7",
         "report_definition_id": "delivery-daily-v1",
         "delivery_config_version": 1
@@ -207,10 +197,7 @@
         },
         "offeringId": "fixture-daily-snapshot",
         "feedPurpose": "analytics",
-        "mediaBuyIds": [
-          "media-buy-0-8cfb6b7ca4bba5ed",
-          "media-buy-1-493581896a6a685a"
-        ],
+        "mediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
         "sourceScope": {
           "region": "test",
           "connection": "fixture-redacted"
@@ -250,16 +237,11 @@
         ],
         "nextAttemptAt": "2099-01-01T00:00:00.000Z",
         "configurationId": "configuration-account-written-by-0-3-7",
-        "requestedMetrics": [
-          "impressions",
-          "spend"
-        ],
+        "requestedMetrics": ["impressions", "spend"],
         "requiredFinality": "snapshot",
         "delivery_config_id": "fixture-delivery-config",
         "publicationOffsets": [],
-        "requestedDimensions": [
-          "media_buy_id"
-        ],
+        "requestedDimensions": ["media_buy_id"],
         "report_definition_id": "delivery-daily-v1",
         "delivery_config_version": 1,
         "period": {
@@ -270,16 +252,10 @@
         "coverage": {
           "status": "full",
           "evaluatedAt": "2026-12-23T18:25:05.144Z",
-          "mediaBuyIds": [
-            "media-buy-0-8cfb6b7ca4bba5ed",
-            "media-buy-1-493581896a6a685a"
-          ],
+          "mediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
           "unknownMediaBuyIds": [],
           "unsupportedMediaBuyIds": [],
-          "fullyCoveredMediaBuyIds": [
-            "media-buy-0-8cfb6b7ca4bba5ed",
-            "media-buy-1-493581896a6a685a"
-          ],
+          "fullyCoveredMediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
           "partiallyCoveredMediaBuyIds": []
         },
         "createdAt": "2026-12-23T18:20:05.144Z",
@@ -326,10 +302,7 @@
         },
         "offeringId": "fixture-daily-snapshot",
         "feedPurpose": "analytics",
-        "mediaBuyIds": [
-          "media-buy-0-8cfb6b7ca4bba5ed",
-          "media-buy-1-493581896a6a685a"
-        ],
+        "mediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
         "sourceScope": {
           "region": "test",
           "connection": "fixture-redacted"
@@ -369,16 +342,11 @@
         ],
         "nextAttemptAt": "2099-01-01T00:00:00.000Z",
         "configurationId": "configuration-account-written-by-0-3-7",
-        "requestedMetrics": [
-          "impressions",
-          "spend"
-        ],
+        "requestedMetrics": ["impressions", "spend"],
         "requiredFinality": "snapshot",
         "delivery_config_id": "fixture-delivery-config",
         "publicationOffsets": [],
-        "requestedDimensions": [
-          "media_buy_id"
-        ],
+        "requestedDimensions": ["media_buy_id"],
         "report_definition_id": "delivery-daily-v1",
         "delivery_config_version": 1,
         "period": {
@@ -389,16 +357,10 @@
         "coverage": {
           "status": "full",
           "evaluatedAt": "2026-12-23T18:30:05.144Z",
-          "mediaBuyIds": [
-            "media-buy-0-8cfb6b7ca4bba5ed",
-            "media-buy-1-493581896a6a685a"
-          ],
+          "mediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
           "unknownMediaBuyIds": [],
           "unsupportedMediaBuyIds": [],
-          "fullyCoveredMediaBuyIds": [
-            "media-buy-0-8cfb6b7ca4bba5ed",
-            "media-buy-1-493581896a6a685a"
-          ],
+          "fullyCoveredMediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
           "partiallyCoveredMediaBuyIds": []
         },
         "createdAt": "2026-12-23T18:25:05.144Z",
@@ -445,10 +407,7 @@
         },
         "offeringId": "fixture-daily-snapshot",
         "feedPurpose": "analytics",
-        "mediaBuyIds": [
-          "media-buy-0-8cfb6b7ca4bba5ed",
-          "media-buy-1-493581896a6a685a"
-        ],
+        "mediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
         "sourceScope": {
           "region": "test",
           "connection": "fixture-redacted"
@@ -488,16 +447,11 @@
         ],
         "nextAttemptAt": "2099-01-01T00:00:00.000Z",
         "configurationId": "configuration-account-written-by-0-3-7",
-        "requestedMetrics": [
-          "impressions",
-          "spend"
-        ],
+        "requestedMetrics": ["impressions", "spend"],
         "requiredFinality": "snapshot",
         "delivery_config_id": "fixture-delivery-config",
         "publicationOffsets": [],
-        "requestedDimensions": [
-          "media_buy_id"
-        ],
+        "requestedDimensions": ["media_buy_id"],
         "report_definition_id": "delivery-daily-v1",
         "delivery_config_version": 1,
         "period": {
@@ -508,16 +462,10 @@
         "coverage": {
           "status": "full",
           "evaluatedAt": "2026-12-23T18:35:05.144Z",
-          "mediaBuyIds": [
-            "media-buy-0-8cfb6b7ca4bba5ed",
-            "media-buy-1-493581896a6a685a"
-          ],
+          "mediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
           "unknownMediaBuyIds": [],
           "unsupportedMediaBuyIds": [],
-          "fullyCoveredMediaBuyIds": [
-            "media-buy-0-8cfb6b7ca4bba5ed",
-            "media-buy-1-493581896a6a685a"
-          ],
+          "fullyCoveredMediaBuyIds": ["media-buy-0-8cfb6b7ca4bba5ed", "media-buy-1-493581896a6a685a"],
           "partiallyCoveredMediaBuyIds": []
         },
         "createdAt": "2026-12-23T18:30:05.144Z",
