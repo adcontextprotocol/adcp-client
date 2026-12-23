@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { rowStorageServiceOptionsForTest } = require('./helpers/reporting-row-storage-mode.js');
 const { generateKeyPairSync } = require('node:crypto');
 const { after, before, describe, test } = require('node:test');
+const { configurationFixture, obligationFixture } = require('./helpers/reporting-revision-slice-fixtures.js');
 
 process.env.NODE_ENV = 'test';
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
@@ -14,6 +15,7 @@ describe(
     let bootstrap;
     let pool;
     let service;
+    let createService;
     let webhookActivityScopeCalls = 0;
 
     before(async () => {
@@ -80,9 +82,8 @@ describe(
           key_ops: ['sign'],
         },
       };
-      service = await reporting.createPostgresReliableReportingProductionService({
+      const serviceOptions = {
         ...rowStorageServiceOptionsForTest(),
-        db: pool,
         namespace: 'reporting-production-test',
         publisherScope: 'reporting-production-test',
         acknowledgeIsolatedDatabase: true,
@@ -149,11 +150,95 @@ describe(
             revoke: async () => {},
           },
         },
+      };
+      createService = overrides =>
+        reporting.createPostgresReliableReportingProductionService({ ...serviceOptions, ...overrides });
+      service = await createService({
+        db: pool,
         applyMigrations: async migrations => {
           for (const migration of migrations) await pool.query(migration);
         },
       });
     });
+
+    async function readPeriodsAboveEightMebibytes(target, database) {
+      const { PostgresReportingLedgerStore } = require('@adcp/reporting-storage');
+      const store = new PostgresReportingLedgerStore(database, { acknowledgeIsolatedDatabase: true });
+      const accountId = 'account-large-snapshot';
+      const count = 100;
+      const periodMilliseconds = 3_600_000;
+      const anchor = Date.now() - count * periodMilliseconds - 60_000;
+      const instant = milliseconds => new Date(milliseconds).toISOString();
+      const schedule = {
+        anchor: instant(anchor),
+        periodMilliseconds,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: periodMilliseconds,
+      };
+      const configuration = {
+        ...configurationFixture('large-snapshot', accountId),
+        schedule,
+        installedAt: instant(anchor),
+      };
+      await store.putConfiguration(configuration);
+      const obligation = {
+        ...obligationFixture('large-snapshot', configuration),
+        period: { start: instant(anchor), end: instant(anchor + periodMilliseconds), sourceTimezone: 'UTC' },
+        scopeResolvedAt: instant(anchor + periodMilliseconds),
+        expectedAt: instant(anchor + periodMilliseconds),
+        recoveryDeadlineAt: instant(anchor + 2 * periodMilliseconds),
+        nextAttemptAt: '2099-01-01T00:00:00.000Z',
+        createdAt: instant(anchor),
+      };
+      await store.putObligation(obligation);
+      await database.query(
+        `INSERT INTO adcp_reporting_obligations
+           (obligation_id, configuration_id, account_id, period_ordinal, period_start, period_end,
+            next_attempt_at, state, semantic_fingerprint, data, created_at)
+         SELECT obligation_id || '-' || n, configuration_id, account_id, n,
+                period_start + n * INTERVAL '1 hour', period_end + n * INTERVAL '1 hour',
+                next_attempt_at, state, semantic_fingerprint || '-' || n,
+                data || jsonb_build_object(
+                  'reporting_obligation_id', obligation_id || '-' || n,
+                  'periodOrdinal', n,
+                  'period', jsonb_build_object(
+                    'start', to_char((period_start + n * INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                    'end', to_char((period_end + n * INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                    'sourceTimezone', 'UTC'),
+                  'semanticFingerprint', semantic_fingerprint || '-' || n,
+                  'sizeEvidence', repeat(md5(n::text), 3072)),
+                created_at
+           FROM adcp_reporting_obligations, generate_series(1, $2::int - 1) n
+          WHERE obligation_id = $1`,
+        [obligation.reporting_obligation_id, count]
+      );
+
+      const account = { account_id: accountId };
+      const request = {
+        account,
+        view: 'periods',
+        period: { start: instant(anchor), end: instant(anchor + count * periodMilliseconds) },
+        pagination: { max_results: 60 },
+      };
+      const first = await target.platform.getReportingStatus(request, { account });
+      assert.equal(first.errors, undefined, JSON.stringify(first.errors));
+      const second = await target.platform.getReportingStatus(
+        { ...request, pagination: { max_results: 60, cursor: first.pagination.cursor } },
+        { account }
+      );
+      const stored = await database.query(
+        `SELECT sum(shard.byte_count)::int AS bytes
+           FROM adcp_reporting_snapshot_shards shard
+           JOIN adcp_reporting_snapshots snapshot USING (snapshot_id)
+          WHERE snapshot.account_id = $1`,
+        [accountId]
+      );
+
+      assert.equal(first.pagination.total_count, count);
+      assert.equal(first.periods.length + second.periods.length, count);
+      assert.equal(second.ledger_snapshot_id, first.ledger_snapshot_id);
+      assert.ok(stored.rows[0].bytes > 8 * 1024 * 1024, `stored ${stored.rows[0].bytes} shard bytes`);
+    }
 
     after(async () => {
       await service?.stop();
@@ -342,6 +427,27 @@ describe(
           }),
         /requires accounts\.list/
       );
+    });
+
+    test('serves a periods snapshot above 8 MiB on a schema built through applyMigrations', async () => {
+      await readPeriodsAboveEightMebibytes(service, pool);
+    });
+
+    test('serves a periods snapshot above 8 MiB on a schema built from setup.migrations', async () => {
+      const { Pool } = require('pg');
+      const hostSchema = `${schema}_host_applied`;
+      await bootstrap.query(`CREATE SCHEMA "${hostSchema}"`);
+      const hostPool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${hostSchema}"` });
+      let hostService;
+      try {
+        for (const migration of service.setup.migrations) await hostPool.query(migration);
+        hostService = await createService({ db: hostPool });
+        await readPeriodsAboveEightMebibytes(hostService, hostPool);
+      } finally {
+        await hostService?.stop();
+        await hostPool.end();
+        await bootstrap.query(`DROP SCHEMA IF EXISTS "${hostSchema}" CASCADE`);
+      }
     });
   }
 );

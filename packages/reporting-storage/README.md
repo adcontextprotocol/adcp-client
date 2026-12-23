@@ -83,23 +83,37 @@ SDK's `python -m adcp migrate` uses), so concurrent runners serialize. `migrate(
 `pendingMigrations(pool)` and `migrations()` are the same operations in code. Startup never changes the schema:
 `storage.checkSchema()` names the pending versions and this command.
 
-| Version | Name                                    | Contents (the deprecated constant that holds the same SQL)                                                              |
-| ------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| 0001    | `adcp_state`                            | principal records and reporting-subscription engine state (`ADCP_STATE_MIGRATION` from `@adcp/sdk/server`)              |
-| 0002    | `reporting_ledger`                      | the ledger (`REPORTING_LEDGER_MIGRATION`)                                                                               |
-| 0003    | `reporting_ledger_finality_fence`       | **stopped-worker:** fences pre-SDK-14 writers (`REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION`)                      |
-| 0004    | `reporting_row_storage`                 | row storage, PostgreSQL 13+ (`REPORTING_ROW_STORAGE_MIGRATION`)                                                         |
-| 0005    | `reporting_ledger_changes`              | the host change feed, PostgreSQL 13+ (`REPORTING_LEDGER_CHANGES_MIGRATION`)                                             |
-| 0006    | `reporting_managed_delivery`            | managed delivery (`REPORTING_MANAGED_DELIVERY_MIGRATION`)                                                               |
-| 0007    | `reporting_object_writes`               | the GCS write fence (`REPORTING_OBJECT_WRITE_MIGRATION`, `REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION`)                  |
-| 0008    | `reporting_consumer`                    | the buyer consumer (`REPORTING_CONSUMER_POSTGRES_MIGRATION` from `@adcp/sdk/reporting/consumer`)                        |
-| 0009    | `reporting_orphan_collector_fence`      | the orphan collector's ownership fence (`REPORTING_ORPHAN_FENCE_MIGRATION`); needed before orphan collection can delete |
-| 0010    | `reporting_row_binding_id_bounds`       | `row_binding_id` widened to AdCP's 255-character identifier bound (`REPORTING_ROW_BINDING_ID_BOUND_MIGRATION`)          |
-| 0011    | `reporting_row_sets_drop_obligation_fk` | drops the core-ledger foreign key from shared row sets so other SDKs can write them (inline SQL, no constant)           |
-| 0012    | `reporting_issue_events`                | the issue-event outbox the `issueObserver` reads; additive (`REPORTING_ISSUE_EVENTS_MIGRATION`)                         |
+| Version | Name                                          | Contents (the deprecated constant that holds the same SQL)                                                                 |
+| ------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| 0001    | `adcp_state`                                  | principal records and reporting-subscription engine state (`ADCP_STATE_MIGRATION` from `@adcp/sdk/server`)                 |
+| 0002    | `reporting_ledger`                            | the ledger (`REPORTING_LEDGER_MIGRATION`)                                                                                  |
+| 0003    | `reporting_ledger_finality_fence`             | **stopped-worker:** fences pre-SDK-14 writers (`REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION`)                         |
+| 0004    | `reporting_row_storage`                       | row storage, PostgreSQL 13+ (`REPORTING_ROW_STORAGE_MIGRATION`)                                                            |
+| 0005    | `reporting_ledger_changes`                    | the host change feed, PostgreSQL 13+ (`REPORTING_LEDGER_CHANGES_MIGRATION`)                                                |
+| 0006    | `reporting_managed_delivery`                  | managed delivery (`REPORTING_MANAGED_DELIVERY_MIGRATION`)                                                                  |
+| 0007    | `reporting_object_writes`                     | the GCS write fence (`REPORTING_OBJECT_WRITE_MIGRATION`, `REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION`)                     |
+| 0008    | `reporting_consumer`                          | the buyer consumer (`REPORTING_CONSUMER_POSTGRES_MIGRATION` from `@adcp/sdk/reporting/consumer`)                           |
+| 0009    | `reporting_orphan_collector_fence`            | the orphan collector's ownership fence (`REPORTING_ORPHAN_FENCE_MIGRATION`); needed before orphan collection can delete    |
+| 0010    | `reporting_row_binding_id_bounds`             | `row_binding_id` widened to AdCP's 255-character identifier bound (`REPORTING_ROW_BINDING_ID_BOUND_MIGRATION`)             |
+| 0011    | `reporting_row_sets_drop_obligation_fk`       | drops the core-ledger foreign key from shared row sets so other SDKs can write them (inline SQL, no constant)              |
+| 0012    | `reporting_issue_events`                      | the issue-event outbox the `issueObserver` reads; additive (`REPORTING_ISSUE_EVENTS_MIGRATION`)                            |
+| 0013    | `reporting_revision_slice_history`            | version marker only; creates nothing (`REPORTING_REVISION_SLICE_HISTORY_MIGRATION`)                                        |
+| 0014    | `reporting_ledger_snapshot_shards`            | bounded snapshot shards for ledger status reads (`REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION`)                             |
+| 0015    | `reporting_consumer_status_snapshot_scope`    | concurrent index for consumer status snapshot reads (`REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION`)                 |
+| 0016    | `reporting_revision_slice_history_trigger`    | a trigger for 0.4.0 to 0.5.3 workers, only where their table exists (`REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION`) |
+| 0017    | `reporting_obligation_tombstone_period_scope` | concurrent index of retired obligations by account and period (`REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION`)    |
 
 A schema set up by applying those constants by hand migrates cleanly: the statements are idempotent, re-run as no-ops,
 and the versions are recorded. The constants stay exported as deprecated re-exports for one beta.
+
+If you apply the SQL yourself, include `REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION` with the ledger (`store.migrations`
+and `service.setup.migrations` list it), and run the concurrent index statements of `0015` and `0017` outside a
+transaction. The [upgrade notes](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/migration-reporting-storage-package.md#slice-history-and-older-workers-storage-06-migrations-0013-0016-and-0017)
+show how to recover the `0017` index after a failed run.
+
+Do not run 0.4.0 to 0.5.3 against a database that has no `adcp_reporting_revision_slice_history` table, including
+as a rollback. See [the slice-history upgrade notes](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/migration-reporting-storage-package.md#slice-history-and-older-workers-storage-06-migrations-0013-0016-and-0017)
+before running older workers beside this release.
 
 Two migrations are configured per deployment and stay outside the versioned set: `REPORTING_NOTIFICATION_ACTIVITY_MIGRATION`
 (`@adcp/reporting-storage/notifications`, table names are configurable) and `REPORTING_WAREHOUSE_SINK_MIGRATION`
