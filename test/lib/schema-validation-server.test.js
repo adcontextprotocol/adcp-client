@@ -6,12 +6,16 @@ const assert = require('node:assert');
 
 const { InMemoryStateStore } = require('../../dist/lib/index.js');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5/index.js');
+const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/index.js');
 
-async function callTool(server, toolName, params) {
-  const raw = await server.dispatchTestRequest({
-    method: 'tools/call',
-    params: { name: toolName, arguments: params ?? {} },
-  });
+async function callTool(server, toolName, params, clientId) {
+  const raw = await server.dispatchTestRequest(
+    {
+      method: 'tools/call',
+      params: { name: toolName, arguments: params ?? {} },
+    },
+    clientId ? { authInfo: { token: 'redacted', clientId, scopes: [] } } : undefined
+  );
   return raw;
 }
 
@@ -19,6 +23,18 @@ const VALID_GET_PRODUCTS = {
   brief: 'test campaign',
   promoted_offering: 'shoes',
   buying_mode: 'brief',
+};
+
+// refine_proposals is defined from AdCP 3.2.
+const PROPOSAL_NEGOTIATION_ADCP_VERSION = '3.2.7';
+const IDEMPOTENCY_TTL_SECONDS = 3600;
+const REFINING_BUYER = 'buyer-a';
+// `refinements` must hold at least one entry, so the refinement validator rejects it.
+const EMPTY_REFINE_PROPOSALS = {
+  adcp_version: '3.2',
+  adcp_major_version: 3,
+  idempotency_key: 'empty-refinements-key-0001',
+  refinements: [],
 };
 
 describe('createAdcpServer validation middleware', () => {
@@ -114,6 +130,46 @@ describe('createAdcpServer validation middleware', () => {
       test('get_adcp_capabilities', async () => {
         const res = await callTool(strictServer({}), 'get_adcp_capabilities', { protocols: ['not_a_protocol'] });
         assertRequestSchemaRejection(res, 'protocols[0]');
+      });
+
+      // frameworkRequestRejectionCode carves refine_proposals out: its
+      // validator mixes shape checks with business rules, so it keeps
+      // VALIDATION_ERROR while a sibling spec tool on the same server flips.
+      test('refine_proposals keeps VALIDATION_ERROR while get_products answers INVALID_REQUEST', async () => {
+        const handlerCalls = [];
+        const server = strictServer({
+          adcpVersion: PROPOSAL_NEGOTIATION_ADCP_VERSION,
+          idempotency: createIdempotencyStore({
+            backend: memoryBackend({ sweepIntervalMs: 0 }),
+            ttlSeconds: IDEMPOTENCY_TTL_SECONDS,
+          }),
+          resolveIdempotencyPrincipal: ctx => ctx.proposalRefinementScope?.principal_id,
+          mediaBuy: {
+            getProducts: async () => {
+              handlerCalls.push('get_products');
+              return { products: [] };
+            },
+          },
+          proposalNegotiation: {
+            capabilities: { supported_dimensions: [] },
+            resolveScope: ctx => ({ tenant_id: 'seller-tenant', principal_id: ctx.authInfo.clientId }),
+            refineProposals: async () => {
+              handlerCalls.push('refine_proposals');
+              return { status: 'completed', results: [], products: [] };
+            },
+          },
+        });
+
+        const refine = await callTool(server, 'refine_proposals', EMPTY_REFINE_PROPOSALS, REFINING_BUYER);
+        assert.strictEqual(refine.isError, true, JSON.stringify(refine.structuredContent));
+        const refineError = refine.structuredContent.adcp_error;
+        assert.strictEqual(refineError.code, 'VALIDATION_ERROR');
+        assert.strictEqual(refineError.field, 'refinements');
+        assert.strictEqual(refineError.details.side, 'request');
+
+        const products = await callTool(server, 'get_products', {}, REFINING_BUYER);
+        assertRequestSchemaRejection(products, 'buying_mode');
+        assert.deepStrictEqual(handlerCalls, []);
       });
     });
   });
