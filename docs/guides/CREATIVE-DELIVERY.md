@@ -190,20 +190,6 @@ legacy sizes. Assignments for other creatives do not assign the library upload.
 Explicit `assign`, `replace`, and `merge` entries in `assignment_operations`
 also require the creative to fit their target packages; `unassign` does not.
 
-Explicit assignments are all-or-nothing: a creative that fits some assigned
-packages and not others is refused whole, and nothing is sent for the packages
-it fits. The SDK never drops an assignment the caller asked for. Instead the
-`CreativeFormatProjectionError` names both sides in
-`details.fitting_package_ids` (packages whose fit verdict is not
-`does_not_fit`) and `details.non_fitting_package_ids`, and the message repeats
-them. A 300x600 creative assigned to 320x50, 300x250 and 300x600 packages is
-refused with `fitting_package_ids: ['C']`; re-syncing with only that
-assignment sends it as `display_300x600_html`. On the legacy wire the fitting
-packages must still share one `format_id`. Whether a seller should instead
-accept the fitting assignments and report the others in `assignment_errors`
-is an open spec question
-([adcontextprotocol/adcp#8738](https://github.com/adcontextprotocol/adcp/issues/8738)).
-
 So a VAST creative assigned to nine packages declaring `video_vast` at 940x529
 and three declaring an unsized `video_vast` is sent once as
 `{ id: 'video_vast', width: 940, height: 529 }`, and when no package states a
@@ -221,6 +207,24 @@ package checks the creative against its own `format_kind` and `params`, so
 there is no shared identity to agree on and canonical delivery is unchanged.
 A peer whose support is `unknown` receives the legacy projection (see above),
 so its multi-package creatives are reconciled the same way.
+
+Explicit assignments are all-or-nothing: a creative that fits some assigned
+packages and not others is refused whole, and nothing is sent for the packages
+it fits. The SDK never drops an assignment the caller asked for. Instead the
+`CreativeFormatProjectionError` names both sides in
+`details.fitting_package_ids` (packages whose fit verdict is not
+`does_not_fit`) and `details.non_fitting_package_ids`, and the message repeats
+them. Both lists cover only assigned packages the request supplied selector
+containers for. A 300x600 creative assigned to packages A (320x50), B
+(300x250) and C (300x600) is refused with `fitting_package_ids: ['C']` and
+`non_fitting_package_ids: ['A', 'B']`; re-syncing with only the assignment to
+C sends it as `display_300x600_html`. `fitCreativeToPackages` reports the same
+lists in `refusal.conflicts`. On the legacy wire the fitting packages must
+still share one `format_id`. The error's `reason` property holds the message
+without its operation and creative prefix. Whether a seller should instead
+accept the fitting assignments and report the others in `assignment_errors`
+is an open spec question
+([adcontextprotocol/adcp#8738](https://github.com/adcontextprotocol/adcp/issues/8738)).
 
 Canonical creatives assigned to multiple packages need selector evidence or a
 resolver answer for every package; a missing package cannot borrow another

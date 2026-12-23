@@ -782,7 +782,9 @@ export class CreativeFormatProjectionError extends Error {
        * refuse it (verdict `fits`, `fits_with_adaptation` or
        * `insufficient_facts`, which the seller still validates). Re-syncing
        * with only these assignments passes the fit check; on the legacy wire
-       * they must still share one `format_id`.
+       * they must still share one `format_id`. Both lists cover only assigned
+       * packages the request supplied selector containers for: an assigned
+       * package without one is in neither list.
        */
       fitting_package_ids?: readonly string[];
       /** Set with `fitting_package_ids`: the assigned packages whose fit verdict is `does_not_fit`. */
@@ -3558,25 +3560,25 @@ function withAssignedPackageFit(
   error: CreativeFormatProjectionError,
   perPackage: readonly CreativePackageFit[]
 ): CreativeFormatProjectionError {
-  const nonFitting = perPackage.filter(item => item.verdict === 'does_not_fit').map(item => item.package_id);
-  if (nonFitting.length === 0) return error;
+  const failed = perPackage.filter(item => item.verdict === 'does_not_fit');
+  if (failed.length === 0) return error;
+  const nonFitting = failed.map(item => item.package_id);
   const fitting = perPackage.filter(item => item.verdict !== 'does_not_fit').map(item => item.package_id);
   const quote = (ids: readonly string[]) => ids.map(id => JSON.stringify(id)).join(', ');
   const fitReason =
     fitting.length > 0
       ? `the creative fits assigned packages ${quote(fitting)} but not ${quote(nonFitting)}`
       : `the creative fits none of the assigned packages ${quote(nonFitting)}`;
-  return new CreativeFormatProjectionError(
-    error.operation,
-    error.creativeId,
-    `${error.reason}; ${fitReason}; inspect details.fitting_package_ids and details.non_fitting_package_ids`,
-    {
-      package_refs: error.details?.package_refs ?? [],
-      ...error.details,
-      fitting_package_ids: fitting,
-      non_fitting_package_ids: nonFitting,
-    }
-  );
+  // Errors raised before package resolution carry no refs; report the fit reasons instead of an empty list.
+  const packageRefs =
+    error.details?.package_refs ??
+    failed.map(item => ({ package_id: item.package_id, reason: item.reasons.map(reason => reason.code).join(', ') }));
+  return new CreativeFormatProjectionError(error.operation, error.creativeId, `${error.reason}; ${fitReason}`, {
+    ...error.details,
+    package_refs: packageRefs,
+    fitting_package_ids: fitting,
+    non_fitting_package_ids: nonFitting,
+  });
 }
 
 function decideCreativePackageFit(
@@ -3812,18 +3814,18 @@ function decideCreativePackageFit(
             details
           ),
         };
-      return {
-        result,
-        error: withAssignedPackageFit(
-          new CreativeFormatProjectionError(
-            'sync_creatives',
-            String(creative.creative_id),
-            'creative does not fit every package',
-            details
-          ),
-          result.perPackage
+      const error = withAssignedPackageFit(
+        new CreativeFormatProjectionError(
+          'sync_creatives',
+          String(creative.creative_id),
+          'creative does not fit every package',
+          details
         ),
-      };
+        result.perPackage
+      );
+      // Fit callers get the same package split as sync callers.
+      result.refusal = { ...result.refusal, conflicts: error.details };
+      return { result, error };
     }
     const mode = wireMode === 'canonical' ? 'canonical' : 'legacy';
     if (mode === 'legacy') {

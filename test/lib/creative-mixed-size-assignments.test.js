@@ -64,6 +64,7 @@ for (const mode of ['legacy', 'unknown']) {
     assert.deepEqual(error.details.fitting_package_ids, ['C']);
     assert.deepEqual(error.details.non_fitting_package_ids, ['A', 'B']);
     assert.match(error.message, /fits assigned packages "C" but not "A", "B"/);
+    assert.equal(error.message.match(/inspect details/g).length, 1);
     assert.deepEqual(
       error.details.package_refs.map(entry => entry.package_id),
       ['A', 'B', 'C']
@@ -114,6 +115,23 @@ for (const mode of ['legacy', 'unknown']) {
     assert.match(error.message, /fits none of the assigned packages "A", "B"/);
   });
 
+  test(`explicit assignments: a single non-fitting package reports its fit reasons as package refs on ${mode} wire`, () => {
+    const error = projectionError(() =>
+      projectSyncCreativesForDelivery(
+        { creatives: [HALF_PAGE_CREATIVE], assignments: assignTo(['A']) },
+        LEGACY_PACKAGES,
+        mode
+      )
+    );
+    assert.deepEqual(error.details.fitting_package_ids, []);
+    assert.deepEqual(error.details.non_fitting_package_ids, ['A']);
+    assert.deepEqual(
+      error.details.package_refs.map(entry => entry.package_id),
+      ['A']
+    );
+    assert.match(error.details.package_refs[0].reason, /size_mismatch/);
+  });
+
   test(`library sync: a mixed-size buy still sends the creative without a package split on ${mode} wire`, () => {
     const result = projectSyncCreativesForDelivery({ creatives: [HALF_PAGE_CREATIVE] }, LEGACY_PACKAGES, mode);
     assert.deepEqual(result.creatives[0].format_id, sizedRef(300, 600));
@@ -149,4 +167,14 @@ test('explicit assignments: a creative assigned only to packages it fits is sent
   );
   assert.equal(result.creatives[0].format_kind, 'display_tag');
   assert.deepEqual(result.assignments, assignments);
+});
+
+test('explicit assignments: the fit API reports the package split on canonical wire', () => {
+  const fit = fitCreativeToPackages(HALF_PAGE_CREATIVE, CANONICAL_PACKAGES, {
+    adcpVersion: ADCP_VERSION,
+    wireMode: 'canonical',
+  });
+  assert.equal(fit.refusal.code, 'package_does_not_fit');
+  assert.deepEqual(fit.refusal.conflicts.fitting_package_ids, ['C']);
+  assert.deepEqual(fit.refusal.conflicts.non_fitting_package_ids, ['A', 'B']);
 });
