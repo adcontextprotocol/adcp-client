@@ -202,6 +202,7 @@ import {
 import { childTaskOptions, getTaskOperationId, withTaskDeadline } from './task-deadline';
 import { createMCPRequestHeaders } from '../auth';
 import { isAbortOrTimeoutError } from '../protocols/abort';
+import { describeTransportErrorCause } from '../protocols/transport-error-cause';
 import { getSignedRequestRejection } from '../protocols/signedRequestRejection';
 import { withAmbientIdentityHeaders } from '../protocols/mcp-call-context';
 import { ProtocolClient, normalizeTransportOptions } from '../protocols';
@@ -4484,6 +4485,7 @@ export class SingleAgentClient {
     let first401Error: unknown;
     let firstWorkingUrl: string | undefined;
     let providedUriTransientError: MCPNegotiationTransportError | undefined;
+    let providedUriTransportFailure: unknown;
 
     // Test each URL
     for (const url of uniqueUrls) {
@@ -4508,7 +4510,10 @@ export class SingleAgentClient {
       // The registered URL answered the version-negotiation probe with a
       // transient HTTP failure (502/503/504, ...): the seller is down, which
       // says nothing about whether agent_uri is the MCP endpoint.
-      if (url === providedUri) providedUriTransientError ??= MCPNegotiationTransportError.from(result.error, url);
+      if (url === providedUri) {
+        providedUriTransientError ??= MCPNegotiationTransportError.from(result.error, url);
+        if (describeTransportErrorCause(result.error)) providedUriTransportFailure = result.error;
+      }
     }
 
     if (firstWorkingUrl) {
@@ -4560,7 +4565,10 @@ export class SingleAgentClient {
         `The SDK auto-appends /mcp and /mcp/ (plus a trailing-slash variant) ` +
         `to the provided path. If your server exposes MCP at a different path ` +
         `(e.g. /api/mcp, /v1/mcp) or uses legacy SSE at /sse, register that ` +
-        `exact path as agent_uri.`
+        `exact path as agent_uri.`,
+      // Keep a transport failure (DNS, TLS, refused, ...) of the registered
+      // URL readable through describeTransportErrorCause (adcp-client#3905).
+      providedUriTransportFailure === undefined ? undefined : { cause: providedUriTransportFailure }
     );
   }
 
@@ -11470,10 +11478,12 @@ export class SingleAgentClient {
       // and the contract the internal executor already upholds for network
       // errors. attachMatch ensures the fluent .match() API works on this path.
       const errorMessage = error instanceof Error ? error.message : String(error);
+      const transportCause = describeTransportErrorCause(error);
       return attachMatch({
         success: false as const,
         status: 'failed' as const,
         error: errorMessage,
+        ...(transportCause && { transportCause }),
         metadata: {
           taskId: crypto.randomUUID(),
           taskName,

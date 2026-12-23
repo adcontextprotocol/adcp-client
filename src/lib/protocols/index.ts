@@ -98,6 +98,8 @@ export type {
   TransportActivityType,
   TransportResponseOutcome,
 } from './transportDiagnostics';
+export { describeTransportErrorCause } from './transport-error-cause';
+export type { TransportErrorCause, TransportFailureClass } from './transport-error-cause';
 
 export type VersionEnvelopeMode = 'auto' | 'none' | 'major-only';
 

@@ -254,6 +254,8 @@ export interface Activity {
   status?: string;
   /**
    * Aborted status changes carry error, plus error_name and error_code when available.
+   * Failed status changes from a transport failure also carry `transport_cause`
+   * (a {@link import('../protocols/transport-error-cause').TransportErrorCause}).
    * Full AdCP response payload. Populated on `webhook_received` and
    * protocol/status events. INTENTIONALLY omitted on `webhook_duplicate`
    * to avoid re-logging potentially-sensitive data on every retry — the

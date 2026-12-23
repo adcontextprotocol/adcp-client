@@ -744,6 +744,7 @@ export interface TaskResultCompleted<T> extends TaskResultBase<T> {
   error?: undefined;
   adcpError?: undefined;
   errorInstance?: undefined;
+  transportCause?: undefined;
   correlationId?: undefined;
   deferred?: undefined;
   submitted?: undefined;
@@ -767,6 +768,7 @@ export interface TaskResultIntermediate<T> extends TaskResultBase<T> {
   error?: undefined;
   adcpError?: undefined;
   errorInstance?: undefined;
+  transportCause?: undefined;
   correlationId?: undefined;
   /** Present only for a safely resumable live A2A pause or explicit client deferral. */
   deferred?: DeferredContinuation<T>;
@@ -806,6 +808,16 @@ export interface TaskResultFailure<T> extends TaskResultBase<T> {
    * `challenge`, `oauthMetadata` and `responseBody`) are untrusted text.
    */
   errorInstance?: import('../errors').ADCPError;
+  /**
+   * Code and class of the failure, when the call failed at the transport
+   * layer. Node's `fetch` reports every such failure as `fetch failed`; this
+   * carries the code from the error's `cause` chain and a
+   * {@link import('../protocols/transport-error-cause').TransportFailureClass},
+   * which says whether the request may have been delivered. Holds identifiers
+   * only, never the cause's message. Absent when the failure is not a
+   * recognised transport failure.
+   */
+  transportCause?: import('../protocols/transport-error-cause').TransportErrorCause;
   /** Correlation ID from the error response context, for tracing across agents */
   correlationId?: string;
   deferred?: undefined;

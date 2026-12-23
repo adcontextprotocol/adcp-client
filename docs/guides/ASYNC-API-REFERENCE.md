@@ -275,6 +275,8 @@ interface TaskResult<T = any> {
   data?: T;
   /** Error message (if failed) */
   error?: string;
+  /** Code and class of the failure (if failed at the transport layer) */
+  transportCause?: TransportErrorCause;
   /** Deferred continuation (client needs time for input) */
   deferred?: DeferredContinuation<T>;
   /** Submitted continuation (server needs time for processing) */
@@ -656,6 +658,52 @@ type ADCPStatus = typeof ADCP_STATUS[keyof typeof ADCP_STATUS];
 ---
 
 ## Error Types
+
+### Transport failures
+
+Node's `fetch` reports every transport failure as `fetch failed`; the reason
+sits in `error.cause`. A failed result carries it as `transportCause`, and the
+failed `status_change` activity as `payload.transport_cause`:
+
+```typescript
+interface TransportErrorCause {
+  classification:
+    | 'dns' // ENOTFOUND, EAI_AGAIN
+    | 'tls' // CERT_HAS_EXPIRED, UNABLE_TO_VERIFY_LEAF_SIGNATURE, ERR_TLS_*
+    | 'connect_timeout' // UND_ERR_CONNECT_TIMEOUT, ETIMEDOUT, ERR_SOCKET_CONNECTION_TIMEOUT
+    | 'connection_refused' // ECONNREFUSED
+    | 'connection_reset' // ECONNRESET, EPIPE, UND_ERR_SOCKET
+    | 'timeout' // UND_ERR_HEADERS_TIMEOUT, UND_ERR_BODY_TIMEOUT
+    | 'network'; // EHOSTUNREACH, ENETUNREACH
+  code: string;
+  name?: string; // e.g. 'ConnectTimeoutError'
+}
+```
+
+`dns`, `tls`, `connect_timeout`, `connection_refused` and `network` mean the
+request was not delivered. `connection_reset` and `timeout` mean it may have
+been, and the agent may have acted on it: retry a mutation only with the same
+idempotency key.
+
+It holds identifiers only, never the cause's message, so it is safe to log.
+It is absent when the failure is not a recognised transport failure. For an
+error you catch yourself (an A2A call or MCP endpoint discovery can throw), use
+`describeTransportErrorCause(error)`:
+
+```typescript
+import { describeTransportErrorCause } from '@adcp/sdk';
+
+const result = await agent.getProducts(params);
+if (!result.success && result.transportCause?.classification === 'dns') {
+  // The agent host does not resolve: a configuration problem, not a seller outage.
+}
+
+try {
+  await agent.getProducts(params);
+} catch (error) {
+  const cause = describeTransportErrorCause(error); // undefined if not a transport failure
+}
+```
 
 ### InputRequiredError
 

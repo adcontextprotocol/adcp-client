@@ -42,6 +42,7 @@ import {
 } from './mcp-scope';
 import { terminateSessionBestEffort } from './session-termination';
 import { sharedLegacyJsonSchemaValidator } from './mcp-schema-validator';
+import { describeTransportErrorCause } from './transport-error-cause';
 import {
   applyMCPCallHeaders,
   isCorrelationHeader,
@@ -766,6 +767,25 @@ function httpStatusOf(error: unknown, depth = 0): number | undefined {
 }
 
 /**
+ * The SSE client reports a network failure as `SSE error: TypeError: fetch
+ * failed: ...`, a string with no `cause`. When the StreamableHTTP attempt
+ * against the same URL failed at the transport layer and SSE got no HTTP
+ * answer either, keep that failure as the SSE error's `cause` so callers can
+ * still read the code (adcp-client#3905).
+ *
+ * @internal Exported for tests. Not part of the public API.
+ */
+export function keepTransportFailureAsCause(sseError: unknown, streamableError: unknown): void {
+  if (!(sseError instanceof Error) || sseError.cause !== undefined) return;
+  if (httpStatusOf(sseError) !== undefined || !describeTransportErrorCause(streamableError)) return;
+  try {
+    Object.defineProperty(sseError, 'cause', { value: streamableError, enumerable: false, configurable: true });
+  } catch {
+    // A frozen error keeps its own shape; the failure is still reported.
+  }
+}
+
+/**
  * Options for MCP tool calls with OAuth support
  */
 export interface MCPCallOptions extends MCPConnectionPolicy {
@@ -1025,6 +1045,7 @@ async function connectMCPWithFallbackImpl(
       } catch {
         /* ignore */
       }
+      keepTransportFailureAsCause(sseError, error);
       throw sseError;
     }
     debugLogs.push({

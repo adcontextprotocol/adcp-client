@@ -26,6 +26,7 @@ import type {
 import { ADCP_VERSION, type AdcpVersion } from '../version';
 import { resolveAdcpVersion } from '../utils/adcp-version-config';
 import { extractAdcpErrorInfo } from '../utils/error-extraction';
+import { describeTransportErrorCause } from '../protocols/transport-error-cause';
 import { ConfigurationManager } from './ConfigurationManager';
 import { CreativeAgentClient, STANDARD_CREATIVE_AGENTS } from './CreativeAgentClient';
 import type { LegacyCreativeFormat } from './CreativeAgentClient';
@@ -137,12 +138,14 @@ export class AgentCollection {
       const thrown = reason as { data?: unknown; response?: { data?: unknown } } | null | undefined;
       const sellerData = thrown?.data ?? thrown?.response?.data;
       const adcpError = extractAdcpErrorInfo(sellerData);
+      const transportCause = describeTransportErrorCause(reason);
       return {
         success: false as const,
         status: 'failed' as const,
         ...(adcpError && { data: sellerData as T, adcpError }),
         error: reason instanceof Error ? reason.message : String(reason),
         ...(surfaced && { errorInstance: reason }),
+        ...(transportCause && { transportCause }),
         metadata: {
           taskId: '',
           taskName: '',
