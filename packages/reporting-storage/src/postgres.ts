@@ -785,7 +785,8 @@ const SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS = 250;
 const SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS = 500;
 const SNAPSHOT_STALL_SCOPE_LIMIT = 64;
 const SNAPSHOT_STALL_WAITING_LIMIT = 1_024;
-const SNAPSHOT_STALL_RESERVATION_MILLISECONDS = 60_000;
+const SNAPSHOT_STALL_WAITING_EXPIRY_MILLISECONDS = 900_000;
+const SNAPSHOT_STALL_HASH_RANGE = BigInt(2 ** 32);
 
 /**
  * SQL interval for retrying after `attemptsExpr` consecutive failures: one minute, doubling
@@ -876,8 +877,10 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
   private lastSnapshotStallWarningAt = 0;
   private lastSnapshotStallCheckWarningAt = 0;
-  private readonly snapshotStallSlots = new Map<string, { expiresAt: number; awaitingPoll: boolean }>();
-  private readonly snapshotStallWaiting = new Set<string>();
+  private readonly snapshotStallSlots = new Map<string, number>();
+  private readonly snapshotStallWaiting = new Map<string, { turn: bigint; poll: number; polledAt: number }>();
+  private snapshotStallServedTurn = BigInt(0);
+  private snapshotStallPolls = 0;
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
   private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
@@ -2201,40 +2204,54 @@ ${managedDueArm}       )
 
   private reserveSnapshotStallProbe(scopeKey: string): boolean {
     const now = performance.now();
-    this.releaseExpiredSnapshotStallSlots(now);
-    this.offerSnapshotStallSlots(now);
-    const slot = this.snapshotStallSlots.get(scopeKey);
-    if (slot && !slot.awaitingPoll) return false;
-    if (!slot && this.snapshotStallSlots.size >= SNAPSHOT_STALL_SCOPE_LIMIT) {
-      if (this.snapshotStallWaiting.size < SNAPSHOT_STALL_WAITING_LIMIT) this.snapshotStallWaiting.add(scopeKey);
-      return false;
+    for (const [key, expiresAt] of this.snapshotStallSlots) {
+      if (expiresAt <= now) this.snapshotStallSlots.delete(key);
     }
-    this.snapshotStallSlots.set(scopeKey, { expiresAt: Number.POSITIVE_INFINITY, awaitingPoll: false });
-    return true;
+    if (this.snapshotStallSlots.has(scopeKey)) return false;
+    const previous = this.snapshotStallWaiting.get(scopeKey);
+    if (previous) this.dropDepartedSnapshotStallScopes(previous.poll, now);
+    const turn = previous?.turn ?? this.nextSnapshotStallTurn(scopeKey);
+    let ahead = 0;
+    for (const waiting of this.snapshotStallWaiting.values()) {
+      if (waiting.turn < turn) ahead += 1;
+    }
+    if (ahead < SNAPSHOT_STALL_SCOPE_LIMIT - this.snapshotStallSlots.size) {
+      this.snapshotStallWaiting.delete(scopeKey);
+      this.snapshotStallSlots.set(scopeKey, Number.POSITIVE_INFINITY);
+      if (turn > this.snapshotStallServedTurn) this.snapshotStallServedTurn = turn;
+      return true;
+    }
+    this.snapshotStallWaiting.set(scopeKey, { turn, poll: ++this.snapshotStallPolls, polledAt: now });
+    if (this.snapshotStallWaiting.size > SNAPSHOT_STALL_WAITING_LIMIT) this.evictSnapshotStallScope(now);
+    return false;
   }
 
-  private releaseExpiredSnapshotStallSlots(now: number): void {
-    for (const [key, slot] of this.snapshotStallSlots) {
-      if (slot.expiresAt <= now) this.snapshotStallSlots.delete(key);
+  private dropDepartedSnapshotStallScopes(since: number, now: number): void {
+    for (const [key, waiting] of this.snapshotStallWaiting) {
+      if (waiting.poll < since && now - waiting.polledAt >= SNAPSHOT_STALL_WAITING_EXPIRY_MILLISECONDS) {
+        this.snapshotStallWaiting.delete(key);
+      }
     }
   }
 
-  private offerSnapshotStallSlots(now: number): void {
-    for (const key of this.snapshotStallWaiting) {
-      if (this.snapshotStallSlots.size >= SNAPSHOT_STALL_SCOPE_LIMIT) return;
-      this.snapshotStallWaiting.delete(key);
-      this.snapshotStallSlots.set(key, {
-        expiresAt: now + SNAPSHOT_STALL_RESERVATION_MILLISECONDS,
-        awaitingPoll: true,
-      });
+  private nextSnapshotStallTurn(scopeKey: string): bigint {
+    const position = BigInt(createHash('sha256').update(scopeKey).digest().readUInt32BE(0));
+    const served = this.snapshotStallServedTurn;
+    const turn = served - (served % SNAPSHOT_STALL_HASH_RANGE) + position;
+    return turn > served ? turn : turn + SNAPSHOT_STALL_HASH_RANGE;
+  }
+
+  private evictSnapshotStallScope(now: number): void {
+    let evicted: { key: string; silent: boolean; turn: bigint } | undefined;
+    for (const [key, { turn, polledAt }] of this.snapshotStallWaiting) {
+      const silent = now - polledAt >= SNAPSHOT_STALL_WAITING_EXPIRY_MILLISECONDS;
+      if (!evicted || (silent === evicted.silent ? turn > evicted.turn : silent)) evicted = { key, silent, turn };
     }
+    if (evicted) this.snapshotStallWaiting.delete(evicted.key);
   }
 
   private finishSnapshotStallProbe(scopeKey: string): void {
-    this.snapshotStallSlots.set(scopeKey, {
-      expiresAt: performance.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS,
-      awaitingPoll: false,
-    });
+    this.snapshotStallSlots.set(scopeKey, performance.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS);
   }
 
   private async readSnapshotStall(

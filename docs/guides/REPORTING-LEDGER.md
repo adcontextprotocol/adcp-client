@@ -1347,19 +1347,18 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   longer, and carry no account label. A reader cools a tracked account and kind
   scope for one minute after a probe completes, including after a failed check.
   A page read during that cooldown carries no cached stall state. The reader has
-  64 slots, so it runs at most 64 diagnostics in any one-minute cooldown. A slot
-  is freed only when its cooldown or reservation expires, measured with a
-  monotonic clock. When all 64 are taken, a page for another scope returns
-  without running diagnostic SQL, and the scope joins a first-in-first-out
-  waiting list of up to 1,024 distinct scopes. As slots free up, the reader
-  reserves them for waiting scopes in arrival order for 60 seconds, and the
-  diagnostic runs on that scope's next short page. Slots are reserved when a
-  short page is next read after they free up. An unused reservation expires and
-  its scope leaves the list. A scope that finds the waiting list full is not
-  recorded and can join on a later poll. A steady set of up to 1,088 scopes, each
-  polled at least once a minute, all get turns. A slower poller can miss its
-  reservation, and beyond 1,088 scopes a fixed polling order can keep skipping
-  the same ones.
+  64 slots and frees one only when its cooldown expires, measured with a
+  monotonic clock, so it starts at most 64 diagnostics in any one-minute window.
+  A short page whose scope cannot take a slot returns without diagnostic SQL,
+  and the scope joins a waiting list of up to 1,024 scopes. Waiting scopes take
+  turns in the order of a stable hash of the scope, continuing from the last
+  turn served, and free slots are held for the earliest turns until those scopes
+  next read a short page. A scope is silent after 15 minutes without a short
+  page. When the list is full, the latest turn among silent scopes is dropped,
+  or the latest turn if none is silent. A silent scope is also dropped once
+  another waiting scope has read two short pages since its last one. A scope that keeps
+  polling in a fixed order gets a turn at any pace with up to 1,088 scopes, and
+  with more when each round of polls takes less than 15 minutes.
   The page and diagnostic share one pooled connection. The diagnostic uses a
   read-only repeatable-read transaction and a 500 ms deadline
   across the complete diagnostic and transaction cleanup. A client is discarded
