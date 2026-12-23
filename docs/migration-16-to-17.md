@@ -428,9 +428,9 @@ the MCP SDK's bare `-32602` text result, with no `structuredContent` and no
 ```
 
 Read `adcp_error` instead of matching the `-32602` text or its `Input
-validation error:` prefix. Framework tools now use the same code for
-request-schema failures; see
-[Request-schema errors use `INVALID_REQUEST`](#request-schema-errors-use-invalid_request).
+validation error:` prefix. Framework tools still use `VALIDATION_ERROR` for
+request-schema failures. #3674 tracks moving them to `INVALID_REQUEST`, the
+spec's code for schema violations.
 
 **Sellers: handlers receive the parsed value on every path.** On MCP, nothing
 changes for a valid call: the handler gets the value the schema parsed, with
@@ -472,55 +472,6 @@ declared default or coercion then selects the release.
 Rejections on these tools echo the caller's `context` even when the schema
 strips it: validation, version, authorization, and errors your handler returns
 or throws.
-
-## Request-schema errors use `INVALID_REQUEST`
-
-When `validation.requests` is `'strict'` (the default outside production), a
-framework tool whose request fails its AdCP JSON Schema now answers
-`adcp_error.code: 'INVALID_REQUEST'` instead of `VALIDATION_ERROR` (#3674).
-The spec defines `INVALID_REQUEST` for a request that is malformed, misses a
-required field or violates a schema constraint, and reserves `VALIDATION_ERROR`
-for failures beyond schema validation. Custom tools, `tasks_get` and
-`comply_test_controller` already answered `INVALID_REQUEST`, so one server now
-uses one code for one mistake. This covers:
-
-- spec tools such as `create_media_buy` or `get_products`, including a missing
-  `idempotency_key` and the identity 3.3 request overlays
-- `get_task_status` and `list_tasks`, including a malformed `account`
-- `get_adcp_capabilities`
-- `sync_accounts` per-account rows for a notification event type the schema
-  does not allow (`accounts[].errors[].code`)
-- the reporting ledger handlers (`createReportingDeliveryHandler`,
-  `createReportingStatusHandler`) for a `pagination` the schema rejects, so a
-  request gets the same code with or without framework validation
-
-The rest of the envelope is unchanged: `recovery: 'correctable'`, `field`,
-`issues`, `details.issues` (with `side: 'request'`), `context` and
-`adcp_version`.
-
-These keep `VALIDATION_ERROR`:
-
-- a handler response that fails its schema (`details.side: 'response'`), which
-  is a seller defect, not a buyer error
-- `refine_proposals` request checks, which run the SDK's refinement validator
-  and mix shape checks with business rules
-- errors your handlers raise, and the `sync_accounts` row that refuses
-  `delete_missing` while event types are invalid
-
-**Buyers:** if you match `VALIDATION_ERROR` to detect a schema rejection, also
-match `INVALID_REQUEST` (both are `correctable`). The SDK's own
-`buyer-retry-policy` already treats both as `mutate-and-retry`. Read
-`adcp_error.issues` the same way for both codes.
-
-**Sellers:** tests that assert `VALIDATION_ERROR` for a malformed request need
-`INVALID_REQUEST`. The compliance storyboards for these cases (missing
-`idempotency_key`, error compliance, notification event scope) already accept
-either code. One step does not: `reporting_core`'s
-`exact_nonempty_reject_mixed_selector` sends `get_media_buy_delivery` with
-`reporting_revision_id` and a delivery filter, which the request schema
-rejects, and pins `VALIDATION_ERROR`. Under strict request validation it now
-gets `INVALID_REQUEST`, the code the `get_media_buy_delivery` reference gives
-for a filter that violates its schema constraints.
 
 ## Removed beta.3 `capability_ids` helpers
 

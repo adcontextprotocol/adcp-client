@@ -50,7 +50,7 @@ function deliveryStore() {
   };
 }
 
-const isValidation = field => error => {
+const isSchemaRejection = field => error => {
   assert.ok(error instanceof AdcpError, String(error));
   assert.equal(error.code, 'INVALID_REQUEST');
   assert.equal(error.field, field);
@@ -114,7 +114,7 @@ describe('get_media_buy_delivery exact revision reads', () => {
             { account: { account_id: 'account-a' }, reporting_revision_id: REVISION_ID, pagination: { max_results } },
             context
           ),
-        isValidation('pagination.max_results'),
+        isSchemaRejection('pagination.max_results'),
         String(max_results)
       );
     }
@@ -136,7 +136,7 @@ describe('get_media_buy_delivery exact revision reads', () => {
           },
           context
         ),
-      isValidation('pagination.max_results')
+      isSchemaRejection('pagination.max_results')
     );
   });
 });
@@ -243,7 +243,7 @@ describe('get_reporting_status paged views', () => {
     for (const max_results of invalid) {
       await assert.rejects(
         () => handler(request({ max_results }), context),
-        isValidation('pagination.max_results'),
+        isSchemaRejection('pagination.max_results'),
         String(max_results)
       );
     }
@@ -257,7 +257,7 @@ describe('get_reporting_status paged views', () => {
     for (const view of ['summary', 'periods', 'revision']) {
       await assert.rejects(
         () => handler({ account: { account_id: 'account-a' }, view, pagination: { max_results: 500 } }, context),
-        isValidation('pagination.max_results'),
+        isSchemaRejection('pagination.max_results'),
         view
       );
     }

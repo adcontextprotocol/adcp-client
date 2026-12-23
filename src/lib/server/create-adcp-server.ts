@@ -2436,16 +2436,19 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * Defaults:
    *   - When `NODE_ENV === 'production'` → both sides `'off'` (zero overhead
    *     in prod; trust the handler after its test suite has exercised it).
-   *   - Otherwise (dev, test, CI) → `responses: 'strict'`, `requests: 'warn'`.
+   *   - Otherwise (dev, test, CI) → both sides `'strict'`.
    *     Strict on responses turns handler-returned drift into a
    *     `VALIDATION_ERROR` with the offending field path — surfaces the
    *     "handler returned a sparse object that fails the wire schema" class
    *     of bug at development time instead of letting it ship and surface
    *     downstream as a cryptic `SERVICE_UNAVAILABLE` or `oneOf`
-   *     discriminator failure. Warn on requests logs incoming payloads that
-   *     don't match the bundled AdCP schema but still dispatches, so
-   *     upstream schema tightenings show up as diagnostics without breaking
-   *     clients that haven't caught up.
+   *     discriminator failure. Strict on requests rejects a payload that
+   *     doesn't match the bundled AdCP schema with `INVALID_REQUEST` before
+   *     the handler runs. Set `requests: 'warn'` to log those payloads and
+   *     still dispatch, so upstream schema tightenings show up as
+   *     diagnostics without breaking clients that haven't caught up.
+   *   - `sync_reporting_status` always validates its envelope strictly,
+   *     whatever `requests` says.
    *
    * Pass an explicit `validation: { requests: 'off', responses: 'off' }` to
    * override the dev-mode default. Set `responses: 'warn'` to keep the
@@ -3672,8 +3675,9 @@ function validateFrameworkPayload(
  */
 function frameworkRequestRejectionCode(
   outcome: ReturnType<typeof validateFrameworkPayload>
-): 'INVALID_REQUEST' | 'VALIDATION_ERROR' | 'UNSUPPORTED_FEATURE' {
-  if ('refinementError' in outcome && outcome.refinementError !== undefined) return outcome.refinementError.code;
+): 'INVALID_REQUEST' | 'VALIDATION_ERROR' {
+  // UNSUPPORTED_FEATURE refinement errors are answered before this point.
+  if ('refinementError' in outcome && outcome.refinementError !== undefined) return 'VALIDATION_ERROR';
   return 'INVALID_REQUEST';
 }
 

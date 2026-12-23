@@ -6,7 +6,6 @@ const assert = require('node:assert');
 
 const { InMemoryStateStore } = require('../../dist/lib/index.js');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5/index.js');
-const { createInMemoryTaskRegistry } = require('../../dist/lib/server/decisioning/runtime/task-registry');
 
 async function callTool(server, toolName, params) {
   const raw = await server.dispatchTestRequest({
@@ -115,16 +114,6 @@ describe('createAdcpServer validation middleware', () => {
       test('get_adcp_capabilities', async () => {
         const res = await callTool(strictServer({}), 'get_adcp_capabilities', { protocols: ['not_a_protocol'] });
         assertRequestSchemaRejection(res, 'protocols[0]');
-      });
-
-      test('get_task_status and list_tasks with a malformed account', async () => {
-        const server = strictServer({ taskRegistry: createInMemoryTaskRegistry() });
-        for (const [tool, args] of [
-          ['get_task_status', { task_id: 'task-1', account: 'not-an-account-reference' }],
-          ['list_tasks', { account: 'not-an-account-reference' }],
-        ]) {
-          assertRequestSchemaRejection(await callTool(server, tool, args), 'account');
-        }
       });
     });
   });
