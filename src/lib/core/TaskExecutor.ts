@@ -45,6 +45,7 @@ import {
   AuthenticationRequiredError,
   ConfigurationError,
   MCPNegotiationTransportError,
+  transportHttpStatusOf,
 } from '../errors';
 import type { ADCPError } from '../errors';
 import type { DeferredTaskState, DeferredTaskStorage } from '../storage/interfaces';
@@ -6456,6 +6457,10 @@ export class TaskExecutor {
       (('adcp_error' in transportData && transportData.adcp_error) || Array.isArray(transportData.errors))
         ? transportData
         : undefined;
+    // The transport's HTTP status (`StreamableHTTPError.code` on MCP, the A2A
+    // SDK's `Status: <n>`), so callers can tell a 401/403 refusal from a 500
+    // without parsing the message.
+    const httpStatus = transportHttpStatusOf(error);
 
     return {
       success: false as const,
@@ -6467,6 +6472,7 @@ export class TaskExecutor {
         authenticationErrorInstance(error, agent.agent_uri) ??
         this.buildErrorInstance(taskId, adcpErrorInfo) ??
         MCPNegotiationTransportError.from(error, agent.agent_uri),
+      ...(httpStatus !== undefined && { httpStatus }),
       correlationId,
       metadata: this.buildMetadata({
         taskId,

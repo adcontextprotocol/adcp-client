@@ -806,6 +806,14 @@ export interface TaskResultFailure<T> extends TaskResultBase<T> {
    * `challenge`, `oauthMetadata` and `responseBody`) are untrusted text.
    */
   errorInstance?: import('../errors').ADCPError;
+  /**
+   * HTTP status of the transport response that failed the call, when the
+   * transport reported one: the MCP SDK's `StreamableHTTPError.code`, or the
+   * status in the A2A SDK's `HTTP error ... Status: <n>` error. Absent for a
+   * tool-level error delivered on a successful response, and whenever no
+   * status is known.
+   */
+  httpStatus?: number;
   /** Correlation ID from the error response context, for tracing across agents */
   correlationId?: string;
   deferred?: undefined;

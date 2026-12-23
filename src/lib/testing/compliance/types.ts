@@ -175,6 +175,19 @@ export interface ComplianceResult {
   agent_profile: AgentProfile;
   /** Machine-readable overall status */
   overall_status: OverallStatus;
+  /**
+   * Present when the run executed but could not grade the agent, with
+   * `overall_status: 'auth_required'`. `needs_credentials`: the run carried
+   * no credentials, the agent answered anonymous discovery but refused every
+   * protected call it was sent (HTTP 401/403, or an AUTH_REQUIRED /
+   * AUTH_MISSING / AUTH_INVALID error), and served none. Those steps carry
+   * `skip_reason: 'needs_credentials'`, and `notices` carries a
+   * `needs_credentials` notice. A run where the agent served some protected
+   * calls keeps its grade; its refused steps are still skipped and noticed.
+   * Same name and value as the hosted registry's `not_graded_reason`
+   * (adcontextprotocol/adcp#9701).
+   */
+  not_graded_reason?: 'needs_credentials';
   /** Per-track results — every applicable track is run */
   tracks: TrackResult[];
   /** Reference-only entries for tracks that were tested (status is pass/fail/partial/silent) */

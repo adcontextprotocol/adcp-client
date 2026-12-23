@@ -14,7 +14,7 @@ import { isTerminalAdcpError, readExtractionPath } from '../../utils/response-un
 import { generateIdempotencyKey } from '../../utils/idempotency';
 import { BUILD_ASSETS_FROM_FORMAT_DIRECTIVE, findUnresolvedCreativeAssetDirectives } from './creative-assets';
 import type { MediaBuyLifecycleCoordinatorOptions } from '../../media-buy/compatibility';
-import { ConfigurationError } from '../../errors';
+import { ConfigurationError, transportHttpStatusOf } from '../../errors';
 import { storyboardCapabilityStepEnvelope } from '../client';
 
 /**
@@ -527,11 +527,17 @@ export async function executeStoryboardTask(
     const extractionPath = readExtractionPath(data);
     const debugLogs = Array.isArray(result.debug_logs) ? result.debug_logs : [];
     const mergedDebugLogs = replacedByPolling ? [...prePollingDebugLogs, ...debugLogs] : debugLogs;
+    const httpStatus = success
+      ? undefined
+      : typeof result.httpStatus === 'number'
+        ? result.httpStatus
+        : transportHttpStatusOf(result.errorInstance);
     return {
       success,
       data,
       error,
       ...(adcpError && { adcp_error: adcpError }),
+      ...(httpStatus !== undefined && { http_status: httpStatus }),
       ...(extractionPath !== undefined && { _extraction_path: extractionPath }),
       ...(mergedDebugLogs.length > 0 && { debug_logs: mergedDebugLogs }),
     };

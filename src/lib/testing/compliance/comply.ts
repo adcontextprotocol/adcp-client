@@ -55,6 +55,12 @@ import { checkAccountDiscoveryGate, isAccountBearingSpecialism } from './spec-co
 // compliance cache fails at startup.
 import { registerDefaultInvariants } from '../storyboard/default-invariants';
 import { hasAnyRequiredTool } from '../storyboard/agent-routing';
+import {
+  NEEDS_CREDENTIALS,
+  isServedProtectedCall,
+  needsCredentialsHeadline,
+  storyboardRunHasCredentials,
+} from '../storyboard/auth-refusal';
 
 registerDefaultInvariants();
 import {
@@ -2806,7 +2812,28 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
       .map(toTestedTrackEntry);
     const skippedTracks = trackResults.filter(t => t.status === 'skip').map(toSkippedTrackEntry);
 
-    const overallStatus: OverallStatus = stoppedForTimeoutBudget ? 'partial' : computeOverallStatus(summary);
+    // Anonymous auth refusals (adcontextprotocol/adcp#9701): steps the agent
+    // refused because the run carried no credentials were skipped as
+    // `needs_credentials`. When no protected call was served at all, nothing
+    // the run graded says anything about the agent, so the run is not graded
+    // (`auth_required` with `not_graded_reason`), never `passing` on the
+    // strength of anonymous discovery alone. A step that genuinely failed (a
+    // 500, say) is still graded: the refusals never hide a real failure.
+    const credentials = assessAnonymousAuthRefusals(storyboardResults, runOptions);
+    const notGradedReason =
+      !stoppedForTimeoutBudget && credentials.refused > 0 && !credentials.served && (summary.steps_failed ?? 0) === 0
+        ? NEEDS_CREDENTIALS
+        : undefined;
+    if (notGradedReason) {
+      summary.headline = needsCredentialsHeadline(credentials.refused);
+    } else if (credentials.refused > 0) {
+      summary.headline += `; ${credentials.refused} step(s) not graded (needs credentials)`;
+    }
+    const overallStatus: OverallStatus = stoppedForTimeoutBudget
+      ? 'partial'
+      : notGradedReason
+        ? 'auth_required'
+        : computeOverallStatus(summary);
 
     const safeAgentUrl = redactOAuthUrlForOutput(agentUrl);
     const agentRef = options.agent_alias || safeAgentUrl;
@@ -2857,6 +2884,7 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
       completeness: stoppedForTimeoutBudget ? 'timed_out' : 'complete',
       agent_profile: profile,
       overall_status: overallStatus,
+      ...(notGradedReason && { not_graded_reason: notGradedReason }),
       tracks: trackResults,
       tested_tracks: testedTracks,
       skipped_tracks: skippedTracks,
@@ -2885,6 +2913,29 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
       notices: noticesDedup,
     };
   }
+}
+
+/**
+ * Steps skipped as `needs_credentials` across the run (each storyboard pass
+ * counted once), and whether the agent served any protected call. Both are 0 /
+ * false on a run that carried credentials: the runner never re-grades there.
+ *
+ * @internal Exported for tests.
+ */
+export function assessAnonymousAuthRefusals(
+  storyboardResults: readonly StoryboardResult[],
+  runOptions: Pick<StoryboardRunOptions, 'auth' | 'headers' | 'agents'>
+): { refused: number; served: boolean } {
+  if (storyboardRunHasCredentials(runOptions)) return { refused: 0, served: false };
+  let refused = 0;
+  let served = false;
+  for (const result of storyboardResults) {
+    for (const step of iterateResultSteps(result)) {
+      if (step.skipped && step.skip_reason === NEEDS_CREDENTIALS) refused++;
+      else if (isServedProtectedCall(step)) served = true;
+    }
+  }
+  return { refused, served };
 }
 
 function hasComplyTimeoutBudgetExpired(start: number, timeout_ms: number | undefined, now = Date.now()): boolean {
