@@ -1357,11 +1357,13 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   that holds no slot and has read no short page for more than 10 minutes is
   dropped. When 1,024 scopes are tracked, a new one gets no check and
   `onSnapshotStallMetric` receives
-  `reporting_change_feed_snapshot_scope_untracked`. The guarantee covers tracked
-  scopes: with N of them, each is admitted within about `ceil(N/64) × (H + P)`,
-  where H is 60 seconds plus the 500 ms check limit and P is the longest time to
-  a scope's next short page or expiry. Scopes that stop polling can hold others
-  back for up to 10 minutes.
+  `reporting_change_feed_snapshot_scope_untracked`. For N scopes, admission is
+  best effort, about ceil(N/64) × (60.5 s + P) for a scope that stays
+  continuously tracked and keeps returning short pages. P bounds the wait to the
+  next short page or expiry among competing scopes. Expiry loses queue position.
+  With more than 64 scopes polled in the same quick order more than 10 minutes
+  apart, later scopes may never be probed. Scopes that stop polling can hold
+  others back for up to 10 minutes.
   The page and diagnostic share one pooled connection. The diagnostic uses a
   read-only repeatable-read transaction and a 500 ms deadline
   across the complete diagnostic and transaction cleanup. A client is discarded

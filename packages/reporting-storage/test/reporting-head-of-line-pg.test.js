@@ -1061,6 +1061,30 @@ describe('account change feed ordering', { skip }, () => {
     assertCheckedRepeatedly(checkedAt, persistent, 3_600, longestWait(128 + 244, 60));
   });
 
+  async function checkedPerPass(t, accounts, apart) {
+    const advance = monotonicClock(t);
+    const { checked } = countingReader(undefined, emptyFeed);
+    const passes = [];
+    for (let pass = 0; pass < 3; pass += 1) {
+      passes.push(await checked(accounts));
+      advance(apart);
+    }
+    return passes;
+  }
+
+  test('65 scopes swept in one order more than 10 minutes apart never reach the last one', async t => {
+    const accounts = scopes('acct_snapshot_swept', 65);
+    const first64 = accounts.slice(0, 64);
+    assert.deepEqual(await checkedPerPass(t, accounts, 600_001), [first64, first64, first64]);
+  });
+
+  test('65 scopes swept in one order exactly 10 minutes apart reach the last one', async t => {
+    const accounts = scopes('acct_snapshot_kept', 65);
+    const first64 = accounts.slice(0, 64);
+    const lastTakesATurn = [...accounts.slice(0, 63), accounts[64]];
+    assert.deepEqual(await checkedPerPass(t, accounts, 600_000), [first64, first64, lastTakesATurn]);
+  });
+
   test('a full page takes no slot and does not keep a scope tracked', async t => {
     const advance = monotonicClock(t);
     const { reader, counts, checked } = countingReader(undefined, oneChangeFeed);
