@@ -1656,12 +1656,12 @@ function ledgerWalkRequestSha256(request: Omit<GetReportingStatusRequest, 'view'
   return createHash('sha256').update(canonicalize(request)).digest('hex');
 }
 
-function isCursorSnapshotMismatch(response: GetReportingStatusResponse): boolean {
-  return (
-    response.status === 'failed' &&
-    'errors' in response &&
-    Array.isArray(response.errors) &&
-    response.errors.some(error => error && typeof error === 'object' && error.code === 'CURSOR_SNAPSHOT_MISMATCH')
+export function isCursorSnapshotMismatch(response: unknown): boolean {
+  if (!response || typeof response !== 'object') return false;
+  const { status, errors, adcp_error } = response as { status?: unknown; errors?: unknown; adcp_error?: unknown };
+  if (status !== undefined && status !== 'failed') return false;
+  return [adcp_error, ...(Array.isArray(errors) ? errors : [])].some(
+    error => (error as { code?: unknown } | null | undefined)?.code === 'CURSOR_SNAPSHOT_MISMATCH'
   );
 }
 
