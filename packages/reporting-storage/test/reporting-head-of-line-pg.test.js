@@ -509,11 +509,17 @@ describe('account change feed ordering', { skip }, () => {
       assert.equal(deployment.stalled_by_snapshot?.withheld_count, 2);
       const limitedActivityReader = new ledger.PostgresReportingLedgerStore(
         {
-          query: (sql, values) =>
-            sql.includes('FROM pg_stat_activity')
-              ? Promise.reject(new Error('pg_stat_activity unavailable'))
-              : pool.query(sql, values),
-          connect: () => pool.connect(),
+          query: (sql, values) => pool.query(sql, values),
+          connect: async () => {
+            const client = await pool.connect();
+            return {
+              query: (sql, values) =>
+                sql.includes('FROM pg_stat_activity')
+                  ? Promise.reject(new Error('pg_stat_activity unavailable'))
+                  : client.query(sql, values),
+              release: () => client.release(),
+            };
+          },
         },
         { acknowledgeIsolatedDatabase: true, changeFeed: true }
       );
@@ -680,6 +686,69 @@ describe('account change feed ordering', { skip }, () => {
     }
   });
 
+  test('a saturated pool cannot delay a fetched short page behind diagnostic checkout', async t => {
+    const { Pool } = require('pg');
+    const accountId = 'acct_snapshot_saturated_pool';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    await insert(pool, 'rrev_snapshot_saturated_pool', accountId);
+    const constrainedPool = new Pool({
+      connectionString: DATABASE_URL,
+      options: `-c search_path="${schema}"`,
+      max: 1,
+      connectionTimeoutMillis: 5_000,
+    });
+    let horizonReads = 0;
+    let competitor;
+    let queued = false;
+    const query = async (client, sql, values) => {
+      const result = await client.query(sql, values);
+      if (sql.includes('SELECT pruned_through') && ++horizonReads === 2) {
+        competitor = constrainedPool.connect().then(async contender => {
+          try {
+            await new Promise(resolve => setTimeout(resolve, 2_500));
+          } finally {
+            contender.release();
+          }
+        });
+        queued = constrainedPool.waitingCount > 0;
+      }
+      return result;
+    };
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: async (sql, values) => {
+          const client = await constrainedPool.connect();
+          try {
+            return await query(client, sql, values);
+          } finally {
+            client.release();
+          }
+        },
+        connect: async () => {
+          const client = await constrainedPool.connect();
+          return {
+            query: (sql, values) => query(client, sql, values),
+            release: () => client.release(),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    try {
+      const startedAt = Date.now();
+      const page = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+      const elapsedMilliseconds = Date.now() - startedAt;
+      assert.equal(queued, true);
+      assert.ok(elapsedMilliseconds < 1_500, `page took ${elapsedMilliseconds} ms`);
+      t.diagnostic(`short page returned in ${elapsedMilliseconds} ms with a competing checkout queued for 2500 ms`);
+      assert.deepEqual(ids(page), ['rrev_snapshot_saturated_pool']);
+      assert.notEqual(page.cursor, cursor);
+    } finally {
+      if (competitor) await competitor;
+      await constrainedPool.end();
+    }
+  });
+
   test('a restricted role receives xmin age without hidden activity details', async t => {
     const privilege = await bootstrapPool.query(
       'SELECT rolcreaterole OR rolsuper AS can_create FROM pg_roles WHERE rolname = current_user'
@@ -743,11 +812,17 @@ describe('account change feed ordering', { skip }, () => {
     await insert(pool, 'rrev_snapshot_check_failure', accountId);
     const reader = new ledger.PostgresReportingLedgerStore(
       {
-        query: (sql, values) =>
-          sql.includes('WITH snapshot AS')
-            ? Promise.reject(new Error('snapshot check unavailable'))
-            : pool.query(sql, values),
-        connect: () => pool.connect(),
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) =>
+              sql.includes('WITH snapshot AS')
+                ? Promise.reject(new Error('snapshot check unavailable'))
+                : client.query(sql, values),
+            release: () => client.release(),
+          };
+        },
       },
       { acknowledgeIsolatedDatabase: true, changeFeed: true }
     );
@@ -1305,7 +1380,16 @@ describe('account change feed ordering', { skip }, () => {
     await pool.query('ANALYZE adcp_reporting_changes');
     const executed = [];
     const spy = {
-      connect: pool.connect.bind(pool),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: (sql, values) => {
+            executed.push({ sql, values });
+            return client.query(sql, values);
+          },
+          release: () => client.release(),
+        };
+      },
       query: (sql, values) => {
         executed.push({ sql, values });
         return pool.query(sql, values);

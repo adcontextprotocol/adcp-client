@@ -1343,7 +1343,9 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   rate limited once per store per minute or threshold interval, whichever is
   longer, and carry no account label. Diagnostic scans are reused for one second
   per reader while the PostgreSQL snapshot and page position are unchanged;
-  telemetry failures never reject a page. The account scan is served by the
+  the page and diagnostic share one pooled connection, with the 250 ms statement
+  timeout active before the snapshot query. Telemetry failures never reject a
+  page. The account scan is served by the
   `(account_id, xid, seq)` index that `REPORTING_LEDGER_CHANGES_MIGRATION`
   creates.
 - If the snapshot diagnostic query fails, `changesAfter` still returns the

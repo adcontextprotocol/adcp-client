@@ -2058,7 +2058,7 @@ ${managedDueArm}       )
     // without a cursor begins at it, which is the oldest retained change.
     // `maxSeq` is the highest `seq` pruned for the account, whatever its `xid`:
     // the exact check for a legacy cursor, which has no `xid` to compare.
-    const readHorizon = async (): Promise<Horizon> => {
+    const readHorizon = async (queryable: ReportingPgPool | ReportingPgClient = this.pool): Promise<Horizon> => {
       const row = (
         await this.query<{ xid: string; seq: string; max_seq: string }>(
           account !== null
@@ -2068,7 +2068,8 @@ ${managedDueArm}       )
             : `SELECT pruned_through_xid::text AS xid, pruned_through_seq::text AS seq,
                       pruned_through_seq::text AS max_seq
                  FROM adcp_reporting_change_horizon WHERE singleton`,
-          account !== null ? [account] : []
+          account !== null ? [account] : [],
+          queryable
         )
       ).rows[0];
       return { xid: row?.xid ?? '0', seq: row?.seq ?? '0', maxSeq: row?.max_seq ?? '0' };
@@ -2114,76 +2115,89 @@ ${managedDueArm}       )
     // so the cursor never passes a change that commits late, with no assumption about the lock
     // a writer took or the order it drew `seq` in. The account scan is served by the
     // (account_id, xid, seq) index.
-    const result =
-      account !== null
-        ? await this.query<ChangeRow>(
-            `SELECT ${columns}
+    const client = await this.pool.connect();
+    try {
+      const result =
+        account !== null
+          ? await this.query<ChangeRow>(
+              `SELECT ${columns}
                FROM adcp_reporting_changes
               WHERE account_id = $1 AND (xid, seq) > ($2::text::xid8, $3::bigint)
                 AND xid < pg_snapshot_xmin(pg_current_snapshot())
                 AND ($4::text[] IS NULL OR record_kind = ANY($4))
               ORDER BY adcp_reporting_changes.xid, adcp_reporting_changes.seq LIMIT $5`,
-            [account, position.xid, position.seq, kinds, limit]
-          )
-        : await this.query<ChangeRow>(
-            `SELECT ${columns} FROM adcp_reporting_changes
+              [account, position.xid, position.seq, kinds, limit],
+              client
+            )
+          : await this.query<ChangeRow>(
+              `SELECT ${columns} FROM adcp_reporting_changes
               WHERE (xid, seq) > ($1::text::xid8, $2::bigint)
                 AND xid < pg_snapshot_xmin(pg_current_snapshot())
                 AND ($3::text[] IS NULL OR record_kind = ANY($3))
               ORDER BY adcp_reporting_changes.xid, adcp_reporting_changes.seq LIMIT $4`,
-            [position.xid, position.seq, kinds, limit]
-          );
-    // Pruning can commit between the horizon and page queries. Check the
-    // original position again so a missing change cannot become a new cursor.
-    assertRetained(cursor ?? position, await readHorizon());
-    const last = result.rows.at(-1);
-    // A legacy cursor is replaced by its mapped position even on an empty page, so the consumer
-    // saves a cursor in the new format.
-    const next = last
-      ? encodeReportingChangeCursorV1({ v: 1, account, seq: last.seq, xid: last.xid })
-      : cursor && !legacy
-        ? input.cursor!
-        : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
-    let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
-    if (result.rows.length < limit) {
-      const pageKey = last ? `${last.xid}:${last.seq}:${result.rows.length}` : 'empty';
-      const cacheKey = JSON.stringify([account, position.xid, position.seq, kinds]);
-      try {
-        stalledBySnapshot = await this.readSnapshotStall(account, position, kinds, pageKey, cacheKey);
-      } catch (error) {
-        const now = Date.now();
-        if (now - this.lastSnapshotStallCheckWarningAt >= 60_000) {
-          this.lastSnapshotStallCheckWarningAt = now;
-          this.emitSnapshotWarning({
-            event: 'reporting_change_feed_snapshot_check_failed',
-            error: error instanceof Error ? error.message : String(error),
-          });
+              [position.xid, position.seq, kinds, limit],
+              client
+            );
+      // Pruning can commit between the horizon and page queries. Check the
+      // original position again so a missing change cannot become a new cursor.
+      assertRetained(cursor ?? position, await readHorizon(client));
+      const last = result.rows.at(-1);
+      // A legacy cursor is replaced by its mapped position even on an empty page, so the consumer
+      // saves a cursor in the new format.
+      const next = last
+        ? encodeReportingChangeCursorV1({ v: 1, account, seq: last.seq, xid: last.xid })
+        : cursor && !legacy
+          ? input.cursor!
+          : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
+      let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
+      if (result.rows.length < limit) {
+        const pageKey = last ? `${last.xid}:${last.seq}:${result.rows.length}` : 'empty';
+        const cacheKey = JSON.stringify([account, position.xid, position.seq, kinds]);
+        try {
+          stalledBySnapshot = await this.readSnapshotStall(client, account, position, kinds, pageKey, cacheKey);
+        } catch (error) {
+          const now = Date.now();
+          if (now - this.lastSnapshotStallCheckWarningAt >= 60_000) {
+            this.lastSnapshotStallCheckWarningAt = now;
+            this.emitSnapshotWarning({
+              event: 'reporting_change_feed_snapshot_check_failed',
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
       }
+      if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
+      return {
+        records: result.rows.map(row => ({
+          kind: row.record_kind,
+          record_id: row.record_id,
+          reporting_obligation_id: row.obligation_id,
+          account_id: row.account_id,
+          recorded_at: row.recorded_at,
+        })),
+        cursor: next,
+        ...(stalledBySnapshot ? { stalled_by_snapshot: stalledBySnapshot } : {}),
+      };
+    } finally {
+      client.release();
     }
-    if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
-    return {
-      records: result.rows.map(row => ({
-        kind: row.record_kind,
-        record_id: row.record_id,
-        reporting_obligation_id: row.obligation_id,
-        account_id: row.account_id,
-        recorded_at: row.recorded_at,
-      })),
-      cursor: next,
-      ...(stalledBySnapshot ? { stalled_by_snapshot: stalledBySnapshot } : {}),
-    };
   }
 
   private async readSnapshotStall(
+    client: ReportingPgClient,
     account: string | null,
     position: { seq: string; xid: string },
     kinds: ReportingChangeKindV1[] | null,
     pageKey: string,
     cacheKey: string
   ): Promise<ReportingSnapshotStallV1 | undefined> {
-    const snapshot = await this.query<{ xmin: string; xmin_age: number; signature: string }>(
-      `WITH snapshot AS (
+    await client.query('BEGIN READ ONLY');
+    try {
+      await client.query("SELECT set_config('statement_timeout', $1, true)", [
+        `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
+      ]);
+      const snapshot = await client.query<{ xmin: string; xmin_age: number; signature: string }>(
+        `WITH snapshot AS (
          SELECT value, pg_snapshot_xmin(value) AS xmin, pg_snapshot_xmax(value) AS xmax
            FROM (SELECT pg_current_snapshot() AS value) current_snapshot
        )
@@ -2191,65 +2205,33 @@ ${managedDueArm}       )
               GREATEST(0, snapshot.xmax::text::numeric - snapshot.xmin::text::numeric)::float8 AS xmin_age,
               snapshot.value::text AS signature
          FROM snapshot`
-    );
-    const row = snapshot.rows[0];
-    if (!row) return undefined;
-    const cached = this.snapshotStallCache.get(cacheKey);
-    const now = Date.now();
-    if (
-      cached &&
-      cached.pageKey === pageKey &&
-      cached.signature === row.signature &&
-      now - cached.checkedAt < SNAPSHOT_STALL_CHECK_INTERVAL_MILLISECONDS
-    )
-      return cached.stall;
-    const stall: ReportingSnapshotStallV1 = {
-      xmin: row.xmin,
-      xmin_age: row.xmin_age,
-    };
-    try {
-      const activity = await this.query<{
-        backend_xid: string | null;
-        backend_xmin: string | null;
-        xact_start: Date | null;
-        age_seconds: number | null;
-      }>(
-        `SELECT backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin,
-                xact_start, EXTRACT(EPOCH FROM clock_timestamp() - xact_start)::float8 AS age_seconds
-           FROM pg_stat_activity
-          WHERE pid <> pg_backend_pid()
-            AND (backend_xid::text = (($1::numeric % 4294967296)::bigint)::text
-              OR backend_xmin::text = (($1::numeric % 4294967296)::bigint)::text)
-          ORDER BY xact_start NULLS LAST LIMIT 1`,
-        [row.xmin]
       );
-      const holder = activity.rows[0];
-      if (holder?.xact_start && holder.age_seconds !== null) {
-        if (holder.backend_xid) stall.backend_xid = holder.backend_xid;
-        if (holder.backend_xmin) stall.backend_xmin = holder.backend_xmin;
-        stall.xact_start = holder.xact_start.toISOString();
-        stall.holding_transaction_age_seconds = Math.max(0, holder.age_seconds);
+      const row = snapshot.rows[0];
+      if (!row) return undefined;
+      const cached = this.snapshotStallCache.get(cacheKey);
+      const now = Date.now();
+      if (
+        cached &&
+        cached.pageKey === pageKey &&
+        cached.signature === row.signature &&
+        now - cached.checkedAt < SNAPSHOT_STALL_CHECK_INTERVAL_MILLISECONDS
+      )
+        return cached.stall;
+      const stall: ReportingSnapshotStallV1 = {
+        xmin: row.xmin,
+        xmin_age: row.xmin_age,
+      };
+      const params: unknown[] = [position.xid, position.seq, row.xmin];
+      let predicate = `(xid, seq) > ($1::text::xid8, $2::bigint) AND xid >= $3::text::xid8`;
+      if (account !== null) {
+        params.push(account);
+        predicate += ` AND account_id = $${params.length}`;
       }
-    } catch {
-      stall.holding_transaction_age_seconds = undefined;
-    }
-    const params: unknown[] = [position.xid, position.seq, row.xmin];
-    let predicate = `(xid, seq) > ($1::text::xid8, $2::bigint) AND xid >= $3::text::xid8`;
-    if (account !== null) {
-      params.push(account);
-      predicate += ` AND account_id = $${params.length}`;
-    }
-    if (kinds !== null) {
-      params.push(kinds);
-      predicate += ` AND record_kind = ANY($${params.length}::text[])`;
-    }
-    let hasWithheld = false;
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN READ ONLY');
-      await client.query("SELECT set_config('statement_timeout', $1, true)", [
-        `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
-      ]);
+      if (kinds !== null) {
+        params.push(kinds);
+        predicate += ` AND record_kind = ANY($${params.length}::text[])`;
+      }
+      let hasWithheld = false;
       try {
         const count = await client.query<{ count: number }>(
           `SELECT COUNT(*)::int AS count FROM (
@@ -2277,20 +2259,49 @@ ${managedDueArm}       )
         if ((error as { code?: string }).code !== '57014') throw error;
         stall.snapshot_check_timed_out = true;
       }
-    } finally {
-      try {
-        await client.query('ROLLBACK');
-      } finally {
-        client.release();
+      if (hasWithheld && !stall.snapshot_check_timed_out) {
+        try {
+          const activity = await client.query<{
+            backend_xid: string | null;
+            backend_xmin: string | null;
+            xact_start: Date | null;
+            age_seconds: number | null;
+          }>(
+            `SELECT backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin,
+                  xact_start, EXTRACT(EPOCH FROM clock_timestamp() - xact_start)::float8 AS age_seconds
+             FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (backend_xid::text = (($1::numeric % 4294967296)::bigint)::text
+                OR backend_xmin::text = (($1::numeric % 4294967296)::bigint)::text)
+            ORDER BY xact_start NULLS LAST LIMIT 1`,
+            [row.xmin]
+          );
+          const holder = activity.rows[0];
+          if (holder?.xact_start && holder.age_seconds !== null) {
+            if (holder.backend_xid) stall.backend_xid = holder.backend_xid;
+            if (holder.backend_xmin) stall.backend_xmin = holder.backend_xmin;
+            stall.xact_start = holder.xact_start.toISOString();
+            stall.holding_transaction_age_seconds = Math.max(0, holder.age_seconds);
+          }
+        } catch {
+          stall.holding_transaction_age_seconds = undefined;
+        }
       }
+      this.snapshotStallCache.delete(cacheKey);
+      if (this.snapshotStallCache.size >= SNAPSHOT_STALL_CACHE_LIMIT) {
+        this.snapshotStallCache.delete(this.snapshotStallCache.keys().next().value!);
+      }
+      const observedStall = hasWithheld || stall.snapshot_check_timed_out ? stall : undefined;
+      this.snapshotStallCache.set(cacheKey, {
+        checkedAt: now,
+        pageKey,
+        signature: row.signature,
+        stall: observedStall,
+      });
+      return observedStall;
+    } finally {
+      await client.query('ROLLBACK');
     }
-    this.snapshotStallCache.delete(cacheKey);
-    if (this.snapshotStallCache.size >= SNAPSHOT_STALL_CACHE_LIMIT) {
-      this.snapshotStallCache.delete(this.snapshotStallCache.keys().next().value!);
-    }
-    const observedStall = hasWithheld || stall.snapshot_check_timed_out ? stall : undefined;
-    this.snapshotStallCache.set(cacheKey, { checkedAt: now, pageKey, signature: row.signature, stall: observedStall });
-    return observedStall;
   }
 
   private warnSnapshotStall(stall: ReportingSnapshotStallV1): void {
@@ -6943,9 +6954,13 @@ ${managedDueArm}       )
     }
   }
 
-  private async query<T extends QueryResultRow = QueryResultRow>(sql: string, params?: unknown[]) {
+  private async query<T extends QueryResultRow = QueryResultRow>(
+    sql: string,
+    params?: unknown[],
+    queryable: ReportingPgPool | ReportingPgClient = this.pool
+  ) {
     try {
-      return await this.pool.query<T>(sql, params);
+      return await queryable.query<T>(sql, params);
     } catch (cause) {
       throw new Error('PostgresReportingLedgerStore database operation failed', { cause });
     }
