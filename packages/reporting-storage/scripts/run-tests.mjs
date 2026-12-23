@@ -49,9 +49,12 @@ export const SERIAL_TESTS = [
 /**
  * Files that set their own long timeout because they write and read 10,000-row collections. The runner's
  * 120-second per-file timeout would cut them off whenever the parallel group is busy, so they run one at a
- * time, after the serial group, with a 10-minute per-file timeout instead.
+ * time, after the serial group, with SLOW_TEST_TIMEOUT_MS each. Alone, the collection-limits file takes about
+ * 30 seconds. The budget stays at 5 minutes so that a slow run still fails as a clean per-file timeout inside
+ * CI's 15-minute job cap (the whole job takes about 7 minutes), not as an opaque job timeout.
  */
 export const SLOW_TESTS = ['reporting-snapshot-collection-limits-pg.test.js'];
+const SLOW_TEST_TIMEOUT_MS = 300_000;
 
 /** Re-run with `REPORTING_ROW_STORAGE=chunked`, which stores rows as verified chunks instead of inline. */
 export const CHUNKED_TESTS = [
@@ -150,14 +153,14 @@ if (explicit.length > 0) {
   // Both groups always run, so one failure does not hide the other's result.
   const parallel = run(groups.parallel, { concurrency: PARALLEL_FILES });
   const serial = run(groups.serial, { concurrency: 1 });
-  const slow = run(groups.slow, { concurrency: 1, timeout: 600_000 });
+  const slow = run(groups.slow, { concurrency: 1, timeout: SLOW_TEST_TIMEOUT_MS });
   status = parallel || serial || slow;
 } else if (group === 'parallel') {
   status = run(groups.parallel, { concurrency: PARALLEL_FILES });
 } else if (group === 'serial') {
   // The slow files run here too, so CI's existing serial step picks them up.
   const serial = run(groups.serial, { concurrency: 1 });
-  const slow = run(groups.slow, { concurrency: 1, timeout: 600_000 });
+  const slow = run(groups.slow, { concurrency: 1, timeout: SLOW_TEST_TIMEOUT_MS });
   status = serial || slow;
 } else {
   status = run(groups.chunked, { concurrency: PARALLEL_FILES, env: { REPORTING_ROW_STORAGE: 'chunked' } });
