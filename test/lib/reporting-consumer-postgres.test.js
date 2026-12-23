@@ -1,7 +1,10 @@
 /** PostgreSQL durability coverage for buyer-side Reliable Reporting state. */
 const assert = require('node:assert/strict');
 const { after, before, describe, test } = require('node:test');
-require('./reporting-buyer-consumer-status-loop.test.js');
+// The status-loop file carries a PostgreSQL-gated suite, so the PostgreSQL job loads it through this file. The unit
+// shards already run that file on its own; loading it here too would run it twice and record its timing in two
+// shards, which fails the timing merge.
+if (process.env.REPORTING_LEDGER_PG_URL) require('./reporting-buyer-consumer-status-loop.test.js');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 
