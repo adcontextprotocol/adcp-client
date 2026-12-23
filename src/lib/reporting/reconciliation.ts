@@ -1665,6 +1665,16 @@ function isCursorSnapshotMismatch(response: GetReportingStatusResponse): boolean
   );
 }
 
+function isSnapshotLookupUnavailable(response: GetReportingStatusResponse): boolean {
+  return (
+    response.status === 'failed' &&
+    'failure_kind' in response &&
+    response.failure_kind === 'lookup_unavailable' &&
+    Array.isArray(response.errors) &&
+    response.errors.some(error => error && typeof error === 'object' && error.code === 'NOT_FOUND')
+  );
+}
+
 const LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL = 64;
 const LEDGER_LOAD_DEADLINE_MESSAGE = 'get_reporting_status exceeded the reporting ledger load deadline';
 
@@ -1823,7 +1833,7 @@ async function walkReportingLedger(
           }
           throw error;
         });
-        if (cursor && isCursorSnapshotMismatch(response)) {
+        if (cursor && (isCursorSnapshotMismatch(response) || isSnapshotLookupUnavailable(response))) {
           throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'seller rejected the saved snapshot cursor');
         }
         if (response.status !== 'completed' || response.view !== 'periods') {
