@@ -6,6 +6,7 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 
 const {
+  AgentClient,
   buildReportingAdjustmentReceipt,
   buildReportingReceipt,
   canonicalJsonSha256,
@@ -15,10 +16,13 @@ const {
   loadReportingLedger,
   loadReportingLedgerVerificationScope,
   reconcileReporting,
+  ReportingClient,
   ReportingInspectionError,
+  ReportingReconciliationError,
   withMCPConnectionScope,
 } = require('@adcp/sdk');
 const { TOOL_RESPONSE_SCHEMAS, getCanonicalToolValidator } = require('@adcp/sdk/schemas');
+const { startRefusingSeller } = require('./helpers/reporting-refusal-seller.js');
 
 test('verification reads one configuration and period from a larger account window', async () => {
   const requested = [];
@@ -4815,4 +4819,271 @@ test('the HTTPS reader refuses an object read that names a native version', asyn
     error => error instanceof ReportingInspectionError && error.code === 'RESOURCE_READ_FAILED'
   );
   assert.equal(fetchCalls, 0);
+});
+
+const BILLING_REQUEST = { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } };
+const billingObservation = {
+  rowCount: 7,
+  controlTotals: totals,
+  canonicalContentDigest: digest,
+  consumerCommitRef: 'buyer-ledger-42',
+};
+
+function refusingWalk(options = {}) {
+  const walk = {
+    cursors: [],
+    refusals: 0,
+    refuseFirstPage: false,
+    code: 'CURSOR_SNAPSHOT_MISMATCH',
+    status: undefined,
+    receipts: [],
+    ...options,
+  };
+  walk.reply = args => {
+    const cursor = args.pagination?.cursor;
+    walk.cursors.push(cursor);
+    if ((cursor || walk.refuseFirstPage) && walk.refusals > 0) {
+      walk.refusals -= 1;
+      return { refusal: { code: walk.code, status: walk.status } };
+    }
+    const page = response(walk.receipts);
+    page.scope.period_start = args.period.start;
+    page.scope.period_end = args.period.end;
+    if (cursor) {
+      page.periods = [];
+    } else {
+      page.revisions = [];
+      page.materializations = [];
+      page.pagination = { ...page.pagination, has_more: true, cursor: 'page-2' };
+      if (walk.refusals > 0) {
+        page.periods.push(obligation('obligation-abandoned'));
+        page.ledger_snapshot_id = 'snapshot-abandoned';
+      }
+    }
+    return { page };
+  };
+  return walk;
+}
+
+async function refusingAgent(t, protocol, walk) {
+  const seller = await startRefusingSeller(protocol, walk.reply);
+  t.after(() => seller.close());
+  return new AgentClient(
+    { id: `refusing-${protocol}`, name: 'Refusing seller', protocol, agent_uri: seller.agentUri },
+    { transport: { allowPrivateIp: true } }
+  );
+}
+
+function recordReceipt(walk, request) {
+  const receipt = { ...request.receipts[0], received_at: '2026-09-02T00:01:00Z' };
+  walk.receipts = [receipt];
+  return { status: 'completed', results: [{ result: 'recorded', receipt }] };
+}
+
+function plainReader(agent, sync) {
+  return {
+    getReportingStatus: async params => (await agent.getReportingStatus(params)).data,
+    syncReportingReceipts: sync,
+  };
+}
+
+function reconcileThroughAdapter(agent, { sync, ...options } = {}) {
+  const completed = data => ({ success: true, status: 'completed', data });
+  const subscription = {
+    subscription_id: 'billing-feed',
+    subscription_version: 1,
+    accepted_at: period.start,
+    configuration: {
+      subscription_id: 'billing-feed',
+      subscription_version: 1,
+      selector: {},
+      scope: { all_authorized_accounts: true },
+    },
+  };
+  return new ReportingClient({
+    getPrincipal: async () => completed({ result: { configuration: { reporting_subscriptions: [subscription] } } }),
+    getAdcpCapabilities: async () => completed({ media_buy: { reporting_delivery: { offerings: [] } } }),
+    listAccounts: async () => completed({ accounts: [{ account_id: 'account-1' }] }),
+    getMediaBuys: async () => completed({ media_buys: [] }),
+    getReportingStatus: async params =>
+      params.view === 'summary' ? completed({ status: 'completed' }) : agent.getReportingStatus(params),
+    syncReportingReceipts: async request => completed(await sync(request)),
+  }).reconcile({ from: period.start, now: period.end, ...options });
+}
+
+const receiptPolicy = {
+  mode: 'verified',
+  inspect: async () => billingObservation,
+  commit: async () => ({ commitRef: 'buyer-ledger-42' }),
+};
+const ONE_WALK = [undefined, 'page-2'];
+const walks = count => Array.from({ length: count }, () => ONE_WALK).flat();
+
+for (const protocol of ['mcp', 'a2a']) {
+  for (const [shape, status] of [
+    ['without a status', undefined],
+    ['with a failed status', 'failed'],
+  ]) {
+    test(`plain reader restarts a refused cursor over ${protocol} ${shape} and drops the abandoned rows`, async t => {
+      const walk = refusingWalk({ refusals: 1, status });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      const ledger = await loadReportingLedger(plainReader(agent), BILLING_REQUEST);
+
+      assert.deepEqual(walk.cursors, walks(2));
+      assert.equal(ledger.ledgerSnapshotId, 'snapshot-before-receipt');
+      assert.deepEqual(
+        ledger.obligations.map(item => item.reporting_obligation_id),
+        ['obligation-billing']
+      );
+    });
+
+    test(`built-in adapter restarts a refused cursor over ${protocol} ${shape}`, async t => {
+      const walk = refusingWalk({ refusals: 1, status });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      const report = await reconcileThroughAdapter(agent);
+
+      assert.deepEqual(walk.cursors, walks(2));
+      assert.equal(report.accounts[0].status, 'reconciled', report.accounts[0].error?.message);
+    });
+
+    test(`refusals past the restart limit end in SNAPSHOT_CHANGED over ${protocol} ${shape}`, async t => {
+      const walk = refusingWalk({ refusals: Infinity, status });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST), { code: 'SNAPSHOT_CHANGED' });
+      assert.deepEqual(walk.cursors.splice(0), walks(3));
+
+      await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST, 0), { code: 'SNAPSHOT_CHANGED' });
+      assert.deepEqual(walk.cursors.splice(0), walks(1));
+
+      const report = await reconcileThroughAdapter(agent);
+      assert.deepEqual(walk.cursors, walks(3));
+      assert.equal(report.accounts[0].status, 'failed');
+      assert.equal(report.accounts[0].error.task, 'get_reporting_status');
+      assert.equal(report.accounts[0].error.code, 'SNAPSHOT_CHANGED');
+    });
+  }
+
+  test(`a refused reload after a receipt submit restarts only the read over ${protocol}`, async t => {
+    const walk = refusingWalk();
+    const agent = await refusingAgent(t, protocol, walk);
+    let submits = 0;
+    const reconcile = refusals =>
+      reconcileReporting({
+        client: plainReader(agent, async request => {
+          submits += 1;
+          walk.refusals = refusals;
+          return recordReceipt(walk, request);
+        }),
+        request: BILLING_REQUEST,
+        expectedPeriods: [expectedPeriod()],
+        now: reportingNow,
+        inspect: async () => billingObservation,
+      });
+
+    const result = await reconcile(1);
+    assert.equal(submits, 1);
+    assert.deepEqual(walk.cursors.splice(0), walks(3));
+    assert.equal(result.definitive, true);
+    assert.equal(result.ledger.ledgerSnapshotId, 'snapshot-after-receipt');
+
+    walk.receipts = [];
+    await assert.rejects(reconcile(Infinity), { code: 'SNAPSHOT_CHANGED' });
+    assert.equal(submits, 2);
+    assert.deepEqual(walk.cursors, walks(4));
+  });
+
+  test(`the adapter's receipt policy submits once across a refused reload over ${protocol}`, async t => {
+    const walk = refusingWalk();
+    const agent = await refusingAgent(t, protocol, walk);
+    let submits = 0;
+    const reconcile = refusals =>
+      reconcileThroughAdapter(agent, {
+        receipts: receiptPolicy,
+        sync: async request => {
+          submits += 1;
+          walk.refusals = refusals;
+          return recordReceipt(walk, request);
+        },
+      });
+
+    const restarted = await reconcile(1);
+    assert.equal(submits, 1);
+    assert.deepEqual(walk.cursors.splice(0), walks(3));
+    assert.equal(restarted.accounts[0].status, 'reconciled', restarted.accounts[0].error?.message);
+
+    walk.receipts = [];
+    const exhausted = await reconcile(Infinity);
+    assert.equal(submits, 2);
+    assert.deepEqual(walk.cursors, walks(4));
+    assert.equal(exhausted.accounts[0].error.code, 'SNAPSHOT_CHANGED');
+  });
+
+  test(`a mismatch on a first page is not restarted over ${protocol}`, async t => {
+    const walk = refusingWalk({ refusals: Infinity, refuseFirstPage: true });
+    const agent = await refusingAgent(t, protocol, walk);
+
+    await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST), { code: 'STATUS_READ_FAILED' });
+    assert.deepEqual(walk.cursors.splice(0), [undefined]);
+
+    const report = await reconcileThroughAdapter(agent);
+    assert.deepEqual(walk.cursors, [undefined]);
+    assert.equal(report.accounts[0].error.code, 'TASK_FAILED');
+    assert.match(report.accounts[0].error.message, /CURSOR_SNAPSHOT_MISMATCH/);
+  });
+
+  for (const code of ['CURSOR_REVISION_MISMATCH', 'cursor_snapshot_mismatch', 'CURSOR_SNAPSHOT_MISMATCH_2']) {
+    test(`${code} is not restarted over ${protocol}`, async t => {
+      const walk = refusingWalk({ refusals: Infinity, code });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST), { code: 'STATUS_READ_FAILED' });
+      assert.deepEqual(walk.cursors.splice(0), walks(1));
+
+      const report = await reconcileThroughAdapter(agent);
+      assert.deepEqual(walk.cursors, walks(1));
+      assert.equal(report.accounts[0].error.code, 'TASK_FAILED');
+      assert.match(report.accounts[0].error.message, new RegExp(code));
+    });
+  }
+}
+
+test('a refusal carried only in adcp_error restarts the walk', async () => {
+  const walk = refusingWalk();
+  let refused = false;
+  const client = {
+    async getReportingStatus({ pagination }) {
+      if (pagination.cursor && !refused) {
+        refused = true;
+        walk.cursors.push(pagination.cursor);
+        return { adcp_error: { code: 'CURSOR_SNAPSHOT_MISMATCH', message: 'restart the walk' } };
+      }
+      return walk.reply({ pagination, period: BILLING_REQUEST.period }).page;
+    },
+  };
+
+  await loadReportingLedger(client, BILLING_REQUEST);
+
+  assert.deepEqual(walk.cursors, walks(2));
+});
+
+test('a client that raises SNAPSHOT_CHANGED for its own refusal still restarts', async () => {
+  const walk = refusingWalk();
+  let refused = false;
+  const client = {
+    async getReportingStatus({ pagination }) {
+      if (pagination.cursor && !refused) {
+        refused = true;
+        walk.cursors.push(pagination.cursor);
+        throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'the seller refused the cursor');
+      }
+      return walk.reply({ pagination, period: BILLING_REQUEST.period }).page;
+    },
+  };
+
+  await loadReportingLedger(client, BILLING_REQUEST);
+
+  assert.deepEqual(walk.cursors, walks(2));
 });
