@@ -40,6 +40,7 @@ import {
 import type {
   ReportingConsumerMismatchEscalationV1,
   ReportingHealthV1,
+  ReportingLedgerCapacityError,
   ReportingLedgerConfigurationV1,
   ReportingLedgerAdjustmentSnapshotV1,
   ReportingLedgerConsumerStatementV1,
@@ -214,7 +215,7 @@ export function createReportingStatusHandler<TContext = unknown>(
         try {
           snapshot = await store.createSnapshot(query);
         } catch (error) {
-          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view);
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -230,7 +231,7 @@ export function createReportingStatusHandler<TContext = unknown>(
         try {
           page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit);
         } catch (error) {
-          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view);
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -1722,7 +1723,10 @@ function operationalUnavailable(view: ReportingLedgerSnapshotQueryV1['view']): G
   } as GetReportingStatusResponse;
 }
 
-function capacityExceeded(view: ReportingLedgerSnapshotQueryV1['view']): GetReportingStatusResponse {
+function capacityExceeded(
+  view: ReportingLedgerSnapshotQueryV1['view'],
+  error: ReportingLedgerCapacityError
+): GetReportingStatusResponse {
   return {
     status: 'failed',
     view,
@@ -1730,7 +1734,9 @@ function capacityExceeded(view: ReportingLedgerSnapshotQueryV1['view']): GetRepo
     errors: [
       {
         code: REPORTING_LEDGER_CAPACITY_ERROR_CODE,
-        message: 'Reporting status exceeds the supported read capacity.',
+        message: error.snapshotTooLarge
+          ? 'Reporting status is too large to read at once. Request a shorter period or a narrower scope.'
+          : 'Reporting status exceeds the supported read capacity.',
         recovery: 'correctable',
       },
     ],

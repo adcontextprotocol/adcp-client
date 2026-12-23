@@ -1,0 +1,542 @@
+{
+  "writtenBy": "@adcp/reporting-storage@0.3.7",
+  "accountId": "account-written-by-0-3-7",
+  "snapshotId": "dcccd00f-1a4c-4f30-bc9a-7d09df47b9d2",
+  "queryFingerprint": "22775577eb2ab69b4664ad0c601980a3cf2b6aee0930cdb3b21bacf3c6332317",
+  "byteCount": 2856,
+  "data": {
+    "payload": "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",
+    "storageFormat": "reporting-ledger-gzip-base64-v1"
+  },
+  "cursor": "eyJkaWdlc3QiOiJkNmI3ZjZlY2IyNWY1NTdjMjA2NWVlMDFlMGQ5MGMwYmUyNWY5NjhkZmQ0MTkyMTg4YjNjMTFkZDRmYTkzNTg0Iiwib2Zmc2V0IjoyLCJxdWVyeUZpbmdlcnByaW50IjoiMjI3NzU1NzdlYjJhYjY5YjQ2NjRhZDBjNjAxOTgwYTNjZjJiNmFlZTA5MzBjZGIzYjIxYmFjZjNjNjMzMjMxNyIsInNuYXBzaG90SWQiOiJkY2NjZDAwZi0xYTRjLTRmMzAtYmM5YS03ZDA5ZGY0N2I5ZDIifQ",
+  "firstPageObligationIds": [
+    "obligation-96edfce1e77916018f4d2c0db22822a0",
+    "obligation-0ce1723093dd2f2b3053c5b5583204d0"
+  ],
+  "secondPageObligationIds": [
+    "obligation-8b46585b180b8b71341d7020bb278ada"
+  ],
+  "expandedSnapshot": {
+    "snapshotId": "dcccd00f-1a4c-4f30-bc9a-7d09df47b9d2",
+    "ledgerAsOf": "2026-12-23T13:06:07.894Z",
+    "changesCheckpoint": "8bcd4e4c-bf61-4ddd-98f7-fd75779fdcb4",
+    "queryFingerprint": "22775577eb2ab69b4664ad0c601980a3cf2b6aee0930cdb3b21bacf3c6332317",
+    "query": {
+      "account_id": "account-written-by-0-3-7",
+      "view": "periods",
+      "period": {
+        "start": "2026-12-23T12:50:05.144Z",
+        "end": "2026-12-23T13:05:05.144Z"
+      }
+    },
+    "configurations": [
+      {
+        "account": {
+          "account_id": "account-written-by-0-3-7"
+        },
+        "contract": {
+          "mappingId": "fixture-delivery-v1",
+          "schemaUri": "https://contracts.example/reporting/delivery-daily-v1/schema",
+          "schemaSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mappingSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+          "schemaVersion": "1.0.0",
+          "mappingVersion": "1",
+          "schemaRefPolicy": "local_fragment_only",
+          "reportingProfile": "delivery",
+          "reportDefinitionUri": "https://contracts.example/reporting/delivery-daily-v1",
+          "report_definition_id": "delivery-daily-v1",
+          "reportDefinitionSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "schedule": {
+          "anchor": "2026-12-23T12:50:05.144Z",
+          "periodMilliseconds": 300000,
+          "deliverySlaMilliseconds": 0,
+          "recoveryWindowMilliseconds": 3600000
+        },
+        "offeringId": "fixture-daily-snapshot",
+        "feedPurpose": "analytics",
+        "installedAt": "2026-12-23T12:50:05.144Z",
+        "mediaBuyIds": [
+          "media-buy-0-8cfb6b7ca4bba5ed",
+          "media-buy-1-493581896a6a685a"
+        ],
+        "sourceScope": {
+          "region": "test",
+          "connection": "fixture-redacted"
+        },
+        "constituents": [
+          {
+            "productId": "product-0-d39c80d11425",
+            "mediaBuyId": "media-buy-0-8cfb6b7ca4bba5ed",
+            "constituentId": "constituent-0-fc546a994bac8cf1",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-0-9e0a65791d9d7784",
+              "productId": "product-0-961580380ae9",
+              "mediaBuyId": "media-buy-0-ef0bcd441698fdb5",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "a549e65374954d6d650e64527498cc32306b43b2f807d28fd804aae7bd317732",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          },
+          {
+            "productId": "product-1-e9a7dec3158f",
+            "mediaBuyId": "media-buy-1-493581896a6a685a",
+            "constituentId": "constituent-1-e87484c762e86d23",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-1-af429faa4f57c63c",
+              "productId": "product-1-f45635097d09",
+              "mediaBuyId": "media-buy-1-bc87d383c2f3a1fe",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "d54599df23db8e8a2f2b3d0525626ac8e4cd1b33964d48a42c2e383188718597",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          }
+        ],
+        "sourceSettings": {
+          "currency": "USD",
+          "attributionModel": "source_default",
+          "attributionWindow": "source_default",
+          "settingsSnapshotRef": "fixture-settings",
+          "sourceSettingsSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sourceSettingsVersion": "1"
+        },
+        "sourceTimezone": "UTC",
+        "configurationId": "configuration-account-written-by-0-3-7",
+        "requestedMetrics": [
+          "impressions",
+          "spend"
+        ],
+        "requiredFinality": "snapshot",
+        "delivery_config_id": "fixture-delivery-config",
+        "requestedDimensions": [
+          "media_buy_id"
+        ],
+        "semanticFingerprint": "configuration-account-written-by-0-3-7",
+        "report_definition_id": "delivery-daily-v1",
+        "delivery_config_version": 1
+      }
+    ],
+    "coverageOrdinals": [
+      {
+        "configurationId": "configuration-account-written-by-0-3-7",
+        "periodOrdinal": 0,
+        "period": {
+          "start": "2026-12-23T18:20:05.144Z",
+          "end": "2026-12-23T18:25:05.144Z"
+        }
+      },
+      {
+        "configurationId": "configuration-account-written-by-0-3-7",
+        "periodOrdinal": 1,
+        "period": {
+          "start": "2026-12-23T18:25:05.144Z",
+          "end": "2026-12-23T18:30:05.144Z"
+        }
+      },
+      {
+        "configurationId": "configuration-account-written-by-0-3-7",
+        "periodOrdinal": 2,
+        "period": {
+          "start": "2026-12-23T18:30:05.144Z",
+          "end": "2026-12-23T18:35:05.144Z"
+        }
+      }
+    ],
+    "revisions": [],
+    "adjustments": [],
+    "consumerStatuses": [],
+    "consumerStatusProjection": [],
+    "issues": [
+      {
+        "code": "REPORT_OVERDUE",
+        "detail": {
+          "attempts": 1,
+          "evidence": "db810c773328f579c3c37c132f4513b7"
+        },
+        "issueId": "issue-0ce1723093dd2f2b3053c5b5583204d0",
+        "openedAt": "2026-12-23T12:50:05.144Z",
+        "severity": "action_required",
+        "responsibleParty": "seller",
+        "recommendedAction": "contact_seller",
+        "reporting_obligation_id": "obligation-0ce1723093dd2f2b3053c5b5583204d0"
+      },
+      {
+        "code": "REPORT_OVERDUE",
+        "detail": {
+          "attempts": 0,
+          "evidence": "e5a545a5476a4095ee98f3d226458120"
+        },
+        "issueId": "issue-96edfce1e77916018f4d2c0db22822a0",
+        "openedAt": "2026-12-23T12:50:05.144Z",
+        "severity": "action_required",
+        "responsibleParty": "seller",
+        "recommendedAction": "contact_seller",
+        "reporting_obligation_id": "obligation-96edfce1e77916018f4d2c0db22822a0"
+      }
+    ],
+    "obligations": [
+      {
+        "state": "pending",
+        "account": {
+          "account_id": "account-written-by-0-3-7"
+        },
+        "contract": {
+          "mappingId": "fixture-delivery-v1",
+          "schemaUri": "https://contracts.example/reporting/delivery-daily-v1/schema",
+          "schemaSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mappingSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+          "schemaVersion": "1.0.0",
+          "mappingVersion": "1",
+          "schemaRefPolicy": "local_fragment_only",
+          "reportingProfile": "delivery",
+          "reportDefinitionUri": "https://contracts.example/reporting/delivery-daily-v1",
+          "report_definition_id": "delivery-daily-v1",
+          "reportDefinitionSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "schedule": {
+          "anchor": "2026-12-23T12:50:05.144Z",
+          "periodMilliseconds": 300000,
+          "deliverySlaMilliseconds": 0,
+          "recoveryWindowMilliseconds": 3600000
+        },
+        "offeringId": "fixture-daily-snapshot",
+        "feedPurpose": "analytics",
+        "mediaBuyIds": [
+          "media-buy-0-8cfb6b7ca4bba5ed",
+          "media-buy-1-493581896a6a685a"
+        ],
+        "sourceScope": {
+          "region": "test",
+          "connection": "fixture-redacted"
+        },
+        "attemptCount": 0,
+        "constituents": [
+          {
+            "productId": "product-0-d39c80d11425",
+            "mediaBuyId": "media-buy-0-8cfb6b7ca4bba5ed",
+            "constituentId": "constituent-0-fc546a994bac8cf1",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-0-9e0a65791d9d7784",
+              "productId": "product-0-961580380ae9",
+              "mediaBuyId": "media-buy-0-ef0bcd441698fdb5",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "a549e65374954d6d650e64527498cc32306b43b2f807d28fd804aae7bd317732",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          },
+          {
+            "productId": "product-1-e9a7dec3158f",
+            "mediaBuyId": "media-buy-1-493581896a6a685a",
+            "constituentId": "constituent-1-e87484c762e86d23",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-1-af429faa4f57c63c",
+              "productId": "product-1-f45635097d09",
+              "mediaBuyId": "media-buy-1-bc87d383c2f3a1fe",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "d54599df23db8e8a2f2b3d0525626ac8e4cd1b33964d48a42c2e383188718597",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          }
+        ],
+        "nextAttemptAt": "2099-01-01T00:00:00.000Z",
+        "configurationId": "configuration-account-written-by-0-3-7",
+        "requestedMetrics": [
+          "impressions",
+          "spend"
+        ],
+        "requiredFinality": "snapshot",
+        "delivery_config_id": "fixture-delivery-config",
+        "publicationOffsets": [],
+        "requestedDimensions": [
+          "media_buy_id"
+        ],
+        "report_definition_id": "delivery-daily-v1",
+        "delivery_config_version": 1,
+        "period": {
+          "end": "2026-12-23T18:25:05.144Z",
+          "start": "2026-12-23T18:20:05.144Z",
+          "sourceTimezone": "UTC"
+        },
+        "coverage": {
+          "status": "full",
+          "evaluatedAt": "2026-12-23T18:25:05.144Z",
+          "mediaBuyIds": [
+            "media-buy-0-8cfb6b7ca4bba5ed",
+            "media-buy-1-493581896a6a685a"
+          ],
+          "unknownMediaBuyIds": [],
+          "unsupportedMediaBuyIds": [],
+          "fullyCoveredMediaBuyIds": [
+            "media-buy-0-8cfb6b7ca4bba5ed",
+            "media-buy-1-493581896a6a685a"
+          ],
+          "partiallyCoveredMediaBuyIds": []
+        },
+        "createdAt": "2026-12-23T18:20:05.144Z",
+        "expectedAt": "2026-12-23T18:25:05.144Z",
+        "periodOrdinal": 0,
+        "sourceSettings": {
+          "currency": "USD",
+          "windowDigest": "4df73a92118b9b3af0a9f200d8b5ff3f",
+          "attributionModel": "source_default",
+          "attributionWindow": "source_default",
+          "settingsSnapshotRef": "fixture-settings",
+          "sourceSettingsSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sourceSettingsVersion": "1"
+        },
+        "scopeResolvedAt": "2026-12-23T18:25:05.144Z",
+        "recoveryDeadlineAt": "2026-12-23T19:25:05.144Z",
+        "semanticFingerprint": "039178c8165904f57955529d10084ec1409efa0ee24e44c086123f56f685a5e7",
+        "reporting_obligation_id": "obligation-96edfce1e77916018f4d2c0db22822a0"
+      },
+      {
+        "state": "pending",
+        "account": {
+          "account_id": "account-written-by-0-3-7"
+        },
+        "contract": {
+          "mappingId": "fixture-delivery-v1",
+          "schemaUri": "https://contracts.example/reporting/delivery-daily-v1/schema",
+          "schemaSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mappingSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+          "schemaVersion": "1.0.0",
+          "mappingVersion": "1",
+          "schemaRefPolicy": "local_fragment_only",
+          "reportingProfile": "delivery",
+          "reportDefinitionUri": "https://contracts.example/reporting/delivery-daily-v1",
+          "report_definition_id": "delivery-daily-v1",
+          "reportDefinitionSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "schedule": {
+          "anchor": "2026-12-23T12:50:05.144Z",
+          "periodMilliseconds": 300000,
+          "deliverySlaMilliseconds": 0,
+          "recoveryWindowMilliseconds": 3600000
+        },
+        "offeringId": "fixture-daily-snapshot",
+        "feedPurpose": "analytics",
+        "mediaBuyIds": [
+          "media-buy-0-8cfb6b7ca4bba5ed",
+          "media-buy-1-493581896a6a685a"
+        ],
+        "sourceScope": {
+          "region": "test",
+          "connection": "fixture-redacted"
+        },
+        "attemptCount": 0,
+        "constituents": [
+          {
+            "productId": "product-0-d39c80d11425",
+            "mediaBuyId": "media-buy-0-8cfb6b7ca4bba5ed",
+            "constituentId": "constituent-0-fc546a994bac8cf1",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-0-9e0a65791d9d7784",
+              "productId": "product-0-961580380ae9",
+              "mediaBuyId": "media-buy-0-ef0bcd441698fdb5",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "a549e65374954d6d650e64527498cc32306b43b2f807d28fd804aae7bd317732",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          },
+          {
+            "productId": "product-1-e9a7dec3158f",
+            "mediaBuyId": "media-buy-1-493581896a6a685a",
+            "constituentId": "constituent-1-e87484c762e86d23",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-1-af429faa4f57c63c",
+              "productId": "product-1-f45635097d09",
+              "mediaBuyId": "media-buy-1-bc87d383c2f3a1fe",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "d54599df23db8e8a2f2b3d0525626ac8e4cd1b33964d48a42c2e383188718597",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          }
+        ],
+        "nextAttemptAt": "2099-01-01T00:00:00.000Z",
+        "configurationId": "configuration-account-written-by-0-3-7",
+        "requestedMetrics": [
+          "impressions",
+          "spend"
+        ],
+        "requiredFinality": "snapshot",
+        "delivery_config_id": "fixture-delivery-config",
+        "publicationOffsets": [],
+        "requestedDimensions": [
+          "media_buy_id"
+        ],
+        "report_definition_id": "delivery-daily-v1",
+        "delivery_config_version": 1,
+        "period": {
+          "end": "2026-12-23T18:30:05.144Z",
+          "start": "2026-12-23T18:25:05.144Z",
+          "sourceTimezone": "UTC"
+        },
+        "coverage": {
+          "status": "full",
+          "evaluatedAt": "2026-12-23T18:30:05.144Z",
+          "mediaBuyIds": [
+            "media-buy-0-8cfb6b7ca4bba5ed",
+            "media-buy-1-493581896a6a685a"
+          ],
+          "unknownMediaBuyIds": [],
+          "unsupportedMediaBuyIds": [],
+          "fullyCoveredMediaBuyIds": [
+            "media-buy-0-8cfb6b7ca4bba5ed",
+            "media-buy-1-493581896a6a685a"
+          ],
+          "partiallyCoveredMediaBuyIds": []
+        },
+        "createdAt": "2026-12-23T18:25:05.144Z",
+        "expectedAt": "2026-12-23T18:30:05.144Z",
+        "periodOrdinal": 1,
+        "sourceSettings": {
+          "currency": "USD",
+          "windowDigest": "b7465f5e41544556604b546c21b89b7c",
+          "attributionModel": "source_default",
+          "attributionWindow": "source_default",
+          "settingsSnapshotRef": "fixture-settings",
+          "sourceSettingsSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sourceSettingsVersion": "1"
+        },
+        "scopeResolvedAt": "2026-12-23T18:30:05.144Z",
+        "recoveryDeadlineAt": "2026-12-23T19:30:05.144Z",
+        "semanticFingerprint": "859e9afbb3605702e401317657d59adf0b43be3a3a1bd5e2d099ec539d36ef9f",
+        "reporting_obligation_id": "obligation-0ce1723093dd2f2b3053c5b5583204d0"
+      },
+      {
+        "state": "pending",
+        "account": {
+          "account_id": "account-written-by-0-3-7"
+        },
+        "contract": {
+          "mappingId": "fixture-delivery-v1",
+          "schemaUri": "https://contracts.example/reporting/delivery-daily-v1/schema",
+          "schemaSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "mappingSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+          "schemaVersion": "1.0.0",
+          "mappingVersion": "1",
+          "schemaRefPolicy": "local_fragment_only",
+          "reportingProfile": "delivery",
+          "reportDefinitionUri": "https://contracts.example/reporting/delivery-daily-v1",
+          "report_definition_id": "delivery-daily-v1",
+          "reportDefinitionSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "schedule": {
+          "anchor": "2026-12-23T12:50:05.144Z",
+          "periodMilliseconds": 300000,
+          "deliverySlaMilliseconds": 0,
+          "recoveryWindowMilliseconds": 3600000
+        },
+        "offeringId": "fixture-daily-snapshot",
+        "feedPurpose": "analytics",
+        "mediaBuyIds": [
+          "media-buy-0-8cfb6b7ca4bba5ed",
+          "media-buy-1-493581896a6a685a"
+        ],
+        "sourceScope": {
+          "region": "test",
+          "connection": "fixture-redacted"
+        },
+        "attemptCount": 0,
+        "constituents": [
+          {
+            "productId": "product-0-d39c80d11425",
+            "mediaBuyId": "media-buy-0-8cfb6b7ca4bba5ed",
+            "constituentId": "constituent-0-fc546a994bac8cf1",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-0-9e0a65791d9d7784",
+              "productId": "product-0-961580380ae9",
+              "mediaBuyId": "media-buy-0-ef0bcd441698fdb5",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "a549e65374954d6d650e64527498cc32306b43b2f807d28fd804aae7bd317732",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          },
+          {
+            "productId": "product-1-e9a7dec3158f",
+            "mediaBuyId": "media-buy-1-493581896a6a685a",
+            "constituentId": "constituent-1-e87484c762e86d23",
+            "productBinding": {
+              "owner": "caller",
+              "bindingId": "binding-1-af429faa4f57c63c",
+              "productId": "product-1-f45635097d09",
+              "mediaBuyId": "media-buy-1-bc87d383c2f3a1fe",
+              "bindingKind": "media_buy_product",
+              "bindingSha256": "d54599df23db8e8a2f2b3d0525626ac8e4cd1b33964d48a42c2e383188718597",
+              "bindingVersion": 1
+            },
+            "constituentKind": "media_buy"
+          }
+        ],
+        "nextAttemptAt": "2099-01-01T00:00:00.000Z",
+        "configurationId": "configuration-account-written-by-0-3-7",
+        "requestedMetrics": [
+          "impressions",
+          "spend"
+        ],
+        "requiredFinality": "snapshot",
+        "delivery_config_id": "fixture-delivery-config",
+        "publicationOffsets": [],
+        "requestedDimensions": [
+          "media_buy_id"
+        ],
+        "report_definition_id": "delivery-daily-v1",
+        "delivery_config_version": 1,
+        "period": {
+          "end": "2026-12-23T18:35:05.144Z",
+          "start": "2026-12-23T18:30:05.144Z",
+          "sourceTimezone": "UTC"
+        },
+        "coverage": {
+          "status": "full",
+          "evaluatedAt": "2026-12-23T18:35:05.144Z",
+          "mediaBuyIds": [
+            "media-buy-0-8cfb6b7ca4bba5ed",
+            "media-buy-1-493581896a6a685a"
+          ],
+          "unknownMediaBuyIds": [],
+          "unsupportedMediaBuyIds": [],
+          "fullyCoveredMediaBuyIds": [
+            "media-buy-0-8cfb6b7ca4bba5ed",
+            "media-buy-1-493581896a6a685a"
+          ],
+          "partiallyCoveredMediaBuyIds": []
+        },
+        "createdAt": "2026-12-23T18:30:05.144Z",
+        "expectedAt": "2026-12-23T18:35:05.144Z",
+        "periodOrdinal": 2,
+        "sourceSettings": {
+          "currency": "USD",
+          "windowDigest": "647ca6bd7aa134c02d19296f5b52fbfb",
+          "attributionModel": "source_default",
+          "attributionWindow": "source_default",
+          "settingsSnapshotRef": "fixture-settings",
+          "sourceSettingsSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sourceSettingsVersion": "1"
+        },
+        "scopeResolvedAt": "2026-12-23T18:35:05.144Z",
+        "recoveryDeadlineAt": "2026-12-23T19:35:05.144Z",
+        "semanticFingerprint": "b4c0cd0491116dd560f0d71c4471f1d97ed7fce31a619c42ce657d67d77024b7",
+        "reporting_obligation_id": "obligation-8b46585b180b8b71341d7020bb278ada"
+      }
+    ]
+  }
+}

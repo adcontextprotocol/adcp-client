@@ -199,7 +199,7 @@ test(
        SELECT 'combined_revision_' || n, $1, n, 'snapshot', 'snapshot', repeat('a', 64),
               jsonb_build_object('reporting_revision_id', 'combined_revision_' || n,
                 'reporting_obligation_id', $1::text, 'revisionNumber', n, 'finality', 'snapshot', 'kind', 'snapshot',
-                'payload', repeat('x', 256)),
+                'payload', (SELECT string_agg(md5(random()::text || n || part), '') FROM generate_series(1, 32) part)),
               clock_timestamp()
          FROM generate_series(2, 10001) n`,
         [obligation.reporting_obligation_id]
@@ -209,7 +209,8 @@ test(
          (adjustment_id, obligation_id, adjusts_revision_id, adjustment_number, content_sha256, data, created_at)
        SELECT 'combined_adjustment_' || n, $1, 'limit_official', n, repeat('a', 64),
               jsonb_build_object('reporting_adjustment_id', 'combined_adjustment_' || n,
-                'reporting_obligation_id', $1::text, 'adjustmentNumber', n, 'payload', repeat('x', 256)),
+                'reporting_obligation_id', $1::text, 'adjustmentNumber', n,
+                'payload', (SELECT string_agg(md5(random()::text || n || part), '') FROM generate_series(1, 32) part)),
               clock_timestamp()
          FROM generate_series(1, 10001) n`,
         [obligation.reporting_obligation_id]
@@ -243,12 +244,12 @@ test(
       await pool.query('DELETE FROM adcp_reporting_revisions');
     });
 
-    await t.test('consumer status fetch rejects more than 128 MiB with bounded memory', async () => {
+    await t.test('consumer status fetch rejects more than 256 MiB with bounded memory', async () => {
       await pool.query(
         `UPDATE adcp_reporting_consumer_statuses
             SET data = jsonb_set(data, '{payload}', to_jsonb(repeat('x', 1048576)))
           WHERE consumer_status_id = ANY($1::text[])`,
-        [Array.from({ length: 160 }, (_, index) => `limit_status_${index + 1}`)]
+        [Array.from({ length: 270 }, (_, index) => `limit_status_${index + 1}`)]
       );
       let largestResultBytes = 0;
       const measuredPool = {

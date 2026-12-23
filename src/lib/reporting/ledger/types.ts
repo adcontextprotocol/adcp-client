@@ -1045,10 +1045,12 @@ export const REPORTING_LEDGER_CAPACITY_ERROR_CODE = 'REPORTING_LEDGER_CAPACITY_E
 
 export class ReportingLedgerCapacityError extends Error {
   readonly code = REPORTING_LEDGER_CAPACITY_ERROR_CODE;
+  readonly snapshotTooLarge: boolean;
 
-  constructor(message: string) {
+  constructor(message: string, options: { snapshotTooLarge?: boolean } = {}) {
     super(message);
     this.name = 'ReportingLedgerCapacityError';
+    this.snapshotTooLarge = options.snapshotTooLarge ?? false;
   }
 }
 
