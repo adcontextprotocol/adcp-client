@@ -1327,8 +1327,17 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   is simply returned on a later page, after the cursor. The cost is that any
   older open transaction on the cluster, including an idle one in another
   database, holds every feed back until it ends; keep transactions short. An
-  empty page therefore means either caught up or held back, so poll again rather
-  than treating it as the end of the feed. The account scan is served by the
+  empty page can therefore be caught up or held back. When committed changes
+  are held back, the page has `stalled_by_snapshot` with `xmin`, `xmin_age`
+  (transaction IDs), `withheld_count`, `oldest_withheld_age_seconds`, and,
+  when visible in `pg_stat_activity`, `holding_transaction_age_seconds`,
+  `backend_xid`, `backend_xmin`, and `xact_start`. Without that field, poll
+  again as usual. The store emits the structured
+  `reporting_change_feed_snapshot_stalled` warning and calls
+  `onSnapshotStallMetric` with the same name when the hold exceeds
+  `snapshotStallThresholdMilliseconds` (default 60,000). These signals are
+  rate limited once per store per minute or threshold interval, whichever is
+  longer, and carry no account label. The account scan is served by the
   `(account_id, xid, seq)` index that `REPORTING_LEDGER_CHANGES_MIGRATION`
   creates.
 - **A ledger database has exactly one writer SDK.** The store writes each change

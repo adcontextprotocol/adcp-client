@@ -469,6 +469,86 @@ describe('account change feed ordering', { skip }, () => {
     assert.deepEqual(ids(after), ['rrev_low', 'rrev_high']);
   });
 
+  test('an unrelated open transaction surfaces a snapshot stall for every affected feed', async () => {
+    const accounts = ['acct_snapshot_stall_a', 'acct_snapshot_stall_b'];
+    const observedMetrics = [];
+    const warnings = [];
+    const reader = new ledger.PostgresReportingLedgerStore(pool, {
+      acknowledgeIsolatedDatabase: true,
+      changeFeed: true,
+      snapshotStallThresholdMilliseconds: 0,
+      onSnapshotStallMetric: event => observedMetrics.push(event),
+    });
+    const cursors = await Promise.all(
+      accounts.map(async accountId => (await reader.changesAfter({ account_id: accountId })).cursor)
+    );
+    const deploymentCursor = (await reader.changesAfter()).cursor;
+    const blocker = await bootstrapPool.connect();
+    const originalWarn = console.warn;
+    try {
+      await blocker.query('BEGIN');
+      const held = await blocker.query('SELECT pg_current_xact_id()::text AS xid');
+      for (const [index, accountId] of accounts.entries()) {
+        await insert(pool, `rrev_snapshot_stall_${index}`, accountId);
+      }
+      console.warn = value => warnings.push(JSON.parse(value));
+      for (const [index, accountId] of accounts.entries()) {
+        const page = await reader.changesAfter({ account_id: accountId, cursor: cursors[index] });
+        assert.deepEqual(ids(page), []);
+        assert.equal(page.cursor, cursors[index]);
+        assert.equal(page.stalled_by_snapshot?.xmin, held.rows[0].xid);
+        assert.equal(page.stalled_by_snapshot?.withheld_count, 1);
+        assert.ok(page.stalled_by_snapshot.xmin_age >= 1);
+        assert.ok(page.stalled_by_snapshot.oldest_withheld_age_seconds >= 0);
+        assert.ok(page.stalled_by_snapshot.holding_transaction_age_seconds >= 0);
+        assert.equal(page.stalled_by_snapshot.backend_xid, held.rows[0].xid);
+        assert.match(page.stalled_by_snapshot.xact_start, /^\d{4}-\d{2}-\d{2}T/);
+      }
+      const deployment = await reader.changesAfter({ cursor: deploymentCursor });
+      assert.deepEqual(ids(deployment), []);
+      assert.equal(deployment.stalled_by_snapshot?.withheld_count, 2);
+      const limitedActivityReader = new ledger.PostgresReportingLedgerStore(
+        {
+          query: (sql, values) =>
+            sql.includes('FROM pg_stat_activity')
+              ? Promise.reject(new Error('pg_stat_activity unavailable'))
+              : pool.query(sql, values),
+          connect: () => pool.connect(),
+        },
+        { acknowledgeIsolatedDatabase: true, changeFeed: true }
+      );
+      const fallback = await limitedActivityReader.changesAfter({
+        account_id: accounts[0],
+        cursor: cursors[0],
+      });
+      assert.equal(fallback.stalled_by_snapshot?.xmin, held.rows[0].xid);
+      assert.equal(fallback.stalled_by_snapshot?.holding_transaction_age_seconds, undefined);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].event, 'reporting_change_feed_snapshot_stalled');
+      assert.equal(warnings[0].withheld_count, 1);
+      assert.ok(warnings[0].holding_transaction_age_seconds >= 0);
+      assert.deepEqual(observedMetrics, [{ name: 'reporting_change_feed_snapshot_stalled' }]);
+      await blocker.query('COMMIT');
+      for (const [index, accountId] of accounts.entries()) {
+        const page = await until(
+          () => reader.changesAfter({ account_id: accountId, cursor: cursors[index] }),
+          [`rrev_snapshot_stall_${index}`]
+        );
+        assert.deepEqual(ids(page), [`rrev_snapshot_stall_${index}`]);
+        assert.equal(page.stalled_by_snapshot, undefined);
+      }
+      const drained = await until(
+        () => reader.changesAfter({ cursor: deploymentCursor }),
+        ['rrev_snapshot_stall_0', 'rrev_snapshot_stall_1']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_stall_0', 'rrev_snapshot_stall_1']);
+    } finally {
+      console.warn = originalWarn;
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
   test('a change with a lower xid and a higher seq is returned first, and the held-back one after it', async () => {
     const start = await store.changesAfter({ account_id: account });
     const early = await pool.connect();
@@ -579,6 +659,7 @@ describe('account change feed ordering', { skip }, () => {
         ['rrev_prefix_a']
       );
       assert.deepEqual(ids(during), ['rrev_prefix_a'], 'c is not handed out past b');
+      assert.equal(during.stalled_by_snapshot?.withheld_count, 1);
       await open.query('COMMIT');
       const rest = await until(
         () => store.changesAfter({ account_id: account, cursor: during.cursor }),

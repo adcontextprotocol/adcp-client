@@ -86,6 +86,7 @@ import {
   isLegacyAccountChangeCursor,
   type ReportingChangeKindV1,
   type ReportingChangesPageV1,
+  type ReportingSnapshotStallV1,
 } from './change-feed';
 import {
   claimOn,
@@ -766,6 +767,8 @@ export interface PostgresReportingLedgerStoreOptions {
    * the same transaction as each record. Required for `changesAfter`.
    */
   changeFeed?: boolean;
+  snapshotStallThresholdMilliseconds?: number;
+  onSnapshotStallMetric?: (event: { name: 'reporting_change_feed_snapshot_stalled' }) => void;
 }
 
 /** Account publication could not enter its transaction within the configured producer wait. */
@@ -861,6 +864,9 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly rowStorage: ReportingRowStorageV1;
   private readonly rowStorageWrites: boolean;
   private readonly changeFeed: boolean;
+  private readonly snapshotStallThresholdMilliseconds: number;
+  private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
+  private lastSnapshotStallWarningAt = 0;
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
   private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
@@ -894,6 +900,12 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
     this.rowStorage = new ReportingRowStorageV1(pool, typeof options.rowStorage === 'object' ? options.rowStorage : {});
     this.rowStorageWrites = options.rowStorage !== undefined && options.rowStorage !== false;
     this.changeFeed = options.changeFeed === true;
+    const snapshotStallThresholdMilliseconds = options.snapshotStallThresholdMilliseconds ?? 60_000;
+    if (!Number.isSafeInteger(snapshotStallThresholdMilliseconds) || snapshotStallThresholdMilliseconds < 0) {
+      throw new RangeError('snapshotStallThresholdMilliseconds must be a non-negative integer');
+    }
+    this.snapshotStallThresholdMilliseconds = snapshotStallThresholdMilliseconds;
+    this.onSnapshotStallMetric = options.onSnapshotStallMetric;
   }
 
   /** Whether this store writes the host change feed (`changeFeed: true`). */
@@ -2123,6 +2135,9 @@ ${managedDueArm}       )
       : cursor && !legacy
         ? input.cursor!
         : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
+    const stalledBySnapshot =
+      result.rows.length < limit ? await this.readSnapshotStall(account, position, kinds) : undefined;
+    if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
     return {
       records: result.rows.map(row => ({
         kind: row.record_kind,
@@ -2132,7 +2147,86 @@ ${managedDueArm}       )
         recorded_at: row.recorded_at,
       })),
       cursor: next,
+      ...(stalledBySnapshot ? { stalled_by_snapshot: stalledBySnapshot } : {}),
     };
+  }
+
+  private async readSnapshotStall(
+    account: string | null,
+    position: { seq: string; xid: string },
+    kinds: ReportingChangeKindV1[] | null
+  ): Promise<ReportingSnapshotStallV1 | undefined> {
+    const result = await this.query<{
+      xmin: string;
+      xmin_age: number;
+      withheld_count: string;
+      oldest_withheld_age_seconds: number | null;
+    }>(
+      `WITH snapshot AS (
+         SELECT pg_snapshot_xmin(value) AS xmin, pg_snapshot_xmax(value) AS xmax
+           FROM (SELECT pg_current_snapshot() AS value) current_snapshot
+       )
+       SELECT snapshot.xmin::text AS xmin,
+              GREATEST(0, snapshot.xmax::text::numeric - snapshot.xmin::text::numeric)::float8 AS xmin_age,
+              COUNT(change.seq)::text AS withheld_count,
+              EXTRACT(EPOCH FROM clock_timestamp() - MIN(change.recorded_at))::float8 AS oldest_withheld_age_seconds
+         FROM snapshot
+         LEFT JOIN adcp_reporting_changes change
+           ON (change.xid, change.seq) > ($1::text::xid8, $2::bigint)
+          AND change.xid >= snapshot.xmin
+          AND ($3::text IS NULL OR change.account_id = $3)
+          AND ($4::text[] IS NULL OR change.record_kind = ANY($4))
+        GROUP BY snapshot.xmin, snapshot.xmax`,
+      [position.xid, position.seq, account, kinds]
+    );
+    const row = result.rows[0];
+    if (!row || Number(row.withheld_count) === 0) return undefined;
+    const stall: ReportingSnapshotStallV1 = {
+      xmin: row.xmin,
+      xmin_age: row.xmin_age,
+      withheld_count: Number(row.withheld_count),
+      oldest_withheld_age_seconds: Math.max(0, row.oldest_withheld_age_seconds ?? 0),
+    };
+    try {
+      const activity = await this.query<{
+        backend_xid: string | null;
+        backend_xmin: string | null;
+        xact_start: Date | null;
+        age_seconds: number | null;
+      }>(
+        `SELECT backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin,
+                xact_start, EXTRACT(EPOCH FROM clock_timestamp() - xact_start)::float8 AS age_seconds
+           FROM pg_stat_activity
+          WHERE pid <> pg_backend_pid()
+            AND (backend_xid::text = (($1::numeric % 4294967296)::bigint)::text
+              OR backend_xmin::text = (($1::numeric % 4294967296)::bigint)::text)
+          ORDER BY xact_start NULLS LAST LIMIT 1`,
+        [row.xmin]
+      );
+      const holder = activity.rows[0];
+      if (holder?.backend_xid) stall.backend_xid = holder.backend_xid;
+      if (holder?.backend_xmin) stall.backend_xmin = holder.backend_xmin;
+      if (holder?.xact_start) stall.xact_start = holder.xact_start.toISOString();
+      if (holder?.age_seconds !== null && holder?.age_seconds !== undefined) {
+        stall.holding_transaction_age_seconds = Math.max(0, holder.age_seconds);
+      }
+    } catch {
+      return stall;
+    }
+    return stall;
+  }
+
+  private warnSnapshotStall(stall: ReportingSnapshotStallV1): void {
+    const ageMilliseconds = (stall.holding_transaction_age_seconds ?? stall.oldest_withheld_age_seconds) * 1_000;
+    const now = Date.now();
+    if (
+      ageMilliseconds < this.snapshotStallThresholdMilliseconds ||
+      now - this.lastSnapshotStallWarningAt < Math.max(this.snapshotStallThresholdMilliseconds, 60_000)
+    )
+      return;
+    this.lastSnapshotStallWarningAt = now;
+    console.warn(JSON.stringify({ event: 'reporting_change_feed_snapshot_stalled', ...stall }));
+    this.onSnapshotStallMetric?.({ name: 'reporting_change_feed_snapshot_stalled' });
   }
 
   /**
