@@ -4505,7 +4505,6 @@ function rotatedReadOrder(
 
 function assignReadTurns(
   queues: Record<ReportingReadSlot, readonly number[]>,
-  dailyOpening: ReadonlySet<number>,
   turns: Map<number, ReportingReadTurn>,
   firstPhase: number
 ): void {
@@ -4532,7 +4531,7 @@ function assignReadTurns(
     const index = next(slot);
     let step = 1;
     if (index !== undefined) {
-      const keepsOldestPosition = slot === 'backlog' && dailyOpening.has(index) && index !== next('overdue');
+      const keepsOldestPosition = slot === 'backlog' && index !== next('overdue');
       turns.set(index, { phase, keepsOldestPosition });
     } else if (oldestWaiting()) {
       if (slot !== 'newest') step = 2;
@@ -5056,20 +5055,19 @@ export async function reconcileReporting<TCredential = unknown>(
         : await dailyReadSlots(unscheduledDaily, plans, now, hasPendingDailyRead);
     // Give daily reports the opening pair, then keep the cursor order within
     // each queue. Either queue can use the remaining turns once the other drains.
+    const overdueFirst = (indexes: readonly number[]) =>
+      [...indexes].sort((left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue));
     const oldestFirst = (indexes: readonly number[]) =>
-      interleaveFirstReads(indexes, subdayPacing, overdueNeverPostedPacing).sort(
-        (left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue)
-      );
+      overdueFirst(interleaveFirstReads(indexes, subdayPacing, overdueNeverPostedPacing));
     const unscheduled = firstReads.filter(index => !priority.has(index));
     assignReadTurns(
       {
         backlog: [...opening, ...oldestFirst(unscheduled.filter(index => !opening.includes(index)))],
-        overdue: oldestFirst(unscheduled),
+        overdue: overdueFirst(unscheduled),
         unreadable: rotatedReadOrder(unreadable, plans, options.revisionReadRotation?.unreadableAfter),
         integrity: rotatedReadOrder(integrity, plans, options.revisionReadRotation?.integrityAfter),
         newest,
       },
-      new Set(opening),
       turns,
       turns.size ? savedPhase + 1 : savedPhase
     );

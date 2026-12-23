@@ -2574,6 +2574,54 @@ describe('Reliable Reporting buyer runtime', () => {
     });
   }
 
+  for (const restartEveryPass of [false, true]) {
+    const restarts = restartEveryPass ? ', restarting before each pass' : '';
+    test(`reads a replaced pacing report within 12 passes while two newer never-posted ones keep deferring${restarts}`, async t => {
+      const {
+        ReportingRevisionReadDeferredError,
+        createReliableReportingConsumerV1,
+      } = require('../../dist/lib/reporting/index.js');
+      const pacing = feed(8, 3, 'PT5M', 300_000, 'pacing');
+      const [replaced, ...neverPosted] = pacing;
+      const now = new Date('2026-09-02T12:00:00Z');
+      const { reads, reconcile, responses, client } = scheduledReads(
+        t,
+        [pacing],
+        now,
+        new Set(neverPosted.map(item => item.revision.reporting_revision_id)),
+        () => new ReportingRevisionReadDeferredError()
+      );
+      await reconcile([replaced], undefined, 100);
+      replaced.revision.reporting_revision_id = 'replacement-8-0';
+      responses.set('replacement-8-0', exactRevisionResponse(replaced.revision));
+      reads.length = 0;
+
+      const seller = account(client);
+      seller.reconciliation.now = now;
+      seller.reconciliation.expectedPeriods = pacing.map(item => item.expected);
+      seller.reconciliation.ledgerLimits = { maxLoadMs: 100 };
+      const persistence = memoryPersistence();
+      const startConsumer = () =>
+        createReliableReportingConsumerV1({
+          accounts: [seller],
+          persistence,
+          ownerToken: 'buyer-worker-replaced-pacing',
+          runOnStart: false,
+        });
+      let consumer = startConsumer();
+      t.after(() => consumer.stop());
+      for (let pass = 0; pass < 12; pass++) {
+        if (restartEveryPass && pass) {
+          await consumer.stop();
+          consumer = startConsumer();
+        }
+        await consumer.runAccount(ACCOUNT_ID, 'manual');
+      }
+      assert.equal(reads.length, 12);
+      assert.ok(reads.includes('replacement-8-0'), `read ${reads.join(', ')}`);
+    });
+  }
+
   test('keeps the next turn when an empty revision commit uses the rest of the read budget', async t => {
     const { consumer, client, ids, ledger, responses, persistence } = emptyCommitHost(6);
     t.after(() => consumer.stop());
