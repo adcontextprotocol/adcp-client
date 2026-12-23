@@ -21,9 +21,7 @@
  *       retries breaks at-least-once delivery semantics).
  *
  *   - `expect_webhook_signature_valid`
- *       Delegate to the @adcp/sdk 9421 webhook verifier (pending; grades
- *       `not_applicable` until the client verifier lands). Asserts the
- *       arriving webhook verifies under the `adcp/webhook-signing/v1` profile.
+ *       Verify the captured delivery under the selected webhook signing profile.
  *
  * Spec: adcontextprotocol/adcp#2431 (storyboard-schema.yaml webhook section).
  */
@@ -50,12 +48,16 @@ import { WEBHOOK_IDEMPOTENCY_KEY_PATTERN } from './types';
 import type { CapturedWebhook, RetryReplayPolicy, WebhookFilter, WebhookReceiver } from './webhook-receiver';
 import { verifyWebhookSignature } from '../../signing/webhook-verifier';
 import { WebhookSignatureError } from '../../signing/errors';
+import { canonicalAgentOrigin } from '../../signing/agent-resolver/canonicalize';
+import { selectSignatureProfile, verifyWebBotAuth, WEB_BOT_AUTH_PROFILE } from '../../signing/web-bot-auth';
 import { InMemoryReplayStore, type ReplayStore } from '../../signing/replay';
 import { InMemoryRevocationStore, type RevocationStore } from '../../signing/revocation';
 import type { RequestLike } from '../../signing/canonicalize';
 import { getSchemaDocumentByRef, getSchemaValidatorByRef } from '../../validation/schema-loader';
 import { ADCP_VERSION } from '../../version';
 import { ConfigurationError } from '../../errors';
+import type { AgentProfile } from '../types';
+import { isAdcpVersionAtLeast } from '../../utils/adcp-version-config';
 
 const RUN_STATE_REPLAY_KEY = '__webhook_signing_replay_store';
 const RUN_STATE_REVOCATION_KEY = '__webhook_signing_revocation_store';
@@ -149,6 +151,7 @@ interface WebhookAssertionRunState {
   priorStepResults: Map<string, StoryboardStepResult>;
   priorProbes: Map<string, HttpProbeResult>;
   agentUrl: string;
+  agentProfile?: AgentProfile;
   webhookReceiver?: WebhookReceiver;
   runnerVars?: RunnerVariables;
 }
@@ -420,6 +423,8 @@ export async function executeWebhookAssertionStep(
       return skippedResult(step, phaseId, context, start, {
         skip_reason: 'unsatisfied_contract',
         detail: `Test-kit contract "${step.requires_contract}" is not configured on this runner.`,
+        ...(step.task === 'expect_webhook_signature_valid' &&
+          step.requires_contract === 'webhook_receiver_runner' && { requirement: 'webhook_receiver' }),
         extraction,
         request: requestRecord,
         next,
@@ -434,7 +439,8 @@ export async function executeWebhookAssertionStep(
       skip_reason: 'unsatisfied_contract',
       detail:
         `Step "${step.task}" requires an ephemeral webhook receiver. Pass ` +
-        '`webhook_receiver` on runStoryboard options to enable.',
+        '`webhook_receiver` on runStoryboard options or use `--webhook-receiver` on the CLI.',
+      ...(step.task === 'expect_webhook_signature_valid' && { requirement: 'webhook_receiver' }),
       extraction,
       request: requestRecord,
       next,
@@ -633,7 +639,7 @@ export async function executeWebhookAssertionStep(
         break;
       }
       case 'expect_webhook_signature_valid': {
-        const outcome = await runExpectSignatureValid(step, filter, receiver, options, runnerVars);
+        const outcome = await runExpectSignatureValid(step, filter, receiver, options, runState, runnerVars);
         validations = outcome.validations;
         passed = outcome.passed;
         // When the verifier isn't configured, the spec says not_applicable
@@ -642,6 +648,7 @@ export async function executeWebhookAssertionStep(
           return skippedResult(step, phaseId, context, start, {
             skip_reason: 'unsatisfied_contract',
             detail: outcome.skipReason ?? 'Signature verifier not configured.',
+            requirement: 'webhook_signing',
             extraction,
             request: requestRecord,
             next,
@@ -951,17 +958,23 @@ async function runExpectSignatureValid(
   filter: WebhookFilter,
   receiver: WebhookReceiver,
   options: StoryboardRunOptions,
+  runState: WebhookAssertionRunState,
   runnerVars: RunnerVariables
 ): Promise<{ validations: ValidationResult[]; passed: boolean; skipped?: boolean; skipReason?: string }> {
   const config = options.webhook_signing;
-  if (!config) {
+  const pinnedTag = step.require_tag ?? config?.required_tag;
+  if (!config || (pinnedTag === WEB_BOT_AUTH_PROFILE && !config.webBotAuth)) {
     return {
       validations: [],
       passed: true,
       skipped: true,
       skipReason:
-        '`expect_webhook_signature_valid` requires `webhook_signing` on runStoryboard options ' +
-        '(pass a JwksResolver; replay + revocation stores default to in-memory).',
+        pinnedTag === WEB_BOT_AUTH_PROFILE
+          ? 'Web Bot Auth grading requires a signature directory. Use automatic discovery with `--webhook-receiver` ' +
+            'or configure `webhook_signing.webBotAuth` on runStoryboard options.'
+          : '`expect_webhook_signature_valid` requires `webhook_signing` on runStoryboard options. On the CLI, ' +
+            'use `--webhook-receiver` for single-agent discovery or configure `--webhook-signing-jwks-url` ' +
+            'or `--webhook-signing-jwks-file` with a receiver.',
     };
   }
 
@@ -978,17 +991,48 @@ async function runExpectSignatureValid(
   }
 
   const webhook = wait.webhook;
-  void runnerVars;
   const requestLike = toRequestLike(webhook, receiver);
-  const requiredTag = step.require_tag ?? config.required_tag ?? DEFAULT_WEBHOOK_SIGNING_TAG;
+  const profile = runState.agentProfile ?? options._profile;
+  const advertised = (profile?.raw_capabilities as { webhook_signing?: { supported?: unknown; profiles?: unknown } })
+    ?.webhook_signing;
+  const wireVersion = options.wireAdcpVersion ?? options._serverAdcpVersion ?? options.adcpVersion;
+  const versions = wireVersion ? [wireVersion] : (profile?.adcp_supported_versions ?? [profile?.adcp_build_version]);
+  const useWebBotAuth =
+    pinnedTag === WEB_BOT_AUTH_PROFILE ||
+    (pinnedTag === undefined &&
+      config.webBotAuth !== undefined &&
+      advertised?.supported === true &&
+      Array.isArray(advertised.profiles) &&
+      advertised.profiles.includes(WEB_BOT_AUTH_PROFILE) &&
+      versions.some(version => isAdcpVersionAtLeast(version, '3.3.0')) &&
+      selectSignatureProfile(requestLike) === WEB_BOT_AUTH_PROFILE);
+  const requiredTag = useWebBotAuth ? WEB_BOT_AUTH_PROFILE : (pinnedTag ?? DEFAULT_WEBHOOK_SIGNING_TAG);
+  const replayStore = getSharedReplayStore(runnerVars, config.replayStore);
 
   try {
-    await verifyWebhookSignature(requestLike, {
-      jwks: config.jwks,
-      replayStore: getSharedReplayStore(runnerVars, config.replayStore),
-      revocationStore: getSharedRevocationStore(runnerVars, config.revocationStore),
-      requiredTag,
-    });
+    if (useWebBotAuth && config.webBotAuth) {
+      const triggeringAgent = step.triggered_by && runState.priorStepResults.get(step.triggered_by)?.agent_url;
+      const [signer] = await verifyWebBotAuth(requestLike, {
+        directory: config.webBotAuth.directory,
+        expectedSignerOrigin: canonicalAgentOrigin(triggeringAgent || runState.agentUrl),
+        replayStore,
+      });
+      const status = await config.webBotAuth.revocation.status(signer!.origin, signer!.keyid);
+      if (status === 'revoked' || status === 'unknown') {
+        throw new WebhookSignatureError(
+          status === 'revoked' ? 'webhook_signature_key_revoked' : 'webhook_signature_revocation_stale',
+          9,
+          `Web Bot Auth signing key revocation status is ${status}.`
+        );
+      }
+    } else {
+      await verifyWebhookSignature(requestLike, {
+        jwks: config.jwks,
+        replayStore,
+        revocationStore: getSharedRevocationStore(runnerVars, config.revocationStore),
+        requiredTag,
+      });
+    }
   } catch (err) {
     if (err instanceof WebhookSignatureError) {
       return singleFailure(
@@ -1003,7 +1047,7 @@ async function runExpectSignatureValid(
       step,
       'signature_invalid',
       err instanceof Error ? err.message : String(err),
-      '9421 webhook signature verification',
+      `Webhook signature verification under ${requiredTag}`,
       null
     );
   }
@@ -1013,7 +1057,7 @@ async function runExpectSignatureValid(
       {
         check: 'expect_webhook_signature_valid',
         passed: true,
-        description: `9421 webhook signature verified under ${requiredTag}.`,
+        description: `Webhook signature verified under ${requiredTag}.`,
       },
     ],
     passed: true,
@@ -1269,6 +1313,7 @@ function skippedResult(
   opts: {
     skip_reason: 'unsatisfied_contract' | 'prerequisite_failed';
     detail: string;
+    requirement?: 'webhook_receiver' | 'webhook_signing';
     extraction: RunnerExtractionRecord;
     request: RunnerRequestRecord;
     next?: StoryboardStepPreview;
@@ -1282,7 +1327,7 @@ function skippedResult(
     passed: true,
     skipped: true,
     skip_reason: opts.skip_reason,
-    skip: { reason: opts.skip_reason, detail: opts.detail },
+    skip: { reason: opts.skip_reason, detail: opts.detail, ...(opts.requirement && { requirement: opts.requirement }) },
     duration_ms: Date.now() - start,
     validations: [],
     context,

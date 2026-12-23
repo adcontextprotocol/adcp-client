@@ -602,6 +602,8 @@ export interface VerifiedWebBotSigner {
 export interface VerifyWebBotAuthOptions {
   /** Key discovery (WBA §5.5). The only network dependency of verification. */
   directory: SignatureDirectoryResolver;
+  /** Require this signer origin before attempting key discovery. */
+  expectedSignerOrigin?: string;
   /** Published fixture keys are allowed only outside production. */
   allowTestKeys?: boolean;
   /** Atomic, shared across endpoints and replicas. Nonce scope is the identity origin, not the rotating kid. */
@@ -696,6 +698,8 @@ export async function verifyWebBotAuth(
     if (type !== undefined && String(type) !== 'directory') denied('agent_type');
     // Checked in step 1: every Signature-Agent member is an sf-string.
     const origin = receivedAgentOrigin(member[0] as string);
+    if (options.expectedSignerOrigin !== undefined && origin !== receivedAgentOrigin(options.expectedSignerOrigin))
+      denied('webhook_signer_mismatch');
 
     // Profile parameters, lifetime, and covered components.
     const { created, expires, nonce, keyid, alg } = input.params;
