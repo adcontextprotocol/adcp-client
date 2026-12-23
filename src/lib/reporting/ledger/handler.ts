@@ -213,9 +213,10 @@ export function createReportingStatusHandler<TContext = unknown>(
       let snapshot = null;
       if (!snapshotId) {
         try {
-          snapshot = await store.createSnapshot(query);
+          snapshot = await store.createSnapshot(query, { signal: context.signal });
         } catch (error) {
           if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) return snapshotBusy(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -229,9 +230,12 @@ export function createReportingStatusHandler<TContext = unknown>(
       let page;
       if (view === 'periods' || view === 'revision') {
         try {
-          page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit);
+          page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit, {
+            signal: context.signal,
+          });
         } catch (error) {
           if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) return snapshotBusy(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -1720,6 +1724,22 @@ function operationalUnavailable(view: ReportingLedgerSnapshotQueryV1['view']): G
     view,
     failure_kind: 'operational',
     errors: [{ code: 'HISTORY_UNAVAILABLE', message: 'Reporting history is temporarily unavailable.' }],
+  } as GetReportingStatusResponse;
+}
+
+function snapshotBusy(view: ReportingLedgerSnapshotQueryV1['view']): GetReportingStatusResponse {
+  return {
+    status: 'failed',
+    view,
+    failure_kind: 'operational',
+    errors: [
+      {
+        code: 'SERVICE_UNAVAILABLE',
+        message: 'Reporting status is busy. Retry shortly.',
+        recovery: 'transient',
+        retry_after: 5,
+      },
+    ],
   } as GetReportingStatusResponse;
 }
 

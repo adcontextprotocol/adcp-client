@@ -115,8 +115,9 @@ import {
   type OrphanFenceRow,
   type ReportingOrphanFenceRefusalV1,
 } from './orphan-fence';
-import { decodeStoredDocument, encodeGzipDocument } from './snapshot-codec';
+import { countJsonValueMarkers, decodeStoredDocument, encodeGzipDocument } from './snapshot-codec';
 import { snapshotPageKey, snapshotPages, type HeldSnapshot } from './snapshot-page-cache';
+import { snapshotWork } from './snapshot-work-budget';
 import { mutableView, SharedJsonValues } from './snapshot-values';
 
 type QueryResultRow = Record<string, unknown>;
@@ -627,6 +628,7 @@ const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_EXPANDED_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 const MAX_SINGLE_ROW_EXPANDED_BYTES = 128 * 1024 * 1024;
 const MAX_STORED_ROW_TEXT_BYTES = 2 * MAX_SNAPSHOT_BYTES;
+const MAX_SNAPSHOT_JSON_VALUES = 16 * 1024 * 1024;
 const SNAPSHOT_FETCH_TARGET_BYTES = 4 * 1024 * 1024;
 const SNAPSHOT_FETCH_MAX_ROWS = 128;
 const MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT = 32;
@@ -4841,7 +4843,14 @@ ${managedDueArm}       )
     return result.rows.map(row => clone(row.data));
   }
 
-  async createSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1> {
+  async createSnapshot(
+    query: ReportingLedgerSnapshotQueryV1,
+    options?: { signal?: AbortSignal }
+  ): Promise<ReportingLedgerSnapshotV1> {
+    return snapshotWork.run(() => this.buildSnapshot(query), options?.signal);
+  }
+
+  private async buildSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1> {
     // Period checkpoints must start after every writer that could have recorded
     // evidence at or before their cutoff. The short barrier establishes that
     // cutoff; projection then runs without holding the publication lock.
@@ -5262,7 +5271,8 @@ ${managedDueArm}       )
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1> {
     positiveInteger(limit, 'limit');
     if (limit > 500) throw new RangeError('limit must not exceed 500');
@@ -5277,7 +5287,11 @@ ${managedDueArm}       )
       snapshotPages.drop(key);
       throw new ReportingLedgerSnapshotUnavailableError();
     }
-    const snapshot = await snapshotPages.load(key, () => this.loadSnapshot(snapshotId, account_id));
+    const snapshot = await snapshotPages.load(
+      key,
+      abandoned => snapshotWork.run(() => this.loadSnapshot(snapshotId, account_id), abandoned),
+      options?.signal
+    );
     const offset = cursor ? decodeCursor(cursor, snapshot) : 0;
     const items = snapshotItems(snapshot);
     const selected = items.slice(offset, offset + limit);
@@ -5348,11 +5362,15 @@ ${managedDueArm}       )
             values
           );
         }
-        const { content } = await decodeStoredDocument(stored, {
+        const row = await decodeStoredDocument(stored, {
           rowBytes: MAX_SNAPSHOT_BYTES,
           expandedBytes: MAX_SINGLE_ROW_EXPANDED_BYTES,
+          values: MAX_SNAPSHOT_JSON_VALUES,
         });
-        return expandReportingLedgerSnapshot(content as StoredReportingLedgerSnapshotV1);
+        return expandReportingLedgerSnapshot(
+          row.content as StoredReportingLedgerSnapshotV1,
+          MAX_SNAPSHOT_JSON_VALUES - row.values
+        );
       },
       { isolation: 'REPEATABLE READ', readOnly: true }
     );
@@ -5366,10 +5384,11 @@ ${managedDueArm}       )
     root: ShardedReportingLedgerSnapshotV1,
     values: SharedJsonValues
   ): Promise<ReportingLedgerSnapshotV1> {
-    const rootBytes = Buffer.byteLength(JSON.stringify(root), 'utf8');
-    if (rootBytes > MAX_SNAPSHOT_BYTES) throw new ReportingLedgerSnapshotUnavailableError();
+    const rootJson = Buffer.from(JSON.stringify(root), 'utf8');
+    if (rootJson.byteLength > MAX_SNAPSHOT_BYTES) throw new ReportingLedgerSnapshotUnavailableError();
     const assembly = shardedSnapshotAssembly(root);
-    let remainingBytes = MAX_EXPANDED_SNAPSHOT_BYTES - rootBytes;
+    let remainingBytes = MAX_EXPANDED_SNAPSHOT_BYTES - rootJson.byteLength;
+    let remainingValues = MAX_SNAPSHOT_JSON_VALUES - 1 - countJsonValueMarkers(rootJson);
     let ordinal = 0;
     while (true) {
       const next = await client.query<JsonRow<unknown> & { ordinal: number }>(
@@ -5386,8 +5405,10 @@ ${managedDueArm}       )
       const shard = await decodeStoredDocument(row.data, {
         rowBytes: MAX_SNAPSHOT_BYTES,
         expandedBytes: Math.min(MAX_SNAPSHOT_BYTES, remainingBytes),
+        values: remainingValues,
       });
       remainingBytes -= shard.expandedBytes;
+      remainingValues -= shard.values;
       assembly.add(values.share(shard.content as ReportingLedgerSnapshotShardV1));
       ordinal++;
     }
@@ -6872,12 +6893,14 @@ async function encodeReportingLedgerSnapshot(
   snapshot: ReportingLedgerSnapshotV1,
   values: SharedJsonValues
 ): Promise<ReportingLedgerSnapshotDocumentV1> {
-  const single = await encodeGzipDocument(compactReportingLedgerSnapshot(snapshot), {
+  const compact = compactReportingLedgerSnapshot(snapshot);
+  const single = await encodeGzipDocument(compact, {
     documentBytes: MAX_SNAPSHOT_BYTES,
     expandedBytes: MAX_SINGLE_ROW_EXPANDED_BYTES,
   });
-  if (single) return { root: single.document, shards: [], bytes: single.bytes };
-  return shardReportingLedgerSnapshot(snapshot, values);
+  if (!single) return shardReportingLedgerSnapshot(snapshot, values);
+  assertReadableValueCount(single.values + templatedValueCount(compact));
+  return { root: single.document, shards: [], bytes: single.bytes };
 }
 
 async function shardReportingLedgerSnapshot(
@@ -6920,10 +6943,19 @@ async function shardReportingLedgerSnapshot(
   let bytes = Buffer.byteLength(root, 'utf8');
   if (bytes > MAX_SNAPSHOT_BYTES)
     throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
+  let expandedBytes = bytes;
+  let jsonValues = 1 + countJsonValueMarkers(Buffer.from(root, 'utf8'));
   const shards: ReportingLedgerSnapshotDocumentV1['shards'] = [];
   for (const group of groups) {
     const plain = JSON.stringify(group);
-    const plainBytes = Buffer.byteLength(plain, 'utf8');
+    const encoded = Buffer.from(plain, 'utf8');
+    const plainBytes = encoded.byteLength;
+    expandedBytes += plainBytes;
+    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+      throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
+    }
+    jsonValues += 1 + countJsonValueMarkers(encoded);
+    assertReadableValueCount(jsonValues);
     const compressed = await encodeGzipDocument(group, {
       documentBytes: plainBytes,
       expandedBytes: MAX_SNAPSHOT_BYTES,
@@ -6935,6 +6967,18 @@ async function shardReportingLedgerSnapshot(
     bytes += shard.bytes;
   }
   return { root, shards, bytes };
+}
+
+function assertReadableValueCount(count: number): void {
+  if (count > MAX_SNAPSHOT_JSON_VALUES) {
+    throw snapshotTooLarge('Reporting ledger snapshot exceeds the JSON value limit');
+  }
+}
+
+function templatedValueCount(stored: StoredReportingLedgerSnapshotV1): number {
+  if (!('storageFormat' in stored)) return 0;
+  const templateSizes = stored.obligationTemplates.map(template => Object.keys(template).length);
+  return stored.obligations.reduce((count, entry) => count + templateSizes[entry.templateIndex]!, 0);
 }
 
 function shardedSnapshotAssembly(root: ShardedReportingLedgerSnapshotV1): {
@@ -7027,7 +7071,10 @@ function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): St
   return compact;
 }
 
-function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1): ReportingLedgerSnapshotV1 {
+function expandReportingLedgerSnapshot(
+  stored: StoredReportingLedgerSnapshotV1,
+  remainingValues: number
+): ReportingLedgerSnapshotV1 {
   if (!isRecord(stored) || !Object.hasOwn(stored, 'storageFormat')) {
     return stored as ReportingLedgerSnapshotV1;
   }
@@ -7042,6 +7089,7 @@ function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1):
   const templates = stored.obligationTemplates;
   if (templates.some(template => !isRecord(template))) throw new ReportingLedgerSnapshotUnavailableError();
   const templateBytes = templates.map(template => Buffer.byteLength(JSON.stringify(template), 'utf8'));
+  const templateSizes = templates.map(template => Object.keys(template as Record<string, unknown>).length);
   let expandedBytes = Buffer.byteLength(JSON.stringify(stored.snapshot), 'utf8') + 17;
   const obligations = stored.obligations.map((entry, index) => {
     if (
@@ -7060,7 +7108,10 @@ function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1):
     const fieldsBytes = Buffer.byteLength(JSON.stringify(entry.fields), 'utf8');
     const commonBytes = templateBytes[entry.templateIndex as number]!;
     expandedBytes += commonBytes + fieldsBytes - 2 + (commonBytes > 2 && fieldsBytes > 2 ? 1 : 0) + (index > 0 ? 1 : 0);
-    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) throw new ReportingLedgerSnapshotUnavailableError();
+    remainingValues -= templateSizes[entry.templateIndex as number]!;
+    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES || remainingValues < 0) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
     return { ...template, ...entry.fields } as unknown as ReportingLedgerObligationV1;
   });
   return { ...(stored.snapshot as Omit<ReportingLedgerSnapshotV1, 'obligations'>), obligations };

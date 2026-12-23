@@ -13,20 +13,23 @@ const beyondLimits = Symbol('beyondLimits');
 export async function encodeGzipDocument(
   content: unknown,
   limits: { documentBytes: number; expandedBytes: number }
-): Promise<{ document: string; bytes: number } | undefined> {
+): Promise<{ document: string; bytes: number; values: number } | undefined> {
   const envelope = JSON.stringify({ storageFormat: GZIP_SNAPSHOT_FORMAT, payload: '' });
   const payloadCharacters = limits.documentBytes - envelope.length;
   const compressed: Buffer[] = [];
   let compressedBytes = 0;
   let expandedBytes = 0;
+  let values = 1;
   try {
     await pipeline(
       Readable.from(jsonChunks(content), { highWaterMark: 1 }),
       async function* (chunks: AsyncIterable<string>) {
         for await (const chunk of chunks) {
-          expandedBytes += Buffer.byteLength(chunk, 'utf8');
+          const encoded = Buffer.from(chunk, 'utf8');
+          expandedBytes += encoded.byteLength;
           if (expandedBytes > limits.expandedBytes) throw beyondLimits;
-          yield chunk;
+          values += countJsonValueMarkers(encoded);
+          yield encoded;
         }
       },
       createGzip(),
@@ -46,7 +49,16 @@ export async function encodeGzipDocument(
     storageFormat: GZIP_SNAPSHOT_FORMAT,
     payload: Buffer.concat(compressed).toString('base64'),
   });
-  return { document, bytes: document.length };
+  return { document, bytes: document.length, values };
+}
+
+export function countJsonValueMarkers(json: Buffer): number {
+  let markers = 0;
+  for (let index = 0; index < json.length; index++) {
+    const byte = json[index];
+    if (byte === 0x2c || byte === 0x5b || byte === 0x7b) markers++;
+  }
+  return markers;
 }
 
 function* jsonChunks(content: unknown): Generator<string> {
@@ -77,10 +89,12 @@ function* jsonPieces(value: unknown, depth: number): Generator<string> {
   yield list ? ']' : '}';
 }
 
+type DocumentLimits = { rowBytes: number; expandedBytes: number; values: number };
+
 export async function decodeStoredDocument(
   stored: unknown,
-  limits: { rowBytes: number; expandedBytes: number }
-): Promise<{ content: unknown; expandedBytes: number }> {
+  limits: DocumentLimits
+): Promise<{ content: unknown; expandedBytes: number; values: number }> {
   if (typeof stored !== 'object' || stored === null || !('storageFormat' in stored)) {
     return plainDocument(stored, limits);
   }
@@ -91,19 +105,25 @@ export async function decodeStoredDocument(
   }
   try {
     const expanded = await decompress(Buffer.from(payload, 'base64'), { maxOutputLength: limits.expandedBytes });
-    return { content: JSON.parse(expanded.toString('utf8')), expandedBytes: expanded.byteLength };
+    const values = boundedValues(expanded, limits);
+    return { content: JSON.parse(expanded.toString('utf8')), expandedBytes: expanded.byteLength, values };
   } catch {
     throw new ReportingLedgerSnapshotUnavailableError();
   }
 }
 
+function boundedValues(json: Buffer, limits: DocumentLimits): number {
+  const values = 1 + countJsonValueMarkers(json);
+  if (values > limits.values) throw new ReportingLedgerSnapshotUnavailableError();
+  return values;
+}
+
 function plainDocument(
   stored: unknown,
-  limits: { rowBytes: number; expandedBytes: number }
-): { content: unknown; expandedBytes: number } {
-  const bytes = stored === undefined || stored === null ? 0 : Buffer.byteLength(JSON.stringify(stored), 'utf8');
-  if (!bytes || bytes > limits.expandedBytes) {
-    throw new ReportingLedgerSnapshotUnavailableError();
-  }
-  return { content: stored, expandedBytes: bytes };
+  limits: DocumentLimits
+): { content: unknown; expandedBytes: number; values: number } {
+  if (stored === undefined || stored === null) throw new ReportingLedgerSnapshotUnavailableError();
+  const json = Buffer.from(JSON.stringify(stored), 'utf8');
+  if (json.byteLength > limits.expandedBytes) throw new ReportingLedgerSnapshotUnavailableError();
+  return { content: stored, expandedBytes: json.byteLength, values: boundedValues(json, limits) };
 }
