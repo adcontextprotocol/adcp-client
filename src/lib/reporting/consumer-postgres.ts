@@ -55,6 +55,8 @@ export interface ReportingChangesCheckpointV1 {
 
 export interface ReportingRevisionReadStateV1 {
   revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadNewestNext?: boolean;
   pendingStatusCursor?: string;
   retryRevisionId?: string;
   ledgerWalk?: ReportingLedgerWalkCheckpointV1;
@@ -795,6 +797,12 @@ function revisionReadState(value: ReportingRevisionReadStateV1): ReportingRevisi
   const state = jsonObject(value, 'revision read state', MAX_LEDGER_WALK_STATE_BYTES);
   if (state.revisionReadAfter !== undefined) {
     assertBoundedString(state.revisionReadAfter, 'revisionReadAfter', 512);
+  }
+  if (state.revisionReadNewest !== undefined) {
+    assertBoundedString(state.revisionReadNewest, 'revisionReadNewest', 512);
+  }
+  if (state.revisionReadNewestNext !== undefined && typeof state.revisionReadNewestNext !== 'boolean') {
+    throw new TypeError('revisionReadNewestNext must be a boolean');
   }
   if (state.pendingStatusCursor !== undefined && !/^[a-f0-9]{64}$/.test(state.pendingStatusCursor)) {
     throw new TypeError('pendingStatusCursor is invalid');

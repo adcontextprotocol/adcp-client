@@ -475,6 +475,33 @@ const client = {
 };
 ```
 
+### Read order
+
+A run bounded by `ledgerLimits.maxLoadMs` may not reach every revision. Reads of revisions still
+waiting to be consumed alternate between two sides, so a fresh report is not stuck behind a backlog and
+the backlog keeps shrinking:
+
+- **Oldest side.** Daily reports open it. Then overdue revisions come before ones not yet due, in
+  deadline order, resuming after the last revision this side read, with sub-daily pacing feeds taking
+  turns with the others. One re-check of an already consumed revision follows every two first reads.
+- **Newest side.** Latest period end first. If a waiting revision is newer than the last one this side
+  read, it starts at the newest; otherwise it continues just below that one; if that one is no longer
+  waiting, it starts at the newest again.
+
+No revision is read twice in a run, and a revision whose read fails or is backing off does not hold up
+either side. A retry of an interrupted read counts for neither. Once nothing is waiting for a first
+read, the rest of the run goes to re-checks.
+
+The position of each side and the side that goes next carry across runs. `reconcileReporting` returns
+`revisionReadAfter`, `revisionReadNewest` and `revisionReadNewestNext`; pass all three into the next
+call. `createReliableReportingConsumerV1` saves them in the revision read state.
+
+**A custom `revisionReadStateStore` must save and return the whole state object.** A store that keeps
+only the fields it knows drops the newest side's position. Every run then starts on the oldest side, so
+a run with time for only one read never reaches the newest revision. An older SDK version sharing the
+store drops the same two fields when it writes, and the next run on this version starts on the oldest
+side.
+
 ### Snapshot and official obligations for one period
 
 A seller can owe two obligations for the same account, report, media buys and period that differ only in

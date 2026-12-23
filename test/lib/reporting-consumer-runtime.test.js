@@ -502,6 +502,12 @@ function emptyCommitHost(count, maxLoadMs = 180_000) {
   };
 }
 
+function fromBothEnds(items) {
+  return Array.from({ length: items.length }, (_, turn) =>
+    turn % 2 === 0 ? items[turn / 2] : items[items.length - (turn + 1) / 2]
+  );
+}
+
 describe('empty revision commitments', () => {
   test('aborts an in-flight revision read at the commit reserve', async t => {
     const { consumer, client, posted, batches } = emptyCommitHost(1, 600);
@@ -541,7 +547,7 @@ describe('empty revision commitments', () => {
     assert.equal(posted.length, 0);
     release.resolve();
     await run;
-    assert.deepEqual(batches, [ids]);
+    assert.deepEqual(batches, [fromBothEnds(ids)]);
     assert.deepEqual(serial, []);
     assert.deepEqual(
       posted.map(status => status.reporting_revision_id),
@@ -635,7 +641,7 @@ describe('empty revision commitments', () => {
     ledger.pagination.total_count++;
     await consumer.runAccount(ACCOUNT_ID);
     assert.deepEqual(serial, ids.slice(0, 2));
-    assert.deepEqual(writes, [ids[0], 'earlier', ids[1], ids[2]]);
+    assert.deepEqual(writes, [ids[0], ids[2], 'earlier', ids[1]]);
     assert.deepEqual(batches, [[ids[2]]]);
     assert.deepEqual(
       posted.map(status => status.reporting_revision_id),
@@ -675,7 +681,7 @@ describe('empty revision commitments', () => {
     t.after(() => consumer.stop());
     ledger.revisions[0].revision_content_sha256 = 'f'.repeat(64);
     await consumer.runAccount(ACCOUNT_ID);
-    assert.deepEqual(batches, [ids.slice(1, 17), ids.slice(17)]);
+    assert.deepEqual(batches, [fromBothEnds(ids).slice(1, 17), fromBothEnds(ids).slice(17)]);
     assert.equal(posted[0].failure_code, 'integrity_mismatch');
     assert.equal(posted.filter(status => status.consumer_status === 'received').length, 17);
   });
@@ -698,13 +704,13 @@ describe('empty revision commitments', () => {
       return commit(entries);
     };
     const result = await consumer.runAccount(ACCOUNT_ID);
-    assert.deepEqual(reads, ids.slice(0, 15));
-    assert.deepEqual(batches, [ids.slice(0, 15)]);
+    assert.deepEqual(reads, fromBothEnds(ids).slice(0, 15));
+    assert.deepEqual(batches, [fromBothEnds(ids).slice(0, 15)]);
     assert.deepEqual(
       posted.map(status => status.reporting_revision_id),
-      ids.slice(0, 15)
+      ids.filter(id => id !== ids[8])
     );
-    assert.equal(result.reconciliation.consumerStatuses[15].suppressed, 'local_budget_exhausted');
+    assert.equal(result.reconciliation.consumerStatuses[8].suppressed, 'local_budget_exhausted');
     assert.equal(result.changesCheckpoint, 'runtime-revision-checkpoint');
     assert.equal([...persistence.cursors.values()][0].checkpoint, 'runtime-revision-checkpoint');
   });
@@ -835,7 +841,7 @@ describe('empty revision commitments', () => {
       return read(...args);
     };
     await consumer.runAccount(ACCOUNT_ID);
-    assert.deepEqual(serial, ids);
+    assert.deepEqual(serial, fromBothEnds(ids));
     assert.deepEqual(
       posted.map(status => status.reporting_revision_id),
       ids
@@ -898,7 +904,7 @@ describe('Reliable Reporting buyer runtime', () => {
     await restarted.runAccount(ACCOUNT_ID);
     await restarted.stop();
 
-    assert.deepEqual(reads.slice(0, 2), ['runtime-revision-0000', 'runtime-revision-0001']);
+    assert.deepEqual(reads.slice(0, 3), ['runtime-revision-0000', 'runtime-revision-0002', 'runtime-revision-0001']);
   });
 
   test('retries a shutdown-cancelled exact revision first after restart', async () => {
@@ -992,8 +998,8 @@ describe('Reliable Reporting buyer runtime', () => {
     await restarted.runAccount(ACCOUNT_ID);
     await restarted.stop();
 
-    assert.deepEqual(reads.slice(beforeRestart), ['runtime-revision-0001']);
-    assert.ok(postedRevisionIds.includes('runtime-revision-0001'));
+    assert.deepEqual(reads.slice(beforeRestart), ['runtime-revision-0002']);
+    assert.ok(postedRevisionIds.includes('runtime-revision-0002'));
   });
 
   test('validates a paged ledger with an application pacing callback on the expected period', async t => {
@@ -1320,14 +1326,14 @@ describe('Reliable Reporting buyer runtime', () => {
     await consumer.runAccount(ACCOUNT_ID);
     assert.deepEqual(
       reads.filter(read => read.run === 1).map(read => read.reportingRevisionId),
-      ['runtime-revision-0000', 'runtime-revision-0001']
+      ['runtime-revision-0000', 'runtime-revision-0002']
     );
     run = 2;
     await consumer.runAccount(ACCOUNT_ID);
     assert.equal(
       reads.find(read => read.run === 2).reportingRevisionId,
-      'runtime-revision-0002',
-      'the next run starts after the revision that consumed the prior run budget'
+      'runtime-revision-0001',
+      'the oldest side starts after the revision it last attempted'
     );
     await consumer.stop();
   });
@@ -2087,7 +2093,11 @@ describe('Reliable Reporting buyer runtime', () => {
     });
   }
 
-  function scheduledReads(t, feeds, now, refused = new Set()) {
+  function savedPosition({ revisionReadAfter, revisionReadNewest, revisionReadNewestNext }) {
+    return { revisionReadAfter, revisionReadNewest, revisionReadNewestNext };
+  }
+
+  function scheduledReads(t, feeds, now, refused = new Set(), refusal = () => new Error('Report cannot be read')) {
     const { reconcileReporting } = require('../../dist/lib/reporting/reconciliation.js');
     const work = feeds.flat();
     const ledger = revisionLedgerPage(work);
@@ -2109,7 +2119,7 @@ describe('Reliable Reporting buyer runtime', () => {
       getMediaBuyDelivery: async ({ reporting_revision_id }) => {
         reads.push(reporting_revision_id);
         clock += 100;
-        if (refused.has(reporting_revision_id)) throw new Error('Report cannot be read');
+        if (refused.has(reporting_revision_id)) throw refusal();
         return responses.get(reporting_revision_id);
       },
       syncReportingReceipts: async () => ({ status: 'completed', results: [] }),
@@ -2144,16 +2154,16 @@ describe('Reliable Reporting buyer runtime', () => {
     const work = [...hourly, ...pacing];
     const first = await reconcile(work, undefined, 600);
     assert.deepEqual(reads, [
-      'revision-8-2',
       'revision-5-0',
+      'revision-8-2',
       'revision-8-0',
-      'revision-5-1',
       'revision-8-1',
-      'revision-5-2',
+      'revision-5-1',
+      'revision-5-5',
     ]);
     assert.equal(first.consumerStatuses.filter(plan => plan.suppressed === 'local_budget_exhausted').length, 3);
     assert.equal(first.postedConsumerStatuses.length, 6);
-    await reconcile(work, reads.at(-1), 600);
+    await reconcile(work, undefined, 600, savedPosition(first));
     assert.equal(ledger.consumer_statuses.length, work.length);
     assert.deepEqual(
       new Set(ledger.consumer_statuses.map(s => s.reporting_revision_id)),
@@ -2185,22 +2195,325 @@ describe('Reliable Reporting buyer runtime', () => {
     t.after(() => consumer.stop());
     const first = await consumer.runAccount(ACCOUNT_ID, 'poll');
     assert.deepEqual(
-      first.reconciliation.consumerStatuses.slice(0, 2).map(plan => plan.suppressed),
+      first.reconciliation.consumerStatuses.slice(1).map(plan => plan.suppressed),
       ['local_budget_exhausted', 'local_budget_exhausted']
     );
     for (let pass = 0; pass < 3; pass++) await consumer.runAccount(ACCOUNT_ID, 'poll');
-    assert.deepEqual(reads, ['revision-8-2', 'revision-8-0', 'revision-8-2', 'revision-8-1']);
+    assert.deepEqual(reads, ['revision-8-0', 'revision-8-2', 'revision-8-1', 'revision-8-2']);
     assert.deepEqual(
       ledger.consumer_statuses.map(s => [s.reporting_revision_id, s.consumer_status]),
       [
-        ['revision-8-2', 'received'],
         ['revision-8-0', 'received'],
+        ['revision-8-2', 'received'],
         ['revision-8-1', 'received'],
       ]
     );
   });
 
-  test('a cursor in hourly rechecks gives pacing and both daily revisions a turn before resuming checks', async t => {
+  const REVISION_READ_KEY = { consumerScope: AUTHENTICATION.consumerScope, accountId: ACCOUNT_ID };
+
+  function persistenceSavingNewestPosition(savesNewestPosition) {
+    const persistence = memoryPersistence();
+    const store = persistence.revisionReadStateStore;
+    const put = store.put;
+    store.put = (key, { revisionReadNewest, revisionReadNewestNext, ...state }) =>
+      put(key, savesNewestPosition() ? { ...state, revisionReadNewest, revisionReadNewestNext } : state);
+    return persistence;
+  }
+
+  async function passesOverArrivingReports(
+    t,
+    {
+      backlog,
+      arrivalsPerPass,
+      readsPerPass,
+      passes,
+      backingOff = [],
+      persistence = memoryPersistence(),
+      beforePass = () => {},
+    }
+  ) {
+    const {
+      ReportingRevisionReadDeferredError,
+      createReliableReportingConsumerV1,
+    } = require('../../dist/lib/reporting/index.js');
+    const work = feed(8, backlog + arrivalsPerPass * passes, 'PT5M', 300_000, 'pacing');
+    const now = new Date('2026-09-02T12:00:00Z');
+    const { reads, client, ledger } = scheduledReads(
+      t,
+      [work],
+      now,
+      new Set(backingOff.map(index => work[index].revision.reporting_revision_id)),
+      () => new ReportingRevisionReadDeferredError()
+    );
+    const seller = account(client);
+    seller.reconciliation.now = now;
+    seller.reconciliation.ledgerLimits = { maxLoadMs: readsPerPass * 100 };
+    const arrive = count => {
+      const arrived = work.slice(0, count);
+      ledger.periods = arrived.map(item => item.obligation);
+      ledger.revisions = arrived.map(item => item.revision);
+      ledger.pagination.total_count = count * 2;
+      seller.reconciliation.expectedPeriods = arrived.map(item => item.expected);
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'buyer-worker-arrivals',
+      runOnStart: false,
+    });
+    t.after(() => consumer.stop());
+    const ids = work.map(item => item.revision.reporting_revision_id);
+    const readsByPass = [];
+    for (let pass = 0; pass < passes; pass++) {
+      arrive(backlog + arrivalsPerPass * (pass + 1));
+      beforePass(pass);
+      reads.length = 0;
+      await consumer.runAccount(ACCOUNT_ID, 'manual');
+      readsByPass.push(reads.map(id => ids.indexOf(id)));
+    }
+    return readsByPass;
+  }
+
+  test('reads fresh reports in the next pass while the older backlog keeps shrinking', async t => {
+    const backlog = 30;
+    const arrivalsPerPass = 2;
+    const readsByPass = await passesOverArrivingReports(t, {
+      backlog,
+      arrivalsPerPass,
+      readsPerPass: 6,
+      passes: 12,
+    });
+    const passesWaited = [];
+    for (let index = backlog; index < backlog + arrivalsPerPass * 12; index++) {
+      const arrivedIn = Math.floor((index - backlog) / arrivalsPerPass);
+      const readIn = readsByPass.findIndex(reads => reads.includes(index));
+      passesWaited.push(readIn < 0 ? 'unread' : readIn - arrivedIn + 1);
+    }
+    assert.deepEqual(passesWaited, Array(passesWaited.length).fill(1));
+
+    const read = new Set();
+    let outstanding = backlog;
+    for (const reads of readsByPass) {
+      for (const index of reads) read.add(index);
+      const left = Array.from({ length: backlog }, (_, index) => index).filter(index => !read.has(index)).length;
+      assert.ok(left < outstanding || outstanding === 0, `backlog stayed at ${outstanding}`);
+      outstanding = left;
+    }
+    assert.equal(outstanding, 0);
+  });
+
+  test('advances the oldest and the newest reports when each pass has time for one read', async t => {
+    const backlog = 6;
+    const readsByPass = await passesOverArrivingReports(t, {
+      backlog,
+      arrivalsPerPass: 1,
+      readsPerPass: 1,
+      passes: 10,
+    });
+    const reads = readsByPass.flat();
+    assert.deepEqual(
+      reads.filter(index => index < backlog),
+      [0, 1, 2, 3, 4]
+    );
+    assert.equal(reads.filter(index => index >= backlog).length, 5);
+  });
+
+  test('keeps reading new arrivals and the backlog while reports at both ends are backing off', async t => {
+    const backlog = 6;
+    const readsByPass = await passesOverArrivingReports(t, {
+      backlog,
+      arrivalsPerPass: 1,
+      readsPerPass: 2,
+      passes: 10,
+      backingOff: [0, backlog],
+    });
+    assert.deepEqual(readsByPass[0], [0, backlog]);
+    for (let pass = 1; pass < readsByPass.length; pass++) {
+      assert.ok(readsByPass[pass].includes(backlog + pass), `arrival of pass ${pass + 1} was not read in it`);
+    }
+    const reads = readsByPass.flat();
+    for (let index = 1; index < backlog; index++) assert.ok(reads.includes(index), `report ${index} was not read`);
+    assert.ok(reads.filter(index => index === 0).length > 1, 'the oldest side retries the report backing off');
+    assert.ok(readsByPass.every(passReads => new Set(passReads).size === passReads.length));
+  });
+
+  test('moves below a newest report that is backing off when nothing newer has arrived', async t => {
+    const readsByPass = await passesOverArrivingReports(t, {
+      backlog: 5,
+      arrivalsPerPass: 0,
+      readsPerPass: 1,
+      passes: 5,
+      backingOff: [4],
+    });
+    assert.deepEqual(readsByPass.flat(), [0, 4, 1, 3, 2]);
+  });
+
+  test('reads nothing and saves no position when no report is listed', async t => {
+    const { reads, reconcile, ledger } = scheduledReads(
+      t,
+      [feed(8, 1, 'PT5M', 300_000, 'pacing')],
+      new Date('2026-09-02T12:00:00Z')
+    );
+    ledger.periods = [];
+    ledger.revisions = [];
+    ledger.pagination.total_count = 0;
+    const result = await reconcile([], undefined, 1000);
+    assert.deepEqual(reads, []);
+    assert.deepEqual(savedPosition(result), {
+      revisionReadAfter: undefined,
+      revisionReadNewest: undefined,
+      revisionReadNewestNext: undefined,
+    });
+  });
+
+  for (const count of [1, 4, 5]) {
+    test(`reads each of ${count} outstanding reports once, from both ends`, async t => {
+      const work = feed(8, count, 'PT5M', 300_000, 'pacing');
+      const { reads, reconcile, ledger } = scheduledReads(t, [work], new Date('2026-09-02T12:00:00Z'));
+      const ids = work.map(item => item.revision.reporting_revision_id);
+      await reconcile(work, undefined, 1000);
+      assert.deepEqual(reads, fromBothEnds(ids));
+
+      reads.length = 0;
+      ledger.consumer_statuses.splice(0);
+      let position = {};
+      for (let pass = 0; pass < count; pass++) {
+        position = savedPosition(await reconcile(work, undefined, 100, position));
+      }
+      assert.deepEqual(reads, fromBothEnds(ids));
+    });
+  }
+
+  test('resumes the oldest side from state that holds only the oldest position', async t => {
+    const persistence = memoryPersistence();
+    await persistence.revisionReadStateStore.put(REVISION_READ_KEY, { revisionReadAfter: 'revision-8-1' });
+    const readsByPass = await passesOverArrivingReports(t, {
+      backlog: 6,
+      arrivalsPerPass: 0,
+      readsPerPass: 2,
+      passes: 1,
+      persistence,
+    });
+    assert.deepEqual(readsByPass, [[2, 5]]);
+    assert.deepEqual(await persistence.revisionReadStateStore.get(REVISION_READ_KEY), {
+      revisionReadAfter: 'revision-8-2',
+      revisionReadNewest: 'revision-8-5',
+    });
+  });
+
+  test('advances the oldest side when the store never saves the newest position', async t => {
+    const readsByPass = await passesOverArrivingReports(t, {
+      backlog: 6,
+      arrivalsPerPass: 1,
+      readsPerPass: 1,
+      passes: 6,
+      persistence: persistenceSavingNewestPosition(() => false),
+    });
+    assert.deepEqual(readsByPass.flat(), [0, 1, 2, 3, 4, 5]);
+  });
+
+  test('advances both sides while every other pass drops the newest position', async t => {
+    let saves = true;
+    const readsByPass = await passesOverArrivingReports(t, {
+      backlog: 8,
+      arrivalsPerPass: 1,
+      readsPerPass: 1,
+      passes: 8,
+      persistence: persistenceSavingNewestPosition(() => saves),
+      beforePass: pass => {
+        saves = pass % 2 === 1;
+      },
+    });
+    assert.deepEqual(readsByPass.flat(), [0, 1, 10, 2, 12, 3, 14, 4]);
+  });
+
+  test('replays a pass that crashed part way, with the same turns', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const work = feed(8, 9, 'PT5M', 300_000, 'pacing');
+    const now = new Date('2026-09-02T12:00:00Z');
+    const { reads, client, ledger } = scheduledReads(t, [work], now);
+    const seller = account(client);
+    seller.reconciliation.now = now;
+    seller.reconciliation.expectedPeriods = work.map(item => item.expected);
+    seller.reconciliation.ledgerLimits = { maxLoadMs: 300 };
+    const deliver = client.getMediaBuyDelivery;
+    let persistence = memoryPersistence();
+    let survived;
+    client.getMediaBuyDelivery = async params => {
+      if (reads.length === 4) {
+        survived = {
+          state: await persistence.revisionReadStateStore.get(REVISION_READ_KEY),
+          statuses: ledger.consumer_statuses.length,
+        };
+      }
+      return deliver(params);
+    };
+    const start = () => {
+      const consumer = createReliableReportingConsumerV1({
+        accounts: [seller],
+        persistence,
+        ownerToken: 'buyer-worker-crash',
+        runOnStart: false,
+      });
+      t.after(() => consumer.stop());
+      return consumer;
+    };
+
+    const crashing = start();
+    await crashing.runAccount(ACCOUNT_ID, 'manual');
+    const savedBefore = await persistence.revisionReadStateStore.get(REVISION_READ_KEY);
+    await crashing.runAccount(ACCOUNT_ID, 'manual');
+    const lost = reads.slice(3);
+    assert.deepEqual(survived, { state: savedBefore, statuses: 3 });
+
+    ledger.consumer_statuses.splice(survived.statuses);
+    persistence = memoryPersistence();
+    await persistence.revisionReadStateStore.put(REVISION_READ_KEY, survived.state);
+    const restarted = start();
+    reads.length = 0;
+    await restarted.runAccount(ACCOUNT_ID, 'manual');
+    assert.deepEqual(reads, lost);
+    await restarted.runAccount(ACCOUNT_ID, 'manual');
+    assert.equal(ledger.consumer_statuses.length, work.length);
+    assert.equal(new Set(ledger.consumer_statuses.map(status => status.reporting_revision_id)).size, work.length);
+  });
+
+  test('drains the overdue backlog after a recheck moves the saved position past it', async t => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const work = feed(8, 72, 'PT1M', 60_000);
+    const backlog = work.slice(0, 6);
+    const alreadyRead = work.slice(6, 12);
+    const notYetDue = work.slice(60);
+    const now = new Date('2026-09-01T03:00:30Z');
+    const { reads, client, reconcile } = scheduledReads(t, [work], now);
+    await reconcile(alreadyRead, undefined, 1000);
+    const persistence = memoryPersistence();
+    await persistence.revisionReadStateStore.put(REVISION_READ_KEY, {
+      revisionReadAfter: alreadyRead[0].revision.reporting_revision_id,
+    });
+    const seller = account(client);
+    seller.reconciliation.now = now;
+    seller.reconciliation.expectedPeriods = [...backlog, ...alreadyRead, ...notYetDue].map(item => item.expected);
+    seller.reconciliation.ledgerLimits = { maxLoadMs: 400 };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [seller],
+      persistence,
+      ownerToken: 'buyer-worker-overdue-first',
+      runOnStart: false,
+    });
+    t.after(() => consumer.stop());
+
+    reads.length = 0;
+    for (let pass = 0; pass < 3; pass++) await consumer.runAccount(ACCOUNT_ID, 'manual');
+    const backlogIds = backlog.map(item => item.revision.reporting_revision_id);
+    assert.deepEqual(
+      reads.filter(id => backlogIds.includes(id)),
+      backlogIds
+    );
+  });
+
+  test('a cursor in hourly rechecks reads both daily revisions and the newest hour, then pacing in the next pass', async t => {
     const hourly = feed(5, 8, 'PT1H', 3_600_000);
     const creative = feed(1, 1, 'P1D');
     const packages = feed(7, 1, 'P1D');
@@ -2215,10 +2528,10 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.equal(ledger.consumer_statuses.length, 6);
     reads.length = 0;
     const first = await reconcile(work, 'revision-5-1', 400);
-    assert.deepEqual(reads, ['revision-8-0', 'revision-1-0', 'revision-7-0', 'revision-5-2']);
+    assert.deepEqual(reads, ['revision-1-0', 'revision-7-0', 'revision-5-2', 'revision-5-7']);
     assert.equal(first.postedConsumerStatuses.length, 3);
-    await reconcile(work, reads.at(-1), 400);
-    assert.deepEqual(reads.slice(4), ['revision-8-0', 'revision-5-6', 'revision-5-7', 'revision-5-3']);
+    await reconcile(work, undefined, 400, savedPosition(first));
+    assert.deepEqual(reads.slice(4), ['revision-8-0', 'revision-5-6', 'revision-5-3', 'revision-5-4']);
   });
 
   test('reads an overdue never-posted pacing interval before rotated replacements exhaust the budget', async t => {
@@ -2244,12 +2557,12 @@ describe('Reliable Reporting buyer runtime', () => {
     const result = await reconcile(pacing, cursor, 400);
 
     assert.deepEqual(reads, [
-      'replacement-8-7',
       neverPosted.revision.reporting_revision_id,
+      'replacement-8-7',
       'replacement-8-4',
-      recheck.revision.reporting_revision_id,
+      'replacement-8-5',
     ]);
-    assert.equal(result.postedConsumerStatuses.length, 3);
+    assert.equal(result.postedConsumerStatuses.length, 4);
     assert.ok(
       ledger.consumer_statuses.some(
         status => status.reporting_revision_id === neverPosted.revision.reporting_revision_id
@@ -2281,7 +2594,7 @@ describe('Reliable Reporting buyer runtime', () => {
     for (const cursor of ['revision-8-0', 'revision-8-1']) {
       reads.length = 0;
       const result = await reconcile(work, cursor, 300);
-      assert.deepEqual(reads, ['revision-8-2', 'revision-1-25', 'revision-7-0']);
+      assert.deepEqual(reads, ['revision-1-25', 'revision-8-2', 'revision-7-0']);
       assert.equal(result.postedConsumerStatuses.length, 3);
       assert.deepEqual(
         ledger.consumer_statuses.slice(4).map(status => status.consumer_status),
@@ -2292,7 +2605,7 @@ describe('Reliable Reporting buyer runtime', () => {
     }
     reads.length = 0;
     await reconcile(work, 'revision-8-1', 400);
-    assert.deepEqual(reads, ['revision-8-2', 'revision-1-25', 'revision-7-0', 'revision-1-0']);
+    assert.deepEqual(reads, ['revision-1-25', 'revision-8-2', 'revision-7-0', 'revision-8-1']);
 
     // A different revision for a refused period is a first read again.
     const replacement = refused[1].revision;
@@ -2300,7 +2613,7 @@ describe('Reliable Reporting buyer runtime', () => {
     responses.set('replacement', exactRevisionResponse(replacement));
     reads.length = 0;
     await reconcile(work, 'revision-8-1', 200);
-    assert.deepEqual(reads, ['revision-8-2', 'replacement']);
+    assert.deepEqual(reads, ['replacement', 'revision-8-0']);
     assert.equal(ledger.consumer_statuses.at(-1).consumer_status, 'received');
   });
 
@@ -2345,12 +2658,11 @@ describe('Reliable Reporting buyer runtime', () => {
 
     reads.length = lookups.length = 0;
     const lost = await reconcile(work, 'revision-8-0', 300, options);
-    assert.deepEqual(reads, ['revision-8-1', 'revision-1-2', 'revision-7-2']);
+    assert.deepEqual(reads, ['revision-1-2', 'revision-8-1', 'revision-7-2']);
     assert.equal(lost.failedConsumerStatuses.length, 3);
-    // Four hints after pacing, then the three mandatory pre-post lookups.
     assert.deepEqual(
       lookups.map(call => call.reads),
-      [1, 1, 1, 1, 3, 3, 3]
+      [0, 0, 0, 0, 3, 3, 3]
     );
     assert.equal(new Set(lookups.slice(0, 4).map(call => JSON.stringify(call.key))).size, 4);
     assert.ok(
@@ -2360,13 +2672,13 @@ describe('Reliable Reporting buyer runtime', () => {
     // The latest pair now has pending evidence too. Give the unread middle day its turn.
     reads.length = 0;
     await reconcile(work, 'revision-7-0', 300, options);
-    assert.deepEqual(reads, ['revision-8-1', 'revision-1-1', 'revision-7-1']);
+    assert.deepEqual(reads, ['revision-1-1', 'revision-8-1', 'revision-7-1']);
     reads.length = 0;
     await reconcile(work, 'revision-8-0', 300, options);
-    assert.deepEqual(reads, ['revision-8-1', 'revision-1-0', 'revision-7-0']);
+    assert.deepEqual(reads, ['revision-1-0', 'revision-8-0', 'revision-7-0']);
     reads.length = 0;
     await reconcile(work, 'revision-7-0', 300, options);
-    assert.deepEqual(reads, ['revision-8-1', 'revision-1-2', 'revision-7-2']);
+    assert.deepEqual(reads, ['revision-1-2', 'revision-7-2', 'revision-1-1']);
     assert.equal(pending.size, 0);
   });
 
@@ -2386,7 +2698,7 @@ describe('Reliable Reporting buyer runtime', () => {
     responses.set('replacement', exactRevisionResponse(replacement));
     reads.length = 0;
     await reconcile(work, 'revision-8-0', 300, options);
-    assert.deepEqual(reads, ['revision-8-1', 'replacement', 'revision-1-0']);
+    assert.deepEqual(reads, ['replacement', 'revision-8-1', 'revision-1-0']);
   });
 
   test('unavailable scheduling hints still require exact daily reads and seller confirmation', async t => {
@@ -2400,10 +2712,18 @@ describe('Reliable Reporting buyer runtime', () => {
       { times: 4 }
     );
     const result = await reconcile(work, 'revision-8-0', 300, options);
-    assert.deepEqual(reads, ['revision-8-1', 'revision-1-2', 'revision-7-2']);
+    assert.deepEqual(reads, ['revision-1-2', 'revision-8-1', 'revision-7-2']);
     assert.equal(result.postedConsumerStatuses.length, 3);
     assert.equal(ledger.consumer_statuses.length, 3);
     assert.ok(ledger.consumer_statuses.every(status => status.observed_revision_content_sha256));
+  });
+
+  test('a scheduling lookup that never answers leaves time to read', async t => {
+    const { reconcile, work, options, reads } = dailyReadsWithPending(t);
+    Date.now.mock.restore();
+    t.mock.method(options.pendingConsumerStatusStore, 'get', () => new Promise(() => {}), { times: 4 });
+    await reconcile(work, undefined, 2400, options);
+    assert.equal(reads.length, work.length);
   });
 
   test('retry-only passes skip daily scheduling lookups', async t => {
@@ -2436,7 +2756,7 @@ describe('Reliable Reporting buyer runtime', () => {
     const reads = [];
     let clock = Date.now();
     t.mock.method(Date, 'now', () => clock);
-    const reconcile = (count, revisionReadAfter, maxLoadMs) => {
+    const reconcile = (count, position, maxLoadMs) => {
       const items = work.slice(0, count);
       const client = {
         getReportingStatus: async () => ({
@@ -2464,23 +2784,24 @@ describe('Reliable Reporting buyer runtime', () => {
         expectedPeriods: items.map(item => item.expected),
         now: new Date('2026-09-05T00:00:00Z'),
         ledgerLimits: { maxLoadMs },
-        revisionReadAfter,
+        ...position,
       });
     };
 
-    await reconcile(34, undefined, 4000);
+    await reconcile(34, {}, 4000);
     assert.equal(acknowledged.size, 32);
     reads.length = 0;
     // Four unread hours at the start, three arrivals per pass and time for nine reads.
     const backlog = [];
+    let position = { revisionReadAfter: ids[0] };
     for (const count of [41, 44, 47, 50]) {
-      await reconcile(count, reads.at(-1) ?? ids[0], 900);
+      position = savedPosition(await reconcile(count, position, 900));
       backlog.push(ids.slice(34, count).filter(id => !acknowledged.has(id)).length);
     }
-    assert.deepEqual(backlog, [3, 2, 1, 0]);
+    assert.deepEqual(backlog, [1, 0, 0, 0]);
     assert.deepEqual(
       reads.filter(id => rechecks.includes(id)),
-      rechecks.slice(1, 13)
+      [rechecks[1], rechecks[0]]
     );
   });
 
@@ -2545,7 +2866,12 @@ describe('Reliable Reporting buyer runtime', () => {
         assert.equal(result.changesCheckpoint, 'runtime-revision-checkpoint');
         assert.deepEqual(
           [...persistence.revisionReads.values()],
-          [{ revisionReadAfter: work[run * 2 - 1].revision.reporting_revision_id }]
+          [
+            {
+              revisionReadAfter: work[run - 1].revision.reporting_revision_id,
+              revisionReadNewest: work[work.length - run].revision.reporting_revision_id,
+            },
+          ]
         );
       }
 
@@ -2557,16 +2883,15 @@ describe('Reliable Reporting buyer runtime', () => {
         reads.map(read => [read.run, read.reportingRevisionId]),
         [
           [1, 'runtime-revision-0000'],
-          [1, 'runtime-revision-0001'],
-          [2, 'runtime-revision-0002'],
-          [2, 'runtime-revision-0003'],
-          [3, 'runtime-revision-0004'],
-          [3, 'runtime-revision-0005'],
-          [3, 'runtime-revision-0000'],
-          // The two interrupted reads get their turn between the rotating rechecks.
-          [3, 'runtime-revision-0001'],
-          [3, 'runtime-revision-0003'],
+          [1, 'runtime-revision-0005'],
+          [2, 'runtime-revision-0001'],
+          [2, 'runtime-revision-0004'],
           [3, 'runtime-revision-0002'],
+          [3, 'runtime-revision-0005'],
+          [3, 'runtime-revision-0003'],
+          [3, 'runtime-revision-0004'],
+          [3, 'runtime-revision-0000'],
+          [3, 'runtime-revision-0001'],
         ]
       );
       assert.equal(completed.changesCheckpoint, 'runtime-revision-checkpoint');

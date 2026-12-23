@@ -984,6 +984,9 @@ export interface ReportingReconciliationResult {
     errors: unknown[];
   }>;
   pendingStatusCursor?: string;
+  revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadNewestNext?: boolean;
   /**
    * The seller's own count of obligations past the buyer's posting deadline
    * with no current status from this caller. Surfaced verbatim; it is a
@@ -1055,10 +1058,11 @@ interface ReconcileReportingBaseOptions {
   revisionReadTiming?: ReportingRevisionReadTiming;
   /**
    * Start exact-revision reads after this revision in the ordered work set,
-   * wrapping once at the end. Consumer runtimes use this cursor so a bounded
-   * run resumes after its last attempted revision.
+   * wrapping once at the end.
    */
   revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadNewestNext?: boolean;
   /** Read this revision before the rest of the ordered work set. */
   revisionReadPriority?: string;
   /** Return after attesting the priority revision so its status can be committed immediately. */
@@ -4423,6 +4427,48 @@ function interleaveFirstReads(
   return subdayPacing.has(remaining[0]!) ? shareReadTurns(orderedPacing, other) : shareReadTurns(other, orderedPacing);
 }
 
+type ReportingReadSide = 'oldest' | 'newest';
+
+function newestReadOrder(
+  firstReads: readonly number[],
+  plans: readonly ReportingConsumerStatusPlanV1[],
+  lastNewestRead: string | undefined
+): number[] {
+  const end = (index: number) => Date.parse(plans[index]!.period.end);
+  const order = [...firstReads].sort(
+    (left, right) =>
+      end(right) - end(left) ||
+      plans[left]!.deliveryConfigId.localeCompare(plans[right]!.deliveryConfigId) ||
+      plans[left]!.deliveryConfigVersion - plans[right]!.deliveryConfigVersion ||
+      plans[left]!.reportDefinitionId.localeCompare(plans[right]!.reportDefinitionId) ||
+      left - right
+  );
+  const last = order.findIndex(index => plans[index]!.reportingRevisionId === lastNewestRead);
+  if (last < 0 || end(order[0]!) > end(order[last]!)) return order;
+  return [...order.slice(last + 1), ...order.slice(0, last + 1)];
+}
+
+function alternateReadSides(
+  oldest: readonly number[],
+  newest: readonly number[],
+  turns: Map<number, ReportingReadSide>
+): void {
+  const queued = { oldest: [...oldest].reverse(), newest: [...newest].reverse() };
+  const take = (side: ReportingReadSide): boolean => {
+    let index = queued[side].pop();
+    while (index !== undefined && turns.has(index)) index = queued[side].pop();
+    if (index === undefined) return false;
+    turns.set(index, side);
+    return true;
+  };
+  let side: ReportingReadSide = 'oldest';
+  for (;;) {
+    const other: ReportingReadSide = side === 'oldest' ? 'newest' : 'oldest';
+    if (take(side)) side = other;
+    else if (!take(other)) return;
+  }
+}
+
 export async function reconcileReporting<TCredential = unknown>(
   options: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
@@ -4784,6 +4830,8 @@ export async function reconcileReporting<TCredential = unknown>(
       Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
     : revisionDeadline;
   const plans = evaluated.consumerStatuses;
+  const schedulingDeadline = () =>
+    Math.min(revisionDeadline, Date.now() + Math.min(5_000, Math.max(1, Math.floor(revisionBudgetMs / 12))));
   let pendingStatusBatch: Awaited<ReturnType<typeof findPendingConsumerStatuses>> | undefined;
   if (options.pendingConsumerStatusStore && ledger.consumerStatuses?.length) {
     const keys = new Map<string, ReportingPendingConsumerStatusKey>();
@@ -4791,10 +4839,7 @@ export async function reconcileReporting<TCredential = unknown>(
       const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
       keys.set(canonical(key), key);
     }
-    const confirmationDeadline = Math.min(
-      revisionDeadline,
-      Date.now() + Math.min(5_000, Math.max(1, Math.floor(revisionBudgetMs / 12)))
-    );
+    const confirmationDeadline = schedulingDeadline();
     try {
       pendingStatusBatch = await callBeforeDeadline(
         () =>
@@ -4846,7 +4891,6 @@ export async function reconcileReporting<TCredential = unknown>(
   });
   const subdayPacing = new Set<number>();
   const overdueNeverPostedPacing = new Set<number>();
-  let newestPacing: number | undefined;
   for (const index of readable) {
     const expected = options.expectedPeriods?.[index];
     if (expected?.feedPurpose !== 'pacing') continue;
@@ -4858,12 +4902,6 @@ export async function reconcileReporting<TCredential = unknown>(
     if (plan.overdue && plan.supersedesReportingStatusId === undefined && statement === undefined) {
       overdueNeverPostedPacing.add(index);
     }
-    if (newestPacing === undefined || plans[index]!.period.end > plans[newestPacing]!.period.end) {
-      newestPacing = index;
-    }
-  }
-  if (newestPacing !== undefined && plans[newestPacing]!.reportingRevisionId !== options.revisionReadAfter) {
-    priority.add(newestPacing);
   }
 
   // A failed read of this revision still needs a retry, but it shares the
@@ -4900,6 +4938,12 @@ export async function reconcileReporting<TCredential = unknown>(
       daily.push(index);
     }
   }
+  const turns = new Map<number, ReportingReadSide>();
+  const newest = newestReadOrder(firstReads, plans, options.revisionReadNewest);
+  if (options.revisionReadNewestNext === true && newest.length) {
+    priority.add(newest[0]!);
+    turns.set(newest[0]!, 'newest');
+  }
   const store = options.pendingConsumerStatusStore;
   const hasPendingDailyRead = async (plan: ReportingConsumerStatusPlanV1) => {
     const id = plan.reportingRevisionId;
@@ -4909,7 +4953,7 @@ export async function reconcileReporting<TCredential = unknown>(
     // lookup and replay checks still run independently after attestation.
     const hint = await callBeforeDeadline(
       () => store.get(key),
-      readDeadline,
+      Math.min(readDeadline, schedulingDeadline()),
       'LEDGER_LIMIT_EXCEEDED',
       'daily scheduling lookup exceeded the read deadline'
     ).catch(() => undefined);
@@ -4926,26 +4970,32 @@ export async function reconcileReporting<TCredential = unknown>(
   };
   let budgetExhausted = false;
   const orderRemainingReads = async () => {
+    const unscheduledDaily = daily.filter(index => !priority.has(index));
     const opening =
       !store || options.revisionReadPriorityOnly || budgetExhausted || Date.now() >= readDeadline
-        ? daily.slice(0, FIRST_READS_PER_RECHECK)
-        : await dailyReadSlots(daily, plans, now, hasPendingDailyRead);
+        ? unscheduledDaily.slice(0, FIRST_READS_PER_RECHECK)
+        : await dailyReadSlots(unscheduledDaily, plans, now, hasPendingDailyRead);
     // Give daily reports the opening pair, then keep the cursor order within
     // each queue. Either queue can use the remaining turns once the other drains.
     let nextRecheck = 0;
-    const remaining = firstReads.filter(index => !opening.includes(index));
-    for (const [position, index] of [
-      ...opening,
-      ...interleaveFirstReads(remaining, subdayPacing, overdueNeverPostedPacing),
-    ].entries()) {
-      priority.add(index);
+    const remaining = firstReads.filter(index => !priority.has(index) && !opening.includes(index));
+    const overdueFirst = interleaveFirstReads(remaining, subdayPacing, overdueNeverPostedPacing).sort(
+      (left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue)
+    );
+    const oldest: number[] = [];
+    for (const [position, index] of [...opening, ...overdueFirst].entries()) {
+      oldest.push(index);
       if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
-        priority.add(rechecks[nextRecheck++]!);
+        oldest.push(rechecks[nextRecheck++]!);
       }
     }
+    alternateReadSides(oldest, newest, turns);
+    for (const index of turns.keys()) priority.add(index);
     return [...priority, ...readOrder.filter(index => !priority.has(index))];
   };
-  // A slow scheduling lookup must never spend the explicit retry or pacing turn.
+  let oldestRead = options.revisionReadAfter;
+  let newestRead = options.revisionReadNewest;
+  let lastReadSide: ReportingReadSide | undefined;
   let scheduled = [...priority];
   let priorityRead = false;
   const emptyCommits = options.client.commitEmptyRevisions
@@ -4995,6 +5045,12 @@ export async function reconcileReporting<TCredential = unknown>(
     }
     const candidate = emptyCommits?.candidate(plan);
     if (!candidate && emptyCommits?.pending()) await emptyCommits.flush();
+    if (plan.requiresConsumption && options.client.getMediaBuyDelivery) {
+      const side = turns.get(index);
+      if (side === 'newest') newestRead = plan.reportingRevisionId;
+      else oldestRead = plan.reportingRevisionId;
+      lastReadSide = side ?? lastReadSide;
+    }
     const next = await attestConsumerStatusPlan(
       plan,
       ledger,
@@ -5257,6 +5313,11 @@ export async function reconcileReporting<TCredential = unknown>(
     ...evaluated,
     consumerStatuses,
     ...(pendingStatusBatch?.cursor ? { pendingStatusCursor: pendingStatusBatch.cursor } : {}),
+    ...(oldestRead !== undefined ? { revisionReadAfter: oldestRead } : {}),
+    ...(newestRead !== undefined ? { revisionReadNewest: newestRead } : {}),
+    ...((lastReadSide ? lastReadSide === 'oldest' : options.revisionReadNewestNext)
+      ? { revisionReadNewestNext: true }
+      : {}),
     submittedReceipts: newReceipts,
     submittedAdjustmentReceipts: newAdjustmentReceipts,
     postedConsumerStatuses,
