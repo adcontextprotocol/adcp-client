@@ -15,7 +15,6 @@ describe('Reliable Reporting migrations', () => {
       'configurations',
       'obligations',
       'revisions',
-      'revision_slice_history',
       'adjustments',
       'consumer_statuses',
       'issues',
@@ -24,6 +23,8 @@ describe('Reliable Reporting migrations', () => {
     ]) {
       assert.match(REPORTING_LEDGER_MIGRATION, new RegExp(`CREATE TABLE IF NOT EXISTS adcp_reporting_${table}`));
     }
+    assert.doesNotMatch(REPORTING_LEDGER_MIGRATION, /adcp_reporting_revision_slice_history/);
+    assert.equal(REPORTING_REVISION_SLICE_HISTORY_MIGRATION, 'SELECT 1');
     assert.match(
       REPORTING_NOTIFICATION_ACTIVITY_MIGRATION,
       /CREATE TABLE IF NOT EXISTS "adcp_reporting_notification_activity"/

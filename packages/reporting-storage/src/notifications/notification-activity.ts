@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { hasEarlierRevisionInSlice } from '../revision-slice';
 
 import type {
   NotificationDeliveryAttemptCheckpointInput,
@@ -1450,8 +1451,8 @@ async function isEmptyFirstSnapshotCompletion(
   ) {
     return false;
   }
-  const revisions = await transaction.query<{ finality: string; row_count: string }>(
-    `SELECT data->>'finality' AS finality, data#>>'{binding,rowCount}' AS row_count
+  const revisions = await transaction.query<{ revision_id: string; finality: string; row_count: string }>(
+    `SELECT revision_id, data->>'finality' AS finality, data#>>'{binding,rowCount}' AS row_count
        FROM adcp_reporting_revisions WHERE obligation_id = $1
        ORDER BY revision_number DESC LIMIT 2`,
     [obligation.reporting_obligation_id]
@@ -1463,46 +1464,7 @@ async function isEmptyFirstSnapshotCompletion(
   ) {
     return false;
   }
-  const history = await transaction.query<{ revision_count: string | null; ambiguous_history: boolean }>(
-    `WITH media_buy_ids AS (
-       SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
-         FROM unnest($4::text[]) member(value)
-     ), identity AS (
-       SELECT jsonb_build_object(
-                'account_id', $1::text,
-                'report_definition_id', $2::text,
-                'reporting_profile', $3::text,
-                'media_buy_ids', to_jsonb(media_buy_ids.value),
-                'period', jsonb_build_object(
-                  'start', to_char($5::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                  'end', to_char($6::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                  'source_timezone', $7::text
-                )
-              ) AS value FROM media_buy_ids
-     )
-     SELECT committed.revision_count::text,
-            EXISTS (
-              SELECT 1 FROM adcp_reporting_revision_slice_history prior
-               WHERE prior.slice_key =
-                 md5(jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text) ||
-                 md5('adcp.reporting.slice:' || jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text)
-                 AND prior.slice_identity = jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)
-            ) AS ambiguous_history
-       FROM identity
-       LEFT JOIN adcp_reporting_revision_slice_history committed
-         ON committed.slice_key = md5(identity.value::text) || md5('adcp.reporting.slice:' || identity.value::text)
-        AND committed.slice_identity = identity.value`,
-    [
-      obligation.account.account_id,
-      obligation.report_definition_id,
-      obligation.contract.reportingProfile,
-      obligation.mediaBuyIds,
-      obligation.period.start,
-      obligation.period.end,
-      obligation.period.sourceTimezone,
-    ]
-  );
-  return history.rows[0]?.revision_count === '1' && history.rows[0].ambiguous_history === false;
+  return !(await hasEarlierRevisionInSlice(transaction, obligation, revisions.rows[0].revision_id));
 }
 
 function buildActivity(

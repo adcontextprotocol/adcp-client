@@ -67,7 +67,7 @@ describe('versioned migrations', () => {
     ]);
     assert.deepEqual(
       all.filter(item => item.stoppedWorker).map(item => item.name),
-      ['reporting_ledger_finality_fence', 'reporting_revision_slice_history']
+      ['reporting_ledger_finality_fence']
     );
     assert.equal(lib.MIGRATE_COMMAND, 'npx adcp-reporting-storage migrate');
   });
@@ -92,7 +92,7 @@ describe('versioned migrations', () => {
             .join(', ')}`
         )
       );
-      assert.match(error.message, /0003, 0013 are stopped-worker upgrades/);
+      assert.match(error.message, /0003 is a stopped-worker upgrade/);
       return true;
     });
     assert.equal(

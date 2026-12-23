@@ -178,9 +178,8 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
   migration(
     '0013',
     'reporting_revision_slice_history',
-    'Durable logical-slice commit history for revision notification policy. Stop older reporting workers before applying.',
-    [REPORTING_REVISION_SLICE_HISTORY_MIGRATION],
-    true
+    'Reserved migration marker. Revision notification policy reads live revisions and retirement tombstones.',
+    [REPORTING_REVISION_SLICE_HISTORY_MIGRATION]
   ),
   migration(
     '0014',
