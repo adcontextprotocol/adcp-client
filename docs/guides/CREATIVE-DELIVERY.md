@@ -190,6 +190,20 @@ legacy sizes. Assignments for other creatives do not assign the library upload.
 Explicit `assign`, `replace`, and `merge` entries in `assignment_operations`
 also require the creative to fit their target packages; `unassign` does not.
 
+Explicit assignments are all-or-nothing: a creative that fits some assigned
+packages and not others is refused whole, and nothing is sent for the packages
+it fits. The SDK never drops an assignment the caller asked for. Instead the
+`CreativeFormatProjectionError` names both sides in
+`details.fitting_package_ids` (packages whose fit verdict is not
+`does_not_fit`) and `details.non_fitting_package_ids`, and the message repeats
+them. A 300x600 creative assigned to 320x50, 300x250 and 300x600 packages is
+refused with `fitting_package_ids: ['C']`; re-syncing with only that
+assignment sends it as `display_300x600_html`. On the legacy wire the fitting
+packages must still share one `format_id`. Whether a seller should instead
+accept the fitting assignments and report the others in `assignment_errors`
+is an open spec question
+([adcontextprotocol/adcp#8738](https://github.com/adcontextprotocol/adcp/issues/8738)).
+
 So a VAST creative assigned to nine packages declaring `video_vast` at 940x529
 and three declaring an unsized `video_vast` is sent once as
 `{ id: 'video_vast', width: 940, height: 529 }`, and when no package states a
