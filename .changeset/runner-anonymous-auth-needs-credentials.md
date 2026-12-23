@@ -1,5 +1,5 @@
 ---
-'@adcp/sdk': patch
+'@adcp/sdk': minor
 ---
 
 fix(runner): grade anonymous auth refusals as not graded (`needs_credentials`)
