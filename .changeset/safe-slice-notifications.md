@@ -3,7 +3,7 @@
 '@adcp/reporting-storage': minor
 ---
 
-Decide whether a first empty snapshot needs a notification from the persisted revisions and retirement tombstones, so rolling writers cannot lose notifications and fresh installs need no slice-history table or backfill. The lookup reads at most 101 live and 101 retired candidates, notifies when more than 100 live obligations of the account start at the same instant or more than 100 retired ones share the period, and does not run without a notification port.
+Decide whether a first empty snapshot needs a notification from the persisted revisions and retirement tombstones, so rolling writers cannot lose notifications and fresh installs need no slice-history table or backfill. The lookup matches at most 101 live and 101 retired candidates, notifies when more than 100 live obligations of the account, counting the current one, start at the same instant or more than 100 retired ones share the period, and does not run without a notification port.
 
 The production service's `setup.migrations` and `applyMigrations` list now includes the snapshot shard table (`0014`), without which a ledger status read larger than 8 MiB failed on a schema built from that list.
 
