@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 
 import { canonicalize, DEFAULT_UNKNOWN_ERROR_RECOVERY, getErrorRecovery, type ErrorRecovery } from '@adcp/sdk';
 import type { ReportingAdjustmentReceipt, ReportingMaterialization, ReportingReceipt } from '@adcp/sdk/types';
@@ -783,6 +784,8 @@ const SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS = 60_000;
 const SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS = 250;
 const SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS = 500;
 const SNAPSHOT_STALL_SCOPE_LIMIT = 64;
+const SNAPSHOT_STALL_WAITING_LIMIT = 1_024;
+const SNAPSHOT_STALL_RESERVATION_MILLISECONDS = 60_000;
 
 /**
  * SQL interval for retrying after `attemptsExpr` consecutive failures: one minute, doubling
@@ -873,7 +876,8 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
   private lastSnapshotStallWarningAt = 0;
   private lastSnapshotStallCheckWarningAt = 0;
-  private readonly snapshotStallProbeNextAt = new Map<string, number | null>();
+  private readonly snapshotStallSlots = new Map<string, { expiresAt: number; awaitingPoll: boolean }>();
+  private readonly snapshotStallWaiting = new Set<string>();
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
   private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
@@ -2196,29 +2200,41 @@ ${managedDueArm}       )
   }
 
   private reserveSnapshotStallProbe(scopeKey: string): boolean {
-    const now = Date.now();
-    for (const [key, nextAt] of this.snapshotStallProbeNextAt) {
-      if (nextAt !== null && nextAt <= now) this.snapshotStallProbeNextAt.delete(key);
+    const now = performance.now();
+    this.releaseExpiredSnapshotStallSlots(now);
+    this.offerSnapshotStallSlots(now);
+    const slot = this.snapshotStallSlots.get(scopeKey);
+    if (slot && !slot.awaitingPoll) return false;
+    if (!slot && this.snapshotStallSlots.size >= SNAPSHOT_STALL_SCOPE_LIMIT) {
+      if (this.snapshotStallWaiting.size < SNAPSHOT_STALL_WAITING_LIMIT) this.snapshotStallWaiting.add(scopeKey);
+      return false;
     }
-    if (this.snapshotStallProbeNextAt.has(scopeKey)) return false;
-    if (this.snapshotStallProbeNextAt.size >= SNAPSHOT_STALL_SCOPE_LIMIT) {
-      for (const [key, nextAt] of this.snapshotStallProbeNextAt) {
-        if (nextAt !== null) {
-          this.snapshotStallProbeNextAt.delete(key);
-          break;
-        }
-      }
-      if (this.snapshotStallProbeNextAt.size >= SNAPSHOT_STALL_SCOPE_LIMIT) return false;
-    }
-    this.snapshotStallProbeNextAt.set(scopeKey, null);
+    this.snapshotStallSlots.set(scopeKey, { expiresAt: Number.POSITIVE_INFINITY, awaitingPoll: false });
     return true;
   }
 
-  private finishSnapshotStallProbe(scopeKey: string): void {
-    if (this.snapshotStallProbeNextAt.get(scopeKey) === null) {
-      this.snapshotStallProbeNextAt.delete(scopeKey);
-      this.snapshotStallProbeNextAt.set(scopeKey, Date.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS);
+  private releaseExpiredSnapshotStallSlots(now: number): void {
+    for (const [key, slot] of this.snapshotStallSlots) {
+      if (slot.expiresAt <= now) this.snapshotStallSlots.delete(key);
     }
+  }
+
+  private offerSnapshotStallSlots(now: number): void {
+    for (const key of this.snapshotStallWaiting) {
+      if (this.snapshotStallSlots.size >= SNAPSHOT_STALL_SCOPE_LIMIT) return;
+      this.snapshotStallWaiting.delete(key);
+      this.snapshotStallSlots.set(key, {
+        expiresAt: now + SNAPSHOT_STALL_RESERVATION_MILLISECONDS,
+        awaitingPoll: true,
+      });
+    }
+  }
+
+  private finishSnapshotStallProbe(scopeKey: string): void {
+    this.snapshotStallSlots.set(scopeKey, {
+      expiresAt: performance.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS,
+      awaitingPoll: false,
+    });
   }
 
   private async readSnapshotStall(

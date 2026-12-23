@@ -1346,10 +1346,20 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   rate limited once per store per minute or threshold interval, whichever is
   longer, and carry no account label. A reader cools a tracked account and kind
   scope for one minute after a probe completes, including after a failed check.
-  A page read during that cooldown carries no cached stall state. The reader tracks at most 64
-  scopes, removes expired entries, and replaces the oldest completed scope to
-  admit a new one. An evicted scope can be probed again before its minute ends.
-  If every tracked scope is in flight, a new probe is skipped.
+  A page read during that cooldown carries no cached stall state. The reader has
+  64 slots, so it runs at most 64 diagnostics in any one-minute cooldown. A slot
+  is freed only when its cooldown or reservation expires, measured with a
+  monotonic clock. When all 64 are taken, a page for another scope returns
+  without running diagnostic SQL, and the scope joins a first-in-first-out
+  waiting list of up to 1,024 distinct scopes. As slots free up, the reader
+  reserves them for waiting scopes in arrival order for 60 seconds, and the
+  diagnostic runs on that scope's next short page. Slots are reserved when a
+  short page is next read after they free up. An unused reservation expires and
+  its scope leaves the list. A scope that finds the waiting list full is not
+  recorded and can join on a later poll. A steady set of up to 1,088 scopes, each
+  polled at least once a minute, all get turns. A slower poller can miss its
+  reservation, and beyond 1,088 scopes a fixed polling order can keep skipping
+  the same ones.
   The page and diagnostic share one pooled connection. The diagnostic uses a
   read-only repeatable-read transaction and a 500 ms deadline
   across the complete diagnostic and transaction cleanup. A client is discarded

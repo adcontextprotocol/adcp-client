@@ -428,6 +428,44 @@ describe('account change feed ordering', { skip }, () => {
     }
   }
 
+  function countingReader(diagnostic = () => undefined) {
+    const counts = { begins: 0 };
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') counts.begins += 1;
+              return diagnostic(sql) ?? client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const checked = async accountIds => {
+      const found = [];
+      for (const accountId of accountIds) {
+        const before = counts.begins;
+        await reader.changesAfter({ account_id: accountId });
+        if (counts.begins > before) found.push(accountId);
+      }
+      return found;
+    };
+    return { reader, counts, checked };
+  }
+  const scopes = (prefix, count) => Array.from({ length: count }, (_, index) => `${prefix}_${index}`);
+  function monotonicClock(t) {
+    let now = performance.now();
+    t.mock.method(performance, 'now', () => now);
+    return milliseconds => {
+      now += milliseconds;
+    };
+  }
+
   before(async () => {
     const { Pool } = require('pg');
     ledger = require('./helpers/ledger.js');
@@ -778,7 +816,7 @@ describe('account change feed ordering', { skip }, () => {
     }
   });
 
-  test('a persistent snapshot stall is probed again after each minute', async () => {
+  test('a persistent snapshot stall is probed again after each minute', async t => {
     const accountId = 'acct_snapshot_persistent';
     const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
     const originalNow = Date.now;
@@ -808,6 +846,7 @@ describe('account change feed ordering', { skip }, () => {
       await blocker.query('SELECT pg_current_xact_id()');
       await insert(pool, 'rrev_snapshot_persistent', accountId);
       Date.now = () => now;
+      t.mock.method(performance, 'now', () => now);
       console.warn = value => warnings.push(JSON.parse(value));
       for (let minute = 0; minute < 3; minute += 1) {
         const page = await reader.changesAfter({ account_id: accountId, cursor });
@@ -829,29 +868,122 @@ describe('account change feed ordering', { skip }, () => {
   });
 
   test('snapshot probe scope tracking stays bounded across many accounts', async () => {
-    let beginCalls = 0;
-    const reader = new ledger.PostgresReportingLedgerStore(
-      {
-        query: (sql, values) => pool.query(sql, values),
-        connect: async () => {
-          const client = await pool.connect();
-          return {
-            query: (sql, values) => {
-              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') beginCalls += 1;
-              return client.query(sql, values);
-            },
-            release: error => client.release(error),
-          };
-        },
-      },
-      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    const { reader, counts } = countingReader();
+    const pages = await Promise.all(
+      scopes('acct_snapshot_bounded', 1_100).map(accountId => reader.changesAfter({ account_id: accountId }))
     );
-    for (let index = 0; index < 70; index += 1) {
-      const page = await reader.changesAfter({ account_id: `acct_snapshot_bounded_${index}` });
-      assert.deepEqual(ids(page), []);
+    assert.ok(pages.every(page => page.records.length === 0));
+    assert.equal(counts.begins, 64);
+    assert.equal(reader.snapshotStallSlots.size, 64);
+    assert.equal(reader.snapshotStallWaiting.size, 1_024);
+  });
+
+  for (const { outcome, diagnostic, together } of [
+    { outcome: 'succeed', diagnostic: () => undefined },
+    {
+      outcome: 'fail',
+      diagnostic: sql =>
+        sql.includes('WITH snapshot AS') ? Promise.reject(new Error('snapshot unavailable')) : undefined,
+    },
+    {
+      outcome: 'reach the statement timeout',
+      diagnostic: sql =>
+        sql.includes('WITH snapshot AS')
+          ? Promise.reject(Object.assign(new Error('statement timeout'), { code: '57014' }))
+          : undefined,
+    },
+    {
+      outcome: 'miss the deadline',
+      diagnostic: sql =>
+        sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' ? new Promise(() => {}) : undefined,
+      together: true,
+    },
+  ]) {
+    test(`65 scopes polled in fixed-order rounds run 64 snapshot checks when checks ${outcome}`, async t => {
+      t.mock.method(console, 'warn', () => undefined);
+      const { reader, counts } = countingReader(diagnostic);
+      const accountIds = scopes(`acct_snapshot_rounds_${outcome}`, 65);
+      const poll = accountId => reader.changesAfter({ account_id: accountId });
+      for (let round = 0; round < 3; round += 1) {
+        if (together) {
+          await Promise.all(accountIds.map(poll));
+        } else {
+          for (const accountId of accountIds) await poll(accountId);
+        }
+      }
+      assert.equal(counts.begins, 64);
+    });
+  }
+
+  test('overflow scopes get their snapshot check in arrival order as slots expire', async t => {
+    const advance = monotonicClock(t);
+    const { reader, checked } = countingReader();
+    const accountIds = scopes('acct_snapshot_overflow', 150);
+    const last = accountIds.at(-1);
+    const cursor = (await store.changesAfter({ account_id: last })).cursor;
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_overflow', last);
+      const rounds = [];
+      const stalls = [];
+      for (let round = 0; round < 5; round += 1) {
+        const found = await checked(accountIds.slice(0, -1));
+        const page = await reader.changesAfter({ account_id: last, cursor });
+        assert.deepEqual(ids(page), []);
+        assert.equal(page.cursor, cursor);
+        if (page.stalled_by_snapshot) stalls.push({ round, count: page.stalled_by_snapshot.withheld_count });
+        rounds.push(found);
+        advance(30_000);
+      }
+      assert.deepEqual(rounds, [
+        accountIds.slice(0, 64),
+        [],
+        accountIds.slice(64, 128),
+        [],
+        [...accountIds.slice(0, 42), ...accountIds.slice(128, -1)],
+      ]);
+      assert.deepEqual(stalls, [{ round: 4, count: 1 }]);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
     }
-    assert.equal(beginCalls, 70);
-    assert.equal(reader.snapshotStallProbeNextAt.size, 64);
+  });
+
+  test('a snapshot check reservation holds its slot until it expires unused', async t => {
+    const advance = monotonicClock(t);
+    const { checked } = countingReader();
+    const first = scopes('acct_snapshot_reserved_first', 64);
+    const later = scopes('acct_snapshot_reserved_later', 64);
+    const abandoned = 'acct_snapshot_reserved_abandoned';
+    assert.equal((await checked(first)).length, 64);
+    assert.deepEqual(await checked([abandoned]), []);
+    advance(60_000);
+    assert.deepEqual(await checked([later[0]]), [later[0]]);
+    advance(30_000);
+    assert.deepEqual(await checked(later.slice(1)), later.slice(1, 63));
+    advance(30_000);
+    const newest = scopes('acct_snapshot_reserved_newest', 2);
+    assert.deepEqual(await checked([later[63], ...newest]), [later[63], newest[0]]);
+  });
+
+  test('a sweep slower than the cooldown still reaches every scope', async t => {
+    const advance = monotonicClock(t);
+    const { checked } = countingReader();
+    const accountIds = scopes('acct_snapshot_sweep', 100);
+    assert.deepEqual(await checked(accountIds), accountIds.slice(0, 64));
+    advance(300_000);
+    assert.deepEqual(await checked(accountIds), [...accountIds.slice(0, 28), ...accountIds.slice(64)]);
+  });
+
+  test('a wall clock jump does not reopen a snapshot check', async t => {
+    const { counts, checked } = countingReader();
+    await checked(['acct_snapshot_wall_clock']);
+    const jumped = Date.now() + 3_600_000;
+    t.mock.method(Date, 'now', () => jumped);
+    await checked(['acct_snapshot_wall_clock']);
+    assert.equal(counts.begins, 1);
   });
 
   test('a commit between snapshot and count cannot create a false stall', async () => {
