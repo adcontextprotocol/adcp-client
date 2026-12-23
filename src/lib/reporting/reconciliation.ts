@@ -43,7 +43,7 @@ const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
 const EMPTY_REVISION_COMMIT_RESERVE_MS = 15_000;
 const EMPTY_REVISION_COMMIT_RESERVE_SHARE = 1 / 12;
 // Share each bounded pass even when the cost of an exact read is unknown.
-const FIRST_READS_PER_RECHECK = 2;
+const DAILY_OPENING_READS = 2;
 const DAY_MILLISECONDS = 86_400_000;
 const RECONCILIATION_BATCH_SIZE = 256;
 
@@ -986,7 +986,7 @@ export interface ReportingReconciliationResult {
   pendingStatusCursor?: string;
   revisionReadAfter?: string;
   revisionReadNewest?: string;
-  revisionReadNewestNext?: boolean;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
   /**
    * The seller's own count of obligations past the buyer's posting deadline
    * with no current status from this caller. Surfaced verbatim; it is a
@@ -1062,11 +1062,22 @@ interface ReconcileReportingBaseOptions {
    */
   revisionReadAfter?: string;
   revisionReadNewest?: string;
-  revisionReadNewestNext?: boolean;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
   /** Read this revision before the rest of the ordered work set. */
   revisionReadPriority?: string;
   /** Return after attesting the priority revision so its status can be committed immediately. */
   revisionReadPriorityOnly?: boolean;
+}
+
+export interface ReportingRevisionReadPositionV1 {
+  periodEnd: string;
+  reportingRevisionId: string;
+}
+
+export interface ReportingRevisionReadRotationV1 {
+  phase: number;
+  unreadableAfter?: ReportingRevisionReadPositionV1;
+  integrityAfter?: ReportingRevisionReadPositionV1;
 }
 
 /** When `reconcileReporting` reads an advertised revision. See `revisionReadTiming`. */
@@ -4372,7 +4383,7 @@ async function dailyReadSlots(
   now: Date,
   hasPendingRead: (plan: ReportingConsumerStatusPlanV1) => Promise<boolean>
 ): Promise<number[]> {
-  const rotating = daily.slice(0, FIRST_READS_PER_RECHECK);
+  const rotating = daily.slice(0, DAILY_OPENING_READS);
   if (daily.length < 2) return rotating;
 
   // Only the newest closed pair and two other revisions in cursor order need hints.
@@ -4385,11 +4396,11 @@ async function dailyReadSlots(
     const before = newest.findIndex(other => closed > end(other));
     if (before >= 0) newest.splice(before, 0, index);
     else newest.push(index);
-    if (newest.length > FIRST_READS_PER_RECHECK) newest.pop();
+    if (newest.length > DAILY_OPENING_READS) newest.pop();
   }
   const candidates = [...newest];
   for (const index of daily) {
-    if (candidates.length === 2 * FIRST_READS_PER_RECHECK) break;
+    if (candidates.length === 2 * DAILY_OPENING_READS) break;
     if (!candidates.includes(index)) candidates.push(index);
   }
   const pending = await Promise.all(candidates.map(index => hasPendingRead(plans[index]!)));
@@ -4401,7 +4412,7 @@ async function dailyReadSlots(
   // A pending statement changes scheduling only. Every retry still needs an
   // exact read and seller confirmation, in cursor order when all are pending.
   const fresh = candidates.filter((_, position) => !pending[position]);
-  return [...new Set([...fresh, ...rotating])].slice(0, FIRST_READS_PER_RECHECK);
+  return [...new Set([...fresh, ...rotating])].slice(0, DAILY_OPENING_READS);
 }
 
 function shareReadTurns(leading: readonly number[], trailing: readonly number[]): number[] {
@@ -4427,7 +4438,27 @@ function interleaveFirstReads(
   return subdayPacing.has(remaining[0]!) ? shareReadTurns(orderedPacing, other) : shareReadTurns(other, orderedPacing);
 }
 
-type ReportingReadSide = 'oldest' | 'newest';
+type ReportingReadSlot = 'backlog' | 'overdue' | 'unreadable' | 'integrity' | 'newest';
+
+const REVISION_READ_CYCLE: readonly ReportingReadSlot[] = [
+  'backlog',
+  'newest',
+  'backlog',
+  'newest',
+  'unreadable',
+  'newest',
+  'backlog',
+  'newest',
+  'overdue',
+  'newest',
+  'integrity',
+  'newest',
+];
+
+interface ReportingReadTurn {
+  phase: number;
+  keepsOldestPosition: boolean;
+}
 
 function newestReadOrder(
   firstReads: readonly number[],
@@ -4448,24 +4479,67 @@ function newestReadOrder(
   return [...order.slice(last + 1), ...order.slice(0, last + 1)];
 }
 
-function alternateReadSides(
-  oldest: readonly number[],
-  newest: readonly number[],
-  turns: Map<number, ReportingReadSide>
+function compareReadPositions(left: ReportingRevisionReadPositionV1, right: ReportingRevisionReadPositionV1): number {
+  const byPeriod = Date.parse(right.periodEnd) - Date.parse(left.periodEnd);
+  if (byPeriod) return byPeriod;
+  if (left.reportingRevisionId === right.reportingRevisionId) return 0;
+  return left.reportingRevisionId > right.reportingRevisionId ? -1 : 1;
+}
+
+function readPositionOf(plan: ReportingConsumerStatusPlanV1): ReportingRevisionReadPositionV1 {
+  return { periodEnd: plan.period.end, reportingRevisionId: plan.reportingRevisionId! };
+}
+
+function rotatedReadOrder(
+  queue: readonly number[],
+  plans: readonly ReportingConsumerStatusPlanV1[],
+  after: ReportingRevisionReadPositionV1 | undefined
+): number[] {
+  const order = [...queue].sort((left, right) =>
+    compareReadPositions(readPositionOf(plans[left]!), readPositionOf(plans[right]!))
+  );
+  if (!after) return order;
+  const next = order.findIndex(index => compareReadPositions(after, readPositionOf(plans[index]!)) < 0);
+  return next <= 0 ? order : [...order.slice(next), ...order.slice(0, next)];
+}
+
+function assignReadTurns(
+  queues: Record<ReportingReadSlot, readonly number[]>,
+  dailyOpening: ReadonlySet<number>,
+  turns: Map<number, ReportingReadTurn>,
+  firstPhase: number
 ): void {
-  const queued = { oldest: [...oldest].reverse(), newest: [...newest].reverse() };
-  const take = (side: ReportingReadSide): boolean => {
-    let index = queued[side].pop();
-    while (index !== undefined && turns.has(index)) index = queued[side].pop();
-    if (index === undefined) return false;
-    turns.set(index, side);
-    return true;
+  const waiting = {
+    backlog: [...queues.backlog].reverse(),
+    overdue: [...queues.overdue].reverse(),
+    unreadable: [...queues.unreadable].reverse(),
+    integrity: [...queues.integrity].reverse(),
+    newest: [...queues.newest].reverse(),
   };
-  let side: ReportingReadSide = 'oldest';
+  const next = (slot: ReportingReadSlot): number | undefined => {
+    const queue = waiting[slot];
+    while (queue.length && turns.has(queue[queue.length - 1]!)) queue.pop();
+    return queue[queue.length - 1];
+  };
+  const oldestWaiting = () =>
+    next('overdue') !== undefined ||
+    next('backlog') !== undefined ||
+    next('unreadable') !== undefined ||
+    next('integrity') !== undefined;
+  let phase = firstPhase % REVISION_READ_CYCLE.length;
   for (;;) {
-    const other: ReportingReadSide = side === 'oldest' ? 'newest' : 'oldest';
-    if (take(side)) side = other;
-    else if (!take(other)) return;
+    const slot = REVISION_READ_CYCLE[phase]!;
+    const index = next(slot);
+    let step = 1;
+    if (index !== undefined) {
+      const keepsOldestPosition = slot === 'backlog' && dailyOpening.has(index) && index !== next('overdue');
+      turns.set(index, { phase, keepsOldestPosition });
+    } else if (oldestWaiting()) {
+      if (slot !== 'newest') step = 2;
+    } else if (next('newest') === undefined) {
+      return;
+    }
+    phase = (phase + step) % REVISION_READ_CYCLE.length;
   }
 }
 
@@ -4904,8 +4978,8 @@ export async function reconcileReporting<TCredential = unknown>(
     }
   }
 
-  // A failed read of this revision still needs a retry, but it shares the
-  // recheck budget. A replacement revision gets a first read of its own.
+  // A failed read of this revision still needs a retry. A replacement revision
+  // gets a first read of its own.
   // A local calendar day can be shorter or longer than 24 hours.
   const dailyObligations = new Set(
     ledger.obligations
@@ -4914,20 +4988,24 @@ export async function reconcileReporting<TCredential = unknown>(
   );
   const daily: number[] = [];
   const firstReads: number[] = [];
-  const rechecks: number[] = [];
+  const unreadable: number[] = [];
+  const integrity: number[] = [];
   for (const index of readable) {
     if (priority.has(index)) continue;
     const plan = plans[index]!;
     const { statement } = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
-    if (
-      statement &&
-      statement.reporting_revision_id === plan.reportingRevisionId &&
-      (statement.consumer_status === 'unreadable' ||
-        ((statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
-          statement.observed_revision_content_sha256))
-    ) {
-      rechecks.push(index);
-      continue;
+    if (statement && statement.reporting_revision_id === plan.reportingRevisionId) {
+      if (statement.consumer_status === 'unreadable') {
+        unreadable.push(index);
+        continue;
+      }
+      if (
+        (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
+        statement.observed_revision_content_sha256
+      ) {
+        integrity.push(index);
+        continue;
+      }
     }
     firstReads.push(index);
     const duration = Date.parse(plan.period.end) - Date.parse(plan.period.start);
@@ -4938,11 +5016,12 @@ export async function reconcileReporting<TCredential = unknown>(
       daily.push(index);
     }
   }
-  const turns = new Map<number, ReportingReadSide>();
+  const turns = new Map<number, ReportingReadTurn>();
   const newest = newestReadOrder(firstReads, plans, options.revisionReadNewest);
-  if (options.revisionReadNewestNext === true && newest.length) {
+  const savedPhase = (options.revisionReadRotation?.phase ?? 0) % REVISION_READ_CYCLE.length;
+  if (REVISION_READ_CYCLE[savedPhase] === 'newest' && newest.length) {
     priority.add(newest[0]!);
-    turns.set(newest[0]!, 'newest');
+    turns.set(newest[0]!, { phase: savedPhase, keepsOldestPosition: false });
   }
   const store = options.pendingConsumerStatusStore;
   const hasPendingDailyRead = async (plan: ReportingConsumerStatusPlanV1) => {
@@ -4973,29 +5052,49 @@ export async function reconcileReporting<TCredential = unknown>(
     const unscheduledDaily = daily.filter(index => !priority.has(index));
     const opening =
       !store || options.revisionReadPriorityOnly || budgetExhausted || Date.now() >= readDeadline
-        ? unscheduledDaily.slice(0, FIRST_READS_PER_RECHECK)
+        ? unscheduledDaily.slice(0, DAILY_OPENING_READS)
         : await dailyReadSlots(unscheduledDaily, plans, now, hasPendingDailyRead);
     // Give daily reports the opening pair, then keep the cursor order within
     // each queue. Either queue can use the remaining turns once the other drains.
-    let nextRecheck = 0;
-    const remaining = firstReads.filter(index => !priority.has(index) && !opening.includes(index));
-    const overdueFirst = interleaveFirstReads(remaining, subdayPacing, overdueNeverPostedPacing).sort(
-      (left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue)
+    const oldestFirst = (indexes: readonly number[]) =>
+      interleaveFirstReads(indexes, subdayPacing, overdueNeverPostedPacing).sort(
+        (left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue)
+      );
+    const unscheduled = firstReads.filter(index => !priority.has(index));
+    assignReadTurns(
+      {
+        backlog: [...opening, ...oldestFirst(unscheduled.filter(index => !opening.includes(index)))],
+        overdue: oldestFirst(unscheduled),
+        unreadable: rotatedReadOrder(unreadable, plans, options.revisionReadRotation?.unreadableAfter),
+        integrity: rotatedReadOrder(integrity, plans, options.revisionReadRotation?.integrityAfter),
+        newest,
+      },
+      new Set(opening),
+      turns,
+      turns.size ? savedPhase + 1 : savedPhase
     );
-    const oldest: number[] = [];
-    for (const [position, index] of [...opening, ...overdueFirst].entries()) {
-      oldest.push(index);
-      if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
-        oldest.push(rechecks[nextRecheck++]!);
-      }
-    }
-    alternateReadSides(oldest, newest, turns);
     for (const index of turns.keys()) priority.add(index);
     return [...priority, ...readOrder.filter(index => !priority.has(index))];
   };
   let oldestRead = options.revisionReadAfter;
   let newestRead = options.revisionReadNewest;
-  let lastReadSide: ReportingReadSide | undefined;
+  let rotation = options.revisionReadRotation;
+  const takeTurn = (index: number) => {
+    const turn = turns.get(index);
+    if (!turn) return;
+    const plan = plans[index]!;
+    const slot = REVISION_READ_CYCLE[turn.phase];
+    rotation = {
+      ...rotation,
+      phase: (turn.phase + 1) % REVISION_READ_CYCLE.length,
+      ...(slot === 'unreadable' ? { unreadableAfter: readPositionOf(plan) } : {}),
+      ...(slot === 'integrity' ? { integrityAfter: readPositionOf(plan) } : {}),
+    };
+    if (slot === 'newest') newestRead = plan.reportingRevisionId;
+    else if ((slot === 'backlog' || slot === 'overdue') && !turn.keepsOldestPosition) {
+      oldestRead = plan.reportingRevisionId;
+    }
+  };
   let scheduled = [...priority];
   let priorityRead = false;
   const emptyCommits = options.client.commitEmptyRevisions
@@ -5045,12 +5144,6 @@ export async function reconcileReporting<TCredential = unknown>(
     }
     const candidate = emptyCommits?.candidate(plan);
     if (!candidate && emptyCommits?.pending()) await emptyCommits.flush();
-    if (plan.requiresConsumption && options.client.getMediaBuyDelivery) {
-      const side = turns.get(index);
-      if (side === 'newest') newestRead = plan.reportingRevisionId;
-      else oldestRead = plan.reportingRevisionId;
-      lastReadSide = side ?? lastReadSide;
-    }
     const next = await attestConsumerStatusPlan(
       plan,
       ledger,
@@ -5058,7 +5151,8 @@ export async function reconcileReporting<TCredential = unknown>(
       options,
       readDeadline,
       now,
-      !!candidate
+      !!candidate,
+      () => takeTurn(index)
     );
     if (
       options.revisionReadPriorityOnly === true &&
@@ -5315,9 +5409,7 @@ export async function reconcileReporting<TCredential = unknown>(
     ...(pendingStatusBatch?.cursor ? { pendingStatusCursor: pendingStatusBatch.cursor } : {}),
     ...(oldestRead !== undefined ? { revisionReadAfter: oldestRead } : {}),
     ...(newestRead !== undefined ? { revisionReadNewest: newestRead } : {}),
-    ...((lastReadSide ? lastReadSide === 'oldest' : options.revisionReadNewestNext)
-      ? { revisionReadNewestNext: true }
-      : {}),
+    ...(rotation ? { revisionReadRotation: rotation } : {}),
     submittedReceipts: newReceipts,
     submittedAdjustmentReceipts: newAdjustmentReceipts,
     postedConsumerStatuses,
@@ -5447,7 +5539,8 @@ async function attestConsumerStatusPlan(
   options: ReconcileReportingOptions,
   deadline: number,
   now: Date,
-  deferEmptyCommit: boolean
+  deferEmptyCommit: boolean,
+  onReadStart: () => void
 ): Promise<AttestedConsumerStatusPlan> {
   if (!plan.requiresConsumption || !plan.reportingRevisionId) return plan;
   if (!options.client.getMediaBuyDelivery) {
@@ -5470,7 +5563,8 @@ async function attestConsumerStatusPlan(
       : undefined,
     deadline,
     now,
-    deferEmptyCommit
+    deferEmptyCommit,
+    onReadStart
   );
   const leaf = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
 
@@ -5627,7 +5721,8 @@ async function consumeReportingRevision(
   reportingObligation: ReportingRevisionReadObligation | undefined,
   deadline: number,
   now: Date,
-  deferEmptyCommit: boolean
+  deferEmptyCommit: boolean,
+  onReadStart: () => void
 ): Promise<ConsumedReportingRevisionV1 | UnconsumableReportingRevisionV1 | ExhaustedReportingReadBudgetV1> {
   const read = options.client.getMediaBuyDelivery!;
   const maxPages = options.ledgerLimits?.maxPages ?? 1_000;
@@ -5656,8 +5751,9 @@ async function consumeReportingRevision(
       pages += 1;
       if (pages > maxPages) return { budgetExhausted: 'revision' };
       const response = await callBeforeDeadline(
-        signal =>
-          read(
+        signal => {
+          onReadStart();
+          return read(
             {
               ...(options.request.account ? { account: options.request.account } : {}),
               reporting_revision_id: reportingRevisionId,
@@ -5668,7 +5764,8 @@ async function consumeReportingRevision(
               ...(reportingObligation ? { reportingObligation: { ...reportingObligation } } : {}),
               ...(deferEmptyCommit ? { deferEmptyCommit: true } : {}),
             }
-          ),
+          );
+        },
         deadline,
         'CONSUMER_STATUS_READ_FAILED',
         'get_media_buy_delivery exceeded the reporting request deadline'

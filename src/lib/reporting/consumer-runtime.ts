@@ -911,7 +911,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ),
         revisionReadAfter: revisionReadState?.revisionReadAfter,
         revisionReadNewest: revisionReadState?.revisionReadNewest,
-        revisionReadNewestNext: revisionReadState?.revisionReadNewestNext,
+        revisionReadRotation: revisionReadState?.revisionReadRotation,
         pendingStatusCursor: revisionReadState?.pendingStatusCursor,
         revisionReadPriority: revisionReadState?.retryRevisionId,
         revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
@@ -1583,12 +1583,12 @@ function accountIdFromRequest(request: Pick<GetReportingStatusRequest, 'account'
 }
 
 function revisionReadPosition(
-  source: Pick<ReportingRevisionReadStateV1, 'revisionReadAfter' | 'revisionReadNewest' | 'revisionReadNewestNext'> = {}
+  source: Pick<ReportingRevisionReadStateV1, 'revisionReadAfter' | 'revisionReadNewest' | 'revisionReadRotation'> = {}
 ): ReportingRevisionReadStateV1 {
   return {
     ...(source.revisionReadAfter ? { revisionReadAfter: source.revisionReadAfter } : {}),
     ...(source.revisionReadNewest ? { revisionReadNewest: source.revisionReadNewest } : {}),
-    ...(source.revisionReadNewestNext ? { revisionReadNewestNext: true } : {}),
+    ...(source.revisionReadRotation ? { revisionReadRotation: source.revisionReadRotation } : {}),
   };
 }
 

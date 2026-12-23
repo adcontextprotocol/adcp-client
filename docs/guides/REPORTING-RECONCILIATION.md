@@ -477,30 +477,42 @@ const client = {
 
 ### Read order
 
-A run bounded by `ledgerLimits.maxLoadMs` may not reach every revision. Reads of revisions still
-waiting to be consumed alternate between two sides, so a fresh report is not stuck behind a backlog and
-the backlog keeps shrinking:
+A run bounded by `ledgerLimits.maxLoadMs` may not reach every revision. Reads alternate between two
+sides, so a fresh report is not stuck behind a backlog and each kind of older work keeps a turn.
 
-- **Oldest side.** Daily reports open it. Then overdue revisions come before ones not yet due, in
-  deadline order, resuming after the last revision this side read, with sub-daily pacing feeds taking
-  turns with the others. One re-check of an already consumed revision follows every two first reads.
-- **Newest side.** Latest period end first. If a waiting revision is newer than the last one this side
-  read, it starts at the newest; otherwise it continues just below that one; if that one is no longer
-  waiting, it starts at the newest again.
+- **Newest side.** Revisions waiting for a first read, latest period end first. If a waiting revision is
+  newer than the last one this side read, it starts at the newest; otherwise it continues just below
+  that one; if that one is no longer waiting, it starts at the newest again.
+- **Older side.** Six turns in a fixed order: backlog, backlog, unreadable retry, backlog, overdue
+  backlog, integrity re-check. A turn with nothing to read is skipped.
+  - _Backlog:_ revisions waiting for a first read. Daily reports open it. Then overdue revisions come
+    before ones not yet due, in deadline order, resuming after the last revision read in that order, with
+    sub-daily pacing feeds taking turns with the others. A daily report read ahead of that order does not
+    move the resume position.
+  - _Overdue backlog:_ the same order without the daily preference, so a daily report that stays waiting
+    cannot take every backlog turn.
+  - _Unreadable retry:_ revisions last reported `unreadable`.
+  - _Integrity re-check:_ revisions already consumed.
 
-No revision is read twice in a run, and a revision whose read fails or is backing off does not hold up
-either side. A retry of an interrupted read counts for neither. Once nothing is waiting for a first
-read, the rest of the run goes to re-checks.
+  Unreadable retries and integrity re-checks each rotate on their own, latest period end first, from
+  where each last stopped, so newly arrived reports do not jump ahead of older ones.
 
-The position of each side and the side that goes next carry across runs. `reconcileReporting` returns
-`revisionReadAfter`, `revisionReadNewest` and `revisionReadNewestNext`; pass all three into the next
-call. `createReliableReportingConsumerV1` saves them in the revision read state.
+While every kind of work is waiting, each gets a turn within 12 reads: within 12 runs when a run has
+time for one read, and within 2 runs at six reads a run. No revision is read twice in a run. The older
+side moves past a revision whose read fails or is backing off, although a daily report that keeps
+failing can go on taking the plain backlog turns. If the two newest revisions both keep failing, the
+newest side alternates between them and the older side still reaches the rest. A retry of an interrupted
+read takes no turn.
+
+A turn is taken when its first exact read starts. `reconcileReporting` returns `revisionReadAfter`,
+`revisionReadNewest` and `revisionReadRotation`; pass all three into the next call and treat their
+contents as opaque. `createReliableReportingConsumerV1` saves them in the revision read state.
 
 **A custom `revisionReadStateStore` must save and return the whole state object.** A store that keeps
-only the fields it knows drops the newest side's position. Every run then starts on the oldest side, so
-a run with time for only one read never reaches the newest revision. An older SDK version sharing the
-store drops the same two fields when it writes, and the next run on this version starts on the oldest
-side.
+only the fields it knows drops the newest position and the next turn. Every run then starts on the first
+backlog turn, so a run with time for only one read never reaches the newest revision, an unreadable
+retry or a re-check. An older SDK version sharing the store drops the same two fields when it writes, and
+the next run on this version starts on the first backlog turn.
 
 ### Snapshot and official obligations for one period
 
