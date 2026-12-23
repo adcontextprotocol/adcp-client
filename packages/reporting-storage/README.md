@@ -106,6 +106,11 @@ SDK's `python -m adcp migrate` uses), so concurrent runners serialize. `migrate(
 A schema set up by applying those constants by hand migrates cleanly: the statements are idempotent, re-run as no-ops,
 and the versions are recorded. The constants stay exported as deprecated re-exports for one beta.
 
+If you apply the SQL yourself, include `REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION` with the ledger (`store.migrations`
+and `service.setup.migrations` list it), and run the concurrent index statements of `0015` and `0017` outside a
+transaction. The [upgrade notes](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/migration-reporting-storage-package.md#slice-history-and-older-workers-storage-06-migrations-0013-0016-and-0017)
+show how to recover the `0017` index after a failed run.
+
 Do not run 0.4.0 to 0.5.3 against a database that has no `adcp_reporting_revision_slice_history` table, including
 as a rollback. See [the slice-history upgrade notes](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/migration-reporting-storage-package.md#slice-history-and-older-workers-storage-06-migrations-0013-0016-and-0017)
 before running older workers beside this release.

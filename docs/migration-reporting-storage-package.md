@@ -202,11 +202,23 @@ The Python SDK ships the same outbox as its migration `0008` (adcp-client-python
 
 Releases 0.4.0 to 0.5.3 decide whether a first empty snapshot needs a notification from `adcp_reporting_revision_slice_history`. This release reads the revisions and retirement tombstones instead, so it neither needs nor creates that table.
 
-1. Run `npx adcp-reporting-storage migrate` before starting this release; `checkSchema()` refuses a schema without every version. No worker has to stop and nothing is backfilled. `0013` is a version marker. `0016` adds a trigger where the table exists and does nothing where it does not. It waits for running commits in short, bounded attempts, so it does not queue new commits behind a long transaction. `0017` builds an index concurrently and rebuilds one that an interrupted run left invalid.
-2. Where the table exists, the trigger records every new revision in it, so 0.4.0 to 0.5.3 workers can run beside this release. They may notify a first empty snapshot that needed no notification; they do not skip one that did. The trigger protects revisions written after it is installed, and does not repair history from an earlier unsupported overlap.
-3. A database that has only the `0013` marker has no table. Running 0.4.0 to 0.5.3 against it, including as a rollback, is not supported: they expect the table, and one their raw-SQL setup recreates has neither history nor the trigger.
-4. 0.3.7 and earlier never read the table and are unaffected.
-5. Hosts that apply the exported SQL themselves get the `0016` statement from `service.setup.migrations`, and run `REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION` themselves, outside a transaction.
+1. Run `npx adcp-reporting-storage migrate` before starting this release; `checkSchema()` refuses a schema without every version. No worker has to stop and nothing is backfilled. `0013` is a version marker. `0016` adds a trigger where the table exists and does nothing where it does not. `0017` builds an index concurrently and rebuilds one that an interrupted run left invalid.
+2. To install the trigger, `0016` asks for its table lock in attempts that each give up after 200 ms, so commits queued behind an attempt are released when it gives up. The 200 ms bounds one lock attempt, not the total time of a commit. After 150 failed attempts (60 to 90 seconds) the migration raises and installs nothing; run it again when the transaction that holds the table has ended.
+3. Where the table exists, the trigger records every new revision in it, so 0.4.0 to 0.5.3 workers can run beside this release. They may notify a first empty snapshot that needed no notification; they do not skip one that did. The trigger protects revisions written after it is installed, and does not repair history from an earlier unsupported overlap.
+4. A database that has only the `0013` marker has no table. Running 0.4.0 to 0.5.3 against it, including as a rollback, is not supported: they expect the table, and one their raw-SQL setup recreates has neither history nor the trigger.
+5. 0.3.7 and earlier never read the table and are unaffected.
+6. This release reads at most 101 live and 101 retired obligations to decide about a first empty snapshot. It notifies without searching further when more than 100 obligations of the account start at the same instant as its period, or more than 100 retired obligations share its period.
+7. Hosts that apply the exported SQL themselves:
+   - Apply everything in `service.setup.migrations`. It includes the `0016` statement and `REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION` (`0014`), without which ledger status reads larger than 8 MiB fail.
+   - Run `REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION` (`0017`) yourself, outside a transaction: `CREATE INDEX CONCURRENTLY` refuses to run inside one.
+   - A failed or interrupted run leaves an invalid index, which `IF NOT EXISTS` then skips. Check for one:
+
+     ```sql
+     SELECT indisvalid FROM pg_index
+      WHERE indexrelid = to_regclass('adcp_reporting_obligation_tombstones_account_period');
+     ```
+
+     If that returns `false`, run `DROP INDEX CONCURRENTLY adcp_reporting_obligation_tombstones_account_period;` outside a transaction, then run the `0017` statement again.
 
 Once no 0.4.0 to 0.5.3 worker can run again, including as a rollback, you may drop the trigger, its function and the table. Drop the trigger first, or in the same transaction; revision commits fail while the trigger outlives the table.
 
@@ -220,7 +232,7 @@ COMMIT;
 
 ### `service.setup.migrations` comes from the store
 
-`createReliableReportingService` no longer names the PostgreSQL migration. `service.setup.migrations` is the store's own `migrations` list (`ReportingLedgerStore.migrations`, optional). `PostgresReportingLedgerStore` lists `[REPORTING_LEDGER_MIGRATION]`. A store with nothing to install (an in-memory test double), or a decorator over the PostgreSQL store that does not forward `migrations`, gives an empty list.
+`createReliableReportingService` no longer names the PostgreSQL migration. `service.setup.migrations` is the store's own `migrations` list (`ReportingLedgerStore.migrations`, optional). `PostgresReportingLedgerStore` lists the ledger, slice-history and snapshot-shard statements. A store with nothing to install (an in-memory test double), or a decorator over the PostgreSQL store that does not forward `migrations`, gives an empty list.
 
 The type changed too: it was the tuple `readonly [typeof REPORTING_LEDGER_MIGRATION]` and is now `readonly string[]`, so `reporting.setup.migrations[0]` is `string | undefined` under `noUncheckedIndexedAccess`, and `pool.query(undefined)` fails at runtime for a store that lists nothing. Apply the list instead:
 

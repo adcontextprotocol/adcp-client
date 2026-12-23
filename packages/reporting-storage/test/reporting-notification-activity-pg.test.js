@@ -2842,6 +2842,10 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
         `${name}: applies the notification and activity migrations before probing`
       );
       assert.ok(
+        !text.includes('pool.query(REPORTING_LEDGER_MIGRATION)'),
+        `${name}: applies every ledger migration, not one constant`
+      );
+      assert.ok(
         text.includes('@adcp/sdk/server'),
         `${name}: attributes createPostgresPersistentNotificationRuntime to the server entry point`
       );

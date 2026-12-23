@@ -2269,7 +2269,7 @@ function generateTypeSummary(index: SchemaIndex, tools: ToolInfo[]): string {
   ln(`  createReportingStatusHandler,`);
   ln(`  createSyncReportingStatusHandler,`);
   ln(`} from '@adcp/sdk/reporting/ledger';`);
-  ln(`import { PostgresReportingLedgerStore, REPORTING_LEDGER_MIGRATION } from '@adcp/reporting-storage';`);
+  ln(`import { PostgresReportingLedgerStore } from '@adcp/reporting-storage';`);
   ln(`import {`);
   ln(`  createPostgresReportingNotificationActivityRuntime,`);
   ln(`  createPostgresReportingNotificationAttemptCheckpoint,`);
@@ -2303,7 +2303,7 @@ function generateTypeSummary(index: SchemaIndex, tools: ToolInfo[]): string {
   ln(`});`);
   ln();
   ln(`// Every migration this wiring needs, before probing.`);
-  ln(`await pool.query(REPORTING_LEDGER_MIGRATION);`);
+  ln(`for (const sql of store.migrations) await pool.query(sql);`);
   ln(`for (const sql of notifications.migrations.all) await pool.query(sql);`);
   ln(`for (const sql of reportingActivity.migrations.all) await pool.query(sql);`);
   ln();

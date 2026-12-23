@@ -1,6 +1,6 @@
 import type { ReportingLedgerObligationV1, ReportingLedgerTransactionV1 } from '@adcp/sdk/reporting/ledger';
 
-const MAX_RETIRED_SLICE_CANDIDATES = 100;
+const MAX_SLICE_CANDIDATES = 100;
 
 export async function hasEarlierRevisionInSlice(
   client: ReportingLedgerTransactionV1,
@@ -8,25 +8,34 @@ export async function hasEarlierRevisionInSlice(
   revisionId: string
 ): Promise<boolean> {
   const result = await client.query<{ earlier: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1
-         FROM adcp_reporting_obligations prior_obligation
-         JOIN adcp_reporting_revisions revision
-           ON revision.obligation_id = prior_obligation.obligation_id
-        WHERE prior_obligation.account_id = $1
-          AND prior_obligation.period_start = $5::timestamptz
-          AND prior_obligation.period_end = $6::timestamptz
-          AND prior_obligation.data->>'report_definition_id' = $2
-          AND prior_obligation.data#>>'{contract,reportingProfile}' = $3
-          AND prior_obligation.data#>>'{period,sourceTimezone}' = $7
-          AND revision.revision_id <> $8
-          AND ARRAY(
-            SELECT member.value
-              FROM jsonb_array_elements_text(prior_obligation.data->'mediaBuyIds') member(value)
-             ORDER BY member.value COLLATE "C"
-          ) = ARRAY(
-            SELECT member.value FROM unnest($4::text[]) member(value) ORDER BY member.value COLLATE "C"
-          )
+    `SELECT (
+       SELECT count(*) > $9::int OR COALESCE(bool_or(
+                candidate.period_end = $6::timestamptz
+                AND candidate.data->>'report_definition_id' = $2
+                AND candidate.data#>>'{contract,reportingProfile}' = $3
+                AND candidate.data#>>'{period,sourceTimezone}' = $7
+                AND ARRAY(
+                  SELECT member.value
+                    FROM jsonb_array_elements_text(candidate.data->'mediaBuyIds') member(value)
+                   ORDER BY member.value COLLATE "C"
+                ) = ARRAY(
+                  SELECT member.value FROM unnest($4::text[]) member(value) ORDER BY member.value COLLATE "C"
+                )
+                AND EXISTS (
+                  SELECT 1
+                    FROM adcp_reporting_revisions revision
+                   WHERE revision.obligation_id = candidate.obligation_id
+                     AND revision.revision_id <> $8
+                )
+              ), false)
+         FROM (
+           SELECT obligation.obligation_id, obligation.period_end, obligation.data
+             FROM adcp_reporting_obligations obligation
+            WHERE obligation.account_id = $1
+              AND obligation.period_start = $5::timestamptz
+            ORDER BY obligation.obligation_id
+            LIMIT $9::int + 1
+         ) candidate
      ) OR (
        SELECT count(*) > $9::int OR COALESCE(bool_or(
                 candidate.revision_count > 0
@@ -58,7 +67,7 @@ export async function hasEarlierRevisionInSlice(
       obligation.period.end,
       obligation.period.sourceTimezone,
       revisionId,
-      MAX_RETIRED_SLICE_CANDIDATES,
+      MAX_SLICE_CANDIDATES,
     ]
   );
   return result.rows[0]?.earlier !== false;

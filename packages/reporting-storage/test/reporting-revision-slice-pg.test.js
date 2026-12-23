@@ -214,6 +214,83 @@ describe('reporting revision slice history on PostgreSQL', { skip: !DATABASE_URL
     );
   }
 
+  function insertLiveNeighbours(pool, obligation, count, { mediaBuyIds, periodEnd } = {}) {
+    return pool.query(
+      `WITH configurations AS (
+         INSERT INTO adcp_reporting_configurations
+           (configuration_id, account_id, delivery_config_id, delivery_config_version, semantic_fingerprint, data, created_at)
+         SELECT configuration_id || '-' || n, account_id, delivery_config_id || '-' || n, delivery_config_version,
+                semantic_fingerprint || '-' || n,
+                data || jsonb_build_object(
+                  'configurationId', configuration_id || '-' || n,
+                  'delivery_config_id', delivery_config_id || '-' || n),
+                created_at
+           FROM adcp_reporting_configurations, generate_series(1, $2::int) n
+          WHERE configuration_id = $5
+       ), obligations AS (
+         INSERT INTO adcp_reporting_obligations
+           (obligation_id, configuration_id, account_id, period_ordinal, period_start, period_end,
+            next_attempt_at, state, semantic_fingerprint, data, created_at)
+         SELECT 'robl_' || md5(obligation_id || ':' || n), configuration_id || '-' || n, account_id, period_ordinal,
+                period_start, COALESCE($4::timestamptz, period_end), next_attempt_at, 'terminal',
+                semantic_fingerprint || '-' || n,
+                data || jsonb_build_object(
+                  'reporting_obligation_id', 'robl_' || md5(obligation_id || ':' || n),
+                  'configurationId', configuration_id || '-' || n,
+                  'delivery_config_id', delivery_config_id || '-' || n,
+                  'state', 'terminal',
+                  'mediaBuyIds', COALESCE(to_jsonb($3::text[]), jsonb_build_array('unrelated-' || n))),
+                created_at
+           FROM (SELECT *, data->>'delivery_config_id' AS delivery_config_id
+                   FROM adcp_reporting_obligations WHERE obligation_id = $1) source,
+                generate_series(1, $2::int) n
+         RETURNING obligation_id
+       )
+       INSERT INTO adcp_reporting_revisions
+         (revision_id, obligation_id, revision_number, finality, kind, content_sha256, data, created_at)
+       SELECT 'rrev_' || obligation_id, obligation_id, 1, 'snapshot', 'snapshot', 'x', '{}'::jsonb, clock_timestamp()
+         FROM obligations`,
+      [obligation.reporting_obligation_id, count, mediaBuyIds ?? null, periodEnd ?? null, obligation.configurationId]
+    );
+  }
+
+  function observingLookups(pool) {
+    const lookups = [];
+    const database = {
+      query: (...args) => pool.query(...args),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: (text, values) => {
+            if (typeof text === 'string' && text.includes('AS earlier')) lookups.push({ text, values });
+            return client.query(text, values);
+          },
+          release: error => client.release(error),
+        };
+      },
+    };
+    return { database, lookups };
+  }
+
+  async function explainedScans(pool, lookup, relation) {
+    const explained = await pool.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${lookup.text}`, lookup.values);
+    const flatten = node => [node, ...(node.Plans ?? []).flatMap(flatten)];
+    const [{ Plan: plan, 'Execution Time': milliseconds }] = explained.rows[0]['QUERY PLAN'];
+    const scans = flatten(plan).filter(node => node['Relation Name'] === relation);
+    const sum = count => scans.reduce((total, scan) => total + count(scan), 0);
+    return {
+      nodes: scans.map(scan => scan['Node Type']),
+      indexes: scans.flatMap(scan => flatten(scan).flatMap(node => node['Index Name'] ?? [])),
+      examined: sum(
+        scan =>
+          (scan['Actual Rows'] + (scan['Rows Removed by Filter'] ?? 0) + (scan['Rows Removed by Index Recheck'] ?? 0)) *
+          scan['Actual Loops']
+      ),
+      buffers: sum(scan => scan['Shared Hit Blocks'] + scan['Shared Read Blocks']),
+      milliseconds,
+    };
+  }
+
   async function insertRetired(pool, { account, configurationId, count, period = PERIOD, prefix }) {
     await pool.query(
       `INSERT INTO adcp_reporting_obligation_tombstones
@@ -366,21 +443,8 @@ describe('reporting revision slice history on PostgreSQL', { skip: !DATABASE_URL
     const pool = await emptyDatabase();
     await workspace().storage.migrate(pool);
     await installActivity(pool, workspace());
-    const lookups = [];
-    const observed = {
-      query: (...args) => pool.query(...args),
-      connect: async () => {
-        const client = await pool.connect();
-        return {
-          query: (text, values) => {
-            if (typeof text === 'string' && text.includes('AS earlier')) lookups.push({ text, values });
-            return client.query(text, values);
-          },
-          release: error => client.release(error),
-        };
-      },
-    };
-    const current = writer(workspace(), pool, { database: observed });
+    const { database, lookups } = observingLookups(pool);
+    const current = writer(workspace(), pool, { database });
 
     async function tombstoneScan(label, period) {
       const account = `account-${label}`;
@@ -401,35 +465,125 @@ describe('reporting revision slice history on PostgreSQL', { skip: !DATABASE_URL
       const obligation = await putSlice(current.store, `${label}-current`, account);
       lookups.length = 0;
       const notified = await current.commit(obligation);
-      const explained = await pool.query(
-        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${lookups[0].text}`,
-        lookups[0].values
-      );
-      const flatten = node => [node, ...(node.Plans ?? []).flatMap(flatten)];
-      const nodes = flatten(explained.rows[0]['QUERY PLAN'][0].Plan);
-      const scan = nodes.find(node => node['Relation Name'] === 'adcp_reporting_obligation_tombstones');
-      const index = flatten(scan).find(node => node['Index Name'])?.['Index Name'];
-      const examined = (scan['Actual Rows'] + (scan['Rows Removed by Filter'] ?? 0)) * scan['Actual Loops'];
-      const summary = {
-        notified,
-        node: scan['Node Type'],
-        index,
-        examined,
-        buffers: scan['Shared Hit Blocks'] + scan['Shared Read Blocks'],
-        milliseconds: explained.rows[0]['QUERY PLAN'][0]['Execution Time'],
-      };
-      t.diagnostic(`${label}: ${JSON.stringify(summary)}`);
-      return summary;
+      const scans = await explainedScans(pool, lookups[0], 'adcp_reporting_obligation_tombstones');
+      t.diagnostic(`${label}: ${JSON.stringify({ notified, ...scans })}`);
+      return { notified, ...scans };
     }
 
     const elsewhere = await tombstoneScan('elsewhere', ['2025-01-01T00:00:00.000Z', '2025-01-02T00:00:00.000Z']);
     const unrelated = await tombstoneScan('unrelated', PERIOD);
-    assert.equal(elsewhere.index, TOMBSTONE_INDEX);
+    assert.deepEqual(elsewhere.indexes, [TOMBSTONE_INDEX]);
     assert.equal(elsewhere.examined, 0);
     assert.equal(elsewhere.notified, false);
-    assert.equal(unrelated.index, TOMBSTONE_INDEX);
+    assert.deepEqual(unrelated.indexes, [TOMBSTONE_INDEX]);
     assert.equal(unrelated.examined, 101);
     assert.equal(unrelated.notified, true);
+  });
+
+  test('examines a bounded number of live candidates when none of 100,000 match', async t => {
+    const pool = await emptyDatabase();
+    await workspace().storage.migrate(pool);
+    await installActivity(pool, workspace());
+    const { database, lookups } = observingLookups(pool);
+    const current = writer(workspace(), pool, { database });
+    const obligation = await putSlice(current.store, 'dense-current', 'account-dense');
+    await insertLiveNeighbours(pool, obligation, 99_999);
+    await pool.query('ANALYZE adcp_reporting_configurations');
+    await pool.query('ANALYZE adcp_reporting_obligations');
+    await pool.query('ANALYZE adcp_reporting_revisions');
+
+    const notified = await current.commit(obligation);
+    const scans = await explainedScans(pool, lookups[0], 'adcp_reporting_obligations');
+    const revisions = await explainedScans(pool, lookups[0], 'adcp_reporting_revisions');
+    t.diagnostic(`dense: ${JSON.stringify({ notified, ...scans, revisionsExamined: revisions.examined })}`);
+
+    assert.deepEqual(scans.indexes, ['adcp_reporting_obligations_account_period']);
+    assert.ok(scans.examined <= 101, `examined ${scans.examined} obligations`);
+    assert.ok(revisions.examined <= 101, `examined ${revisions.examined} revisions`);
+    assert.equal(notified, true);
+  });
+
+  test('notifies on more live candidates than it checks, on both notification paths', async () => {
+    const pool = await emptyDatabase();
+    await workspace().storage.migrate(pool);
+    await installActivity(pool, workspace());
+    const current = writer(workspace(), pool);
+    const decide = async (name, neighbours, options) => {
+      const obligation = await putSlice(current.store, name, `account-${name}`);
+      await insertLiveNeighbours(pool, obligation, neighbours, options);
+      return { ledger: await current.commit(obligation), status: await current.statusChanged(obligation) };
+    };
+
+    assert.deepEqual(
+      {
+        100: await decide('live-100', 99),
+        101: await decide('live-101', 100),
+        otherPeriodEnd: await decide('live-other-end', 1, {
+          mediaBuyIds: MEDIA_BUY_IDS,
+          periodEnd: '2026-09-03T00:00:00.000Z',
+        }),
+        samePeriodEnd: await decide('live-same-end', 1, { mediaBuyIds: MEDIA_BUY_IDS }),
+      },
+      {
+        100: { ledger: false, status: false },
+        101: { ledger: true, status: true },
+        otherPeriodEnd: { ledger: false, status: false },
+        samePeriodEnd: { ledger: true, status: true },
+      }
+    );
+  });
+
+  test('runs no slice lookup when no notification port is configured', async () => {
+    const pool = await emptyDatabase();
+    await workspace().storage.migrate(pool);
+    await installActivity(pool, workspace());
+    const { database, lookups } = observingLookups(pool);
+    const store = new (workspace().storage.PostgresReportingLedgerStore)(database, {
+      acknowledgeIsolatedDatabase: true,
+    });
+    const obligation = await putSlice(store, 'no-port', 'account-no-port');
+    const lease = await store.claimObligation({
+      owner: 'no-port-producer',
+      now: new Date().toISOString(),
+      leaseMilliseconds: 600_000,
+      account_id: obligation.account.account_id,
+    });
+    const revision = notificationRevision(obligation, {
+      reportingRevisionId: 'rrev_no_port',
+      revisionNumber: 1,
+      rows: [],
+    });
+
+    assert.equal((await store.commitRevision(revision, lease)).inserted, true);
+    assert.equal(lookups.length, 0);
+  });
+
+  test('raises when every lock attempt fails and installs on the next run', async () => {
+    const pool = await databaseWithHistoryTable();
+    await pool.query(`DROP TRIGGER IF EXISTS ${TRIGGER} ON adcp_reporting_revisions`);
+    await pool.query('DROP FUNCTION IF EXISTS adcp_reporting_record_revision_slice()');
+    const statement = workspace()
+      .storage.migrations()
+      .find(item => item.name === 'reporting_revision_slice_history_trigger')
+      .statements()[0];
+    assert.equal(statement.split('attempts >= 150').length, 2);
+
+    await lockTableWhile(pool, 'ROW EXCLUSIVE', () =>
+      assert.rejects(pool.query(statement.replace('attempts >= 150', 'attempts >= 3')), { code: '55P03' })
+    );
+    const installedFunction = async () =>
+      (await pool.query(`SELECT to_regprocedure('adcp_reporting_record_revision_slice()') IS NOT NULL AS present`))
+        .rows[0].present;
+    assert.deepEqual(
+      { ...(await slicePieces(pool)), function: await installedFunction() },
+      { history: true, trigger: false, function: false }
+    );
+
+    await pool.query(statement);
+    assert.deepEqual(
+      { ...(await slicePieces(pool)), function: await installedFunction() },
+      { history: true, trigger: true, function: true }
+    );
   });
 
   test('rebuilds an invalid tombstone period index', async () => {

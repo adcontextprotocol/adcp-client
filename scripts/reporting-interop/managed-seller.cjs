@@ -134,6 +134,7 @@ async function createFixture(
   };
   for (const migration of [
     api.ledger.REPORTING_LEDGER_MIGRATION,
+    api.ledger.REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
     api.ledger.REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
     api.ledger.REPORTING_MANAGED_DELIVERY_MIGRATION,
     ...(gcs

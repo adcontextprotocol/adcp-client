@@ -1674,7 +1674,7 @@ ${managedDueArm}       )
       async (client, committed) => {
         if (prepared) await this.writePreparedRowSet(client, prepared, upload);
         const earlierRevisionInSlice =
-          revision.finality !== 'snapshot' || revision.binding.rowCount !== 0
+          !port || revision.finality !== 'snapshot' || revision.binding.rowCount !== 0
             ? true
             : await hasEarlierRevisionInSlice(client, lease.obligation, revision.reporting_revision_id);
         await this.appendChange(
