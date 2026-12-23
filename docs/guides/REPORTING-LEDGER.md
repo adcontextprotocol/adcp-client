@@ -1327,10 +1327,53 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   is simply returned on a later page, after the cursor. The cost is that any
   older open transaction on the cluster, including an idle one in another
   database, holds every feed back until it ends; keep transactions short. An
-  empty page therefore means either caught up or held back, so poll again rather
-  than treating it as the end of the feed. The account scan is served by the
+  empty page can therefore be caught up or held back. When a probe confirms
+  committed changes are held back, the page has `stalled_by_snapshot` with `xmin`, `xmin_age`
+  (transaction IDs), up to 128 sampled withheld changes in `withheld_count`,
+  `withheld_count_at_least: true` when more exist, and the age of the first
+  withheld change by sequence in `oldest_withheld_age_seconds`. When the
+  oldest-row lookup reaches its 250 ms statement timeout after a withheld row
+  was confirmed, the page can carry `snapshot_check_timed_out` and only the
+  fields obtained before the timeout. If the count cannot confirm a withheld
+  row, the page has no stall state and the store emits
+  `reporting_change_feed_snapshot_check_failed`.
+  When visible in `pg_stat_activity`, it also includes `holding_transaction_age_seconds`,
+  `backend_xid`, `backend_xmin`, and `xact_start`. Without that field, poll
+  again as usual. The store emits the structured
+  `reporting_change_feed_snapshot_stalled` warning and calls
+  `onSnapshotStallMetric` with the same name when the hold exceeds
+  `snapshotStallThresholdMilliseconds` (default 60,000). These signals are
+  rate limited once per store per minute or threshold interval, whichever is
+  longer, and carry no account label. A reader cools a tracked account and kind
+  scope for one minute after a probe completes, including after a failed check.
+  A page read during that cooldown carries no cached stall state. The check is a
+  best-effort diagnostic. Only a short page can start one; a full page changes
+  nothing. A reader has 64 slots, and a slot is taken while a check runs and for
+  60 seconds after it completes, measured with a monotonic clock. The reader
+  tracks up to 1,024 account and kind scopes, oldest first: a new scope joins at
+  the end, a refused scope keeps its place, and a checked scope moves to the end.
+  A scope gets a check only when the scopes without a slot ahead of it are fewer
+  than the free slots; otherwise its page returns without diagnostic SQL. A scope
+  that holds no slot and has read no short page for more than 10 minutes is
+  dropped. When 1,024 scopes are tracked, a new one gets no check and
+  `onSnapshotStallMetric` receives
+  `reporting_change_feed_snapshot_scope_untracked`. For N scopes, admission is
+  best effort, about ceil(N/64) × (60.5 s + P) for a scope that stays
+  continuously tracked and keeps returning short pages. P bounds the wait to the
+  next short page or expiry among competing scopes. Expiry loses queue position.
+  With more than 64 scopes polled in the same quick order more than 10 minutes
+  apart, later scopes may never be probed. Scopes that stop polling can hold
+  others back for up to 10 minutes.
+  The page and diagnostic share one pooled connection. The diagnostic uses a
+  read-only repeatable-read transaction and a 500 ms deadline
+  across the complete diagnostic and transaction cleanup. A client is discarded
+  if cleanup is uncertain. Telemetry runs after release and its failures never
+  reject a page. The account scan is served by the
   `(account_id, xid, seq)` index that `REPORTING_LEDGER_CHANGES_MIGRATION`
   creates.
+- If the snapshot diagnostic query fails, `changesAfter` still returns the
+  original page and emits a rate limited
+  `reporting_change_feed_snapshot_check_failed` warning.
 - **A ledger database has exactly one writer SDK.** The store writes each change
   row under the account advisory lock. The feed no longer needs that lock for
   its order, but a second SDK is still unsupported: it can write rows the first

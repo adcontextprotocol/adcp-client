@@ -125,6 +125,20 @@ export interface ReportingChangesPageV1 {
   records: ReportingChangeRecordV1[];
   /** Pass back to resume. Always present; equal to the input when nothing new committed. */
   cursor: string;
+  stalled_by_snapshot?: ReportingSnapshotStallV1;
+}
+
+export interface ReportingSnapshotStallV1 {
+  xmin: string;
+  xmin_age: number;
+  holding_transaction_age_seconds?: number;
+  backend_xid?: string;
+  backend_xmin?: string;
+  xact_start?: string;
+  withheld_count?: number;
+  withheld_count_at_least?: boolean;
+  oldest_withheld_age_seconds?: number;
+  snapshot_check_timed_out?: boolean;
 }
 
 interface ChangeCursorV1 {
