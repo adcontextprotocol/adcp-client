@@ -21,10 +21,6 @@ function inflate(data) {
   return JSON.parse(gunzipSync(Buffer.from(data.payload, 'base64')).toString('utf8'));
 }
 
-function deflate(content) {
-  return JSON.stringify({ storageFormat: GZIP_FORMAT, payload: gzipSync(content).toString('base64') });
-}
-
 async function deflateRepeated(prefix, filler, repeats, suffix) {
   const gzip = createGzip();
   const chunks = [];
