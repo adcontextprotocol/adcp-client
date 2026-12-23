@@ -61,13 +61,19 @@ describe('versioned migrations', () => {
     assert.deepEqual(sql('reporting_consumer_status_snapshot_scope'), [
       lib.REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
     ]);
-    assert.equal(all.at(-1).version, '0015');
+    assert.deepEqual(sql('reporting_revision_slice_history_trigger'), [
+      lib.REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
+    ]);
+    assert.deepEqual(sql('reporting_obligation_tombstone_period_scope'), [
+      lib.REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION,
+    ]);
+    assert.equal(all.at(-1).version, '0017');
     assert.deepEqual(sql('reporting_consumer'), [
       require('@adcp/sdk/reporting/consumer').REPORTING_CONSUMER_POSTGRES_MIGRATION,
     ]);
     assert.deepEqual(
       all.filter(item => item.stoppedWorker).map(item => item.name),
-      ['reporting_ledger_finality_fence', 'reporting_revision_slice_history']
+      ['reporting_ledger_finality_fence']
     );
     assert.equal(lib.MIGRATE_COMMAND, 'npx adcp-reporting-storage migrate');
   });
@@ -92,7 +98,7 @@ describe('versioned migrations', () => {
             .join(', ')}`
         )
       );
-      assert.match(error.message, /0003, 0013 are stopped-worker upgrades/);
+      assert.match(error.message, /0003 is a stopped-worker upgrade/);
       return true;
     });
     assert.equal(

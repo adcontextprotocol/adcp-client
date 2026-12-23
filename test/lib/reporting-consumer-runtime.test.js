@@ -1067,6 +1067,20 @@ describe('Reliable Reporting buyer runtime', () => {
       persistence.cursors.set(key, prior);
       const work = revisionWork(1);
       const ledger = revisionLedgerPage(work);
+      if (recovery === 'checkpoint conflict') {
+        ledger.consumer_statuses.push({
+          reporting_status_id: 'runtime-unrelated-status',
+          account_id: ACCOUNT_ID,
+          delivery_config_id: 'other-delivery-config',
+          delivery_config_version: 1,
+          report_definition_id: 'other-report-definition',
+          period: work[0].obligation.period,
+          consumer_status: 'unreadable',
+          reporting_revision_id: 'other-revision',
+          status_as_of: '2026-09-05T00:00:00.000Z',
+          recorded_at: '2026-09-05T00:00:00.000Z',
+        });
+      }
       const interrupted = deferred();
       const calls = [];
       const reads = [];
@@ -1090,8 +1104,12 @@ describe('Reliable Reporting buyer runtime', () => {
             revisions: cursor === 'last' ? ledger.revisions : [],
             pagination:
               cursor === 'last'
-                ? { total_count: 2, has_more: false }
-                : { total_count: 2, has_more: true, cursor: cursor ? 'last' : 'middle' },
+                ? { total_count: 2 + ledger.consumer_statuses.length, has_more: false }
+                : {
+                    total_count: 2 + ledger.consumer_statuses.length,
+                    has_more: true,
+                    cursor: cursor ? 'last' : 'middle',
+                  },
           };
         },
         async getMediaBuyDelivery({ reporting_revision_id }, { signal }) {
@@ -1126,6 +1144,20 @@ describe('Reliable Reporting buyer runtime', () => {
       assert.equal(persistence.revisionReads.get(key).retryRevisionId, work[0].revision.reporting_revision_id);
       assert.equal(duringRead?.ledgerWalk?.cursor, 'last');
       assert.deepEqual(duringRead.ledgerWalk.revisions, []);
+      if (recovery === 'checkpoint conflict') {
+        persistence.pendingConsumerStatusStore.findPending = async keys => ({
+          entries: [
+            {
+              key: keys[0],
+              pending: {
+                statement: { reporting_status_id: 'runtime-unrecorded-status' },
+                claimFingerprint: 'a'.repeat(64),
+              },
+            },
+          ],
+          cursor: 'b'.repeat(64),
+        });
+      }
       if (recovery === 'local callback') {
         seller.reconciliation.expectedPeriods = [
           { ...work[0].expected, currentFigures: { measuredPacing: async () => 'measured' } },
@@ -1169,6 +1201,7 @@ describe('Reliable Reporting buyer runtime', () => {
         assert.equal(processed.mock.callCount(), 0);
         assert.equal(persistence.revisionReads.get(key).ledgerWalk.cursor, 'last');
         assert.equal(persistence.revisionReads.get(key).retryRevisionId, reads[0]);
+        assert.equal(persistence.revisionReads.get(key).pendingStatusCursor, 'b'.repeat(64));
         return;
       }
       const result = await next.runAccount(ACCOUNT_ID, 'reporting.ledger_changed');
@@ -2084,7 +2117,10 @@ describe('Reliable Reporting buyer runtime', () => {
         ledger.consumer_statuses.push(...statuses);
         return {
           status: 'completed',
-          results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
+          results: statuses.map(status => ({
+            result: 'recorded',
+            consumer_status: { ...status, recorded_at: now.toISOString() },
+          })),
         };
       },
     };
@@ -2754,6 +2790,7 @@ describe('Reliable Reporting buyer runtime', () => {
         };
       },
     });
+    seller.continueLedgerWithinLease = false;
     seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
     const consumer = createReliableReportingConsumerV1({
       accounts: [seller],
@@ -3026,6 +3063,7 @@ describe('Reliable Reporting buyer runtime', () => {
           return page({ checkpoint: 'after', hasMore, cursor: hasMore ? String(cursors.length) : undefined });
         },
       });
+      seller.continueLedgerWithinLease = false;
       seller.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
       const key = `${seller.consumerScope}|${ACCOUNT_ID}`;
       persistence.cursors.set(key, { checkpoint: 'before', generation: 1 });
@@ -3100,6 +3138,7 @@ describe('Reliable Reporting buyer runtime', () => {
       },
     });
     first.accountGenerationToken = 'first';
+    first.continueLedgerWithinLease = false;
     first.reconciliation.ledgerLimits = { maxLoadMs: 180_000 };
     const second = account({
       async getReportingStatus({ pagination }) {

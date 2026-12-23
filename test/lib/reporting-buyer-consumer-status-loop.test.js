@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { describe, test } = require('node:test');
+const { after, before, describe, test } = require('node:test');
 
 const {
   createReportingDeliveryHandler,
@@ -40,9 +40,11 @@ async function harness({
   restatementMilliseconds,
   periodMilliseconds = DAY,
   feedPurpose = 'analytics',
+  periodStart,
 } = {}) {
   const store = new MemoryLedgerStore();
   const request = redactedReportingSourceRequestV1();
+  if (periodStart) request.period.start = periodStart;
   let currentRows = rows;
   const offering = structuredClone(redactedReportingSourceOfferingV1);
   if (periodMilliseconds < DAY) {
@@ -62,6 +64,7 @@ async function harness({
     contact: { name: 'Reporting operations' },
   });
   const anchor = Date.parse(request.period.start);
+  if (periodStart) request.period.end = new Date(anchor + periodMilliseconds).toISOString();
   await producer.installConfiguration({
     account: request.account,
     sourceScope: request.sourceScope,
@@ -750,6 +753,49 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
     assert.deepEqual(retry.failedConsumerStatuses, [], 'a replay is not an idempotency conflict either');
     assert.equal(retry.postedConsumerStatuses.length, 1);
     assert.equal(pending.entries.size, 0, 'and once confirmed it is forgotten');
+  });
+
+  test('an unchanged seller ledger leaf clears its exact pending statement', async () => {
+    const seller = await harness();
+    const expected = [expectedPeriod(seller.request, seller.anchor)];
+    await seller.producer.planObligations(new Date(seller.anchor + DAY).toISOString());
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + DAY + HOUR), maxIterations: 2 });
+    const at = seller.anchor + DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const pending = pendingConsumerStatusStore();
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    await seller.reconcile(at, expected, { pendingConsumerStatusStore: pending });
+    assert.equal(pending.entries.size, 1);
+    seller.client.syncReportingStatus = post;
+    const result = await seller.reconcile(at + HOUR, expected, { pendingConsumerStatusStore: pending });
+    assert.equal(result.consumerStatuses[0].suppressed, 'unchanged');
+    assert.deepEqual(result.failedConsumerStatuses, []);
+    assert.equal(pending.entries.size, 0);
+  });
+
+  test('a seller ledger digest conflict retains and flags its pending statement', async () => {
+    const seller = await harness();
+    const expected = [expectedPeriod(seller.request, seller.anchor)];
+    await seller.producer.planObligations(new Date(seller.anchor + DAY).toISOString());
+    await seller.producer.runWorker({ now: () => new Date(seller.anchor + DAY + HOUR), maxIterations: 2 });
+    const at = seller.anchor + DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const pending = pendingConsumerStatusStore();
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    await seller.reconcile(at, expected, { pendingConsumerStatusStore: pending });
+    seller.store.consumerStatements[0].observed_revision_content_sha256 = 'ab'.repeat(32);
+    seller.client.syncReportingStatus = post;
+    const result = await seller.reconcile(at + HOUR, expected, { pendingConsumerStatusStore: pending });
+    assert.equal(result.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+    assert.equal(pending.entries.size, 1);
   });
 
   test('one pathologically paginating revision does not starve the next one', async () => {
@@ -2373,6 +2419,586 @@ describe('rc.3 buyer consumer-status loop, end to end against the SDK seller', (
     assert.equal(result.consumerStatuses[0].consumerStatus, 'received');
     assert.equal(result.consumerStatuses[0].suppressed, 'consumption_unavailable');
     assert.equal(result.consumerStatuses[0].observedRevisionContentSha256, undefined);
+  });
+});
+
+describe('PostgreSQL pending consumer status reconciliation', { skip: !process.env.REPORTING_LEDGER_PG_URL }, () => {
+  const schema = `adcp_pending_reconciliation_${process.pid}`;
+  let bootstrap;
+  let pool;
+  let reporting;
+
+  before(async () => {
+    const { Pool } = require('pg');
+    reporting = require('../../dist/lib/reporting/index.js');
+    bootstrap = new Pool({ connectionString: process.env.REPORTING_LEDGER_PG_URL });
+    await bootstrap.query(`CREATE SCHEMA "${schema}"`);
+    pool = new Pool({ connectionString: process.env.REPORTING_LEDGER_PG_URL, options: `-c search_path="${schema}"` });
+    const runtime = reporting.createPostgresReportingConsumerRuntimeV1({ db: pool, namespace: 'bootstrap' });
+    await pool.query(runtime.migrations.persistence);
+  });
+
+  after(async () => {
+    if (pool) await pool.end();
+    if (bootstrap) {
+      await bootstrap.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      await bootstrap.end();
+    }
+  });
+
+  async function setup(namespace, periods = 1, periodStart) {
+    const seller = await harness({ periodStart });
+    await seller.producer.planObligations(new Date(seller.anchor + periods * DAY).toISOString());
+    await seller.producer.runWorker({
+      now: () => new Date(seller.anchor + periods * DAY + HOUR),
+      maxIterations: periods * 2,
+    });
+    const at = seller.anchor + periods * DAY + 3 * HOUR;
+    seller.observeAt(at);
+    const expected = Array.from({ length: periods }, (_, index) =>
+      expectedPeriod(seller.request, seller.anchor + index * DAY, {
+        periodEnd: new Date(seller.anchor + (index + 1) * DAY).toISOString(),
+      })
+    );
+    const runtime = reporting.createPostgresReportingConsumerRuntimeV1({ db: pool, namespace });
+    const key = plan => ({
+      consumerScope: 'seller.example|session:buyer-1',
+      accountId: seller.request.account.account_id,
+      deliveryConfigId: plan.deliveryConfigId,
+      deliveryConfigVersion: plan.deliveryConfigVersion,
+      reportDefinitionId: plan.reportDefinitionId,
+      periodStart: plan.period.start,
+      periodEnd: plan.period.end,
+    });
+    return { seller, at, expected, runtime, key };
+  }
+
+  test('clears an exact status committed after the client abort and across a restart', async () => {
+    const { seller, at, expected, runtime, key } = await setup('abort-restart');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(first.failedConsumerStatuses.length, 1);
+    assert.ok(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])));
+    const restarted = reporting.createPostgresReportingConsumerRuntimeV1({ db: pool, namespace: 'abort-restart' });
+    seller.client.syncReportingStatus = post;
+    const second = await seller.reconcile(at + HOUR, expected, {
+      pendingConsumerStatusStore: restarted.pendingConsumerStatusStore,
+    });
+    assert.equal(second.consumerStatuses[0].suppressed, 'unchanged');
+    assert.deepEqual(second.failedConsumerStatuses, []);
+    assert.equal(await restarted.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
+  });
+
+  for (const { name, changeRecorded, changeReadback, clears, periodStart } of [
+    {
+      name: 'six-digit seller timestamp',
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`);
+      },
+      clears: true,
+    },
+    {
+      name: 'UTC offset seller timestamp',
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/Z$/, '+00:00');
+      },
+      clears: true,
+    },
+    {
+      name: 'different seller microsecond',
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}001Z`);
+      },
+      clears: false,
+    },
+    {
+      name: 'invalid seller calendar timestamp',
+      periodStart: '2026-03-01T00:00:00Z',
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace('2026-03-02', '2026-02-30');
+      },
+      clears: false,
+    },
+    {
+      name: 'bare UTC offset seller timestamp',
+      changeRecorded: recorded => {
+        recorded.status_as_of = recorded.status_as_of.replace(/Z$/, '+00');
+      },
+      clears: true,
+    },
+    {
+      name: 'six-digit seller period',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`);
+        recorded.period.end = recorded.period.end.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}000Z`);
+      },
+      clears: true,
+    },
+    {
+      name: 'UTC offset seller period',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/Z$/, '+00:00');
+        recorded.period.end = recorded.period.end.replace(/Z$/, '+00:00');
+      },
+      clears: true,
+    },
+    {
+      name: 'different seller period microsecond',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/\.(\d{3})Z$/, (_, fraction) => `.${fraction}001Z`);
+      },
+      clears: false,
+    },
+    {
+      name: 'invalid seller calendar period',
+      periodStart: '2026-03-01T00:00:00Z',
+      changeReadback: status => {
+        status.period.end = status.period.end.replace('2026-03-02', '2026-02-30');
+      },
+      clears: false,
+    },
+    {
+      name: 'bare UTC offset seller period',
+      changeRecorded: recorded => {
+        recorded.period.start = recorded.period.start.replace(/Z$/, '+00');
+        recorded.period.end = recorded.period.end.replace(/Z$/, '+00');
+      },
+      clears: true,
+    },
+  ]) {
+    test(`${clears ? 'clears' : 'retains'} a pending status with ${name}`, async () => {
+      const { seller, at, expected, runtime, key } = await setup(
+        `instant-${name.replaceAll(' ', '-')}`,
+        1,
+        periodStart
+      );
+      const post = seller.client.syncReportingStatus;
+      seller.client.syncReportingStatus = async params => {
+        await post(params);
+        throw new Error('socket hang up');
+      };
+      const first = await seller.reconcile(at, expected, {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+      });
+      const pendingKey = key(first.consumerStatuses[0]);
+      assert.ok(await runtime.pendingConsumerStatusStore.get(pendingKey));
+      if (changeReadback) {
+        const read = seller.client.getReportingStatus;
+        seller.client.getReportingStatus = async params => {
+          const page = await read(params);
+          return {
+            ...page,
+            consumer_statuses: page.consumer_statuses.map(status => {
+              const changed = structuredClone(status);
+              changeReadback(changed);
+              return changed;
+            }),
+          };
+        };
+      } else {
+        const recorded = seller.store.consumerStatements[0];
+        const original = structuredClone(recorded);
+        changeRecorded(recorded);
+        assert.notDeepEqual(recorded, original);
+      }
+      seller.client.syncReportingStatus = post;
+      const second = await seller.reconcile(at + HOUR, expected, {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+      });
+      if (clears) {
+        assert.deepEqual(second.failedConsumerStatuses, []);
+        assert.equal(await runtime.pendingConsumerStatusStore.get(pendingKey), undefined);
+      } else {
+        assert.equal(second.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+        assert.ok(await runtime.pendingConsumerStatusStore.get(pendingKey));
+      }
+    });
+  }
+
+  test('keeps and flags a recorded ID whose digest differs', async () => {
+    const { seller, at, expected, runtime, key } = await setup('content-conflict');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    const statusKey = key(first.consumerStatuses[0]);
+    seller.store.consumerStatements[0].observed_revision_content_sha256 = 'ab'.repeat(32);
+    seller.client.syncReportingStatus = post;
+    const second = await seller.reconcile(at + HOUR, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(second.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+    assert.ok(await runtime.pendingConsumerStatusStore.get(statusKey));
+  });
+
+  test('retains a pending status when an acknowledgement changes its digest', async () => {
+    const { seller, at, expected, runtime, key } = await setup('acknowledgement-conflict');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      const response = await post(params);
+      return {
+        ...response,
+        results: response.results.map(result => ({
+          ...result,
+          consumer_status: {
+            ...result.consumer_status,
+            observed_revision_content_sha256: 'ab'.repeat(32),
+          },
+        })),
+      };
+    };
+    const result = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(result.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+    assert.ok(await runtime.pendingConsumerStatusStore.get(key(result.consumerStatuses[0])));
+  });
+
+  for (const recordedAt of [undefined, 'invalid']) {
+    test(`retains a pending status when acknowledgement recorded_at is ${String(recordedAt)}`, async () => {
+      const { seller, at, expected, runtime, key } = await setup(`ack-time-${String(recordedAt)}`);
+      const post = seller.client.syncReportingStatus;
+      seller.client.syncReportingStatus = async params => {
+        const response = await post(params);
+        return {
+          ...response,
+          results: response.results.map(result => ({
+            ...result,
+            consumer_status: { ...result.consumer_status, recorded_at: recordedAt },
+          })),
+        };
+      };
+      const result = await seller.reconcile(at, expected, {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+      });
+      assert.equal(result.failedConsumerStatuses[0].errors[0].code, 'CONSUMER_STATUS_CONTENT_CONFLICT');
+      assert.ok(await runtime.pendingConsumerStatusStore.get(key(result.consumerStatuses[0])));
+    });
+  }
+
+  test('clears a pending status when acknowledgement recorded_at uses an hour offset', async () => {
+    const { seller, at, expected, runtime, key } = await setup('ack-time-hour-offset');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      const response = await post(params);
+      return {
+        ...response,
+        results: response.results.map(result => ({
+          ...result,
+          consumer_status: {
+            ...result.consumer_status,
+            recorded_at: result.consumer_status.recorded_at.replace(/Z$/, '+00'),
+          },
+        })),
+      };
+    };
+    const result = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(result.postedConsumerStatuses.length, 1);
+    assert.equal(result.failedConsumerStatuses.length, 0);
+    assert.equal(await runtime.pendingConsumerStatusStore.get(key(result.consumerStatuses[0])), undefined);
+  });
+
+  test('confirms a pending chain only once when expected periods share its key', async () => {
+    const { seller, at, expected, runtime, key } = await setup('duplicate-chain');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    seller.client.syncReportingStatus = post;
+    const originalId = (await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0]))).statement
+      .reporting_status_id;
+    const clearedIds = [];
+    const counted = {
+      ...runtime.pendingConsumerStatusStore,
+      async clear(...args) {
+        clearedIds.push(args[1]?.statement.reporting_status_id);
+        return runtime.pendingConsumerStatusStore.clear(...args);
+      },
+    };
+    await seller.reconcile(at + HOUR, [expected[0], { ...expected[0], destinationRef: 'other-destination' }], {
+      pendingConsumerStatusStore: counted,
+    });
+    assert.equal(clearedIds.filter(id => id === originalId).length, 1);
+    assert.equal(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
+  });
+
+  test('reports one content conflict when expected periods share a pending key', async () => {
+    const { seller, at, expected, runtime, key } = await setup('duplicate-conflict');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    seller.store.consumerStatements[0].observed_revision_content_sha256 = 'ab'.repeat(32);
+    seller.client.syncReportingStatus = post;
+    const second = await seller.reconcile(
+      at + HOUR,
+      [expected[0], { ...expected[0], destinationRef: 'other-destination' }],
+      { pendingConsumerStatusStore: runtime.pendingConsumerStatusStore }
+    );
+    assert.equal(
+      second.failedConsumerStatuses.filter(failure => failure.errors[0]?.code === 'CONSUMER_STATUS_CONTENT_CONFLICT')
+        .length,
+      1
+    );
+    assert.ok(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])));
+  });
+
+  test('bounds a stalled pending-store confirmation read', async () => {
+    const { seller, at, expected, runtime } = await setup('stalled-read');
+    await seller.reconcile(at, expected, { pendingConsumerStatusStore: runtime.pendingConsumerStatusStore });
+    const stalled = {
+      ...runtime.pendingConsumerStatusStore,
+      findPending: () => new Promise(() => {}),
+    };
+    const started = Date.now();
+    await seller.reconcile(at + HOUR, expected, {
+      pendingConsumerStatusStore: stalled,
+      ledgerLimits: { maxLoadMs: 500 },
+    });
+    assert.ok(Date.now() - started < 2_000);
+  });
+
+  test('clears an already recorded ID acknowledged on exact replay', async () => {
+    const { seller, at, expected, runtime, key } = await setup('exact-replay');
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    const read = seller.client.getReportingStatus;
+    seller.client.getReportingStatus = async params => {
+      const page = await read(params);
+      return {
+        ...page,
+        consumer_statuses: [],
+        periods: page.periods.map(({ current_consumer_status_id: _leaf, ...period }) => ({
+          ...period,
+          consumer_status_count: 0,
+        })),
+      };
+    };
+    seller.client.syncReportingStatus = post;
+    const second = await seller.reconcile(at + HOUR, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(second.postedConsumerStatuses.length, 1);
+    assert.equal(seller.store.consumerStatements.length, 1);
+    assert.equal(await runtime.pendingConsumerStatusStore.get(key(first.consumerStatuses[0])), undefined);
+  });
+
+  test('clears only acknowledged statuses in a partial batch', async () => {
+    const { seller, at, expected, runtime, key } = await setup('partial-batch', 2);
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      const accepted = await post({
+        ...params,
+        statuses: params.statuses.slice(0, 1),
+        idempotency_key: `${params.idempotency_key}-first`,
+      });
+      return {
+        status: 'completed',
+        results: [
+          accepted.results[0],
+          { result: 'failed', errors: [{ code: 'PROCESSING_DEADLINE_EXCEEDED', message: 'deadline' }] },
+        ],
+      };
+    };
+    const result = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(result.postedConsumerStatuses.length, 1);
+    assert.equal(result.failedConsumerStatuses.length, 1);
+    assert.equal(await runtime.pendingConsumerStatusStore.get(key(result.postedConsumerStatuses[0])), undefined);
+    assert.ok(await runtime.pendingConsumerStatusStore.get(key(result.failedConsumerStatuses[0].plan)));
+  });
+
+  for (const code of ['PROCESSING_CANCELLED', 'PROCESSING_DEADLINE_EXCEEDED']) {
+    test(`retains an unacknowledged status after ${code}`, async () => {
+      const { seller, at, expected, runtime, key } = await setup(code);
+      seller.client.syncReportingStatus = async () => ({
+        status: 'completed',
+        results: [{ result: 'failed', errors: [{ code, message: code }] }],
+      });
+      const result = await seller.reconcile(at, expected, {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+      });
+      assert.equal(result.failedConsumerStatuses[0].errors[0].code, code);
+      assert.ok(await runtime.pendingConsumerStatusStore.get(key(result.consumerStatuses[0])));
+    });
+  }
+
+  test('recovers when the process stops between pending clears', async () => {
+    const { seller, at, expected, runtime, key } = await setup('checkpoint-restart', 2);
+    const post = seller.client.syncReportingStatus;
+    seller.client.syncReportingStatus = async params => {
+      await post(params);
+      throw new Error('socket hang up');
+    };
+    const first = await seller.reconcile(at, expected, {
+      pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+    });
+    assert.equal(first.failedConsumerStatuses.length, 2);
+    seller.client.syncReportingStatus = post;
+    let cleared = 0;
+    const interrupted = {
+      ...runtime.pendingConsumerStatusStore,
+      async clear(...args) {
+        if (++cleared === 2) throw new Error('process stopped during checkpoint');
+        return runtime.pendingConsumerStatusStore.clear(...args);
+      },
+    };
+    await assert.rejects(
+      seller.reconcile(at + HOUR, expected, { pendingConsumerStatusStore: interrupted }),
+      /process stopped during checkpoint/
+    );
+    const remaining = await Promise.all(
+      first.consumerStatuses.map(plan => runtime.pendingConsumerStatusStore.get(key(plan)))
+    );
+    assert.equal(remaining.filter(Boolean).length, 1);
+    const restarted = reporting.createPostgresReportingConsumerRuntimeV1({ db: pool, namespace: 'checkpoint-restart' });
+    await seller.reconcile(at + 2 * HOUR, expected, {
+      pendingConsumerStatusStore: restarted.pendingConsumerStatusStore,
+    });
+    for (const plan of first.consumerStatuses) {
+      assert.equal(await restarted.pendingConsumerStatusStore.get(key(plan)), undefined);
+    }
+  });
+
+  test('drains 1500 pending statuses in bounded Postgres turns', async () => {
+    const { performance } = require('node:perf_hooks');
+    const { seller, at, expected } = await setup('large-drain');
+    await seller.reconcile(at, expected);
+    const recorded = seller.store.consumerStatements[0];
+    const namespace = 'large-drain';
+    let queryCount = 0;
+    let queryMilliseconds = 0;
+    const runtime = reporting.createPostgresReportingConsumerRuntimeV1({
+      db: {
+        async query(...args) {
+          const started = performance.now();
+          try {
+            return await pool.query(...args);
+          } finally {
+            queryCount++;
+            queryMilliseconds += performance.now() - started;
+          }
+        },
+      },
+      namespace,
+    });
+    const periods = Array.from({ length: 1500 }, (_, index) => {
+      const start = new Date(seller.anchor + index * DAY).toISOString();
+      const end = new Date(seller.anchor + (index + 1) * DAY).toISOString();
+      const period = expectedPeriod(seller.request, seller.anchor, { periodStart: start, periodEnd: end });
+      const status = {
+        ...recorded,
+        reporting_status_id: `adcp-sdk.batch-${index.toString().padStart(6, '0')}`,
+        period: { start, end, source_timezone: 'UTC' },
+      };
+      return { period, status };
+    });
+    seller.store.consumerStatements.splice(
+      0,
+      seller.store.consumerStatements.length,
+      ...periods.map(item => item.status)
+    );
+    for (const { period, status } of periods) {
+      const { account_id: _accountId, consumerId: _consumerId, recorded_at: _recordedAt, ...statement } = status;
+      await runtime.pendingConsumerStatusStore.put(
+        {
+          consumerScope: 'seller.example|session:buyer-1',
+          accountId: seller.request.account.account_id,
+          deliveryConfigId: period.deliveryConfigId,
+          deliveryConfigVersion: period.deliveryConfigVersion,
+          reportDefinitionId: period.reportDefinitionId,
+          periodStart: period.periodStart,
+          periodEnd: period.periodEnd,
+        },
+        { statement, claimFingerprint: 'a'.repeat(64) }
+      );
+    }
+    delete seller.client.syncReportingStatus;
+    delete seller.client.getMediaBuyDelivery;
+    const remaining = async () =>
+      Number(
+        (
+          await pool.query(
+            'SELECT count(*)::integer AS count FROM adcp_reporting_consumer_statuses WHERE namespace = $1',
+            [namespace]
+          )
+        ).rows[0].count
+      );
+    let cursor;
+    const measurements = [];
+    for (let turn = 0; turn < 15 && (await remaining()) > 0; turn++) {
+      const before = await remaining();
+      queryCount = 0;
+      queryMilliseconds = 0;
+      const started = performance.now();
+      const result = await seller.reconcile(
+        at + 1500 * DAY,
+        periods.map(item => item.period),
+        {
+          pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+          pendingStatusCursor: cursor,
+          ledgerLimits: { maxLoadMs: 10_000 },
+        }
+      );
+      cursor = result.pendingStatusCursor;
+      const after = await remaining();
+      assert.ok(before - after > 0 && before - after <= 128);
+      assert.ok(queryCount <= 129);
+      measurements.push({
+        turn: turn + 1,
+        queries: queryCount,
+        queryMs: Math.round(queryMilliseconds),
+        reconcileMs: Math.round(performance.now() - started),
+        remaining: after,
+      });
+    }
+    assert.equal(await remaining(), 0);
+    queryCount = 0;
+    queryMilliseconds = 0;
+    const started = performance.now();
+    await seller.reconcile(
+      at + 1500 * DAY,
+      periods.map(item => item.period),
+      {
+        pendingConsumerStatusStore: runtime.pendingConsumerStatusStore,
+        pendingStatusCursor: cursor,
+        ledgerLimits: { maxLoadMs: 10_000 },
+      }
+    );
+    const drained = {
+      queries: queryCount,
+      queryMs: Math.round(queryMilliseconds),
+      reconcileMs: Math.round(performance.now() - started),
+    };
+    assert.ok(drained.queries <= 2);
+    process.stdout.write(`pending status drain ${JSON.stringify({ measurements, drained })}\n`);
   });
 });
 

@@ -9,10 +9,16 @@ const {
   newReportingLedgerStoreForTest,
   reportingLedgerMigrationForTest,
 } = require('./helpers/reporting-row-storage-mode.js');
+const {
+  configurationFixture,
+  obligationFixture,
+  notificationRevision,
+} = require('./helpers/reporting-revision-slice-fixtures.js');
 const { createHash, generateKeyPairSync } = require('node:crypto');
 const { after, before, describe, test } = require('node:test');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
+const PUBLISHED_STORAGE_PATH = process.env.REPORTING_PREHISTORY_STORAGE_PATH;
 
 describe('transactional reporting notification activity', { skip: !DATABASE_URL && 'PostgreSQL URL not set' }, () => {
   const schema = `adcp_reporting_activity_${process.pid}`;
@@ -2836,6 +2842,10 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
         `${name}: applies the notification and activity migrations before probing`
       );
       assert.ok(
+        !text.includes('pool.query(REPORTING_LEDGER_MIGRATION)'),
+        `${name}: applies every ledger migration, not one constant`
+      );
+      assert.ok(
         text.includes('@adcp/sdk/server'),
         `${name}: attributes createPostgresPersistentNotificationRuntime to the server entry point`
       );
@@ -4060,7 +4070,33 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
   });
 
-  test('sends ledger_changed when an earlier slice revision has aged out of retention', async () => {
+  test('sends ledger_changed for a first empty snapshot with a live slice predecessor', async () => {
+    const fixture = await revisionNotificationFixture('live-slice-predecessor');
+    const predecessor = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_live_slice_predecessor',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
+    const current = await putSliceSibling('live-slice-current', fixture.obligation, fixture.store);
+    const lease = await fixture.store.claimObligation({
+      owner: 'live-slice-current-producer',
+      now: new Date().toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: current.account.account_id,
+    });
+    assert.ok(lease);
+    const revision = notificationRevision(current, {
+      reportingRevisionId: 'rrev_live_slice_current',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(revision, lease)).inserted, true);
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'live-slice-worker' })).projected, 1);
+    assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
+  });
+
+  test('sends ledger_changed when a retired slice has missing configuration metadata', async () => {
     const mediaBuyIds = ['media-buy-z', 'media-buy-A', 'media-buy-é', 'media-buy-𝄞'];
     const fixture = await revisionNotificationFixture('retained-commit-history', { mediaBuyIds });
     const predecessor = notificationRevision(fixture.obligation, {
@@ -4070,10 +4106,12 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     });
     assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
     await retireNotificationObligation(fixture, predecessor.reporting_revision_id);
-    await pool.query(`DELETE FROM adcp_reporting_revision_slice_history WHERE slice_identity->>'account_id' = $1`, [
-      fixture.obligation.account.account_id,
-    ]);
-    await pool.query(ledger.REPORTING_REVISION_SLICE_HISTORY_MIGRATION);
+    await pool.query(
+      `UPDATE adcp_reporting_configurations
+          SET data = data - 'report_definition_id' - 'sourceTimezone'
+        WHERE configuration_id = $1`,
+      [fixture.obligation.configurationId]
+    );
 
     const currentObligation = await putSliceSibling(
       'retained-commit-history-current',
@@ -4099,6 +4137,56 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
     assert.equal(notificationCalls(revision.reporting_revision_id)[0].body.supersedes_reporting_revision_id, undefined);
   });
+
+  test(
+    'sends ledger_changed while a published writer retires the preceding slice revision',
+    {
+      skip: !PUBLISHED_STORAGE_PATH && 'Published storage package not set',
+    },
+    async () => {
+      const published = require(PUBLISHED_STORAGE_PATH);
+      const fixture = await revisionNotificationFixture('published-retirement');
+      const preceding = notificationRevision(fixture.obligation, {
+        reportingRevisionId: 'rrev_published_retirement_preceding',
+        revisionNumber: 1,
+        rows: [],
+      });
+      const publishedStore = new published.PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true });
+      assert.equal((await publishedStore.commitRevision(preceding, fixture.lease)).inserted, true);
+      const current = await putSliceSibling('published-retirement-current', fixture.obligation, fixture.store);
+      const currentLease = await fixture.store.claimObligation({
+        owner: 'published-retirement-current-producer',
+        now: new Date().toISOString(),
+        leaseMilliseconds: 60_000,
+        account_id: current.account.account_id,
+      });
+      assert.ok(currentLease);
+      await pool.query(
+        `UPDATE adcp_reporting_obligations
+          SET state = 'terminal', lease_expires_at = clock_timestamp() - interval '1 second'
+        WHERE obligation_id = $1`,
+        [fixture.obligation.reporting_obligation_id]
+      );
+      await pool.query(
+        `UPDATE adcp_reporting_revisions SET recorded_at = clock_timestamp() - interval '40 days'
+        WHERE obligation_id = $1`,
+        [fixture.obligation.reporting_obligation_id]
+      );
+      const candidate = notificationRevision(current, {
+        reportingRevisionId: 'rrev_published_retirement_current',
+        revisionNumber: 1,
+        rows: [],
+      });
+      const [retirement, committed] = await Promise.all([
+        publishedStore.retireExpiredPeriods({ statusRetentionDays: 30, account_id: current.account.account_id }),
+        fixture.store.commitRevision(candidate, currentLease),
+      ]);
+      assert.equal(retirement.retired, 1);
+      assert.equal(committed.inserted, true);
+      assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'published-retirement-worker' })).projected, 1);
+      assert.equal(notificationCalls(candidate.reporting_revision_id).length, 1);
+    }
+  );
 
   test('keeps firstness separate across source timezones', async () => {
     const fixture = await revisionNotificationFixture('source-timezone-identity');
@@ -4131,7 +4219,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(notificationCalls(localRevision.reporting_revision_id).length, 0);
   });
 
-  test('rings conservatively when retired subscription scope predates slice history', async () => {
+  test('rings conservatively when retired subscription scope is ambiguous', async () => {
     const mediaBuyIds = ['media-buy-retired-subscription'];
     const fixture = await revisionNotificationFixture('retired-subscription-scope', {
       configurationMediaBuyIds: [],
@@ -4144,16 +4232,6 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     });
     assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
     await retireNotificationObligation(fixture, predecessor.reporting_revision_id);
-    await pool.query(`DELETE FROM adcp_reporting_revision_slice_history WHERE slice_identity->>'account_id' = $1`, [
-      fixture.obligation.account.account_id,
-    ]);
-    await pool.query(ledger.REPORTING_REVISION_SLICE_HISTORY_MIGRATION);
-    const ambiguous = await pool.query(
-      `SELECT 1 FROM adcp_reporting_revision_slice_history
-        WHERE slice_identity->>'account_id' = $1 AND slice_identity->'media_buy_ids' = 'null'::jsonb`,
-      [fixture.obligation.account.account_id]
-    );
-    assert.equal(ambiguous.rowCount, 1);
 
     const currentObligation = await putSliceSibling(
       'retired-subscription-scope-current',
@@ -4605,44 +4683,6 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     );
   }
 
-  function notificationRevision(obligation, input) {
-    const canonicalize = require('@adcp/sdk').canonicalize;
-    const controlTotals = input.controlTotals ?? [];
-    const bytes = Buffer.from(
-      canonicalize({
-        reporting_revision_id: input.reportingRevisionId,
-        row_count: input.rows.length,
-        control_totals: controlTotals,
-        reporting_rows: input.rows,
-      })
-    );
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const finality = input.finality ?? 'snapshot';
-    return {
-      reporting_revision_id: input.reportingRevisionId,
-      reporting_obligation_id: obligation.reporting_obligation_id,
-      revisionNumber: input.revisionNumber,
-      finality,
-      kind: finality,
-      ...(input.supersedesReportingRevisionId
-        ? { supersedes_reporting_revision_id: input.supersedesReportingRevisionId }
-        : {}),
-      manifest: { level: 'basic', objectRef: 'manifest', sha256: 'a'.repeat(64), byteCount: 1 },
-      sourcePublicationId: `publication-${input.reportingRevisionId}`,
-      binding: { algorithm: 'rfc8785_jcs_v1', sha256, byteCount: bytes.byteLength, rowCount: input.rows.length },
-      rows: input.rows,
-      observedAt: '2026-09-02T00:00:00.000Z',
-      dataThrough: '2026-09-01T23:59:59.000Z',
-      sourceReadCutoffAt: '2026-09-02T00:00:00.000Z',
-      createdAt: '2026-09-02T00:00:00.000Z',
-      wireRevision: {
-        reporting_revision_id: input.reportingRevisionId,
-        revision_content_sha256: sha256,
-        control_totals: controlTotals,
-      },
-    };
-  }
-
   function notificationCalls(reportingRevisionId) {
     return fetchCalls.filter(call => call.body.reporting_revision_id === reportingRevisionId);
   }
@@ -4754,80 +4794,5 @@ function signerKey() {
       adcp_use: 'request-signing',
       key_ops: ['sign'],
     },
-  };
-}
-
-function configurationFixture(suffix, accountId) {
-  return {
-    configurationId: `configuration-${suffix}`,
-    account: { account_id: accountId },
-    sourceScope: { route: `route-${suffix}` },
-    delivery_config_id: `delivery-${suffix}`,
-    delivery_config_version: 1,
-    offeringId: `offering-${suffix}`,
-    report_definition_id: `report-${suffix}`,
-    feedPurpose: 'analytics',
-    requiredFinality: 'snapshot',
-    requestedMetrics: ['impressions'],
-    requestedDimensions: ['media_buy_id'],
-    constituents: [],
-    mediaBuyIds: [`media-buy-${suffix}`],
-    sourceTimezone: 'UTC',
-    schedule: {
-      anchor: '2026-09-01T00:00:00.000Z',
-      periodMilliseconds: 86_400_000,
-      deliverySlaMilliseconds: 0,
-      recoveryWindowMilliseconds: 86_400_000,
-    },
-    sourceSettings: {},
-    contract: {
-      reportingProfile: 'analytics-v1',
-      schemaUri: 'https://example.invalid/reporting.json',
-      schemaSha256: 'a'.repeat(64),
-    },
-    installedAt: '2026-09-01T00:00:00.000Z',
-    semanticFingerprint: `sha256:${suffix}`,
-  };
-}
-
-function obligationFixture(suffix, configuration) {
-  return {
-    reporting_obligation_id: `obligation-${suffix}`,
-    configurationId: configuration.configurationId,
-    account: configuration.account,
-    sourceScope: configuration.sourceScope,
-    delivery_config_id: configuration.delivery_config_id,
-    delivery_config_version: configuration.delivery_config_version,
-    offeringId: configuration.offeringId,
-    report_definition_id: configuration.report_definition_id,
-    feedPurpose: configuration.feedPurpose,
-    requiredFinality: configuration.requiredFinality,
-    periodOrdinal: 0,
-    period: { start: '2026-09-01T00:00:00.000Z', end: '2026-09-02T00:00:00.000Z', sourceTimezone: 'UTC' },
-    schedule: configuration.schedule,
-    scopeResolvedAt: '2026-09-02T00:00:00.000Z',
-    coverage: {
-      status: 'full',
-      evaluatedAt: '2026-09-02T00:00:00.000Z',
-      mediaBuyIds: configuration.mediaBuyIds,
-      fullyCoveredMediaBuyIds: configuration.mediaBuyIds,
-      partiallyCoveredMediaBuyIds: [],
-      unsupportedMediaBuyIds: [],
-      unknownMediaBuyIds: [],
-    },
-    requestedMetrics: configuration.requestedMetrics,
-    requestedDimensions: configuration.requestedDimensions,
-    constituents: configuration.constituents,
-    mediaBuyIds: configuration.mediaBuyIds,
-    sourceSettings: configuration.sourceSettings,
-    contract: configuration.contract,
-    expectedAt: '2026-09-02T01:00:00.000Z',
-    recoveryDeadlineAt: '2026-09-02T02:00:00.000Z',
-    publicationOffsets: [],
-    nextAttemptAt: '2026-09-02T01:00:00.000Z',
-    attemptCount: 0,
-    state: 'pending',
-    semanticFingerprint: `sha256:obligation-${suffix}`,
-    createdAt: '2026-09-02T00:00:00.000Z',
   };
 }

@@ -38,6 +38,7 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
+const PENDING_STATUS_CONFIRMATION_MAX = 128;
 const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
 const EMPTY_REVISION_COMMIT_RESERVE_MS = 15_000;
 const EMPTY_REVISION_COMMIT_RESERVE_SHARE = 1 / 12;
@@ -739,6 +740,14 @@ export interface ReportingPendingConsumerStatus {
  */
 export interface ReportingPendingConsumerStatusStore {
   get(key: ReportingPendingConsumerStatusKey): Promise<ReportingPendingConsumerStatus | undefined>;
+  findPending?(
+    keys: ReportingPendingConsumerStatusKey[],
+    after: string | undefined,
+    limit: number
+  ): Promise<{
+    entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+    cursor?: string;
+  }>;
   put(
     key: ReportingPendingConsumerStatusKey,
     pending: ReportingPendingConsumerStatus,
@@ -974,6 +983,7 @@ export interface ReportingReconciliationResult {
     reportingStatusId?: string;
     errors: unknown[];
   }>;
+  pendingStatusCursor?: string;
   /**
    * The seller's own count of obligations past the buyer's posting deadline
    * with no current status from this caller. Surfaced verbatim; it is a
@@ -1003,6 +1013,7 @@ interface ReconcileReportingBaseOptions {
   maxInspectionAttempts?: number;
   inspectionRetryBaseDelayMs?: number;
   ledgerLimits?: ReportingLedgerLimits;
+  pendingStatusCursor?: string;
   /** Durable partial snapshot used when a ledger walk spans consumer runs. */
   ledgerWalk?: ReportingLedgerWalkPersistenceV1;
   now?: Date;
@@ -4773,6 +4784,33 @@ export async function reconcileReporting<TCredential = unknown>(
       Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
     : revisionDeadline;
   const plans = evaluated.consumerStatuses;
+  let pendingStatusBatch: Awaited<ReturnType<typeof findPendingConsumerStatuses>> | undefined;
+  if (options.pendingConsumerStatusStore && ledger.consumerStatuses?.length) {
+    const keys = new Map<string, ReportingPendingConsumerStatusKey>();
+    for (const plan of plans) {
+      const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+      keys.set(canonical(key), key);
+    }
+    const confirmationDeadline = Math.min(
+      revisionDeadline,
+      Date.now() + Math.min(5_000, Math.max(1, Math.floor(revisionBudgetMs / 12)))
+    );
+    try {
+      pendingStatusBatch = await callBeforeDeadline(
+        () =>
+          findPendingConsumerStatuses(
+            options.pendingConsumerStatusStore!,
+            [...keys.values()],
+            options.pendingStatusCursor
+          ),
+        confirmationDeadline,
+        'LEDGER_LIMIT_EXCEEDED',
+        'pending consumer status confirmation exceeded the reporting read deadline'
+      );
+    } catch (error) {
+      if (!(error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED')) throw error;
+    }
+  }
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
   // Rotate the full backlog before reserving reads so each group follows
   // the cursor. The remaining work keeps overdue periods and unfinished
@@ -4995,6 +5033,40 @@ export async function reconcileReporting<TCredential = unknown>(
     key: ReportingPendingConsumerStatusKey;
     pending: ReportingPendingConsumerStatus;
   }> = [];
+  const conflictingChains = new Set<string>();
+  if (pendingStatusBatch?.entries.length) {
+    const recordedById = new Map((ledger.consumerStatuses ?? []).map(status => [status.reporting_status_id, status]));
+    const plansByChain = new Map(
+      consumerStatuses.map(plan => [
+        canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan)),
+        plan,
+      ])
+    );
+    for (const { key, pending } of pendingStatusBatch.entries) {
+      const chain = canonical(key);
+      const plan = plansByChain.get(chain);
+      if (!plan) continue;
+      const statusId = pending.statement.reporting_status_id;
+      if (typeof statusId !== 'string') continue;
+      const recorded = recordedById.get(statusId);
+      if (!recorded) continue;
+      if (sameRecordedConsumerStatus(pending.statement, recorded)) {
+        confirmed.push({ key, pending });
+      } else {
+        conflictingChains.add(chain);
+        failedConsumerStatuses.push({
+          plan,
+          reportingStatusId: statusId,
+          errors: [
+            {
+              code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+              message: 'seller recorded different content for the pending reporting status ID',
+            },
+          ],
+        });
+      }
+    }
+  }
   // `batch_identity`: "A batch MUST contain at most one statement for each
   // logical chain ... sellers reject every duplicate-chain entry in that batch
   // without evaluating their supersession order." Two expected periods can
@@ -5017,6 +5089,8 @@ export async function reconcileReporting<TCredential = unknown>(
   const owed: ReportingConsumerStatusPlanV1[] = [];
   const claimedChains = new Set<string>();
   for (const plan of consumerStatuses) {
+    if (conflictingChains.has(canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan))))
+      continue;
     if (!postsNow(plan) || plan.suppressed !== undefined) continue;
     const chain = canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan));
     if (claimedChains.has(chain)) {
@@ -5127,9 +5201,21 @@ export async function reconcileReporting<TCredential = unknown>(
       // buyer that silently loses one believes it discharged a duty it did not.
       posted.forEach((plan, index) => {
         const result = results[index] as
-          | { result?: string; reporting_status_id?: unknown; errors?: unknown }
+          | {
+              result?: string;
+              reporting_status_id?: unknown;
+              consumer_status?: ReportingConsumerStatus;
+              errors?: unknown;
+            }
           | undefined;
-        if (result && ['recorded', 'unchanged'].includes(result.result ?? '')) {
+        if (
+          result &&
+          ['recorded', 'unchanged'].includes(result.result ?? '') &&
+          result.consumer_status &&
+          sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
+          (!Array.isArray(result.errors) || result.errors.length === 0) &&
+          normalizedInstant(result.consumer_status.recorded_at) !== undefined
+        ) {
           postedConsumerStatuses.push(plan);
           // Confirmed durable at the seller, so it is no longer pending. A
           // failure deliberately leaves it, because the next run must retry
@@ -5142,10 +5228,22 @@ export async function reconcileReporting<TCredential = unknown>(
         }
         failedConsumerStatuses.push({
           plan,
-          ...(typeof result?.reporting_status_id === 'string' ? { reportingStatusId: result.reporting_status_id } : {}),
+          ...(typeof result?.reporting_status_id === 'string'
+            ? { reportingStatusId: result.reporting_status_id }
+            : typeof result?.consumer_status?.reporting_status_id === 'string'
+              ? { reportingStatusId: result.consumer_status.reporting_status_id }
+              : {}),
           // Bounded: seller objects of arbitrary size and shape that land
           // wherever the adopter logs its reconciliation result.
-          errors: Array.isArray(result?.errors) ? result.errors.slice(0, 16) : [],
+          errors:
+            Array.isArray(result?.errors) && result.errors.length > 0
+              ? result.errors.slice(0, 16)
+              : [
+                  {
+                    code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+                    message: 'seller did not acknowledge the exact submitted reporting status',
+                  },
+                ],
         });
       });
     }
@@ -5158,6 +5256,7 @@ export async function reconcileReporting<TCredential = unknown>(
   return {
     ...evaluated,
     consumerStatuses,
+    ...(pendingStatusBatch?.cursor ? { pendingStatusCursor: pendingStatusBatch.cursor } : {}),
     submittedReceipts: newReceipts,
     submittedAdjustmentReceipts: newAdjustmentReceipts,
     postedConsumerStatuses,
@@ -5785,6 +5884,43 @@ const REPLAYABLE_STATEMENT_KEYS = new Set([
   'failure_code',
 ]);
 
+function sameRecordedConsumerStatus(pending: Record<string, unknown>, recorded: ReportingConsumerStatus): boolean {
+  if (pending.reporting_status_id !== recorded.reporting_status_id) return false;
+  if (Object.keys(pending).some(key => !REPLAYABLE_STATEMENT_KEYS.has(key))) return false;
+  const recordedStatement = recorded as unknown as Record<string, unknown>;
+  const keys = [...REPLAYABLE_STATEMENT_KEYS].filter(
+    key => Object.hasOwn(pending, key) || Object.hasOwn(recordedStatement, key)
+  );
+  return keys.every(key =>
+    key === 'status_as_of'
+      ? sameRecordedInstant(pending[key], recordedStatement[key])
+      : key === 'period'
+        ? sameRecordedPeriod(pending[key], recordedStatement[key])
+        : same(pending[key], recordedStatement[key])
+  );
+}
+
+function sameRecordedInstant(left: unknown, right: unknown): boolean {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  try {
+    return compareReportingInstants(left, right) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function sameRecordedPeriod(left: unknown, right: unknown): boolean {
+  if (!isReportingPeriodShape(left) || !isReportingPeriodShape(right)) return false;
+  if (!sameRecordedInstant(left.start, right.start) || !sameRecordedInstant(left.end, right.end)) return false;
+  const leftDimensions: Record<string, unknown> = { ...left };
+  const rightDimensions: Record<string, unknown> = { ...right };
+  delete leftDimensions.start;
+  delete leftDimensions.end;
+  delete rightDimensions.start;
+  delete rightDimensions.end;
+  return same(leftDimensions, rightDimensions);
+}
+
 function replayMatchesPlan(
   statement: Record<string, unknown>,
   plan: ReportingConsumerStatusPlanV1,
@@ -5905,6 +6041,33 @@ function pendingConsumerStatusKey(
     reportDefinitionId: plan.reportDefinitionId,
     periodStart: plan.period.start,
     periodEnd: plan.period.end,
+  };
+}
+
+async function findPendingConsumerStatuses(
+  store: ReportingPendingConsumerStatusStore,
+  keys: ReportingPendingConsumerStatusKey[],
+  after: string | undefined
+): Promise<{
+  entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+  cursor?: string;
+}> {
+  if (store.findPending) return store.findPending(keys, after, PENDING_STATUS_CONFIRMATION_MAX);
+  const ordered = keys
+    .map(key => ({ key, hash: createHash('sha256').update(canonical(key)).digest('hex') }))
+    .sort(
+      (left, right) =>
+        Number(left.hash <= (after ?? '')) - Number(right.hash <= (after ?? '')) || left.hash.localeCompare(right.hash)
+    )
+    .slice(0, PENDING_STATUS_CONFIRMATION_MAX);
+  const pending = await Promise.all(ordered.map(({ key }) => store.get(key)));
+  return {
+    entries: ordered.flatMap(({ key }, index) => (pending[index] ? [{ key, pending: pending[index]! }] : [])),
+    ...(pending.some(Boolean) || keys.length > PENDING_STATUS_CONFIRMATION_MAX
+      ? { cursor: ordered[ordered.length - 1]!.hash }
+      : after
+        ? { cursor: after }
+        : {}),
   };
 }
 

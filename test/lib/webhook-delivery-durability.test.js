@@ -1437,6 +1437,7 @@ test('Redis and PostgreSQL backends require deployment isolation in production',
 // Optional live backend contract runs. CI deployments that provide these
 // services execute exactly the same semantic suite as memory.
 if (process.env.DATABASE_URL) {
+  require('./persistent-notification-runtime.test.js');
   const { Pool } = require('pg');
   const suffix = randomBytes(4).toString('hex');
   const deliveryTable = `adcp_wh_delivery_${suffix}`;
