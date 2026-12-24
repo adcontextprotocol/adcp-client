@@ -380,15 +380,22 @@ describe('Postgres reporting consumer runtime', { skip: !DATABASE_URL && 'Postgr
       leaseMilliseconds: 30_000,
     });
     assert.ok(firstLease);
-    await runtime.revisionReadStateStore.put(
-      key,
-      { revisionReadAfter: 'revision-settled', retryRevisionId: 'revision-interrupted' },
-      firstLease
-    );
-    assert.deepEqual(await runtime.revisionReadStateStore.get(key), {
+    const saved = {
       revisionReadAfter: 'revision-settled',
+      revisionReadNewest: 'revision-latest',
+      revisionReadRotation: {
+        phase: 5,
+        unreadableAfter: { periodEnd: '2026-09-01T00:00:00.000Z', reportingRevisionId: 'revision-unreadable' },
+        integrityAfter: { periodEnd: '2026-09-02T00:00:00.000Z', reportingRevisionId: 'revision-checked' },
+      },
       retryRevisionId: 'revision-interrupted',
-    });
+    };
+    await runtime.revisionReadStateStore.put(key, saved, firstLease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), saved);
+    await assert.rejects(
+      () => runtime.revisionReadStateStore.put(key, { revisionReadRotation: { phase: -1 } }, firstLease),
+      { name: 'TypeError', message: 'revisionReadRotation.phase is invalid' }
+    );
     assert.equal(await runtime.workLeases.release(firstLease), true);
     const successorLease = await runtime.workLeases.claim({
       key,

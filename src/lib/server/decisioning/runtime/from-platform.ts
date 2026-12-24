@@ -7301,7 +7301,11 @@ function buildMediaBuyHandlers<P extends DecisioningPlatform<any, any>>(
       });
     }
     if (!ctx.account?.id) throw missingAccountError(tool, platform.accounts.resolution);
-    return ctxFor(ctx, params);
+    const context = ctxFor(ctx, params);
+    if (tool === 'get_reporting_status' || tool === 'sync_reporting_status') {
+      Object.assign(context, { signal: ctx.signal });
+    }
+    return context;
   };
 
   // Core lifecycle methods are optional on the SalesPlatform interface

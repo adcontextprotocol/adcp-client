@@ -119,6 +119,8 @@ export type {
   ReportingRevisionReadObligation,
   ReportingReconciliationResult,
   ReportingRevisionContentRejectionCodeV1,
+  ReportingRevisionReadPositionV1,
+  ReportingRevisionReadRotationV1,
   ReportingRevisionReadTiming,
 } from './reconciliation';
 export type {

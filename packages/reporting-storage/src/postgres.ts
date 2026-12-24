@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 
 import { canonicalize, DEFAULT_UNKNOWN_ERROR_RECOVERY, getErrorRecovery, type ErrorRecovery } from '@adcp/sdk';
 import type { ReportingAdjustmentReceipt, ReportingMaterialization, ReportingReceipt } from '@adcp/sdk/types';
@@ -86,6 +87,7 @@ import {
   isLegacyAccountChangeCursor,
   type ReportingChangeKindV1,
   type ReportingChangesPageV1,
+  type ReportingSnapshotStallV1,
 } from './change-feed';
 import {
   claimOn,
@@ -115,6 +117,10 @@ import {
   type OrphanFenceRow,
   type ReportingOrphanFenceRefusalV1,
 } from './orphan-fence';
+import { countJsonValueMarkers, decodeStoredDocument, encodeGzipDocument } from './snapshot-codec';
+import { snapshotPageKey, snapshotPages, type HeldSnapshot } from './snapshot-page-cache';
+import { snapshotWork } from './snapshot-work-budget';
+import { mutableView, SharedJsonValues } from './snapshot-values';
 
 type QueryResultRow = Record<string, unknown>;
 interface ReportingPgResult<Row extends QueryResultRow> {
@@ -621,7 +627,10 @@ const MAX_SNAPSHOT_ITEMS = 10_000;
 // never be a hard error.
 const MAX_LIFECYCLE_RECEIPT_LEAVES = 100_000;
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
-const MAX_EXPANDED_SNAPSHOT_BYTES = 128 * 1024 * 1024;
+const MAX_EXPANDED_SNAPSHOT_BYTES = 256 * 1024 * 1024;
+const MAX_SINGLE_ROW_EXPANDED_BYTES = 128 * 1024 * 1024;
+const MAX_STORED_ROW_TEXT_BYTES = 2 * MAX_SNAPSHOT_BYTES;
+const MAX_SNAPSHOT_JSON_VALUES = 16 * 1024 * 1024;
 const SNAPSHOT_FETCH_TARGET_BYTES = 4 * 1024 * 1024;
 const SNAPSHOT_FETCH_MAX_ROWS = 128;
 const MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT = 32;
@@ -675,7 +684,7 @@ const SHARDED_SNAPSHOT_FIELDS = [
 ] as const;
 
 type JsonRow<T> = QueryResultRow & { data: T };
-type SnapshotReadBudget = { bytes: number };
+type SnapshotReadBudget = { bytes: number; values: SharedJsonValues };
 type SnapshotRowKey = { byte_count: number | string };
 type CompactReportingLedgerSnapshotV1 = {
   storageFormat: typeof COMPACT_SNAPSHOT_FORMAT;
@@ -693,6 +702,11 @@ type ShardedReportingLedgerSnapshotV1 = {
 type ReportingLedgerSnapshotShardV1 = {
   field: (typeof SHARDED_SNAPSHOT_FIELDS)[number];
   values: unknown[];
+};
+type ReportingLedgerSnapshotDocumentV1 = {
+  root: string;
+  shards: Array<{ data: string; bytes: number }>;
+  bytes: number;
 };
 type StoredConsumerStatusBatchResult = {
   kind: 'recorded' | 'unchanged' | 'failed';
@@ -767,6 +781,10 @@ export interface PostgresReportingLedgerStoreOptions {
    * the same transaction as each record. Required for `changesAfter`.
    */
   changeFeed?: boolean;
+  snapshotStallThresholdMilliseconds?: number;
+  onSnapshotStallMetric?: (event: {
+    name: 'reporting_change_feed_snapshot_stalled' | 'reporting_change_feed_snapshot_scope_untracked';
+  }) => void | Promise<void>;
 }
 
 /** Account publication could not enter its transaction within the configured producer wait. */
@@ -776,6 +794,13 @@ export class ReportingProducerLockContentionError extends Error {
 
 /** Attempts after which a still-failing retirement or sweep is reported as persistent. */
 const REPORTING_PERSISTENT_FAILURE_ATTEMPTS = 5;
+const SNAPSHOT_STALL_SAMPLE_LIMIT = 128;
+const SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS = 60_000;
+const SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS = 250;
+const SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS = 500;
+const SNAPSHOT_STALL_SLOT_LIMIT = 64;
+const SNAPSHOT_STALL_SCOPE_LIMIT = 1_024;
+const SNAPSHOT_STALL_SCOPE_EXPIRY_MILLISECONDS = 600_000;
 
 /**
  * SQL interval for retrying after `attemptsExpr` consecutive failures: one minute, doubling
@@ -862,6 +887,11 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly rowStorage: ReportingRowStorageV1;
   private readonly rowStorageWrites: boolean;
   private readonly changeFeed: boolean;
+  private readonly snapshotStallThresholdMilliseconds: number;
+  private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
+  private lastSnapshotStallWarningAt = 0;
+  private lastSnapshotStallCheckWarningAt = 0;
+  private readonly snapshotStallScopes = new Map<string, { polledAt: number; slotFreeAt: number }>();
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
   private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
@@ -895,6 +925,12 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
     this.rowStorage = new ReportingRowStorageV1(pool, typeof options.rowStorage === 'object' ? options.rowStorage : {});
     this.rowStorageWrites = options.rowStorage !== undefined && options.rowStorage !== false;
     this.changeFeed = options.changeFeed === true;
+    const snapshotStallThresholdMilliseconds = options.snapshotStallThresholdMilliseconds ?? 60_000;
+    if (!Number.isSafeInteger(snapshotStallThresholdMilliseconds) || snapshotStallThresholdMilliseconds < 0) {
+      throw new RangeError('snapshotStallThresholdMilliseconds must be a non-negative integer');
+    }
+    this.snapshotStallThresholdMilliseconds = snapshotStallThresholdMilliseconds;
+    this.onSnapshotStallMetric = options.onSnapshotStallMetric;
   }
 
   /** Whether this store writes the host change feed (`changeFeed: true`). */
@@ -2046,7 +2082,7 @@ ${managedDueArm}       )
     // without a cursor begins at it, which is the oldest retained change.
     // `maxSeq` is the highest `seq` pruned for the account, whatever its `xid`:
     // the exact check for a legacy cursor, which has no `xid` to compare.
-    const readHorizon = async (): Promise<Horizon> => {
+    const readHorizon = async (queryable: ReportingPgPool | ReportingPgClient = this.pool): Promise<Horizon> => {
       const row = (
         await this.query<{ xid: string; seq: string; max_seq: string }>(
           account !== null
@@ -2056,7 +2092,8 @@ ${managedDueArm}       )
             : `SELECT pruned_through_xid::text AS xid, pruned_through_seq::text AS seq,
                       pruned_through_seq::text AS max_seq
                  FROM adcp_reporting_change_horizon WHERE singleton`,
-          account !== null ? [account] : []
+          account !== null ? [account] : [],
+          queryable
         )
       ).rows[0];
       return { xid: row?.xid ?? '0', seq: row?.seq ?? '0', maxSeq: row?.max_seq ?? '0' };
@@ -2102,46 +2139,286 @@ ${managedDueArm}       )
     // so the cursor never passes a change that commits late, with no assumption about the lock
     // a writer took or the order it drew `seq` in. The account scan is served by the
     // (account_id, xid, seq) index.
-    const result =
-      account !== null
-        ? await this.query<ChangeRow>(
-            `SELECT ${columns}
+    const client = await this.pool.connect();
+    let page: ReportingChangesPageV1;
+    let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
+    let snapshotCheckError: unknown;
+    let releaseError: Error | undefined;
+    let scopeUntracked = false;
+    try {
+      const result =
+        account !== null
+          ? await this.query<ChangeRow>(
+              `SELECT ${columns}
                FROM adcp_reporting_changes
               WHERE account_id = $1 AND (xid, seq) > ($2::text::xid8, $3::bigint)
                 AND xid < pg_snapshot_xmin(pg_current_snapshot())
                 AND ($4::text[] IS NULL OR record_kind = ANY($4))
               ORDER BY adcp_reporting_changes.xid, adcp_reporting_changes.seq LIMIT $5`,
-            [account, position.xid, position.seq, kinds, limit]
-          )
-        : await this.query<ChangeRow>(
-            `SELECT ${columns} FROM adcp_reporting_changes
+              [account, position.xid, position.seq, kinds, limit],
+              client
+            )
+          : await this.query<ChangeRow>(
+              `SELECT ${columns} FROM adcp_reporting_changes
               WHERE (xid, seq) > ($1::text::xid8, $2::bigint)
                 AND xid < pg_snapshot_xmin(pg_current_snapshot())
                 AND ($3::text[] IS NULL OR record_kind = ANY($3))
               ORDER BY adcp_reporting_changes.xid, adcp_reporting_changes.seq LIMIT $4`,
-            [position.xid, position.seq, kinds, limit]
-          );
-    // Pruning can commit between the horizon and page queries. Check the
-    // original position again so a missing change cannot become a new cursor.
-    assertRetained(cursor ?? position, await readHorizon());
-    const last = result.rows.at(-1);
-    // A legacy cursor is replaced by its mapped position even on an empty page, so the consumer
-    // saves a cursor in the new format.
-    const next = last
-      ? encodeReportingChangeCursorV1({ v: 1, account, seq: last.seq, xid: last.xid })
-      : cursor && !legacy
-        ? input.cursor!
-        : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
-    return {
-      records: result.rows.map(row => ({
-        kind: row.record_kind,
-        record_id: row.record_id,
-        reporting_obligation_id: row.obligation_id,
-        account_id: row.account_id,
-        recorded_at: row.recorded_at,
-      })),
-      cursor: next,
+              [position.xid, position.seq, kinds, limit],
+              client
+            );
+      // Pruning can commit between the horizon and page queries. Check the
+      // original position again so a missing change cannot become a new cursor.
+      assertRetained(cursor ?? position, await readHorizon(client));
+      const last = result.rows.at(-1);
+      // A legacy cursor is replaced by its mapped position even on an empty page, so the consumer
+      // saves a cursor in the new format.
+      const next = last
+        ? encodeReportingChangeCursorV1({ v: 1, account, seq: last.seq, xid: last.xid })
+        : cursor && !legacy
+          ? input.cursor!
+          : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
+      page = {
+        records: result.rows.map(row => ({
+          kind: row.record_kind,
+          record_id: row.record_id,
+          reporting_obligation_id: row.obligation_id,
+          account_id: row.account_id,
+          recorded_at: row.recorded_at,
+        })),
+        cursor: next,
+      };
+      if (result.rows.length < limit) {
+        const scopeKey = JSON.stringify([account, kinds ? [...new Set(kinds)].sort() : null]);
+        const admission = this.reserveSnapshotStallProbe(scopeKey);
+        scopeUntracked = admission === 'untracked';
+        if (admission === 'reserved') {
+          try {
+            const probe = await this.readSnapshotStall(client, account, position, kinds);
+            stalledBySnapshot = probe.stall;
+            snapshotCheckError = probe.error;
+            if (probe.discardClient) releaseError = new Error('Snapshot stall probe did not clean up');
+          } catch (error) {
+            snapshotCheckError = error;
+            releaseError = new Error('Snapshot stall probe did not clean up');
+          } finally {
+            this.finishSnapshotStallProbe(scopeKey);
+          }
+        }
+      }
+      if (stalledBySnapshot) page.stalled_by_snapshot = stalledBySnapshot;
+    } finally {
+      client.release(releaseError);
+    }
+    if (snapshotCheckError !== undefined) {
+      const now = Date.now();
+      if (now - this.lastSnapshotStallCheckWarningAt >= 60_000) {
+        this.lastSnapshotStallCheckWarningAt = now;
+        this.emitSnapshotWarning({
+          event: 'reporting_change_feed_snapshot_check_failed',
+          error: snapshotCheckError instanceof Error ? snapshotCheckError.message : String(snapshotCheckError),
+        });
+      }
+    }
+    if (scopeUntracked) this.emitSnapshotStallMetric('reporting_change_feed_snapshot_scope_untracked');
+    if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
+    return page;
+  }
+
+  private reserveSnapshotStallProbe(scopeKey: string): 'reserved' | 'refused' | 'untracked' {
+    const now = performance.now();
+    let scope: { polledAt: number; slotFreeAt: number } | undefined;
+    let occupied = 0;
+    let ahead = 0;
+    for (const [key, entry] of this.snapshotStallScopes) {
+      const holdsSlot = entry.slotFreeAt > now;
+      if (!holdsSlot && now - entry.polledAt > SNAPSHOT_STALL_SCOPE_EXPIRY_MILLISECONDS) {
+        this.snapshotStallScopes.delete(key);
+        continue;
+      }
+      if (holdsSlot) occupied += 1;
+      if (key === scopeKey) scope = entry;
+      else if (!scope && !holdsSlot) ahead += 1;
+    }
+    if (!scope) {
+      if (this.snapshotStallScopes.size >= SNAPSHOT_STALL_SCOPE_LIMIT) return 'untracked';
+      scope = { polledAt: now, slotFreeAt: 0 };
+      this.snapshotStallScopes.set(scopeKey, scope);
+    }
+    scope.polledAt = now;
+    if (scope.slotFreeAt > now || ahead >= SNAPSHOT_STALL_SLOT_LIMIT - occupied) return 'refused';
+    scope.slotFreeAt = Number.POSITIVE_INFINITY;
+    return 'reserved';
+  }
+
+  private finishSnapshotStallProbe(scopeKey: string): void {
+    const scope = this.snapshotStallScopes.get(scopeKey)!;
+    scope.slotFreeAt = performance.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS;
+    this.snapshotStallScopes.delete(scopeKey);
+    this.snapshotStallScopes.set(scopeKey, scope);
+  }
+
+  private async readSnapshotStall(
+    client: ReportingPgClient,
+    account: string | null,
+    position: { seq: string; xid: string },
+    kinds: ReportingChangeKindV1[] | null
+  ): Promise<{ stall?: ReportingSnapshotStallV1; error?: unknown; discardClient: boolean }> {
+    let timedOut = false;
+    let cleanupFailed = false;
+    const deadlineError = new Error('Snapshot stall probe deadline exceeded');
+    const query = async <Row extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]) => {
+      if (timedOut) throw deadlineError;
+      const result = await client.query<Row>(text, values);
+      if (timedOut) throw deadlineError;
+      return result;
     };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(deadlineError);
+      }, SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS);
+    });
+    const probe = (async (): Promise<ReportingSnapshotStallV1 | undefined> => {
+      try {
+        await query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        await query("SELECT set_config('statement_timeout', $1, true)", [
+          `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
+        ]);
+        const snapshot = await query<{ xmin: string; xmin_age: number }>(
+          `WITH snapshot AS (
+         SELECT value, pg_snapshot_xmin(value) AS xmin, pg_snapshot_xmax(value) AS xmax
+           FROM (SELECT pg_current_snapshot() AS value) current_snapshot
+       )
+       SELECT snapshot.xmin::text AS xmin,
+              GREATEST(0, snapshot.xmax::text::numeric - snapshot.xmin::text::numeric)::float8 AS xmin_age
+         FROM snapshot`
+        );
+        const row = snapshot.rows[0];
+        if (!row) return undefined;
+        const stall: ReportingSnapshotStallV1 = {
+          xmin: row.xmin,
+          xmin_age: row.xmin_age,
+        };
+        const params: unknown[] = [position.xid, position.seq, row.xmin];
+        let predicate = `(xid, seq) > ($1::text::xid8, $2::bigint) AND xid >= $3::text::xid8`;
+        if (account !== null) {
+          params.push(account);
+          predicate += ` AND account_id = $${params.length}`;
+        }
+        if (kinds !== null) {
+          params.push(kinds);
+          predicate += ` AND record_kind = ANY($${params.length}::text[])`;
+        }
+        let hasWithheld = false;
+        try {
+          const count = await query<{ count: number }>(
+            `SELECT COUNT(*)::int AS count FROM (
+             SELECT 1 FROM adcp_reporting_changes
+              WHERE ${predicate}
+              ORDER BY xid, seq LIMIT ${SNAPSHOT_STALL_SAMPLE_LIMIT + 1}
+           ) bounded`,
+            params
+          );
+          const observed = count.rows[0]?.count ?? 0;
+          if (observed > 0) {
+            hasWithheld = true;
+            stall.withheld_count = Math.min(observed, SNAPSHOT_STALL_SAMPLE_LIMIT);
+            if (observed > SNAPSHOT_STALL_SAMPLE_LIMIT) stall.withheld_count_at_least = true;
+            const oldest = await query<{ age_seconds: number }>(
+              `SELECT EXTRACT(EPOCH FROM clock_timestamp() - recorded_at)::float8 AS age_seconds
+               FROM adcp_reporting_changes
+              WHERE ${predicate}
+              ORDER BY seq LIMIT 1`,
+              params
+            );
+            if (oldest.rows[0]) stall.oldest_withheld_age_seconds = Math.max(0, oldest.rows[0].age_seconds);
+          }
+        } catch (error) {
+          if (!hasWithheld || (error as { code?: string }).code !== '57014') throw error;
+          stall.snapshot_check_timed_out = true;
+        }
+        if (hasWithheld && !stall.snapshot_check_timed_out) {
+          try {
+            const activity = await query<{
+              backend_xid: string | null;
+              backend_xmin: string | null;
+              xact_start: Date | null;
+              age_seconds: number | null;
+            }>(
+              `SELECT backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin,
+                  xact_start, EXTRACT(EPOCH FROM clock_timestamp() - xact_start)::float8 AS age_seconds
+             FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (backend_xid::text = (($1::numeric % 4294967296)::bigint)::text
+                OR backend_xmin::text = (($1::numeric % 4294967296)::bigint)::text)
+            ORDER BY xact_start NULLS LAST LIMIT 1`,
+              [row.xmin]
+            );
+            const holder = activity.rows[0];
+            if (holder?.xact_start && holder.age_seconds !== null) {
+              if (holder.backend_xid) stall.backend_xid = holder.backend_xid;
+              if (holder.backend_xmin) stall.backend_xmin = holder.backend_xmin;
+              stall.xact_start = holder.xact_start.toISOString();
+              stall.holding_transaction_age_seconds = Math.max(0, holder.age_seconds);
+            }
+          } catch {
+            stall.holding_transaction_age_seconds = undefined;
+          }
+        }
+        if (timedOut) throw deadlineError;
+        return hasWithheld ? stall : undefined;
+      } finally {
+        if (!timedOut) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (error) {
+            cleanupFailed = true;
+            throw error;
+          }
+        }
+      }
+    })();
+    try {
+      return { stall: await Promise.race([probe, deadline]), discardClient: false };
+    } catch (error) {
+      return { error, discardClient: timedOut || cleanupFailed };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private warnSnapshotStall(stall: ReportingSnapshotStallV1): void {
+    const ageMilliseconds = (stall.holding_transaction_age_seconds ?? stall.oldest_withheld_age_seconds ?? 0) * 1_000;
+    const now = Date.now();
+    if (
+      ageMilliseconds < this.snapshotStallThresholdMilliseconds ||
+      now - this.lastSnapshotStallWarningAt < Math.max(this.snapshotStallThresholdMilliseconds, 60_000)
+    )
+      return;
+    this.lastSnapshotStallWarningAt = now;
+    this.emitSnapshotWarning({ event: 'reporting_change_feed_snapshot_stalled', ...stall });
+    this.emitSnapshotStallMetric('reporting_change_feed_snapshot_stalled');
+  }
+
+  private emitSnapshotStallMetric(
+    name: 'reporting_change_feed_snapshot_stalled' | 'reporting_change_feed_snapshot_scope_untracked'
+  ): void {
+    try {
+      const metric = this.onSnapshotStallMetric?.({ name });
+      if (metric) void Promise.resolve(metric).catch(() => undefined);
+    } catch {
+      return;
+    }
+  }
+
+  private emitSnapshotWarning(event: Record<string, unknown>): void {
+    try {
+      console.warn(JSON.stringify(event));
+    } catch {
+      return;
+    }
   }
 
   /**
@@ -4840,7 +5117,14 @@ ${managedDueArm}       )
     return result.rows.map(row => clone(row.data));
   }
 
-  async createSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1> {
+  async createSnapshot(
+    query: ReportingLedgerSnapshotQueryV1,
+    options?: { signal?: AbortSignal }
+  ): Promise<ReportingLedgerSnapshotV1> {
+    return snapshotWork.run(() => this.buildSnapshot(query), options?.signal);
+  }
+
+  private async buildSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1> {
     // Period checkpoints must start after every writer that could have recorded
     // evidence at or before their cutoff. The short barrier establishes that
     // cutoff; projection then runs without holding the publication lock.
@@ -4856,7 +5140,7 @@ ${managedDueArm}       )
             { preBeginAdvisoryLock: accountLock(query.account_id) }
           )
         : undefined;
-    const snapshot = await this.transaction(
+    const { snapshot, values, retainedBytes } = await this.transaction(
       async client => {
         const clock = checkpointCutoff
           ? undefined
@@ -4868,7 +5152,8 @@ ${managedDueArm}       )
           ? await this.resolveChangesCheckpoint(client, query, query.changes_after)
           : undefined;
         const managedInstalled = this.managedDelivery && (await this.managedTablesInstalled(client));
-        const readBudget: SnapshotReadBudget = { bytes: 0 };
+        const values = new SharedJsonValues();
+        const readBudget: SnapshotReadBudget = { bytes: 0, values };
         const configurations = await this.listSnapshotConfigurations(client, query, ledgerAsOf);
         if (configurations.length > MAX_SNAPSHOT_ITEMS) {
           throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the configuration limit');
@@ -4881,7 +5166,7 @@ ${managedDueArm}       )
               client,
               { ...query, changes_after: undefined, health: undefined },
               ledgerAsOf,
-              readBudget
+              { bytes: 0, values: new SharedJsonValues() }
             );
             const byId = new Map(obligations.map(value => [value.reporting_obligation_id, value]));
             for (const obligation of fullScope) {
@@ -4932,7 +5217,7 @@ ${managedDueArm}       )
                     : {}),
                 },
                 ledgerAsOf,
-                readBudget
+                { bytes: 0, values: new SharedJsonValues() }
               )
             : obligations;
         const ledgerCoverage = evaluateReportingLedgerCoverageV1(
@@ -5140,12 +5425,12 @@ ${managedDueArm}       )
           issues = issues.filter(value => accepted.has(value.reporting_obligation_id));
         }
         const changesCheckpoint = randomUUID();
-        const snapshot: ReportingLedgerSnapshotV1 = {
+        const assembled: ReportingLedgerSnapshotV1 = {
           snapshotId: randomUUID(),
           ledgerAsOf,
           changesCheckpoint,
           queryFingerprint: digest(query),
-          query: clone(query),
+          query,
           configurations,
           coverageOrdinals: coverageObligations.map(value => ({
             configurationId: value.configurationId,
@@ -5173,20 +5458,22 @@ ${managedDueArm}       )
           consumerStatusProjection,
           issues,
         };
-        return clone(snapshot);
+        const snapshot = values.share(assembled);
+        if (values.jsonBytes(snapshot) > MAX_EXPANDED_SNAPSHOT_BYTES) {
+          throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
+        }
+        const retainedBytes = values.retainedBytes;
+        values.releaseLookups();
+        return { snapshot, values, retainedBytes };
       },
       { isolation: 'REPEATABLE READ', readOnly: true }
     );
-    const storedSnapshot = compactReportingLedgerSnapshot(snapshot);
-    const compactJson = JSON.stringify(storedSnapshot);
-    const compactBytes = Buffer.byteLength(compactJson, 'utf8');
-    const sharded = compactBytes > MAX_SNAPSHOT_BYTES ? shardReportingLedgerSnapshot(snapshot) : undefined;
-    const snapshotJson = sharded ? JSON.stringify(sharded.root) : compactJson;
-    const snapshotBytes = sharded?.bytes ?? compactBytes;
-    if (!sharded && snapshotBytes > MAX_SNAPSHOT_BYTES)
-      throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
-    if (query.view === 'summary') return snapshot;
-    return this.transaction(
+    if (query.view === 'summary') return mutableView(snapshot);
+    const document = await encodeReportingLedgerSnapshot(snapshot, values);
+    if (document.bytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
+      throw snapshotTooLarge('Reporting ledger snapshot exceeds the stored byte limit');
+    }
+    await this.transaction(
       async client => {
         await client.query(
           'DELETE FROM adcp_reporting_snapshots WHERE account_id = $1 AND expires_at <= clock_timestamp()',
@@ -5207,7 +5494,7 @@ ${managedDueArm}       )
           throw new ReportingLedgerCapacityError('Reporting ledger snapshot capacity is exhausted');
         }
         const activeSnapshotBytes = Number(active.rows[0]?.bytes ?? 0);
-        if (activeSnapshotBytes + snapshotBytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
+        if (activeSnapshotBytes + document.bytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
           throw new ReportingLedgerCapacityError('Reporting ledger snapshot byte capacity is exhausted');
         }
         await client.query(
@@ -5219,20 +5506,18 @@ ${managedDueArm}       )
             snapshot.snapshotId,
             query.account_id,
             snapshot.queryFingerprint,
-            snapshotJson,
-            snapshotBytes,
+            document.root,
+            document.bytes,
             snapshot.ledgerAsOf,
             SNAPSHOT_RETENTION_MS,
           ]
         );
-        if (sharded) {
-          for (const [ordinal, shard] of sharded.shards.entries()) {
-            await client.query(
-              `INSERT INTO adcp_reporting_snapshot_shards (snapshot_id, ordinal, data, byte_count)
-               VALUES ($1, $2, $3::jsonb, $4)`,
-              [snapshot.snapshotId, ordinal, JSON.stringify(shard.data), shard.bytes]
-            );
-          }
+        for (const [ordinal, shard] of document.shards.entries()) {
+          await client.query(
+            `INSERT INTO adcp_reporting_snapshot_shards (snapshot_id, ordinal, data, byte_count)
+             VALUES ($1, $2, $3::jsonb, $4)`,
+            [snapshot.snapshotId, ordinal, shard.data, shard.bytes]
+          );
         }
         if (query.view === 'periods') {
           await client.query(
@@ -5249,53 +5534,37 @@ ${managedDueArm}       )
             ]
           );
         }
-        return clone(snapshot);
       },
       { preBeginAdvisoryLock: `adcp-reporting-snapshot:${query.account_id}` }
     );
+    snapshotPages.hold(snapshotPageKey(this.pool, query.account_id, snapshot.snapshotId), { snapshot, retainedBytes });
+    return mutableView(snapshot);
   }
 
   async readSnapshotPage(
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1> {
     positiveInteger(limit, 'limit');
     if (limit > 500) throw new RangeError('limit must not exceed 500');
     if (!UUID_PATTERN.test(snapshotId)) throw new ReportingLedgerSnapshotUnavailableError();
-    const snapshot = await this.transaction(
-      async client => {
-        const root = await client.query<JsonRow<StoredReportingLedgerSnapshotV1 | ShardedReportingLedgerSnapshotV1>>(
-          `SELECT data FROM adcp_reporting_snapshots
-            WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
-          [snapshotId, account_id]
-        );
-        const stored = root.rows[0]?.data;
-        if (!stored) throw new ReportingLedgerSnapshotUnavailableError();
-        if (isRecord(stored) && stored.storageFormat === SHARDED_SNAPSHOT_FORMAT) {
-          const rows = await client.query<JsonRow<ReportingLedgerSnapshotShardV1> & { ordinal: number }>(
-            `SELECT ordinal, data FROM adcp_reporting_snapshot_shards
-              WHERE snapshot_id = $1 ORDER BY ordinal`,
-            [snapshotId]
-          );
-          if (
-            Buffer.byteLength(JSON.stringify(stored), 'utf8') > MAX_SNAPSHOT_BYTES ||
-            rows.rows.some(
-              (row, index) =>
-                row.ordinal !== index || Buffer.byteLength(JSON.stringify(row.data), 'utf8') > MAX_SNAPSHOT_BYTES
-            )
-          ) {
-            throw new ReportingLedgerSnapshotUnavailableError();
-          }
-          return expandShardedReportingLedgerSnapshot(
-            stored as ShardedReportingLedgerSnapshotV1,
-            rows.rows.map(row => row.data)
-          );
-        }
-        return expandReportingLedgerSnapshot(stored as StoredReportingLedgerSnapshotV1);
-      },
-      { isolation: 'REPEATABLE READ', readOnly: true }
+    const key = snapshotPageKey(this.pool, account_id, snapshotId);
+    const retained = await this.query(
+      `SELECT 1 FROM adcp_reporting_snapshots
+        WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
+      [snapshotId, account_id]
+    );
+    if (!retained.rows.length) {
+      snapshotPages.drop(key);
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    const snapshot = await snapshotPages.load(
+      key,
+      abandoned => snapshotWork.run(() => this.loadSnapshot(snapshotId, account_id), abandoned),
+      options?.signal
     );
     const offset = cursor ? decodeCursor(cursor, snapshot) : 0;
     const items = snapshotItems(snapshot);
@@ -5333,7 +5602,7 @@ ${managedDueArm}       )
     const nextOffset = offset + selected.length;
     const hasMore = nextOffset < items.length;
     return {
-      snapshot,
+      snapshot: mutableView(snapshot),
       obligations,
       revisions,
       adjustments,
@@ -5347,6 +5616,78 @@ ${managedDueArm}       )
       hasMore,
       ...(hasMore ? { nextCursor: encodeCursor(snapshot, nextOffset) } : {}),
     };
+  }
+
+  private async loadSnapshot(snapshotId: string, account_id: string): Promise<HeldSnapshot> {
+    const values = new SharedJsonValues();
+    const snapshot = await this.transaction(
+      async client => {
+        const root = await client.query<JsonRow<unknown>>(
+          `SELECT CASE WHEN octet_length(data::text) <= $3 THEN data END AS data FROM adcp_reporting_snapshots
+            WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
+          [snapshotId, account_id, MAX_STORED_ROW_TEXT_BYTES]
+        );
+        const stored = root.rows[0]?.data;
+        if (isRecord(stored) && stored.storageFormat === SHARDED_SNAPSHOT_FORMAT) {
+          return this.loadShardedSnapshot(
+            client,
+            snapshotId,
+            stored as unknown as ShardedReportingLedgerSnapshotV1,
+            values
+          );
+        }
+        const row = await decodeStoredDocument(stored, {
+          rowBytes: MAX_SNAPSHOT_BYTES,
+          expandedBytes: MAX_SINGLE_ROW_EXPANDED_BYTES,
+          values: MAX_SNAPSHOT_JSON_VALUES,
+        });
+        return expandReportingLedgerSnapshot(
+          row.content as StoredReportingLedgerSnapshotV1,
+          MAX_SNAPSHOT_JSON_VALUES - row.values
+        );
+      },
+      { isolation: 'REPEATABLE READ', readOnly: true }
+    );
+    if (!isReadableSnapshot(snapshot, snapshotId)) throw new ReportingLedgerSnapshotUnavailableError();
+    return { snapshot: values.share(snapshot), retainedBytes: values.retainedBytes };
+  }
+
+  private async loadShardedSnapshot(
+    client: ReportingPgClient,
+    snapshotId: string,
+    root: ShardedReportingLedgerSnapshotV1,
+    values: SharedJsonValues
+  ): Promise<ReportingLedgerSnapshotV1> {
+    const rootJson = Buffer.from(JSON.stringify(root), 'utf8');
+    if (rootJson.byteLength > MAX_SNAPSHOT_BYTES) throw new ReportingLedgerSnapshotUnavailableError();
+    const assembly = shardedSnapshotAssembly(root);
+    let remainingBytes = MAX_EXPANDED_SNAPSHOT_BYTES - rootJson.byteLength;
+    let remainingValues = MAX_SNAPSHOT_JSON_VALUES - 1 - countJsonValueMarkers(rootJson);
+    let ordinal = 0;
+    while (true) {
+      const next = await client.query<JsonRow<unknown> & { ordinal: number }>(
+        `SELECT ordinal, CASE WHEN octet_length(data::text) <= $3 THEN data END AS data
+           FROM adcp_reporting_snapshot_shards
+          WHERE snapshot_id = $1 AND ordinal >= $2 ORDER BY ordinal LIMIT 1`,
+        [snapshotId, ordinal, MAX_STORED_ROW_TEXT_BYTES]
+      );
+      const row = next.rows[0];
+      if (!row) break;
+      if (row.ordinal !== ordinal || ordinal >= root.shardCount) {
+        throw new ReportingLedgerSnapshotUnavailableError();
+      }
+      const shard = await decodeStoredDocument(row.data, {
+        rowBytes: MAX_SNAPSHOT_BYTES,
+        expandedBytes: Math.min(MAX_SNAPSHOT_BYTES, remainingBytes),
+        values: remainingValues,
+      });
+      remainingBytes -= shard.expandedBytes;
+      remainingValues -= shard.values;
+      assembly.add(values.share(shard.content as ReportingLedgerSnapshotShardV1));
+      ordinal++;
+    }
+    if (ordinal !== root.shardCount) throw new ReportingLedgerSnapshotUnavailableError();
+    return assembly.snapshot;
   }
 
   private async listSnapshotConsumerStatuses(
@@ -5429,7 +5770,7 @@ ${managedDueArm}       )
             ORDER BY recorded_at, consumer_status_id`,
           [query.account_id, query.consumer_id, keys.map(key => key.consumer_status_id)]
         );
-        return result.rows.map(row => clone(row.data));
+        return result.rows.map(row => row.data);
       },
       budget
     );
@@ -6769,9 +7110,13 @@ ${managedDueArm}       )
     }
   }
 
-  private async query<T extends QueryResultRow = QueryResultRow>(sql: string, params?: unknown[]) {
+  private async query<T extends QueryResultRow = QueryResultRow>(
+    sql: string,
+    params?: unknown[],
+    queryable: ReportingPgPool | ReportingPgClient = this.pool
+  ) {
     try {
-      return await this.pool.query<T>(sql, params);
+      return await queryable.query<T>(sql, params);
     } catch (cause) {
       throw new Error('PostgresReportingLedgerStore database operation failed', { cause });
     }
@@ -6800,90 +7145,125 @@ async function collectSnapshotRows<Row, Key extends SnapshotRowKey>(
       }
       if (selected.length && selectedBytes + bytes > SNAPSHOT_FETCH_TARGET_BYTES) break;
       if (budget.bytes + selectedBytes + bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
+        throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
       }
       selected.push(key);
       selectedBytes += bytes;
     }
     pending = pending.slice(selected.length);
-    const rows = await readRows(selected);
+    const rows = (await readRows(selected)).map(row => budget.values.share(row));
     if (rows.length !== selected.length) throw new ReportingLedgerSnapshotUnavailableError();
-    const actualBytes = rows.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(row), 'utf8'), 0);
+    const actualBytes = rows.reduce((sum, row) => sum + budget.values.jsonBytes(row), 0);
     budget.bytes += Math.max(selectedBytes, actualBytes);
     if (budget.bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-      throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
+      throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
     }
     collected.push(...rows);
     cursor = selected[selected.length - 1];
   }
 }
 
-function shardReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): {
-  root: ShardedReportingLedgerSnapshotV1;
-  shards: Array<{ data: ReportingLedgerSnapshotShardV1; bytes: number }>;
-  bytes: number;
-} {
-  const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
-  if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
-  }
+function snapshotTooLarge(message: string): ReportingLedgerCapacityError {
+  return new ReportingLedgerCapacityError(message, { snapshotTooLarge: true });
+}
+
+async function encodeReportingLedgerSnapshot(
+  snapshot: ReportingLedgerSnapshotV1,
+  values: SharedJsonValues
+): Promise<ReportingLedgerSnapshotDocumentV1> {
+  const compact = compactReportingLedgerSnapshot(snapshot);
+  const single = await encodeGzipDocument(compact, {
+    documentBytes: MAX_SNAPSHOT_BYTES,
+    expandedBytes: MAX_SINGLE_ROW_EXPANDED_BYTES,
+  });
+  if (!single) return shardReportingLedgerSnapshot(snapshot, values);
+  assertReadableValueCount(single.values + templatedValueCount(compact));
+  return { root: single.document, shards: [], bytes: single.bytes };
+}
+
+async function shardReportingLedgerSnapshot(
+  snapshot: ReportingLedgerSnapshotV1,
+  values: SharedJsonValues
+): Promise<ReportingLedgerSnapshotDocumentV1> {
   const metadata = { ...snapshot } as Record<string, unknown>;
-  const shards: Array<{ data: ReportingLedgerSnapshotShardV1; bytes: number }> = [];
+  const groups: ReportingLedgerSnapshotShardV1[] = [];
   const fields: string[] = [];
   for (const field of SHARDED_SNAPSHOT_FIELDS) {
-    const values = metadata[field];
-    if (!Array.isArray(values)) continue;
+    const items = metadata[field];
+    if (!Array.isArray(items)) continue;
     fields.push(field);
     delete metadata[field];
+    const emptyBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
     let group: unknown[] = [];
-    let groupBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
+    let groupBytes = emptyBytes;
     const flush = () => {
       if (!group.length) return;
-      const data: ReportingLedgerSnapshotShardV1 = { field, values: group };
-      const bytes = Buffer.byteLength(JSON.stringify(data), 'utf8');
-      if (bytes > MAX_SNAPSHOT_BYTES)
-        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
-      shards.push({ data, bytes });
+      groups.push({ field, values: group });
       group = [];
-      groupBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
+      groupBytes = emptyBytes;
     };
-    for (const value of values) {
-      const valueBytes = Buffer.byteLength(JSON.stringify(value), 'utf8') + (group.length ? 1 : 0);
-      if (group.length && groupBytes + valueBytes > SNAPSHOT_SHARD_TARGET_BYTES) flush();
-      group.push(value);
-      groupBytes += valueBytes;
+    for (const item of items) {
+      const itemBytes = values.jsonBytes(item) + (group.length ? 1 : 0);
+      if (group.length && groupBytes + itemBytes > SNAPSHOT_SHARD_TARGET_BYTES) flush();
+      group.push(item);
+      groupBytes += itemBytes;
       if (groupBytes > MAX_SNAPSHOT_BYTES)
         throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
     }
     flush();
   }
-  const root: ShardedReportingLedgerSnapshotV1 = {
+  const root = JSON.stringify({
     storageFormat: SHARDED_SNAPSHOT_FORMAT,
     snapshot: metadata,
-    shardCount: shards.length,
+    shardCount: groups.length,
     fields,
-  };
-  const rootBytes = Buffer.byteLength(JSON.stringify(root), 'utf8');
-  if (rootBytes > MAX_SNAPSHOT_BYTES)
+  } satisfies ShardedReportingLedgerSnapshotV1);
+  let bytes = Buffer.byteLength(root, 'utf8');
+  if (bytes > MAX_SNAPSHOT_BYTES)
     throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
-  const bytes = rootBytes + shards.reduce((sum, shard) => sum + shard.bytes, 0);
-  if (bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
+  let expandedBytes = bytes;
+  let jsonValues = 1 + countJsonValueMarkers(Buffer.from(root, 'utf8'));
+  const shards: ReportingLedgerSnapshotDocumentV1['shards'] = [];
+  for (const group of groups) {
+    const plain = JSON.stringify(group);
+    const encoded = Buffer.from(plain, 'utf8');
+    const plainBytes = encoded.byteLength;
+    expandedBytes += plainBytes;
+    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+      throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
+    }
+    jsonValues += 1 + countJsonValueMarkers(encoded);
+    assertReadableValueCount(jsonValues);
+    const compressed = await encodeGzipDocument(group, {
+      documentBytes: plainBytes,
+      expandedBytes: MAX_SNAPSHOT_BYTES,
+    });
+    const shard = compressed
+      ? { data: compressed.document, bytes: compressed.bytes }
+      : { data: plain, bytes: plainBytes };
+    shards.push(shard);
+    bytes += shard.bytes;
   }
   return { root, shards, bytes };
 }
 
-function expandShardedReportingLedgerSnapshot(
-  root: ShardedReportingLedgerSnapshotV1,
-  shards: ReportingLedgerSnapshotShardV1[]
-): ReportingLedgerSnapshotV1 {
-  if (
-    root.storageFormat !== SHARDED_SNAPSHOT_FORMAT ||
-    !isRecord(root.snapshot) ||
-    !Array.isArray(root.fields) ||
-    !Number.isSafeInteger(root.shardCount) ||
-    root.shardCount !== shards.length
-  ) {
+function assertReadableValueCount(count: number): void {
+  if (count > MAX_SNAPSHOT_JSON_VALUES) {
+    throw snapshotTooLarge('Reporting ledger snapshot exceeds the JSON value limit');
+  }
+}
+
+function templatedValueCount(stored: StoredReportingLedgerSnapshotV1): number {
+  if (!('storageFormat' in stored)) return 0;
+  const templateSizes = stored.obligationTemplates.map(template => Object.keys(template).length);
+  return stored.obligations.reduce((count, entry) => count + templateSizes[entry.templateIndex]!, 0);
+}
+
+function shardedSnapshotAssembly(root: ShardedReportingLedgerSnapshotV1): {
+  snapshot: ReportingLedgerSnapshotV1;
+  add(shard: ReportingLedgerSnapshotShardV1): void;
+} {
+  if (!isRecord(root.snapshot) || !Array.isArray(root.fields) || !Number.isSafeInteger(root.shardCount)) {
     throw new ReportingLedgerSnapshotUnavailableError();
   }
   const snapshot = { ...root.snapshot } as Record<string, unknown>;
@@ -6893,24 +7273,36 @@ function expandShardedReportingLedgerSnapshot(
     }
     snapshot[field] = [];
   }
-  for (const shard of shards) {
-    if (!isRecord(shard) || !root.fields.includes(shard.field) || !Array.isArray(shard.values)) {
-      throw new ReportingLedgerSnapshotUnavailableError();
-    }
-    (snapshot[shard.field] as unknown[]).push(...shard.values);
-  }
-  if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new ReportingLedgerSnapshotUnavailableError();
-  }
-  return snapshot as unknown as ReportingLedgerSnapshotV1;
+  return {
+    snapshot: snapshot as unknown as ReportingLedgerSnapshotV1,
+    add(shard) {
+      if (!isRecord(shard) || !root.fields.includes(shard.field) || !Array.isArray(shard.values)) {
+        throw new ReportingLedgerSnapshotUnavailableError();
+      }
+      const target = snapshot[shard.field] as unknown[];
+      for (const value of shard.values) target.push(value);
+    },
+  };
+}
+
+function isReadableSnapshot(snapshot: ReportingLedgerSnapshotV1, snapshotId: string): boolean {
+  return (
+    isRecord(snapshot) &&
+    snapshot.snapshotId === snapshotId &&
+    isRecord(snapshot.query) &&
+    [
+      snapshot.configurations,
+      snapshot.coverageOrdinals,
+      snapshot.obligations,
+      snapshot.revisions,
+      snapshot.adjustments,
+      snapshot.issues,
+    ].every(Array.isArray)
+  );
 }
 
 function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): StoredReportingLedgerSnapshotV1 {
   if (snapshot.obligations.length < 2) return snapshot;
-  const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
-  if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
-    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the expanded byte limit');
-  }
   const indexesByConfiguration = new Map<string, number[]>();
   for (const [index, obligation] of snapshot.obligations.entries()) {
     const indexes = indexesByConfiguration.get(obligation.configurationId) ?? [];
@@ -6923,11 +7315,10 @@ function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): St
     const first = snapshot.obligations[indexes[0]!] as unknown as Record<string, unknown>;
     const template: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(first)) {
-      const serialized = JSON.stringify(value);
       if (
         indexes.every(index => {
           const obligation = snapshot.obligations[index] as unknown as Record<string, unknown>;
-          return Object.hasOwn(obligation, key) && JSON.stringify(obligation[key]) === serialized;
+          return Object.hasOwn(obligation, key) && obligation[key] === value;
         })
       ) {
         template[key] = value;
@@ -6955,12 +7346,15 @@ function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): St
     obligationTemplates,
     obligations,
   };
-  return Buffer.byteLength(JSON.stringify(compact), 'utf8') < expandedBytes ? compact : snapshot;
+  return compact;
 }
 
-function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1): ReportingLedgerSnapshotV1 {
+function expandReportingLedgerSnapshot(
+  stored: StoredReportingLedgerSnapshotV1,
+  remainingValues: number
+): ReportingLedgerSnapshotV1 {
   if (!isRecord(stored) || !Object.hasOwn(stored, 'storageFormat')) {
-    return clone(stored as ReportingLedgerSnapshotV1);
+    return stored as ReportingLedgerSnapshotV1;
   }
   if (
     stored.storageFormat !== COMPACT_SNAPSHOT_FORMAT ||
@@ -6973,6 +7367,7 @@ function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1):
   const templates = stored.obligationTemplates;
   if (templates.some(template => !isRecord(template))) throw new ReportingLedgerSnapshotUnavailableError();
   const templateBytes = templates.map(template => Buffer.byteLength(JSON.stringify(template), 'utf8'));
+  const templateSizes = templates.map(template => Object.keys(template as Record<string, unknown>).length);
   let expandedBytes = Buffer.byteLength(JSON.stringify(stored.snapshot), 'utf8') + 17;
   const obligations = stored.obligations.map((entry, index) => {
     if (
@@ -6991,7 +7386,10 @@ function expandReportingLedgerSnapshot(stored: StoredReportingLedgerSnapshotV1):
     const fieldsBytes = Buffer.byteLength(JSON.stringify(entry.fields), 'utf8');
     const commonBytes = templateBytes[entry.templateIndex as number]!;
     expandedBytes += commonBytes + fieldsBytes - 2 + (commonBytes > 2 && fieldsBytes > 2 ? 1 : 0) + (index > 0 ? 1 : 0);
-    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) throw new ReportingLedgerSnapshotUnavailableError();
+    remainingValues -= templateSizes[entry.templateIndex as number]!;
+    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES || remainingValues < 0) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
     return { ...template, ...entry.fields } as unknown as ReportingLedgerObligationV1;
   });
   return { ...(stored.snapshot as Omit<ReportingLedgerSnapshotV1, 'obligations'>), obligations };
