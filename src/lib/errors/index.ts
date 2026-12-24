@@ -1416,6 +1416,36 @@ export class VersionUnsupportedError extends ADCPError {
  * @param got401Flag - Optional flag that was set by tracking HTTP responses
  * @returns true if the error appears to be a 401 authentication error
  */
+/** `HTTP error for message/send! Status: 403 Forbidden.` — the A2A SDK's only report of the status. */
+const A2A_HTTP_ERROR_STATUS = /^HTTP error (?:for|establishing stream for) [^\s!:]+(?:! Status:|:) ([1-5]\d\d)\b/;
+
+/**
+ * HTTP status of the transport response behind a failed call, when the
+ * transport reported one: `status` or `response.status` on the error, the MCP
+ * SDK's `StreamableHTTPError.code`, or the status the A2A SDK writes into its
+ * `HTTP error for <method>! Status: <n>` message. Walks `cause` a few levels.
+ * `undefined` when no HTTP status is known; JSON-RPC error codes (negative)
+ * are never read as one.
+ *
+ * @internal
+ */
+export function transportHttpStatusOf(error: unknown, depth = 0): number | undefined {
+  if (!error || typeof error !== 'object' || depth > 4) return undefined;
+  const asStatus = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
+  const candidate = error as { status?: unknown; code?: unknown; cause?: unknown; response?: { status?: unknown } };
+  const direct =
+    asStatus(candidate.status) ??
+    asStatus(candidate.response && typeof candidate.response === 'object' ? candidate.response.status : undefined) ??
+    asStatus(candidate.code);
+  if (direct !== undefined) return direct;
+  if (error instanceof Error) {
+    const match = A2A_HTTP_ERROR_STATUS.exec(error.message);
+    if (match) return Number(match[1]);
+  }
+  return transportHttpStatusOf(candidate.cause, depth + 1);
+}
+
 export function is401Error(error: unknown, got401Flag = false): boolean {
   if (got401Flag) {
     return true;
