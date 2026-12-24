@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { reportingCommitExecution, type ReportingCommitHandleV1 } from './commit-coordination';
 import { isAbortOrTimeoutError } from '../protocols/abort';
 import { withMCPConnectionScope } from '../protocols/mcp-scope';
 import type {
@@ -151,6 +152,7 @@ type ManagedReportingRevision = Omit<ReportingRevision, 'canonical_content_diges
 };
 
 export interface ReportingReconciliationClient {
+  commitCoordination?: 'v1';
   getReportingStatus(
     params: GetReportingStatusRequest,
     options?: { signal?: AbortSignal }
@@ -209,7 +211,12 @@ export interface ReportingReconciliationClient {
       reporting_revision_id: string;
       pagination?: { max_results?: number; cursor?: string };
     },
-    options?: { signal?: AbortSignal; reportingObligation?: ReportingRevisionReadObligation; deferEmptyCommit?: true }
+    options?: {
+      signal?: AbortSignal;
+      reportingObligation?: ReportingRevisionReadObligation;
+      deferEmptyCommit?: true;
+      commit?: ReportingCommitHandleV1;
+    }
   ): Promise<{
     status?: string;
     reporting_revision_binding?: {
@@ -223,7 +230,7 @@ export interface ReportingReconciliationClient {
   }>;
   commitEmptyRevisions?(
     entries: readonly Pick<ReportingInspectionContext, 'revision' | 'obligation'>[],
-    options: { signal: AbortSignal }
+    options: { signal: AbortSignal; commit?: ReportingCommitHandleV1 }
   ): Promise<ReadonlyMap<string, EmptyRevisionCommitResult>>;
 }
 
@@ -4907,11 +4914,14 @@ export async function reconcileReporting<TCredential = unknown>(
   // advertised bytes the buyer could not consume, and a buyer that stopped
   // reading to stay inside its own limit has not established that.
   const revisionBudgetMs = options.ledgerLimits?.maxLoadMs ?? 60_000;
-  const revisionDeadline = Date.now() + revisionBudgetMs;
-  const readDeadline = options.client.commitEmptyRevisions
-    ? revisionDeadline -
-      Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
-    : revisionDeadline;
+  const coordinated = reportingCommitExecution(options.client);
+  const revisionDeadline = coordinated?.origin.settlementDeadline ?? Date.now() + revisionBudgetMs;
+  const readDeadline =
+    coordinated?.origin.readDeadline ??
+    (options.client.commitEmptyRevisions
+      ? revisionDeadline -
+        Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
+      : revisionDeadline);
   const plans = evaluated.consumerStatuses;
   const schedulingDeadline = () =>
     Math.min(revisionDeadline, Date.now() + Math.min(5_000, Math.max(1, Math.floor(revisionBudgetMs / 12))));
@@ -5175,11 +5185,16 @@ export async function reconcileReporting<TCredential = unknown>(
     const { budgetScope: _scope, ...carried } = next;
     attested[index] = carried.overdue || carried.suppressed !== undefined ? carried : withheldUntilDeadline(carried);
     if (candidate && emptyCommits && carried.consumerStatus === 'received' && isConsumedRevisionStatement(carried)) {
+      coordinated?.reserveEmpty(
+        `${candidate.obligation.reporting_obligation_id}:${candidate.revision.reporting_revision_id}`
+      );
       if (emptyCommits.enqueue(index, candidate)) await emptyCommits.flush();
     }
     await flushAtReadCutoff();
   }
   if (emptyCommits?.pending()) await emptyCommits.flush();
+  await coordinated?.drain();
+  coordinated?.assertSettled();
   const consumerStatuses = attested;
   // Whether a plan is posted this run: every overdue plan, and before the
   // deadline only a completed read of a revision the seller listed.

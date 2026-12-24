@@ -1,0 +1,655 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+require('tsx/cjs');
+const { createReliableReportingConsumerV1 } = require('../../src/lib/reporting/consumer/index.ts');
+const { ReportingCommitExecution } = require('../../src/lib/reporting/commit-coordination.ts');
+const { memoryStorage } = require('../../src/lib/storage/index.ts');
+const ACCOUNT_ID = 'account-a';
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+function page({ checkpoint, total }) {
+  return {
+    status: 'completed',
+    view: 'periods',
+    account_id: ACCOUNT_ID,
+    ledger_snapshot_id: 'snapshot-a',
+    ledger_as_of: '2026-09-05T00:00:00.000Z',
+    changes_checkpoint: checkpoint,
+    periods: [],
+    revisions: [],
+    materializations: [],
+    receipts: [],
+    consumer_statuses: [],
+    pagination: { total_count: total, has_more: false },
+  };
+}
+
+function revisionWork(count = 3, periodMs = 86_400_000, start = Date.parse('2026-09-01T00:00:00.000Z')) {
+  const periods = Array.from({ length: count }, (_, index) => {
+    const periodStart = new Date(start + index * periodMs).toISOString();
+    const periodEnd = new Date(start + (index + 1) * periodMs).toISOString();
+    const coverage = {
+      status: 'full',
+      media_buy_ids: ['runtime-buy-0001'],
+      fully_covered_media_buy_ids: ['runtime-buy-0001'],
+      partially_covered_media_buy_ids: [],
+      unsupported_media_buy_ids: [],
+      unknown_media_buy_ids: [],
+      package_ids: [],
+      covered_package_ids: [],
+      unsupported_package_ids: [],
+      unknown_package_ids: [],
+      limitations: [],
+    };
+    return {
+      obligation: {
+        reporting_obligation_id: `runtime-obligation-000${index}`,
+        delivery_config_id: 'runtime-delivery-config',
+        delivery_config_version: 1,
+        report_definition_id: 'runtime-delivery-v1',
+        feed_purpose: 'analytics',
+        reporting_profile: 'delivery',
+        account_id: ACCOUNT_ID,
+        media_buy_ids: ['runtime-buy-0001'],
+        scope_resolved_at: periodEnd,
+        coverage: { ...coverage, evaluated_at: periodEnd },
+        period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+        expected_at: new Date(Date.parse(periodEnd) + 3_600_000).toISOString(),
+        schedule: {
+          period_duration: 'P1D',
+          alignment: 'billing_cycle',
+          period_anchor: new Date(start).toISOString(),
+          period_timezone: 'UTC',
+          delivery_sla: 'PT1H',
+        },
+        required_finality: 'snapshot',
+        reconciliation_mode: 'delivery_only',
+        reconciliation_status: 'not_required',
+        health: 'complete',
+        production_status: 'published',
+        revision_count: 1,
+        adjustment_count: 0,
+        consumer_status_count: 0,
+        issues: [],
+      },
+      revision: {
+        reporting_revision_id: `runtime-revision-000${index}`,
+        revision_content_sha256: 'a'.repeat(64),
+        report_definition_id: 'runtime-delivery-v1',
+        report_definition_uri: 'https://contracts.example/reporting/runtime-delivery-v1',
+        report_definition_sha256: 'b'.repeat(64),
+        reporting_profile: 'delivery',
+        schema_version: '1.0.0',
+        schema_uri: 'https://contracts.example/reporting/runtime-delivery-v1/schema',
+        schema_sha256: 'c'.repeat(64),
+        schema_dialect: 'https://json-schema.org/draft/2020-12/schema',
+        schema_ref_policy: 'local_fragment_only',
+        account_id: ACCOUNT_ID,
+        media_buy_ids: ['runtime-buy-0001'],
+        coverage: { ...coverage, evaluated_at: periodEnd },
+        period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+        finality: 'snapshot',
+        observed_at: periodEnd,
+        data_through: periodEnd,
+        data_through_precision: 'exact',
+        row_count: 0,
+        control_totals: [],
+        created_at: periodEnd,
+      },
+      expected: {
+        deliveryConfigId: 'runtime-delivery-config',
+        deliveryConfigVersion: 1,
+        reportDefinitionId: 'runtime-delivery-v1',
+        feedPurpose: 'analytics',
+        reportingProfile: 'delivery',
+        mediaBuyIds: ['runtime-buy-0001'],
+        requiredFinality: 'snapshot',
+        reconciliationMode: 'delivery_only',
+        coverageRequirement: 'full',
+        coverage: {
+          status: coverage.status,
+          media_buy_ids: coverage.media_buy_ids,
+          fully_covered_media_buy_ids: coverage.fully_covered_media_buy_ids,
+          partially_covered_media_buy_ids: coverage.partially_covered_media_buy_ids,
+          unsupported_media_buy_ids: coverage.unsupported_media_buy_ids,
+          unknown_media_buy_ids: coverage.unknown_media_buy_ids,
+          package_ids: coverage.package_ids,
+          covered_package_ids: coverage.covered_package_ids,
+          unsupported_package_ids: coverage.unsupported_package_ids,
+          unknown_package_ids: coverage.unknown_package_ids,
+        },
+        reportDefinitionUri: 'https://contracts.example/reporting/runtime-delivery-v1',
+        reportDefinitionSha256: 'b'.repeat(64),
+        schemaVersion: '1.0.0',
+        schemaUri: 'https://contracts.example/reporting/runtime-delivery-v1/schema',
+        schemaSha256: 'c'.repeat(64),
+        schemaDialect: 'https://json-schema.org/draft/2020-12/schema',
+        schemaRefPolicy: 'local_fragment_only',
+        verificationProfile: 'manifest_checksums',
+        periodStart,
+        periodEnd,
+        deliverySlaSeconds: 3_600,
+        automatedRecoveryWindowSeconds: 3_600,
+      },
+    };
+  });
+  return periods;
+}
+
+function revisionLedgerPage(work) {
+  return {
+    ...page({ checkpoint: 'runtime-revision-checkpoint', total: work.length * 2 }),
+    ledger_as_of: '2026-09-05T00:00:00.000Z',
+    scope: {
+      period_start: work[0].obligation.period.start,
+      period_end: work.at(-1).obligation.period.end,
+      all_accessible_media_buys: true,
+      delivery_config_generations: [
+        { delivery_config_id: 'runtime-delivery-config', delivery_config_version: 1, feed_purpose: 'analytics' },
+      ],
+      feed_purposes: ['analytics'],
+      finality: ['snapshot'],
+      scope_closed: true,
+      coverage_complete: true,
+    },
+    periods: work.map(item => item.obligation),
+    revisions: work.map(item => item.revision),
+  };
+}
+
+function exactRevisionResponse(revision, rows = []) {
+  const content = JSON.stringify({
+    control_totals: [],
+    reporting_revision_id: revision.reporting_revision_id,
+    reporting_rows: rows,
+    row_count: rows.length,
+  });
+  const contentSha256 = createHash('sha256').update(content).digest('hex');
+  revision.revision_content_sha256 = contentSha256;
+  return {
+    status: 'completed',
+    reporting_rows: rows,
+    reporting_revision_binding: {
+      reporting_revision_id: revision.reporting_revision_id,
+      row_count: rows.length,
+      control_totals: [],
+      content_sha256: contentSha256,
+    },
+    pagination: { total_count: rows.length, has_more: false },
+  };
+}
+
+function operationStore(events = []) {
+  let active;
+  const records = new Map();
+  return {
+    durability: 'durable',
+    records,
+    async begin(origin) {
+      if (active) throw new Error('durable conflict');
+      active = origin;
+      events.push('begin');
+    },
+    async register(origin, operation) {
+      assert.strictEqual(origin, active);
+      assert.equal(records.has(operation.operationId), false);
+      records.set(operation.operationId, { ...operation });
+      events.push('register:' + operation.kind);
+    },
+    async recordSettlement(origin, id, settlement) {
+      assert.strictEqual(origin, active);
+      const record = records.get(id);
+      assert.equal(record.kind, 'effect');
+      record.settlement = settlement;
+      events.push(settlement.state + ':' + id);
+    },
+    async completeInvocation(origin, id) {
+      assert.strictEqual(origin, active);
+      for (const record of records.values()) {
+        if (record.kind === 'effect' && (!record.settlement || record.settlement.state === 'unresolved')) {
+          throw new Error('unresolved effect');
+        }
+      }
+      records.get(id).closed = true;
+      events.push('invocation-closed');
+    },
+    async complete(origin) {
+      assert.strictEqual(origin, active);
+      for (const record of records.values()) {
+        if (record.kind === 'invocation') assert.equal(record.closed, true);
+        else assert.ok(record.settlement && record.settlement.state !== 'unresolved');
+      }
+      active = undefined;
+      records.clear();
+      events.push('complete');
+    },
+  };
+}
+
+function origin() {
+  return {
+    namespace: 'buyer',
+    consumerScope: 'seller-a',
+    scopeKey: 'scope-a',
+    accountId: ACCOUNT_ID,
+    ownerToken: 'original-owner',
+    generation: 1,
+    accountGenerationToken: 'roster:seller:1',
+    readDeadline: Date.now() + 165000,
+    settlementDeadline: Date.now() + 180000,
+  };
+}
+
+const committed = { state: 'terminal', outcome: 'committed', proof: 'authoritative-receipt' };
+
+function execution(t, store = operationStore(), lease = new AbortController()) {
+  const run = new ReportingCommitExecution(
+    origin(),
+    store,
+    () => lease.signal.throwIfAborted(),
+    () => true,
+    lease.signal
+  );
+  t.after(() => run.dispose());
+  return run;
+}
+
+test('joins nested work and independent settlement after a rejected result', async t => {
+  const events = [];
+  const store = operationStore(events);
+  const run = execution(t, store);
+  await run.begin();
+  const terminal = deferred();
+  const started = deferred();
+  let child;
+  const invocation = run.invoke(undefined, async commit => {
+    child = commit.run('parent', nested => {
+      assert.ok(store.records.has('parent'));
+      void nested.run('child', () => ({ result: Promise.resolve('child'), settle: () => terminal.promise }));
+      started.resolve();
+      return { result: Promise.reject(new Error('ack lost')), settle: async () => committed };
+    });
+    void child.catch(() => {});
+    return 'client returned';
+  });
+  await started.promise;
+  const draining = run.drain();
+  await new Promise(setImmediate);
+  assert.equal(events.includes('invocation-closed'), false);
+  terminal.resolve(committed);
+  await draining;
+  assert.equal(await invocation, 'client returned');
+  await assert.rejects(child, /ack lost/);
+  assert.throws(() => run.assertSettled(), /barrier/);
+  assert.equal(await run.complete(), true);
+  assert.ok(events.indexOf('terminal:child') < events.indexOf('invocation-closed'));
+});
+
+test('submission rejection stays unresolved and blocks a later execution', async t => {
+  const store = operationStore();
+  const run = execution(t, store);
+  await run.begin();
+  await assert.rejects(
+    run.invoke(undefined, commit =>
+      commit.run('unknown-job', () => {
+        throw new Error('submission unknown');
+      })
+    )
+  );
+  await run.drain();
+  assert.deepEqual(store.records.get('unknown-job').settlement, { state: 'unresolved', operationId: 'unknown-job' });
+  assert.equal(await run.complete(), false);
+  const restarted = execution(t, store);
+  await assert.rejects(restarted.begin(), /durable conflict/);
+});
+
+test('terminal unknown closes invocation bookkeeping but cannot clear replay blocking', async t => {
+  const events = [];
+  const store = operationStore(events);
+  const run = execution(t, store);
+  await run.begin();
+  await assert.rejects(
+    run.invoke(undefined, commit =>
+      commit.run('ambiguous-commit', () => ({
+        result: Promise.resolve('not consumption proof'),
+        settle: async () => ({ state: 'terminal', outcome: 'unknown', proof: 'authoritative-quiescence-receipt' }),
+      }))
+    )
+  );
+  await run.drain();
+  assert.ok(events.includes('invocation-closed'));
+  assert.equal(await run.complete(), false);
+  assert.equal(events.includes('complete'), false);
+  assert.equal(store.records.get('ambiguous-commit').settlement.outcome, 'unknown');
+  await assert.rejects(execution(t, store).begin(), /durable conflict/);
+});
+
+test('accepted empty work can register after read cutoff without admitting new reads', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const run = execution(t);
+  await run.begin();
+  run.reserveEmpty('obligation:empty');
+  t.mock.timers.tick(165000);
+  assert.throws(() => run.invoke(undefined, async () => 'not dispatched'), /registration is closed/);
+  await run.invoke(
+    undefined,
+    commit =>
+      commit.run('empty-merge', () => ({
+        result: Promise.resolve('empty committed'),
+        settle: async () => committed,
+      })),
+    ['obligation:empty']
+  );
+  await run.drain();
+  run.assertSettled();
+  assert.equal(await run.complete(), true);
+});
+
+test('loss rejects nested submissions while accepted work still drains', async t => {
+  const lease = new AbortController();
+  const run = execution(t, operationStore(), lease);
+  await run.begin();
+  const terminal = deferred();
+  const started = deferred();
+  let nested;
+  const work = run.invoke(undefined, commit =>
+    commit.run('accepted', child => {
+      nested = child;
+      started.resolve();
+      return { result: Promise.resolve(1), settle: () => terminal.promise };
+    })
+  );
+  await started.promise;
+  lease.abort(new Error('original lease lost'));
+  let dispatched = false;
+  assert.throws(
+    () =>
+      nested.run('later', () => {
+        dispatched = true;
+      }),
+    /original lease lost/
+  );
+  assert.equal(dispatched, false);
+  terminal.resolve(committed);
+  await work;
+  assert.equal(await run.complete(), false);
+});
+
+test('a registered operation not dispatched after the bound remains unresolved', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const store = operationStore();
+  const registered = deferred();
+  const releaseRegistration = deferred();
+  const register = store.register;
+  store.register = async (...args) => {
+    await register(...args);
+    if (args[1].kind === 'effect') {
+      registered.resolve();
+      await releaseRegistration.promise;
+    }
+  };
+  const run = execution(t, store);
+  await run.begin();
+  let dispatched = false;
+  const work = run.invoke(undefined, commit =>
+    commit.run('not-dispatched', () => {
+      dispatched = true;
+    })
+  );
+  const rejected = assert.rejects(work);
+  await registered.promise;
+  t.mock.timers.tick(180000);
+  releaseRegistration.resolve();
+  await rejected;
+  assert.equal(dispatched, false);
+  assert.deepEqual(store.records.get('not-dispatched').settlement, {
+    state: 'unresolved',
+    operationId: 'not-dispatched',
+  });
+  assert.equal(await run.complete(), false);
+});
+
+test('public run retains original lease through the 165s race until the 174s terminal commit', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-09-05T00:00:00Z') });
+  const events = [];
+  const persistence = memoryStorage().consumer;
+  const release = persistence.workLeases.release;
+  persistence.workLeases.release = async lease => {
+    events.push('release');
+    return release(lease);
+  };
+  const work = revisionWork(1);
+  work[0].revision.row_count = 1;
+  const response = exactRevisionResponse(work[0].revision, [{ media_buy_id: 'runtime-buy-0001' }]);
+  const reading = deferred();
+  const started = deferred();
+  let original;
+  const client = {
+    commitCoordination: 'v1',
+    async getReportingStatus() {
+      return revisionLedgerPage(work);
+    },
+    async getMediaBuyDelivery(_params, { commit }) {
+      original = commit.origin;
+      reading.resolve();
+      await new Promise(resolve => setTimeout(resolve, 89000));
+      await commit.run('warehouse-job', context => {
+        assert.strictEqual(context.origin, original);
+        const finished = new Promise(resolve =>
+          setTimeout(() => {
+            events.push('effect-finished');
+            resolve();
+          }, 85000)
+        );
+        started.resolve();
+        return {
+          result: finished,
+          settle: async () => {
+            await finished;
+            return committed;
+          },
+        };
+      });
+      return response;
+    },
+    async commitEmptyRevisions() {
+      return new Map();
+    },
+    async syncReportingReceipts() {
+      return { status: 'completed', results: [] };
+    },
+    async syncReportingStatus() {
+      events.push('status');
+      return { status: 'completed', results: [] };
+    },
+  };
+  const account = {
+    consumerScope: 'seller-a',
+    accountId: ACCOUNT_ID,
+    accountGenerationToken: 'roster:seller:1',
+    reconciliation: {
+      client,
+      request: { account: { account_id: ACCOUNT_ID } },
+      expectedPeriods: work.map(item => item.expected),
+      inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+      ledgerLimits: { maxLoadMs: 180000 },
+    },
+  };
+  const consumer = createReliableReportingConsumerV1({
+    accounts: [account],
+    persistence,
+    ownerToken: 'original-owner',
+    leaseMilliseconds: 120000,
+    runOnStart: false,
+    commitCoordination: { namespace: 'buyer', store: operationStore(events) },
+  });
+  const running = consumer.runAccount(ACCOUNT_ID, 'manual', 'seller-a');
+  const rejected = assert.rejects(running, { code: 'REPORTING_COMMIT_UNCONFIRMED' });
+  await reading.promise;
+  for (const step of [40000, 40000, 9000]) {
+    t.mock.timers.tick(step);
+    await new Promise(setImmediate);
+  }
+  await started.promise;
+  for (const step of [31000, 40000, 6000]) {
+    t.mock.timers.tick(step);
+    await new Promise(setImmediate);
+  }
+  assert.equal(events.includes('release'), false);
+  assert.equal(events.includes('status'), false);
+  assert.equal(events.includes('effect-finished'), false);
+  assert.equal(
+    await persistence.workLeases.claim({ key: account, ownerToken: 'peer-owner', leaseMilliseconds: 120000 }),
+    null
+  );
+  assert.equal(original.ownerToken, 'original-owner');
+  assert.equal(original.generation, 1);
+  assert.equal(original.accountGenerationToken, 'roster:seller:1');
+  assert.ok(Object.isFrozen(original));
+  t.mock.timers.tick(8000);
+  await rejected;
+  assert.ok(events.indexOf('effect-finished') < events.indexOf('release'));
+  const peer = await persistence.workLeases.claim({
+    key: account,
+    ownerToken: 'peer-owner',
+    leaseMilliseconds: 120000,
+  });
+  assert.equal(peer.generation, 2);
+  await persistence.workLeases.release(peer);
+  const firstStop = consumer.stop();
+  assert.strictEqual(consumer.stop(), firstStop);
+  await firstStop;
+});
+
+test('stop callers join the raw invocation, retired generation callback, and safe release', async () => {
+  const events = [];
+  const persistence = memoryStorage().consumer;
+  const release = persistence.workLeases.release;
+  persistence.workLeases.release = async lease => {
+    events.push('release');
+    return release(lease);
+  };
+  const read = deferred();
+  const started = deferred();
+  const callback = deferred();
+  const callbackStarted = deferred();
+  const work = revisionWork(1);
+  const account = {
+    consumerScope: 'seller-a',
+    accountId: ACCOUNT_ID,
+    accountGenerationToken: 'generation-a',
+    reconciliation: {
+      client: {
+        commitCoordination: 'v1',
+        getReportingStatus: async () => {
+          started.resolve();
+          return read.promise;
+        },
+      },
+      request: { account: { account_id: ACCOUNT_ID } },
+      expectedPeriods: [],
+      inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+    },
+  };
+  const consumer = createReliableReportingConsumerV1({
+    accounts: [account],
+    persistence,
+    ownerToken: 'original-owner',
+    runOnStart: false,
+    commitCoordination: { namespace: 'buyer', store: operationStore(events) },
+    onAccountGenerationDrained: async token => {
+      assert.equal(token, 'generation-a');
+      callbackStarted.resolve();
+      await callback.promise;
+    },
+  });
+  const running = assert.rejects(consumer.runAccount(ACCOUNT_ID));
+  await started.promise;
+  consumer.replaceAccounts([]);
+  const stop = consumer.stop();
+  assert.strictEqual(consumer.stop(), stop);
+  let stopped = false;
+  void stop.then(() => {
+    stopped = true;
+  });
+  await new Promise(setImmediate);
+  assert.equal(stopped, false);
+  assert.equal(events.includes('release'), false);
+  read.resolve(revisionLedgerPage(work));
+  await running;
+  await callbackStarted.promise;
+  assert.equal(stopped, false);
+  callback.resolve();
+  await stop;
+  assert.equal(events.at(-1), 'release');
+});
+
+test('an outstanding renewal must settle before proof finalization and release', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-09-05T00:00:00Z') });
+  const persistence = memoryStorage().consumer;
+  const renew = deferred();
+  const renewalStarted = deferred();
+  const read = deferred();
+  const reading = deferred();
+  const events = [];
+  const release = persistence.workLeases.release;
+  persistence.workLeases.release = async lease => {
+    events.push('release');
+    return release(lease);
+  };
+  const originalRenew = persistence.workLeases.renew;
+  persistence.workLeases.renew = async (lease, duration) => {
+    renewalStarted.resolve();
+    await renew.promise;
+    return originalRenew(lease, duration);
+  };
+  const account = {
+    consumerScope: 'seller-a',
+    accountId: ACCOUNT_ID,
+    accountGenerationToken: 'generation-a',
+    reconciliation: {
+      client: {
+        commitCoordination: 'v1',
+        getReportingStatus: async () => {
+          reading.resolve();
+          return read.promise;
+        },
+      },
+      request: { account: { account_id: ACCOUNT_ID } },
+      expectedPeriods: [],
+      inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+      ledgerLimits: { maxLoadMs: 180000 },
+    },
+  };
+  const consumer = createReliableReportingConsumerV1({
+    accounts: [account],
+    persistence,
+    ownerToken: 'original-owner',
+    runOnStart: false,
+    leaseMilliseconds: 120000,
+    commitCoordination: { namespace: 'buyer', store: operationStore(events) },
+    onResult: () => events.push('result'),
+  });
+  const running = consumer.runAccount(ACCOUNT_ID);
+  await reading.promise;
+  t.mock.timers.tick(40000);
+  await renewalStarted.promise;
+  read.resolve(revisionLedgerPage(revisionWork(1)));
+  await new Promise(setImmediate);
+  assert.equal(events.includes('result'), false);
+  assert.equal(events.includes('release'), false);
+  renew.resolve();
+  assert.equal((await running).state, 'reconciled');
+  assert.ok(events.indexOf('result') < events.indexOf('release'));
+  await consumer.stop();
+});

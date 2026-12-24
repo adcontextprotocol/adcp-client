@@ -1,4 +1,9 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import {
+  ReportingCommitExecution,
+  bindReportingCommitExecution,
+  type ReportingCommitCoordinationV1,
+} from './commit-coordination';
 import type { GetReportingStatusRequest } from '../types';
 import type {
   PrincipalChangedWebhook,
@@ -109,6 +114,7 @@ export interface ReliableReportingConsumerPersistenceV1 {
 }
 
 export interface CreateReliableReportingConsumerOptionsV1<TCredential = unknown> {
+  commitCoordination?: ReportingCommitCoordinationV1;
   accounts: readonly ReliableReportingConsumerAccountV1<TCredential>[];
   /** The consumer's durable state. Required without `storage`. */
   persistence?: ReliableReportingConsumerPersistenceV1;
@@ -415,6 +421,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     );
   }
   const options = { ...input, persistence };
+  if (options.commitCoordination) {
+    boundedString(options.commitCoordination.namespace, 'commitCoordination.namespace', 255);
+    if (options.commitCoordination.store.durability !== 'durable') {
+      throw new TypeError('Commit coordination requires durable conflict blocking');
+    }
+  }
   const withLogContext = <T>(context: ReliableReportingConsumerLogContextV1, work: () => Promise<T>): Promise<T> =>
     options.withLogContext ? options.withLogContext(context, work) : work();
   boundedString(options.ownerToken, 'ownerToken', 255);
@@ -441,6 +453,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     },
   };
   const generationReferences = new Map<string, number>();
+  const generationCallbacks = new Set<Promise<unknown>>();
   const retiredGenerations = new Set<string>();
   const notifyGenerationDrained = (token: string): void => {
     if (!retiredGenerations.has(token) || generationReferences.has(token)) return;
@@ -448,9 +461,11 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     try {
       const notification = options.onAccountGenerationDrained?.(token);
       if (notification) {
-        void Promise.resolve(notification).catch(() => {
+        const pending = Promise.resolve(notification).catch(() => {
           console.warn('[adcp/reporting] buyer consumer generation drain observer failed');
         });
+        generationCallbacks.add(pending);
+        void pending.finally(() => generationCallbacks.delete(pending));
       }
     } catch {
       console.warn('[adcp/reporting] buyer consumer generation drain observer failed');
@@ -472,6 +487,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     const nextAccounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
     const nextById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
     for (const account of configured) {
+      if (options.commitCoordination) {
+        boundedString(account.accountGenerationToken, 'accountGenerationToken', 512);
+        if (account.reconciliation.client.commitCoordination !== 'v1') {
+          throw new TypeError('The client must support the v1 commit coordination contract');
+        }
+      }
       boundedString(account.consumerScope, 'consumerScope', 4_096);
       boundedString(account.accountId, 'accountId', 512);
       if (account.accountGenerationToken !== undefined) {
@@ -532,6 +553,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   const shutdownAbort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let tickPromise: Promise<void> | undefined;
+  let stopPromise: Promise<void> | undefined;
   const active = new Map<
     string,
     {
@@ -683,12 +705,13 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     });
     if (!claimedLease) return { ...context, state: 'busy' };
     pausedWalkKeys.delete(accountKey);
-    let lease: ReportingConsumerWorkLeaseV1 = claimedLease;
+    const originalLease = Object.freeze({ ...claimedLease });
+    let lease: ReportingConsumerWorkLeaseV1 = options.commitCoordination ? originalLease : claimedLease;
 
     const leaseAbort = new AbortController();
     const runSignal = AbortSignal.any([leaseAbort.signal, shutdownAbort.signal]);
     let leaseLost = false;
-    let renewing = false;
+    let renewalWork: Promise<void> | undefined;
     let leaseFinished = false;
     let expiryTimer: ReturnType<typeof setTimeout> | undefined;
     const markLeaseLost = (reason: unknown): void => {
@@ -716,34 +739,76 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       );
       expiryTimer.unref?.();
     };
-    const assertLeaseCurrent = (): void => {
-      if (shutdownAbort.signal.aborted) {
-        throw consumerError('WORK_STOPPING', 'reporting consumer is stopping');
-      }
+    const assertLeaseOwned = (): void => {
       if (leaseLost || Date.now() >= Date.parse(lease.expiresAt)) {
         markLeaseLost(consumerError('WORK_LEASE_LOST', 'reporting consumer work lease expired'));
         throw consumerError('WORK_LEASE_LOST', 'reporting consumer work lease was lost');
       }
     };
+    const assertLeaseCurrent = (): void => {
+      if (shutdownAbort.signal.aborted) {
+        throw consumerError('WORK_STOPPING', 'reporting consumer is stopping');
+      }
+      assertLeaseOwned();
+    };
+    const executionStarted = Date.now();
+    const executionBudget = account.reconciliation.ledgerLimits?.maxLoadMs ?? 60_000;
+    const commitExecution = options.commitCoordination
+      ? new ReportingCommitExecution(
+          {
+            namespace: options.commitCoordination.namespace,
+            consumerScope: account.consumerScope,
+            scopeKey: originalLease.scopeKey,
+            accountId: account.accountId,
+            ownerToken: originalLease.ownerToken,
+            generation: originalLease.generation,
+            accountGenerationToken: account.accountGenerationToken!,
+            readDeadline: executionStarted + executionBudget - Math.min(15_000, executionBudget / 12),
+            settlementDeadline: executionStarted + executionBudget,
+          },
+          options.commitCoordination.store,
+          assertLeaseOwned,
+          () => !shutdownAbort.signal.aborted && accounts.get(accountKey) === account,
+          leaseAbort.signal,
+          async () => {
+            await renewalWork;
+          }
+        )
+      : undefined;
     armLeaseExpiry();
     const renewal = setInterval(
-      async () => {
-        if (renewing || leaseLost) return;
-        renewing = true;
-        try {
-          const renewed = await options.persistence.workLeases.renew(lease!, leaseMilliseconds);
-          if (leaseFinished) return;
-          if (!renewed) {
-            markLeaseLost(consumerError('WORK_LEASE_LOST', 'reporting consumer work lease was lost'));
-          } else {
-            lease = renewed;
-            armLeaseExpiry();
+      () => {
+        if (
+          renewalWork ||
+          leaseLost ||
+          leaseFinished ||
+          (commitExecution && Date.now() >= commitExecution.origin.settlementDeadline)
+        )
+          return;
+        renewalWork = (async () => {
+          try {
+            const renewed = await options.persistence.workLeases.renew(lease!, leaseMilliseconds);
+            if (leaseFinished) return;
+            if (
+              !renewed ||
+              (commitExecution &&
+                (leaseLost ||
+                  Date.now() >= Date.parse(lease.expiresAt) ||
+                  renewed.scopeKey !== originalLease.scopeKey ||
+                  renewed.ownerToken !== originalLease.ownerToken ||
+                  renewed.generation !== originalLease.generation))
+            ) {
+              markLeaseLost(consumerError('WORK_LEASE_LOST', 'reporting consumer work lease was lost'));
+            } else {
+              lease = commitExecution ? Object.freeze({ ...originalLease, expiresAt: renewed.expiresAt }) : renewed;
+              armLeaseExpiry();
+            }
+          } catch (error) {
+            markLeaseLost(error);
           }
-        } catch (error) {
-          markLeaseLost(error);
-        } finally {
-          renewing = false;
-        }
+        })().finally(() => {
+          renewalWork = undefined;
+        });
       },
       Math.max(250, Math.floor(leaseMilliseconds / 3))
     );
@@ -776,6 +841,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     };
 
     try {
+      await commitExecution?.begin();
       const previous = await options.persistence.changesCheckpointStore.get(key);
       revisionReadState = await revisionReadStateStore.get(key);
       const incremental =
@@ -801,7 +867,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             runSignal,
             account.accountId,
             undefined,
-            withPageContext
+            withPageContext,
+            commitExecution
           ),
           request: withoutChangesAfter(account.reconciliation.request),
           changesAfter: previous.checkpoint,
@@ -833,6 +900,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           }
         }
         if (delta && !delta.changed) {
+          await commitExecution?.drain();
+          commitExecution?.assertSettled();
           if (leaseLost) return { ...context, state: 'lease_lost' };
           await withPageContext(delta.changesCheckpoint, () =>
             advanceCheckpoint(
@@ -907,7 +976,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
               interruptedRevisionRead ??= reportingRevisionId;
             },
           },
-          withPageContext
+          withPageContext,
+          commitExecution
         ),
         revisionReadAfter: revisionReadState?.revisionReadAfter,
         revisionReadNewest: revisionReadState?.revisionReadNewest,
@@ -967,6 +1037,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           };
         }
       }
+      await commitExecution?.drain();
+      commitExecution?.assertSettled();
       if (shutdownAbort.signal.aborted) {
         await persistInterruptedRevisionRead();
         return { ...context, state: 'stopping' };
@@ -1078,6 +1150,10 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       await invokeHook(completed);
       return completed;
     } catch (error) {
+      await commitExecution?.drain();
+      if (commitExecution) {
+        commitExecution.assertSettled();
+      }
       if (!probeTimedOut && accounts.get(accountKey) === account) completedWalkKeys.delete(accountKey);
       if (shutdownAbort.signal.aborted) {
         await persistInterruptedRevisionRead().catch(async persistenceError => {
@@ -1100,10 +1176,20 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       }
       throw error;
     } finally {
-      leaseFinished = true;
-      clearInterval(renewal);
-      if (expiryTimer) clearTimeout(expiryTimer);
-      await options.persistence.workLeases.release(lease).catch(error => reportError(error, context));
+      try {
+        await commitExecution?.drain();
+        clearInterval(renewal);
+        if (commitExecution) await renewalWork;
+        else leaseFinished = true;
+        if (!commitExecution || (await commitExecution.complete())) {
+          await options.persistence.workLeases.release(lease).catch(error => reportError(error, context));
+        }
+      } finally {
+        leaseFinished = true;
+        clearInterval(renewal);
+        if (expiryTimer) clearTimeout(expiryTimer);
+        commitExecution?.dispose();
+      }
     }
   };
 
@@ -1345,13 +1431,17 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         schedule();
       }
     },
-    async stop() {
-      if (stopped) return;
+    stop() {
+      if (stopPromise) return stopPromise;
       stopped = true;
+      stopPromise = Promise.resolve().then(async () => {
+        await Promise.allSettled([tickPromise]);
+        await Promise.allSettled([...active.values()].map(({ work }) => work));
+        while (generationCallbacks.size) await Promise.allSettled([...generationCallbacks]);
+      });
       shutdownAbort.abort(consumerError('WORK_STOPPING', 'reporting consumer is stopping'));
       if (timer) clearTimeout(timer);
-      await tickPromise;
-      await Promise.allSettled([...active.values()].map(({ work }) => work));
+      return stopPromise;
     },
     replaceAccounts(configured) {
       if (stopped) throw new Error('Reliable reporting consumer is stopped');
@@ -1599,12 +1689,17 @@ function abortableClient(
   revisionReadObserver?: {
     interrupted(reportingRevisionId: string): void;
   },
-  withPageContext?: <T>(cursor: string | undefined, work: () => Promise<T>) => Promise<T>
+  withPageContext?: <T>(cursor: string | undefined, work: () => Promise<T>) => Promise<T>,
+  commitExecution?: ReportingCommitExecution
 ): ReportingReconciliationClient {
   const signal = (callSignal?: AbortSignal): AbortSignal => combineSignals(callSignal, runtimeSignal);
-  return {
+  const wrapped: ReportingReconciliationClient = {
     getReportingStatus: async (params, options) => {
-      const read = () => client.getReportingStatus(params, { ...options, signal: signal(options?.signal) });
+      const read = () => {
+        const callSignal = signal(options?.signal);
+        const call = () => client.getReportingStatus(params, { ...options, signal: callSignal });
+        return commitExecution ? commitExecution.invoke(callSignal, call) : call();
+      };
       const response = await (params.view === 'periods' && withPageContext
         ? withPageContext(params.pagination?.cursor, read)
         : read());
@@ -1634,7 +1729,16 @@ function abortableClient(
           ) => {
             try {
               runtimeSignal.throwIfAborted();
-              const results = await client.commitEmptyRevisions!(entries, { signal: signal(options.signal) });
+              const callSignal = signal(options.signal);
+              const results = await (commitExecution
+                ? commitExecution.invoke(
+                    callSignal,
+                    commit => client.commitEmptyRevisions!(entries, { signal: callSignal, commit }),
+                    entries.map(
+                      entry => `${entry.obligation.reporting_obligation_id}:${entry.revision.reporting_revision_id}`
+                    )
+                  )
+                : client.commitEmptyRevisions!(entries, { signal: callSignal }));
               runtimeSignal.throwIfAborted();
               return results;
             } finally {
@@ -1653,7 +1757,12 @@ function abortableClient(
           ) => {
             runtimeSignal.throwIfAborted();
             try {
-              return await client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) });
+              const callSignal = signal(options?.signal);
+              return await (commitExecution
+                ? commitExecution.invoke(callSignal, commit =>
+                    client.getMediaBuyDelivery!(params, { ...options, signal: callSignal, commit })
+                  )
+                : client.getMediaBuyDelivery!(params, { ...options, signal: callSignal }));
             } finally {
               if (runtimeSignal.aborted) revisionReadObserver?.interrupted(params.reporting_revision_id);
             }
@@ -1661,6 +1770,8 @@ function abortableClient(
         }
       : {}),
   };
+  if (commitExecution) bindReportingCommitExecution(wrapped, commitExecution);
+  return wrapped;
 }
 
 function combineSignals(left: AbortSignal | undefined, right: AbortSignal): AbortSignal {
