@@ -21,8 +21,8 @@
     "@adcp/reporting-storage": {
       "ceiling": {
         "packedBytes": 540000,
-        "unpackedBytes": 2370000,
-        "files": 160
+        "unpackedBytes": 2425000,
+        "files": 161
       },
       "perPullRequest": {
         "packedBytes": 15000,

@@ -354,7 +354,8 @@ export function createSyncReportingStatusHandler<TContext = unknown>(
               status,
               now,
               clockSkewMilliseconds,
-              subscriptionPrincipal
+              subscriptionPrincipal,
+              (context as { signal?: AbortSignal }).signal
             );
           } catch (error) {
             if (!(error instanceof ReportingStatusValidationError)) throw error;
@@ -377,6 +378,17 @@ export function createSyncReportingStatusHandler<TContext = unknown>(
         });
         return completed(results);
       } catch (error) {
+        if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) {
+          return failed(
+            statusIds,
+            'SERVICE_UNAVAILABLE',
+            'Reporting consumer status check is busy. Retry shortly.',
+            undefined,
+            undefined,
+            'transient',
+            5
+          );
+        }
         const conflict = isReportingLedgerErrorNamed(error, 'ReportingConsumerStatusConflictError');
         if (!conflict && !(error instanceof ReportingStatusValidationError)) throw error;
         return failed(
@@ -402,7 +414,8 @@ async function validateStatus(
   status: ReportingConsumerStatusV1,
   now: Date,
   clockSkewMilliseconds = 5 * 60_000,
-  subscriptionPrincipal?: PrincipalRef
+  subscriptionPrincipal?: PrincipalRef,
+  signal?: AbortSignal
 ): Promise<void> {
   if (compareReportingInstantToOffset(status.status_as_of, now.toISOString(), clockSkewMilliseconds) > 0) {
     throw new ReportingStatusValidationError('future status');
@@ -515,7 +528,7 @@ async function validateStatus(
     }
     let page;
     try {
-      page = await store.readSnapshotPage(status.seller_ledger_snapshot_id, accountId, undefined, 1);
+      page = await store.readSnapshotPage(status.seller_ledger_snapshot_id, accountId, undefined, 1, { signal });
     } catch (error) {
       if (!isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError')) throw error;
       throw new ReportingStatusValidationError('snapshot provenance unavailable');
