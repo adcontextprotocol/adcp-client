@@ -241,7 +241,7 @@ export class ReportingCommitExecution {
       return result.value;
     } catch (error) {
       open = false;
-      if (!recorded) await this.record(operationId, { state: 'unresolved', operationId });
+      if (!recorded) await this.record(operationId, { state: 'unresolved', operationId }).catch(() => undefined);
       this.interrupted = true;
       throw error;
     } finally {
@@ -257,47 +257,78 @@ export class ReportingCommitExecution {
 
   invoke<T>(
     signal: AbortSignal | undefined,
-    call: (commit: ReportingCommitHandleV1) => Promise<T>,
-    emptyKeys?: readonly string[]
+    call: (commit: ReportingCommitHandleV1, signal: AbortSignal) => Promise<T>,
+    emptyKeys?: readonly string[],
+    finalization = false
   ): Promise<T> {
-    if (emptyKeys) {
+    if (finalization) {
+      this.assertSettled();
+      if (!this.acceptsReads()) throw new ReportingCommitCoordinationError('Execution admission is closed');
+    } else if (emptyKeys) {
       this.assertSubmission();
       if (this.closed || !emptyKeys.length || emptyKeys.some(key => !this.emptyReservations.has(key))) {
         throw new ReportingCommitCoordinationError('Empty work was not accepted before the read cutoff');
       }
       for (const key of emptyKeys) this.emptyReservations.delete(key);
     } else this.assertRead();
+    const deadline = emptyKeys || finalization ? this.origin.settlementDeadline : this.origin.readDeadline;
+    const cutoff = new AbortController();
+    const timer = setTimeout(
+      () => cutoff.abort(new ReportingCommitCoordinationError('Invocation deadline expired')),
+      Math.max(0, deadline - Date.now())
+    );
+    timer.unref?.();
+    const callSignal = AbortSignal.any([this.controller.signal, cutoff.signal, ...(signal ? [signal] : [])]);
     const operationId = `invocation:${randomUUID()}`;
     let open = true;
     const abort = () => {
       open = false;
       this.interrupted = true;
     };
-    signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
+    callSignal.addEventListener('abort', abort, { once: true });
+    if (callSignal.aborted) abort();
     const handle = this.handle(operationId, () => {
-      if (!open) throw new ReportingCommitCoordinationError('Invocation registration is closed');
+      if (!open || finalization) throw new ReportingCommitCoordinationError('Invocation registration is closed');
       if (!emptyKeys) this.assertRead();
     });
     const work = (async () => {
-      await this.register({ operationId, kind: 'invocation' });
+      let registered = false;
+      let failed = false;
       try {
+        await this.register({ operationId, kind: 'invocation' });
+        registered = true;
         this.assertSubmission();
+        if (!emptyKeys && !finalization) this.assertRead();
+        if (finalization && !this.acceptsReads())
+          throw new ReportingCommitCoordinationError('Execution admission is closed');
         if (!open) throw new ReportingCommitCoordinationError('Invocation was cancelled before dispatch');
-        return await call(handle);
+        return await call(handle, callSignal);
+      } catch (error) {
+        failed = true;
+        if (finalization) this.unresolved = true;
+        throw error;
       } finally {
         open = false;
-        signal?.removeEventListener('abort', abort);
+        clearTimeout(timer);
+        callSignal.removeEventListener('abort', abort);
         await this.joinChildren(operationId);
-        try {
-          await this.store.completeInvocation(this.origin, operationId);
-        } catch (error) {
+        if (finalization && (failed || callSignal.aborted)) {
           this.unresolved = true;
-          throw error;
+        } else if (registered) {
+          try {
+            await this.store.completeInvocation(this.origin, operationId);
+          } catch (error) {
+            this.unresolved = true;
+            if (!failed) throw error;
+          }
         }
       }
     })();
     return this.track(work);
+  }
+
+  finalize<T>(signal: AbortSignal | undefined, call: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return this.invoke(signal, (_commit, callSignal) => call(callSignal), undefined, true);
   }
 
   async drain(): Promise<void> {
@@ -325,7 +356,9 @@ export class ReportingCommitExecution {
       return false;
     }
     this.assertAuthority();
-    await this.store.complete(this.origin);
+    if (!this.completed) await this.store.complete(this.origin);
+    this.assertAuthority();
+    if (this.controller.signal.aborted || Date.now() >= this.origin.settlementDeadline) return false;
     this.completed = true;
     return true;
   }

@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import {
   ReportingCommitExecution,
+  ReportingCommitCoordinationError,
   bindReportingCommitExecution,
   type ReportingCommitCoordinationV1,
 } from './commit-coordination';
@@ -454,6 +455,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   };
   const generationReferences = new Map<string, number>();
   const generationCallbacks = new Set<Promise<unknown>>();
+  const generationHolders = new Set<Promise<void>>();
   const retiredGenerations = new Set<string>();
   const notifyGenerationDrained = (token: string): void => {
     if (!retiredGenerations.has(token) || generationReferences.has(token)) return;
@@ -473,13 +475,21 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   };
   const retainGeneration = (account: ReliableReportingConsumerAccountV1<TCredential>): (() => void) => {
     const token = account.accountGenerationToken;
-    if (token === undefined) return () => undefined;
-    generationReferences.set(token, (generationReferences.get(token) ?? 0) + 1);
+    let release!: () => void;
+    const holder = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    generationHolders.add(holder);
+    if (token !== undefined) generationReferences.set(token, (generationReferences.get(token) ?? 0) + 1);
     return () => {
-      const remaining = generationReferences.get(token)! - 1;
-      if (remaining === 0) generationReferences.delete(token);
-      else generationReferences.set(token, remaining);
-      notifyGenerationDrained(token);
+      if (!generationHolders.delete(holder)) return;
+      if (token !== undefined) {
+        const remaining = generationReferences.get(token)! - 1;
+        if (remaining === 0) generationReferences.delete(token);
+        else generationReferences.set(token, remaining);
+        notifyGenerationDrained(token);
+      }
+      release();
     };
   };
   const replaceAccounts = (configured: readonly ReliableReportingConsumerAccountV1<TCredential>[]): void => {
@@ -830,6 +840,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     };
     const persistInterruptedRevisionRead = async (): Promise<void> => {
       if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
+      assertLeaseOwned();
       await persistRevisionReadState({
         ...revisionReadPosition(revisionReadState),
         ...(revisionReadState?.pendingStatusCursor
@@ -839,6 +850,25 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         ...(revisionReadState?.ledgerWalk ? { ledgerWalk: revisionReadState.ledgerWalk } : {}),
       });
     };
+
+    const finishPositive = async (result: ReliableReportingConsumerRunResultV1) => {
+      await commitExecution?.drain();
+      commitExecution?.assertSettled();
+      if (commitExecution) assertLeaseCurrent();
+      await invokeHook(result);
+      await commitExecution?.drain();
+      commitExecution?.assertSettled();
+      if (commitExecution) {
+        assertLeaseCurrent();
+        if (!(await commitExecution.complete()))
+          throw new ReportingCommitCoordinationError('Coordinated execution did not complete');
+        commitExecution.assertSettled();
+        assertLeaseCurrent();
+      }
+      return result;
+    };
+    let failed = false;
+    let positive = false;
 
     try {
       await commitExecution?.begin();
@@ -918,13 +948,14 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
             state: 'unchanged',
             changesCheckpoint: delta.changesCheckpoint,
           };
-          await invokeHook(unchanged);
-          return unchanged;
+          const result = await finishPositive(unchanged);
+          positive = true;
+          return result;
         }
       }
 
       const subscriptionExpected = account.subscriptionExpectations
-        ? await subscriptionExpectedPeriods(account, runSignal)
+        ? await subscriptionExpectedPeriods(account, runSignal, commitExecution)
         : undefined;
       const expectedPeriods = subscriptionExpected
         ? [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected]
@@ -1147,14 +1178,19 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           completedWalkKeys.add(accountKey);
         }
       }
-      await invokeHook(completed);
-      return completed;
+      const result = await finishPositive(completed);
+      positive = true;
+      return result;
     } catch (error) {
+      failed = true;
       await commitExecution?.drain();
-      if (commitExecution) {
-        commitExecution.assertSettled();
-      }
       if (!probeTimedOut && accounts.get(accountKey) === account) completedWalkKeys.delete(accountKey);
+      if (commitExecution) {
+        await persistInterruptedRevisionRead().catch(async persistenceError => {
+          if (!isReportingConsumerPersistenceConflict(persistenceError)) await reportError(persistenceError, context);
+        });
+        throw error;
+      }
       if (shutdownAbort.signal.aborted) {
         await persistInterruptedRevisionRead().catch(async persistenceError => {
           if (!isReportingConsumerPersistenceConflict(persistenceError)) {
@@ -1181,9 +1217,19 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         clearInterval(renewal);
         if (commitExecution) await renewalWork;
         else leaseFinished = true;
-        if (!commitExecution || (await commitExecution.complete())) {
-          await options.persistence.workLeases.release(lease).catch(error => reportError(error, context));
+        const completed = !commitExecution || (await commitExecution.complete());
+        if (commitExecution && positive && !completed)
+          throw new ReportingCommitCoordinationError('Coordinated execution did not complete');
+        if (completed) {
+          const released = await options.persistence.workLeases.release(lease);
+          if (commitExecution && positive) {
+            commitExecution.assertSettled();
+            if (!released) throw consumerError('WORK_LEASE_LOST', 'The original lease could not be released');
+          }
         }
+      } catch (cleanupError) {
+        if (!failed && commitExecution) throw cleanupError;
+        await reportError(cleanupError, context);
       } finally {
         leaseFinished = true;
         clearInterval(renewal);
@@ -1357,12 +1403,16 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   /** Read the summary view's subscription_coverage and ask the account for its expectations. */
   const subscriptionExpectedPeriods = async (
     account: ReliableReportingConsumerAccountV1<TCredential>,
-    signal: AbortSignal
+    signal: AbortSignal,
+    commitExecution?: ReportingCommitExecution
   ): Promise<ExpectedReportingPeriod[]> => {
     const response = (await abortableClient(
       account.reconciliation.client,
       signal,
-      account.accountId
+      account.accountId,
+      undefined,
+      undefined,
+      commitExecution
     ).getReportingStatus(
       { ...withoutChangesAfter(account.reconciliation.request), view: 'summary' } as GetReportingStatusRequest,
       { signal }
@@ -1437,6 +1487,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       stopPromise = Promise.resolve().then(async () => {
         await Promise.allSettled([tickPromise]);
         await Promise.allSettled([...active.values()].map(({ work }) => work));
+        while (generationHolders.size) await Promise.allSettled([...generationHolders]);
         while (generationCallbacks.size) await Promise.allSettled([...generationCallbacks]);
       });
       shutdownAbort.abort(consumerError('WORK_STOPPING', 'reporting consumer is stopping'));
@@ -1697,8 +1748,11 @@ function abortableClient(
     getReportingStatus: async (params, options) => {
       const read = () => {
         const callSignal = signal(options?.signal);
-        const call = () => client.getReportingStatus(params, { ...options, signal: callSignal });
-        return commitExecution ? commitExecution.invoke(callSignal, call) : call();
+        const call = (boundedSignal: AbortSignal) =>
+          client.getReportingStatus(params, { ...options, signal: boundedSignal });
+        return commitExecution
+          ? commitExecution.invoke(callSignal, (_commit, boundedSignal) => call(boundedSignal))
+          : call(callSignal);
       };
       const response = await (params.view === 'periods' && withPageContext
         ? withPageContext(params.pagination?.cursor, read)
@@ -1711,14 +1765,23 @@ function abortableClient(
       }
       return response;
     },
-    syncReportingReceipts: (params, options) =>
-      client.syncReportingReceipts(params, { ...options, signal: signal(options?.signal) }),
+    syncReportingReceipts: (params, options) => {
+      const callSignal = signal(options?.signal);
+      const call = (boundedSignal: AbortSignal) =>
+        client.syncReportingReceipts(params, { ...options, signal: boundedSignal });
+      return commitExecution ? commitExecution.finalize(callSignal, call) : call(callSignal);
+    },
     ...(client.syncReportingStatus
       ? {
           syncReportingStatus: (
             params: Parameters<NonNullable<typeof client.syncReportingStatus>>[0],
             options?: { signal?: AbortSignal }
-          ) => client.syncReportingStatus!(params, { ...options, signal: signal(options?.signal) }),
+          ) => {
+            const callSignal = signal(options?.signal);
+            const call = (boundedSignal: AbortSignal) =>
+              client.syncReportingStatus!(params, { ...options, signal: boundedSignal });
+            return commitExecution ? commitExecution.finalize(callSignal, call) : call(callSignal);
+          },
         }
       : {}),
     ...(client.commitEmptyRevisions
@@ -1727,13 +1790,16 @@ function abortableClient(
             entries: Parameters<NonNullable<typeof client.commitEmptyRevisions>>[0],
             options: { signal: AbortSignal }
           ) => {
+            let callSignal = signal(options.signal);
             try {
               runtimeSignal.throwIfAborted();
-              const callSignal = signal(options.signal);
               const results = await (commitExecution
                 ? commitExecution.invoke(
                     callSignal,
-                    commit => client.commitEmptyRevisions!(entries, { signal: callSignal, commit }),
+                    (commit, boundedSignal) => {
+                      callSignal = boundedSignal;
+                      return client.commitEmptyRevisions!(entries, { signal: boundedSignal, commit });
+                    },
                     entries.map(
                       entry => `${entry.obligation.reporting_obligation_id}:${entry.revision.reporting_revision_id}`
                     )
@@ -1742,7 +1808,7 @@ function abortableClient(
               runtimeSignal.throwIfAborted();
               return results;
             } finally {
-              if (runtimeSignal.aborted && entries.length) {
+              if (callSignal.aborted && entries.length) {
                 revisionReadObserver?.interrupted(entries[0]!.revision.reporting_revision_id);
               }
             }
@@ -1756,15 +1822,16 @@ function abortableClient(
             options?: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[1]
           ) => {
             runtimeSignal.throwIfAborted();
+            let callSignal = signal(options?.signal);
             try {
-              const callSignal = signal(options?.signal);
               return await (commitExecution
-                ? commitExecution.invoke(callSignal, commit =>
-                    client.getMediaBuyDelivery!(params, { ...options, signal: callSignal, commit })
-                  )
+                ? commitExecution.invoke(callSignal, (commit, boundedSignal) => {
+                    callSignal = boundedSignal;
+                    return client.getMediaBuyDelivery!(params, { ...options, signal: boundedSignal, commit });
+                  })
                 : client.getMediaBuyDelivery!(params, { ...options, signal: callSignal }));
             } finally {
-              if (runtimeSignal.aborted) revisionReadObserver?.interrupted(params.reporting_revision_id);
+              if (callSignal.aborted) revisionReadObserver?.interrupted(params.reporting_revision_id);
             }
           },
         }

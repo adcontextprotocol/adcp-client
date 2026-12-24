@@ -1791,7 +1791,7 @@ async function walkReportingLedger(
     resumed = undefined;
     persistedWalk = false;
   }
-  const deadline = Date.now() + maxLoadMs;
+  const deadline = Math.min(Date.now() + maxLoadMs, reportingCommitExecution(client)?.origin.readDeadline ?? Infinity);
   for (let restart = 0; restart <= maxSnapshotRestarts; restart += 1) {
     try {
       const obligations = new Map<string, ManagedReportingObligation>();
@@ -4562,6 +4562,7 @@ function assignReadTurns(
 export async function reconcileReporting<TCredential = unknown>(
   options: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
+  const coordinated = reportingCommitExecution(options.client);
   if (
     !options.inspect &&
     (!options.resourceReader || !options.manifestInspectorOptions?.referenceAllowedOrigins?.length)
@@ -4757,7 +4758,7 @@ export async function reconcileReporting<TCredential = unknown>(
       const decision = options.evaluateAdjustment
         ? await callBeforeDeadline(
             signal => Promise.resolve(options.evaluateAdjustment!({ adjustment, revision, signal })),
-            Date.now() + adjustmentPolicyTimeoutMs,
+            Math.min(Date.now() + adjustmentPolicyTimeoutMs, coordinated?.origin.readDeadline ?? Infinity),
             'ADJUSTMENT_POLICY_TIMEOUT',
             'reporting adjustment policy decision timed out'
           )
@@ -4805,7 +4806,8 @@ export async function reconcileReporting<TCredential = unknown>(
   }
 
   for (const submission of pendingSubmissions) {
-    const receiptDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
+    const receiptDeadline =
+      coordinated?.origin.settlementDeadline ?? Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
     const response = await callBeforeDeadline(
       signal =>
         options.client.syncReportingReceipts(
@@ -4840,7 +4842,8 @@ export async function reconcileReporting<TCredential = unknown>(
       );
   }
   for (const submission of pendingAdjustmentSubmissions) {
-    const receiptDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
+    const receiptDeadline =
+      coordinated?.origin.settlementDeadline ?? Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
     const response = await callBeforeDeadline(
       signal =>
         options.client.syncReportingReceipts(
@@ -4914,7 +4917,6 @@ export async function reconcileReporting<TCredential = unknown>(
   // advertised bytes the buyer could not consume, and a buyer that stopped
   // reading to stay inside its own limit has not established that.
   const revisionBudgetMs = options.ledgerLimits?.maxLoadMs ?? 60_000;
-  const coordinated = reportingCommitExecution(options.client);
   const revisionDeadline = coordinated?.origin.settlementDeadline ?? Date.now() + revisionBudgetMs;
   const readDeadline =
     coordinated?.origin.readDeadline ??
@@ -5193,6 +5195,7 @@ export async function reconcileReporting<TCredential = unknown>(
     await flushAtReadCutoff();
   }
   if (emptyCommits?.pending()) await emptyCommits.flush();
+  let consumerStatusPending = coordinated ? await readReportingConsumerStatusPending(options) : undefined;
   await coordinated?.drain();
   coordinated?.assertSettled();
   const consumerStatuses = attested;
@@ -5283,13 +5286,10 @@ export async function reconcileReporting<TCredential = unknown>(
     owed.push(plan);
   }
   if (owed.length > 0 && options.client.syncReportingStatus) {
-    // One batch per request, up to the schema's maxItems, each with its own
-    // budget — matching the receipt path. A single budget shared across every
-    // batch exhausts mid-loop on a backlog first run, which is precisely when
-    // there are most statuses to post.
     for (let offset = 0; offset < owed.length; offset += CONSUMER_STATUS_BATCH_MAX) {
       const batch = owed.slice(offset, offset + CONSUMER_STATUS_BATCH_MAX);
-      const deadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
+      const deadline =
+        coordinated?.origin.settlementDeadline ?? Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
       // A statement already built for this exact claim is replayed verbatim.
       // Rebuilding it would re-derive `status_as_of` from the buyer's clock,
       // and a body that changed under a stable claim is what turns a retry into
@@ -5424,7 +5424,7 @@ export async function reconcileReporting<TCredential = unknown>(
 
   for (const { key, pending } of confirmed) await options.pendingConsumerStatusStore?.clear(key, pending);
 
-  const consumerStatusPending = await readReportingConsumerStatusPending(options);
+  if (!coordinated) consumerStatusPending = await readReportingConsumerStatusPending(options);
 
   return {
     ...evaluated,
@@ -6328,6 +6328,10 @@ async function readReportingConsumerStatusPending<TCredential>(
   // the client only carries `syncReportingStatus` for such a seller. Skipping
   // otherwise avoids an unconditional extra round trip for every adopter.
   if (!options.client.syncReportingStatus) return undefined;
+  const deadline =
+    reportingCommitExecution(options.client)?.origin.readDeadline ??
+    Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
+  if (Date.now() >= deadline) return undefined;
   // The summary view forbids `health` and `changes_after`, and `pagination` /
   // `reporting_revision_id` are periods/revision concerns. Spreading the
   // periods request wholesale made the call fail exactly on the incremental
@@ -6346,7 +6350,7 @@ async function readReportingConsumerStatusPending<TCredential>(
           { ...(summaryRequest as unknown as GetReportingStatusRequest), view: 'summary' },
           { signal }
         ),
-      Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000),
+      deadline,
       'CONSUMER_STATUS_PENDING_READ_FAILED',
       'summary get_reporting_status exceeded the reporting request deadline'
     );

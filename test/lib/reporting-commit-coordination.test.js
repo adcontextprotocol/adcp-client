@@ -518,6 +518,10 @@ test('public run retains original lease through the 165s race until the 174s ter
   assert.ok(Object.isFrozen(original));
   t.mock.timers.tick(8000);
   await rejected;
+  assert.equal(
+    (await persistence.revisionReadStateStore.get(account)).retryRevisionId,
+    work[0].revision.reporting_revision_id
+  );
   assert.ok(events.indexOf('effect-finished') < events.indexOf('release'));
   const peer = await persistence.workLeases.claim({
     key: account,
@@ -652,4 +656,302 @@ test('an outstanding renewal must settle before proof finalization and release',
   assert.equal((await running).state, 'reconciled');
   assert.ok(events.indexOf('result') < events.indexOf('release'));
   await consumer.stop();
+});
+
+function coordinatedRuntime(client, options = {}) {
+  const persistence = memoryStorage().consumer;
+  const events = [];
+  const store = operationStore(events);
+  const work = revisionWork(1);
+  const account = {
+    consumerScope: 'seller-a',
+    accountId: ACCOUNT_ID,
+    accountGenerationToken: 'generation-a',
+    reconciliation: {
+      client: { commitCoordination: 'v1', getReportingStatus: async () => revisionLedgerPage(work), ...client },
+      request: { account: { account_id: ACCOUNT_ID } },
+      expectedPeriods: [],
+      inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+      ledgerLimits: { maxLoadMs: 180000 },
+    },
+  };
+  const consumer = createReliableReportingConsumerV1({
+    accounts: [account],
+    persistence,
+    ownerToken: 'original-owner',
+    runOnStart: false,
+    leaseMilliseconds: 300000,
+    commitCoordination: { namespace: 'buyer', store },
+    onResult: () => events.push('result'),
+    ...options,
+  });
+  return { consumer, account, persistence, events, store, work };
+}
+
+for (const mode of ['unchanged', 'reconciled']) {
+  test(`a ${mode} checkpoint crossing the bound cannot return success or acknowledge notification`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-09-05T00:00:00Z') });
+    const fixture = coordinatedRuntime(
+      mode === 'unchanged' ? { getReportingStatus: async () => page({ checkpoint: 'after', total: 0 }) } : {}
+    );
+    const { consumer, account, persistence, events } = fixture;
+    if (mode === 'unchanged') await persistence.changesCheckpointStore.compareAndSet(account, null, 'before');
+    const cas = persistence.changesCheckpointStore.compareAndSet;
+    persistence.changesCheckpointStore.compareAndSet = async (...args) => {
+      const result = await cas(...args);
+      t.mock.timers.tick(180001);
+      return result;
+    };
+    const marked = t.mock.method(persistence.notifications, 'markProcessed');
+    await assert.rejects(
+      consumer.handleAuthenticatedNotification(
+        {
+          notification_type: 'reporting.ledger_changed',
+          account_id: ACCOUNT_ID,
+          idempotency_key: 'notification-crossed-bound',
+        },
+        { consumerScope: account.consumerScope }
+      ),
+      { code: 'REPORTING_COMMIT_UNCONFIRMED' }
+    );
+    assert.equal(events.includes('result'), false);
+    assert.equal(marked.mock.callCount(), 0);
+    assert.equal(events.includes('complete'), false);
+    await consumer.stop();
+  });
+}
+
+test('renewal loss during onResult cannot survive as a positive notification result', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-09-05T00:00:00Z') });
+  const { consumer, account, persistence, events } = coordinatedRuntime(
+    {},
+    {
+      leaseMilliseconds: 1000,
+      onResult: async () => {
+        t.mock.timers.tick(333);
+        await new Promise(setImmediate);
+      },
+    }
+  );
+  persistence.workLeases.renew = async () => null;
+  const marked = t.mock.method(persistence.notifications, 'markProcessed');
+  await assert.rejects(
+    consumer.handleAuthenticatedNotification(
+      {
+        notification_type: 'reporting.status_changed',
+        account_id: ACCOUNT_ID,
+        idempotency_key: 'notification-lost-in-hook',
+      },
+      { consumerScope: account.consumerScope }
+    ),
+    { code: 'WORK_LEASE_LOST' }
+  );
+  assert.equal(marked.mock.callCount(), 0);
+  assert.equal(events.includes('complete'), false);
+  await consumer.stop();
+});
+
+for (const condition of ['cutoff', 'replacement']) {
+  test(`subscription summary cannot dispatch after ${condition}`, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-09-05T00:00:00Z') });
+    let calls = 0;
+    const { consumer, account, persistence } = coordinatedRuntime({
+      getReportingStatus: async () => {
+        calls++;
+        throw new Error('unexpected dispatch');
+      },
+    });
+    account.subscriptionExpectations = async () => [];
+    persistence.changesCheckpointStore.get = async () => {
+      if (condition === 'cutoff') t.mock.timers.tick(165000);
+      else consumer.replaceAccounts([{ ...account, accountGenerationToken: 'replacement' }]);
+      return undefined;
+    };
+    await assert.rejects(consumer.runAccount(ACCOUNT_ID), { code: 'REPORTING_COMMIT_UNCONFIRMED' });
+    assert.equal(calls, 0);
+    await consumer.stop();
+  });
+}
+
+test('optional pending count is read before admission seals', async () => {
+  const work = revisionWork(1);
+  const { consumer } = coordinatedRuntime({
+    getReportingStatus: async ({ view }) =>
+      view === 'summary'
+        ? { status: 'completed', account_id: ACCOUNT_ID, obligation_counts: { consumer_status_pending: 7 } }
+        : revisionLedgerPage(work),
+    syncReportingStatus: async () => ({ status: 'completed', results: [] }),
+  });
+  const result = await consumer.runAccount(ACCOUNT_ID);
+  assert.equal(result.reconciliation.consumerStatusPending, 7);
+  await consumer.stop();
+});
+
+test('a timed-out raw status write remains joined by stop and cannot clear durable blocking', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-09-05T00:00:00Z') });
+  const work = revisionWork(1);
+  const response = exactRevisionResponse(work[0].revision);
+  const writing = deferred();
+  const finish = deferred();
+  let writeSignal;
+  const { consumer, account, persistence, events } = coordinatedRuntime({
+    getReportingStatus: async ({ view }) =>
+      view === 'summary'
+        ? { status: 'completed', account_id: ACCOUNT_ID, obligation_counts: { consumer_status_pending: 0 } }
+        : revisionLedgerPage(work),
+    getMediaBuyDelivery: async (_params, { commit }) =>
+      commit.run('consumed', () => ({ result: Promise.resolve(response), settle: async () => committed })),
+    syncReportingStatus: async (_params, { signal }) => {
+      writeSignal = signal;
+      writing.resolve();
+      return finish.promise;
+    },
+  });
+  account.reconciliation.expectedPeriods = work.map(item => item.expected);
+  const rejected = assert.rejects(consumer.runAccount(ACCOUNT_ID));
+  await writing.promise;
+  t.mock.timers.tick(180001);
+  const stop = consumer.stop();
+  let stopped = false;
+  void stop.then(() => {
+    stopped = true;
+  });
+  await new Promise(setImmediate);
+  assert.equal(writeSignal.aborted, true);
+  assert.equal(stopped, false);
+  assert.equal(events.includes('complete'), false);
+  finish.resolve({ status: 'completed', results: [] });
+  await rejected;
+  await stop;
+  assert.equal(events.includes('complete'), false);
+  assert.equal(await persistence.changesCheckpointStore.get(account), undefined);
+});
+
+test('stop waits for a retired generation held by a failed notification joiner', async () => {
+  const read = deferred();
+  const started = deferred();
+  const errorStarted = deferred();
+  const finishError = deferred();
+  const callbackStarted = deferred();
+  const finishCallback = deferred();
+  const failure = new Error('original transport failure');
+  const { consumer, account } = coordinatedRuntime(
+    {
+      getReportingStatus: async () => {
+        started.resolve();
+        return read.promise;
+      },
+    },
+    {
+      onError: async error => {
+        assert.strictEqual(error, failure);
+        errorStarted.resolve();
+        await finishError.promise;
+      },
+      onAccountGenerationDrained: async () => {
+        callbackStarted.resolve();
+        await finishCallback.promise;
+      },
+    }
+  );
+  const running = assert.rejects(consumer.runAccount(ACCOUNT_ID), error => error === failure);
+  await started.promise;
+  const joined = consumer.handleAuthenticatedNotification(
+    {
+      notification_type: 'reporting.status_changed',
+      account_id: ACCOUNT_ID,
+      idempotency_key: 'notification-join-failed',
+    },
+    { consumerScope: account.consumerScope }
+  );
+  await new Promise(setImmediate);
+  consumer.replaceAccounts([]);
+  read.reject(failure);
+  await running;
+  await errorStarted.promise;
+  const stop = consumer.stop();
+  let stopped = false;
+  void stop.then(() => {
+    stopped = true;
+  });
+  await new Promise(setImmediate);
+  assert.equal(stopped, false);
+  finishError.resolve();
+  await callbackStarted.promise;
+  assert.equal(stopped, false);
+  finishCallback.resolve();
+  assert.equal(await joined, null);
+  await stop;
+});
+
+test('a later status batch cannot dispatch after the original settlement deadline', async t => {
+  const now = Date.parse('2026-09-05T00:00:00Z');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now });
+  const work = revisionWork(101, 3600000, now - 102 * 3600000);
+  const responses = new Map(
+    work.map(({ revision }) => [revision.reporting_revision_id, exactRevisionResponse(revision)])
+  );
+  let calls = 0;
+  const { consumer, account, persistence, events } = coordinatedRuntime({
+    getReportingStatus: async ({ view }) =>
+      view === 'summary'
+        ? { status: 'completed', account_id: ACCOUNT_ID, obligation_counts: { consumer_status_pending: 101 } }
+        : revisionLedgerPage(work),
+    getMediaBuyDelivery: async ({ reporting_revision_id }) => responses.get(reporting_revision_id),
+    syncReportingStatus: async ({ statuses }) => {
+      calls++;
+      return {
+        status: 'completed',
+        results: statuses.map(status => ({
+          result: 'recorded',
+          consumer_status: { ...status, recorded_at: new Date(now).toISOString() },
+        })),
+      };
+    },
+  });
+  account.reconciliation.expectedPeriods = work.map(item => item.expected);
+  const put = persistence.pendingConsumerStatusStore.put;
+  let pending = 0;
+  persistence.pendingConsumerStatusStore.put = async (...args) => {
+    await put(...args);
+    if (++pending === 101) t.mock.timers.tick(180001);
+  };
+  await assert.rejects(consumer.runAccount(ACCOUNT_ID), { code: 'REPORTING_COMMIT_UNCONFIRMED' });
+  assert.equal(pending, 101);
+  assert.equal(calls, 1);
+  assert.equal(events.includes('result'), false);
+  assert.equal(events.includes('complete'), false);
+  await consumer.stop();
+});
+
+test('shutdown persists the interrupted revision after accepted commit work settles', async () => {
+  const started = deferred();
+  const finish = deferred();
+  const work = revisionWork(1);
+  const response = exactRevisionResponse(work[0].revision);
+  const { consumer, account, persistence, events } = coordinatedRuntime({
+    getMediaBuyDelivery: async (_params, { commit }) =>
+      commit.run('shutdown-commit', () => {
+        started.resolve();
+        return {
+          result: finish.promise.then(() => response),
+          settle: async () => {
+            await finish.promise;
+            return committed;
+          },
+        };
+      }),
+  });
+  account.reconciliation.expectedPeriods = work.map(item => item.expected);
+  const rejected = assert.rejects(consumer.runAccount(ACCOUNT_ID));
+  await started.promise;
+  const stop = consumer.stop();
+  finish.resolve();
+  await rejected;
+  await stop;
+  assert.equal(
+    (await persistence.revisionReadStateStore.get(account)).retryRevisionId,
+    work[0].revision.reporting_revision_id
+  );
+  assert.equal(events.includes('result'), false);
 });

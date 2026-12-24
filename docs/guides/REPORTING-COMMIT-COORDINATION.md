@@ -97,6 +97,16 @@ the timeout as successful consumption. Outstanding renewal is joined before
 finalization; late or identity-changing renewal fails closed. Concurrent stop
 callers share completion, including retired-generation callbacks.
 
+Subscription and optional pending-count summaries share the original read cutoff;
+the optional count is sampled before read admission closes, before status writes.
+Receipt and status submissions share the original settlement cutoff and retain
+their raw promises through drain. A failed or aborted submission leaves its
+durable invocation open for adapter-owned reconciliation; client rejection does
+not certify that the remote write stopped. Positive account results require
+successful coordinated completion and a current original lease after awaited
+finalization. Failure paths retain fenced retry state before propagating the
+original error. Stop also joins generation holders awaiting error callbacks.
+
 At the settlement bound the SDK stops submissions and further renewal attempts.
 It does not race away from pending client promises or settlement callbacks.
 Unresolved durable registrations continue blocking across expiry/restart;
