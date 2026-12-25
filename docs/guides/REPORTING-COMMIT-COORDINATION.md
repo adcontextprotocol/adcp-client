@@ -100,12 +100,18 @@ callers share completion, including retired-generation callbacks.
 Subscription and optional pending-count summaries share the original read cutoff;
 the optional count is sampled before read admission closes, before status writes.
 Receipt and status submissions share the original settlement cutoff and retain
-their raw promises through drain. A failed or aborted submission leaves its
-durable invocation open for adapter-owned reconciliation; client rejection does
-not certify that the remote write stopped. Positive account results require
+their raw promises through acknowledgement validation and drain. Failed,
+aborted or ambiguously acknowledged submissions leave their durable invocation
+open for adapter-owned reconciliation. Confirmed entries in a partial status
+batch remain recorded; an ambiguous sibling prevents positive acknowledgement.
+Client rejection does not certify that the remote write stopped. The optional
+count read is still joined when it times out but does not fail settled work.
+Positive account results require
 successful coordinated completion and a current original lease after awaited
 finalization. Failure paths retain fenced retry state before propagating the
-original error. Stop also joins generation holders awaiting error callbacks.
+original error. A rejected durable completion is shared with cleanup and never
+automatically attempted again. Stop also joins generation holders awaiting error
+callbacks.
 
 At the settlement bound the SDK stops submissions and further renewal attempts.
 It does not race away from pending client promises or settlement callbacks.

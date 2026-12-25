@@ -82,6 +82,7 @@ export class ReportingCommitExecution {
   private readonly operationIds = new Set<string>();
   private readonly children = new Map<string, Set<Promise<unknown>>>();
   private readonly emptyReservations = new Set<string>();
+  private readonly optionalReads = new WeakSet<AbortSignal>();
   private readonly deadlineTimer: ReturnType<typeof setTimeout>;
   private closed = false;
   private unresolved = false;
@@ -89,6 +90,7 @@ export class ReportingCommitExecution {
   private interrupted = false;
   private begun = false;
   private completed = false;
+  private completionAttempt: Promise<void> | undefined;
 
   constructor(
     origin: ReportingCommitOriginV1,
@@ -255,11 +257,21 @@ export class ReportingCommitExecution {
     this.emptyReservations.add(key);
   }
 
+  optionalReadSignal(signal: AbortSignal): AbortSignal {
+    this.optionalReads.add(signal);
+    return signal;
+  }
+
+  isOptionalRead(signal?: AbortSignal): boolean {
+    return signal !== undefined && this.optionalReads.has(signal);
+  }
+
   invoke<T>(
     signal: AbortSignal | undefined,
     call: (commit: ReportingCommitHandleV1, signal: AbortSignal) => Promise<T>,
     emptyKeys?: readonly string[],
-    finalization = false
+    finalization = false,
+    optionalRead = false
   ): Promise<T> {
     if (finalization) {
       this.assertSettled();
@@ -283,7 +295,7 @@ export class ReportingCommitExecution {
     let open = true;
     const abort = () => {
       open = false;
-      this.interrupted = true;
+      if (!optionalRead) this.interrupted = true;
     };
     callSignal.addEventListener('abort', abort, { once: true });
     if (callSignal.aborted) abort();
@@ -356,7 +368,8 @@ export class ReportingCommitExecution {
       return false;
     }
     this.assertAuthority();
-    if (!this.completed) await this.store.complete(this.origin);
+    this.completionAttempt ??= Promise.resolve().then(() => this.store.complete(this.origin));
+    await this.completionAttempt;
     this.assertAuthority();
     if (this.controller.signal.aborted || Date.now() >= this.origin.settlementDeadline) return false;
     this.completed = true;

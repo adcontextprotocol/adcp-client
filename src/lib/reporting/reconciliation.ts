@@ -1277,6 +1277,30 @@ async function callBeforeDeadline<T>(
   }
 }
 
+async function callReportingFinalization<T>(
+  client: ReportingReconciliationClient,
+  operation: (signal: AbortSignal) => Promise<T>,
+  deadline: number,
+  code: string,
+  message: string,
+  validate: (response: T) => void
+): Promise<T> {
+  return callBeforeDeadline(
+    signal => {
+      const submit = async (boundedSignal: AbortSignal) => {
+        const response = await operation(boundedSignal);
+        validate(response);
+        return response;
+      };
+      const execution = reportingCommitExecution(client);
+      return execution ? execution.finalize(signal, submit) : submit(signal);
+    },
+    deadline,
+    code,
+    message
+  );
+}
+
 function canonical(value: unknown): string {
   return canonicalize(value);
 }
@@ -4808,7 +4832,8 @@ export async function reconcileReporting<TCredential = unknown>(
   for (const submission of pendingSubmissions) {
     const receiptDeadline =
       coordinated?.origin.settlementDeadline ?? Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
-    const response = await callBeforeDeadline(
+    await callReportingFinalization(
+      options.client,
       signal =>
         options.client.syncReportingReceipts(
           {
@@ -4820,31 +4845,34 @@ export async function reconcileReporting<TCredential = unknown>(
         ),
       receiptDeadline,
       'RECEIPT_WRITE_FAILED',
-      'sync_reporting_receipts exceeded the reporting request deadline'
+      'sync_reporting_receipts exceeded the reporting request deadline',
+      response => {
+        const results = response.status === 'completed' && Array.isArray(response.results) ? response.results : [];
+        const result = results[0] as { result?: string; receipt?: ReportingReceipt } | undefined;
+        const acknowledgedReceipt = result?.receipt;
+        const withoutReceivedAt = (receipt: ReportingReceipt): Omit<ReportingReceipt, 'received_at'> => {
+          const { received_at: _receivedAt, ...immutable } = receipt;
+          return immutable;
+        };
+        if (
+          results.length !== 1 ||
+          !result ||
+          !['recorded', 'unchanged'].includes(result.result ?? '') ||
+          !acknowledgedReceipt ||
+          !same(withoutReceivedAt(acknowledgedReceipt), withoutReceivedAt(submission.receipt))
+        )
+          throw new ReportingReconciliationError(
+            'RECEIPT_WRITE_FAILED',
+            'seller did not return one matching successful receipt acknowledgement'
+          );
+      }
     );
-    const results = response.status === 'completed' && Array.isArray(response.results) ? response.results : [];
-    const result = results[0] as { result?: string; receipt?: ReportingReceipt } | undefined;
-    const acknowledgedReceipt = result?.receipt;
-    const withoutReceivedAt = (receipt: ReportingReceipt): Omit<ReportingReceipt, 'received_at'> => {
-      const { received_at: _receivedAt, ...immutable } = receipt;
-      return immutable;
-    };
-    if (
-      results.length !== 1 ||
-      !result ||
-      !['recorded', 'unchanged'].includes(result.result ?? '') ||
-      !acknowledgedReceipt ||
-      !same(withoutReceivedAt(acknowledgedReceipt), withoutReceivedAt(submission.receipt))
-    )
-      throw new ReportingReconciliationError(
-        'RECEIPT_WRITE_FAILED',
-        'seller did not return one matching successful receipt acknowledgement'
-      );
   }
   for (const submission of pendingAdjustmentSubmissions) {
     const receiptDeadline =
       coordinated?.origin.settlementDeadline ?? Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
-    const response = await callBeforeDeadline(
+    await callReportingFinalization(
+      options.client,
       signal =>
         options.client.syncReportingReceipts(
           {
@@ -4856,29 +4884,31 @@ export async function reconcileReporting<TCredential = unknown>(
         ),
       receiptDeadline,
       'RECEIPT_WRITE_FAILED',
-      'sync_reporting_receipts exceeded the reporting adjustment receipt deadline'
+      'sync_reporting_receipts exceeded the reporting adjustment receipt deadline',
+      response => {
+        const results = response.status === 'completed' && Array.isArray(response.results) ? response.results : [];
+        const result = results[0] as { result?: string; adjustment_receipt?: ReportingAdjustmentReceipt } | undefined;
+        const acknowledgedReceipt = result?.adjustment_receipt;
+        const withoutReceivedAt = (
+          receipt: ReportingAdjustmentReceipt
+        ): Omit<ReportingAdjustmentReceipt, 'received_at'> => {
+          const { received_at: _receivedAt, ...immutable } = receipt;
+          return immutable;
+        };
+        if (
+          results.length !== 1 ||
+          !result ||
+          !['recorded', 'unchanged'].includes(result.result ?? '') ||
+          !acknowledgedReceipt ||
+          !same(withoutReceivedAt(acknowledgedReceipt), withoutReceivedAt(submission.receipt))
+        ) {
+          throw new ReportingReconciliationError(
+            'RECEIPT_WRITE_FAILED',
+            'seller did not return one matching successful adjustment receipt acknowledgement'
+          );
+        }
+      }
     );
-    const results = response.status === 'completed' && Array.isArray(response.results) ? response.results : [];
-    const result = results[0] as { result?: string; adjustment_receipt?: ReportingAdjustmentReceipt } | undefined;
-    const acknowledgedReceipt = result?.adjustment_receipt;
-    const withoutReceivedAt = (
-      receipt: ReportingAdjustmentReceipt
-    ): Omit<ReportingAdjustmentReceipt, 'received_at'> => {
-      const { received_at: _receivedAt, ...immutable } = receipt;
-      return immutable;
-    };
-    if (
-      results.length !== 1 ||
-      !result ||
-      !['recorded', 'unchanged'].includes(result.result ?? '') ||
-      !acknowledgedReceipt ||
-      !same(withoutReceivedAt(acknowledgedReceipt), withoutReceivedAt(submission.receipt))
-    ) {
-      throw new ReportingReconciliationError(
-        'RECEIPT_WRITE_FAILED',
-        'seller did not return one matching successful adjustment receipt acknowledgement'
-      );
-    }
   }
   if (pendingSubmissions.length || pendingAdjustmentSubmissions.length) {
     ledger = await loadReportingLedger(
@@ -5335,9 +5365,10 @@ export async function reconcileReporting<TCredential = unknown>(
       // Throwing from the second batch discarded the record of everything the
       // first one had already appended — statements that are durably the
       // caller's current leaves whether or not this function returns.
-      let response;
+      const failuresBeforeBatch = failedConsumerStatuses.length;
       try {
-        response = await callBeforeDeadline(
+        await callReportingFinalization(
+          options.client,
           signal =>
             options.client.syncReportingStatus!(
               {
@@ -5349,76 +5380,82 @@ export async function reconcileReporting<TCredential = unknown>(
             ),
           deadline,
           'CONSUMER_STATUS_WRITE_FAILED',
-          'sync_reporting_status exceeded the reporting request deadline'
+          'sync_reporting_status exceeded the reporting request deadline',
+          response => {
+            const results = Array.isArray(response.results) ? response.results : [];
+            if (response.status !== 'completed' || results.length !== batch.length) {
+              throw new ReportingReconciliationError(
+                'CONSUMER_STATUS_WRITE_FAILED',
+                'seller did not return one result per submitted consumer status'
+              );
+            }
+            // Partial success: each status is independent, so a failed sibling must
+            // not be reported as posted and must not discard its successful peers.
+            // A rejection is carried out with its errors rather than dropped — a
+            // buyer that silently loses one believes it discharged a duty it did not.
+            posted.forEach((plan, index) => {
+              const result = results[index] as
+                | {
+                    result?: string;
+                    reporting_status_id?: unknown;
+                    consumer_status?: ReportingConsumerStatus;
+                    errors?: unknown;
+                  }
+                | undefined;
+              if (
+                result &&
+                ['recorded', 'unchanged'].includes(result.result ?? '') &&
+                result.consumer_status &&
+                sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
+                (!Array.isArray(result.errors) || result.errors.length === 0) &&
+                normalizedInstant(result.consumer_status.recorded_at) !== undefined
+              ) {
+                postedConsumerStatuses.push(plan);
+                // Confirmed durable at the seller, so it is no longer pending. A
+                // failure deliberately leaves it, because the next run must retry
+                // that exact statement rather than mint a competing one.
+                confirmed.push({
+                  key: pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan),
+                  pending: postedPending[index]!,
+                });
+                return;
+              }
+              failedConsumerStatuses.push({
+                plan,
+                ...(typeof result?.reporting_status_id === 'string'
+                  ? { reportingStatusId: result.reporting_status_id }
+                  : typeof result?.consumer_status?.reporting_status_id === 'string'
+                    ? { reportingStatusId: result.consumer_status.reporting_status_id }
+                    : {}),
+                // Bounded: seller objects of arbitrary size and shape that land
+                // wherever the adopter logs its reconciliation result.
+                errors:
+                  Array.isArray(result?.errors) && result.errors.length > 0
+                    ? result.errors.slice(0, 16)
+                    : [
+                        {
+                          code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+                          message: 'seller did not acknowledge the exact submitted reporting status',
+                        },
+                      ],
+              });
+            });
+            if (coordinated && failedConsumerStatuses.length > failuresBeforeBatch)
+              throw new ReportingReconciliationError(
+                'CONSUMER_STATUS_CONTENT_CONFLICT',
+                'seller did not acknowledge every submitted reporting status'
+              );
+          }
         );
       } catch (error) {
-        recordConsumerStatusBatchFailure(
-          failedConsumerStatuses,
-          posted.length === batch.length ? posted : batch,
-          boundedDiagnostic(error instanceof Error ? error.message : 'sync_reporting_status failed')
-        );
+        if (failedConsumerStatuses.length === failuresBeforeBatch)
+          recordConsumerStatusBatchFailure(
+            failedConsumerStatuses,
+            posted.length === batch.length ? posted : batch,
+            boundedDiagnostic(error instanceof Error ? error.message : 'sync_reporting_status failed')
+          );
         break;
       }
-      const results = Array.isArray(response.results) ? response.results : [];
-      if (response.status !== 'completed' || results.length !== batch.length) {
-        recordConsumerStatusBatchFailure(
-          failedConsumerStatuses,
-          batch,
-          'seller did not return one result per submitted consumer status'
-        );
-        break;
-      }
-      // Partial success: each status is independent, so a failed sibling must
-      // not be reported as posted and must not discard its successful peers.
-      // A rejection is carried out with its errors rather than dropped — a
-      // buyer that silently loses one believes it discharged a duty it did not.
-      posted.forEach((plan, index) => {
-        const result = results[index] as
-          | {
-              result?: string;
-              reporting_status_id?: unknown;
-              consumer_status?: ReportingConsumerStatus;
-              errors?: unknown;
-            }
-          | undefined;
-        if (
-          result &&
-          ['recorded', 'unchanged'].includes(result.result ?? '') &&
-          result.consumer_status &&
-          sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
-          (!Array.isArray(result.errors) || result.errors.length === 0) &&
-          normalizedInstant(result.consumer_status.recorded_at) !== undefined
-        ) {
-          postedConsumerStatuses.push(plan);
-          // Confirmed durable at the seller, so it is no longer pending. A
-          // failure deliberately leaves it, because the next run must retry
-          // that exact statement rather than mint a competing one.
-          confirmed.push({
-            key: pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan),
-            pending: postedPending[index]!,
-          });
-          return;
-        }
-        failedConsumerStatuses.push({
-          plan,
-          ...(typeof result?.reporting_status_id === 'string'
-            ? { reportingStatusId: result.reporting_status_id }
-            : typeof result?.consumer_status?.reporting_status_id === 'string'
-              ? { reportingStatusId: result.consumer_status.reporting_status_id }
-              : {}),
-          // Bounded: seller objects of arbitrary size and shape that land
-          // wherever the adopter logs its reconciliation result.
-          errors:
-            Array.isArray(result?.errors) && result.errors.length > 0
-              ? result.errors.slice(0, 16)
-              : [
-                  {
-                    code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
-                    message: 'seller did not acknowledge the exact submitted reporting status',
-                  },
-                ],
-        });
-      });
     }
   }
 
@@ -6328,9 +6365,8 @@ async function readReportingConsumerStatusPending<TCredential>(
   // the client only carries `syncReportingStatus` for such a seller. Skipping
   // otherwise avoids an unconditional extra round trip for every adopter.
   if (!options.client.syncReportingStatus) return undefined;
-  const deadline =
-    reportingCommitExecution(options.client)?.origin.readDeadline ??
-    Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
+  const coordinated = reportingCommitExecution(options.client);
+  const deadline = coordinated?.origin.readDeadline ?? Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
   if (Date.now() >= deadline) return undefined;
   // The summary view forbids `health` and `changes_after`, and `pagination` /
   // `reporting_revision_id` are periods/revision concerns. Spreading the
@@ -6348,7 +6384,7 @@ async function readReportingConsumerStatusPending<TCredential>(
       signal =>
         options.client.getReportingStatus(
           { ...(summaryRequest as unknown as GetReportingStatusRequest), view: 'summary' },
-          { signal }
+          { signal: coordinated?.optionalReadSignal(signal) ?? signal }
         ),
       deadline,
       'CONSUMER_STATUS_PENDING_READ_FAILED',

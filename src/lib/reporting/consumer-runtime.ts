@@ -1751,7 +1751,13 @@ function abortableClient(
         const call = (boundedSignal: AbortSignal) =>
           client.getReportingStatus(params, { ...options, signal: boundedSignal });
         return commitExecution
-          ? commitExecution.invoke(callSignal, (_commit, boundedSignal) => call(boundedSignal))
+          ? commitExecution.invoke(
+              callSignal,
+              (_commit, boundedSignal) => call(boundedSignal),
+              undefined,
+              false,
+              commitExecution.isOptionalRead(options?.signal)
+            )
           : call(callSignal);
       };
       const response = await (params.view === 'periods' && withPageContext
@@ -1765,23 +1771,14 @@ function abortableClient(
       }
       return response;
     },
-    syncReportingReceipts: (params, options) => {
-      const callSignal = signal(options?.signal);
-      const call = (boundedSignal: AbortSignal) =>
-        client.syncReportingReceipts(params, { ...options, signal: boundedSignal });
-      return commitExecution ? commitExecution.finalize(callSignal, call) : call(callSignal);
-    },
+    syncReportingReceipts: (params, options) =>
+      client.syncReportingReceipts(params, { ...options, signal: signal(options?.signal) }),
     ...(client.syncReportingStatus
       ? {
           syncReportingStatus: (
             params: Parameters<NonNullable<typeof client.syncReportingStatus>>[0],
             options?: { signal?: AbortSignal }
-          ) => {
-            const callSignal = signal(options?.signal);
-            const call = (boundedSignal: AbortSignal) =>
-              client.syncReportingStatus!(params, { ...options, signal: boundedSignal });
-            return commitExecution ? commitExecution.finalize(callSignal, call) : call(callSignal);
-          },
+          ) => client.syncReportingStatus!(params, { ...options, signal: signal(options?.signal) }),
         }
       : {}),
     ...(client.commitEmptyRevisions

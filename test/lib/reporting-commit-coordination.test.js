@@ -2,8 +2,12 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 require('tsx/cjs');
-const { createReliableReportingConsumerV1 } = require('../../src/lib/reporting/consumer/index.ts');
+const {
+  createReliableReportingConsumerV1,
+  buildReportingReceipt,
+} = require('../../src/lib/reporting/consumer/index.ts');
 const { ReportingCommitExecution } = require('../../src/lib/reporting/commit-coordination.ts');
+const { canonicalJsonSha256 } = require('../../src/lib/utils/jcs.ts');
 const { memoryStorage } = require('../../src/lib/storage/index.ts');
 const ACCOUNT_ID = 'account-a';
 
@@ -955,3 +959,250 @@ test('shutdown persists the interrupted revision after accepted commit work sett
   );
   assert.equal(events.includes('result'), false);
 });
+
+for (const outcome of ['working', 'missing', 'partial']) {
+  test(`a ${outcome} status acknowledgement retains durable blocking and cannot acknowledge notification`, async t => {
+    const work = revisionWork(outcome === 'partial' ? 2 : 1);
+    const responses = new Map(
+      work.map(({ revision }) => [revision.reporting_revision_id, exactRevisionResponse(revision)])
+    );
+    const { consumer, account, persistence, events, store } = coordinatedRuntime({
+      getReportingStatus: async ({ view }) =>
+        view === 'summary' ? { status: 'completed', account_id: ACCOUNT_ID } : revisionLedgerPage(work),
+      getMediaBuyDelivery: async ({ reporting_revision_id }) => responses.get(reporting_revision_id),
+      syncReportingStatus: async ({ statuses }) => ({
+        status: outcome === 'working' ? 'working' : 'completed',
+        results:
+          outcome === 'partial'
+            ? statuses.map((status, index) =>
+                index === 0
+                  ? { result: 'recorded', consumer_status: { ...status, recorded_at: new Date().toISOString() } }
+                  : { result: 'rejected', errors: [{ code: 'UNKNOWN_OUTCOME' }] }
+              )
+            : [],
+      }),
+    });
+    account.reconciliation.expectedPeriods = work.map(item => item.expected);
+    const marked = t.mock.method(persistence.notifications, 'markProcessed');
+    const cleared = t.mock.method(persistence.pendingConsumerStatusStore, 'clear');
+    await assert.rejects(
+      consumer.handleAuthenticatedNotification(
+        {
+          notification_type: 'reporting.status_changed',
+          account_id: ACCOUNT_ID,
+          idempotency_key: 'notification-ambiguous-status',
+        },
+        { consumerScope: account.consumerScope }
+      ),
+      { code: 'REPORTING_COMMIT_UNCONFIRMED' }
+    );
+    assert.equal(marked.mock.callCount(), 0);
+    assert.equal(cleared.mock.callCount(), outcome === 'partial' ? 1 : 0);
+    assert.equal(events.includes('complete'), false);
+    assert.equal(
+      [...store.records.values()].filter(record => record.kind === 'invocation' && !record.closed).length,
+      1
+    );
+    assert.equal((await consumer.runAccount(ACCOUNT_ID)).state, 'busy');
+    await assert.rejects(store.begin(origin()), /durable conflict/);
+    await consumer.stop();
+  });
+}
+
+test('an optional summary timeout still joins the raw read and permits settled status finalization', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.parse('2026-09-05T00:00:00Z') });
+  const reading = deferred();
+  const finish = deferred();
+  const work = revisionWork(1);
+  let statuses = 0;
+  const { consumer, account, events } = coordinatedRuntime({
+    getReportingStatus: async ({ view }) => {
+      if (view !== 'summary') return revisionLedgerPage(work);
+      reading.resolve();
+      return finish.promise;
+    },
+    getMediaBuyDelivery: async () => exactRevisionResponse(work[0].revision),
+    syncReportingStatus: async ({ statuses: posted }) => {
+      statuses++;
+      return {
+        status: 'completed',
+        results: posted.map(status => ({
+          result: 'recorded',
+          consumer_status: { ...status, recorded_at: new Date().toISOString() },
+        })),
+      };
+    },
+  });
+  account.reconciliation.expectedPeriods = work.map(item => item.expected);
+  const running = consumer.runAccount(ACCOUNT_ID);
+  await reading.promise;
+  t.mock.timers.tick(165000);
+  await new Promise(setImmediate);
+  assert.equal(statuses, 0);
+  assert.equal(events.includes('complete'), false);
+  t.mock.timers.tick(1000);
+  finish.reject(new Error('optional read timed out'));
+  const result = await running;
+  assert.equal(result.state, 'reconciled');
+  assert.equal(result.reconciliation.consumerStatusPending, undefined);
+  assert.equal(statuses, 1);
+  assert.equal(events.includes('complete'), true);
+  await consumer.stop();
+});
+
+test('a rejecting durable completion is attempted once and preserves its original error', async t => {
+  const failure = new Error('durable completion failed');
+  let attempts = 0;
+  const { consumer, account, store, persistence } = coordinatedRuntime({}, { onError: async () => {} });
+  store.complete = async () => {
+    attempts++;
+    throw failure;
+  };
+  const marked = t.mock.method(persistence.notifications, 'markProcessed');
+  await assert.rejects(
+    consumer.handleAuthenticatedNotification(
+      {
+        notification_type: 'reporting.status_changed',
+        account_id: ACCOUNT_ID,
+        idempotency_key: 'notification-completion-failure',
+      },
+      { consumerScope: account.consumerScope }
+    ),
+    error => error === failure
+  );
+  assert.equal(attempts, 1);
+  assert.equal(marked.mock.callCount(), 0);
+  await consumer.stop();
+});
+
+for (const kind of ['revision', 'adjustment']) {
+  test(`an ambiguous ${kind} receipt acknowledgement leaves its invocation open`, async () => {
+    const work = revisionWork(1);
+    const item = work[0];
+    const digest = {
+      algorithm: 'sha256',
+      value: 'a'.repeat(64),
+      canonicalization_id: 'rows-v1',
+      canonicalization_uri: 'https://contracts.example/rows-v1',
+      canonicalization_sha256: 'b'.repeat(64),
+    };
+    Object.assign(item.obligation, {
+      reconciliation_mode: 'consumer_receipt',
+      reconciliation_status: 'pending',
+      destination_ref: 'destination-a',
+      required_finality: 'official',
+      materialization_count: 1,
+      successful_materialization_count: 1,
+      receipt_count: 0,
+      accepted_receipt_count: 0,
+    });
+    Object.assign(item.revision, {
+      finality: 'official',
+      finality_basis: 'contractual_cutoff',
+      finality_policy_id: 'close-v1',
+      finalized_at: item.revision.created_at,
+      canonical_content_digest: digest,
+    });
+    Object.assign(item.expected, {
+      reconciliationMode: 'consumer_receipt',
+      destinationRef: 'destination-a',
+      deliveryMethod: 'dataset_share',
+      requiredFinality: 'official',
+      verificationProfile: 'canonical_digest',
+      officialFinality: { policyId: 'close-v1', basis: 'contractual_cutoff' },
+      canonicalization: {
+        id: digest.canonicalization_id,
+        uri: digest.canonicalization_uri,
+        sha256: digest.canonicalization_sha256,
+        primaryKeys: ['media_buy_id'],
+      },
+    });
+    const materialization = {
+      reporting_materialization_id: 'materialization-a',
+      reporting_revision_id: item.revision.reporting_revision_id,
+      reporting_obligation_id: item.obligation.reporting_obligation_id,
+      delivery_config_id: item.obligation.delivery_config_id,
+      delivery_config_version: 1,
+      destination_ref: 'destination-a',
+      feed_purpose: 'analytics',
+      method: 'dataset_share',
+      transport: 'delta_sharing',
+      attempt: 1,
+      status: 'available',
+      ready_at: '2026-09-02T00:00:05Z',
+      created_at: '2026-09-02T00:00:01Z',
+      resource: {
+        resource_ref: 'resource-a',
+        kind: 'dataset',
+        location: 'share.reporting',
+        native_version_ref: 'version-1',
+        immutability: 'native_version',
+        expires_at: '2027-01-01T00:00:00Z',
+      },
+      verification: {
+        verified_at: '2026-09-02T00:00:05Z',
+        verification_path: 'representative_consumer',
+        verification_profile: 'canonical_digest',
+        row_count: 0,
+        control_totals: [],
+        canonical_content_digest: digest,
+      },
+    };
+    const observation = { rowCount: 0, controlTotals: [], canonicalContentDigest: digest };
+    const ledger = revisionLedgerPage(work);
+    ledger.scope.finality = ['official'];
+    ledger.materializations = [materialization];
+    ledger.pagination.total_count++;
+    if (kind === 'adjustment') {
+      ledger.receipts = [
+        buildReportingReceipt(
+          { obligation: item.obligation, revision: item.revision, materialization },
+          observation,
+          'receipt-original',
+          '2026-09-02T00:01:00Z'
+        ),
+      ];
+      const adjustment = {
+        reporting_adjustment_id: 'adjustment-a',
+        adjusts_reporting_revision_id: item.revision.reporting_revision_id,
+        reason_code: 'late_attribution',
+        accounting_period: { start: item.revision.period.start, end: item.revision.period.end },
+        control_total_deltas: [{ name: 'impressions', value: '12', value_type: 'integer', unit: 'impressions' }],
+        correction_observed_at: '2026-09-02T01:00:00Z',
+        created_at: '2026-09-02T01:00:01Z',
+      };
+      ledger.adjustments = [{ ...adjustment, canonical_adjustment_sha256: canonicalJsonSha256(adjustment) }];
+      ledger.pagination.total_count += 2;
+      Object.assign(item.obligation, {
+        receipt_count: 1,
+        accepted_receipt_count: 1,
+        adjustment_count: 1,
+        adjustment_receipt_count: 0,
+        accepted_adjustment_receipt_count: 0,
+        pending_adjustment_count: 1,
+      });
+    }
+    let writes = 0;
+    const { consumer, account, events, store } = coordinatedRuntime({
+      getReportingStatus: async () => ledger,
+      syncReportingReceipts: async request => {
+        writes++;
+        assert.equal(Boolean(request.adjustment_receipts), kind === 'adjustment');
+        return { status: 'completed', results: [] };
+      },
+    });
+    Object.assign(account.reconciliation, {
+      expectedPeriods: [item.expected],
+      inspect: async () => observation,
+      evaluateAdjustment: async () => 'accept',
+    });
+    await assert.rejects(consumer.runAccount(ACCOUNT_ID), { code: 'RECEIPT_WRITE_FAILED' });
+    assert.equal(writes, 1);
+    assert.equal(events.includes('complete'), false);
+    assert.equal(
+      [...store.records.values()].filter(record => record.kind === 'invocation' && !record.closed).length,
+      1
+    );
+    await consumer.stop();
+  });
+}
