@@ -96,6 +96,7 @@ export interface ReportingConsumerWorkLeaseStoreV1 {
     key: ReportingChangesCheckpointKeyV1;
     ownerToken: string;
     leaseMilliseconds: number;
+    accountGenerationToken?: string;
   }): Promise<ReportingConsumerWorkLeaseV1 | null>;
   renew(lease: ReportingConsumerWorkLeaseV1, leaseMilliseconds: number): Promise<ReportingConsumerWorkLeaseV1 | null>;
   release(lease: ReportingConsumerWorkLeaseV1): Promise<boolean>;

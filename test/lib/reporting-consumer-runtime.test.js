@@ -4749,6 +4749,73 @@ describe('Reliable Reporting buyer runtime', () => {
     }
   });
 
+  test('claims queued account work with the selected generation across roster replacement', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const claimInputs = [];
+    const claim = persistence.workLeases.claim;
+    persistence.workLeases.claim = input => {
+      claimInputs.push({ ...input });
+      return claim(input);
+    };
+    const holderStarted = deferred();
+    const releaseHolder = deferred();
+    const holderAccountId = 'slot-holder';
+    const queuedAccountId = 'queued-account';
+    const configuredAccount = (accountId, accountGenerationToken, client) => ({
+      ...account(client),
+      accountId,
+      ...(accountGenerationToken === undefined ? {} : { accountGenerationToken }),
+      reconciliation: {
+        ...account(client).reconciliation,
+        request: { account: { account_id: accountId } },
+      },
+    });
+    const holder = configuredAccount(holderAccountId, undefined, {
+      async getReportingStatus() {
+        holderStarted.resolve();
+        await releaseHolder.promise;
+        return { ...page({ checkpoint: 'holder' }), account_id: holderAccountId };
+      },
+    });
+    const original = configuredAccount(queuedAccountId, 'generation-1', {
+      async getReportingStatus() {
+        return { ...page({ checkpoint: 'original' }), account_id: queuedAccountId };
+      },
+    });
+    const replacement = configuredAccount(queuedAccountId, 'generation-2', {
+      async getReportingStatus() {
+        return { ...page({ checkpoint: 'replacement' }), account_id: queuedAccountId };
+      },
+    });
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [holder, original],
+      persistence,
+      ownerToken: 'buyer-worker-generation-claim',
+      maxConcurrentAccounts: 1,
+      runOnStart: false,
+    });
+    try {
+      const holding = consumer.runAccount(holderAccountId);
+      await holderStarted.promise;
+      const queued = consumer.runAccount(queuedAccountId);
+      consumer.replaceAccounts([holder, replacement]);
+      original.accountGenerationToken = 'changed-after-selection';
+      releaseHolder.resolve();
+      assert.equal((await holding).state, 'reconciled');
+      assert.equal((await queued).state, 'reconciled');
+      assert.equal((await consumer.runAccount(queuedAccountId)).state, 'reconciled');
+      assert.equal(Object.hasOwn(claimInputs[0], 'accountGenerationToken'), false);
+      assert.deepEqual(
+        claimInputs.map(input => input.accountGenerationToken),
+        [undefined, 'generation-1', 'generation-2']
+      );
+    } finally {
+      releaseHolder.resolve();
+      await consumer.stop();
+    }
+  });
+
   test('reports the original account generation when a read fails after roster replacement', async () => {
     const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
     let started;

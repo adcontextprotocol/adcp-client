@@ -659,7 +659,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     reason: ReliableReportingConsumerRunReasonV1,
     continuingLedger: boolean,
     runId?: string,
-    cursorIdKey?: Uint8Array
+    cursorIdKey?: Uint8Array,
+    accountGenerationToken?: string
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = { consumerScope: account.consumerScope, accountId: account.accountId };
     const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
@@ -680,6 +681,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       key,
       ownerToken: options.ownerToken,
       leaseMilliseconds,
+      ...(accountGenerationToken === undefined ? {} : { accountGenerationToken }),
     });
     if (!claimedLease) return { ...context, state: 'busy' };
     pausedWalkKeys.delete(accountKey);
@@ -1187,6 +1189,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       // Only the caller that started a walk owns its retry budget. A joined
       // poll can predate the notification and must keep its original reason.
       const releaseGeneration = retainGeneration(selected);
+      const accountGenerationToken = selected.accountGenerationToken;
       try {
         return await withAccountSlot(key, () =>
           stopped
@@ -1194,7 +1197,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
                 ...accountRunContext(selected, reason),
                 state: 'stopping' as const,
               })
-            : execute(selected, reason, turn > 0, runId, cursorIdKey)
+            : execute(selected, reason, turn > 0, runId, cursorIdKey, accountGenerationToken)
         );
       } catch (error) {
         const current = accounts.get(key);
