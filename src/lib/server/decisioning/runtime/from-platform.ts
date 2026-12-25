@@ -541,9 +541,7 @@ function validateDeclaredBuyingModes(declared: unknown, handlers: BuyingModeHand
     if (mode === 'wholesale') {
       return handlers.getProducts || handlers.listProducts
         ? []
-        : [
-            `'wholesale' (AdCP 4.0 '${LISTED_BUYING_MODE}') needs sales.getProducts (answering buying_mode 'wholesale') or mediaBuyLifecycle.listProducts`,
-          ];
+        : [`'wholesale' needs sales.getProducts (answering buying_mode 'wholesale') or mediaBuyLifecycle.listProducts`];
     }
     return handlers.getProducts || handlers.proposals
       ? []
