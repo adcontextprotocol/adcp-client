@@ -1201,7 +1201,11 @@ export {
   renameListingVocabulary,
   toArrayAssetSlots,
 } from './adapters/version/listing-renames-4-0';
-export type { ListingVocabulary } from './adapters/version/listing-renames-4-0';
+export type {
+  ListingRenameEntry,
+  ListingRenameReport,
+  ListingVocabulary,
+} from './adapters/version/listing-renames-4-0';
 
 // Retain migration aliases for wire-level content, artifact, feature, and rights
 // shapes. Their ordinary request/response names and typed client methods are

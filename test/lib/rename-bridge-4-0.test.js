@@ -24,6 +24,7 @@ const {
   renameListingVocabulary,
   toArrayAssetSlots,
 } = require('../../dist/lib/index.js');
+const { createListingRenameReport } = require('../../dist/lib/adapters/version/listing-renames-4-0');
 const {
   LISTING_RENAMES_4_0,
   listingReleaseRenameMap,
@@ -343,6 +344,11 @@ describe('client emission by peer version', () => {
       assert.equal(call.args.buying_mode, 'wholesale');
       assert.equal(call.args.adcp_major_version, 3);
       assert.equal(result.data.wholesale_feed_version, 'feed-v1');
+      assert.equal(
+        (result.debug_logs ?? []).some(entry => entry.type === 'listing_vocabulary_renamed'),
+        false,
+        'a 3.x response is read without a rename report'
+      );
     });
 
     test(`a 4.x peer gets listed when the caller writes ${mode}`, async () => {
@@ -355,8 +361,115 @@ describe('client emission by peer version', () => {
       assert.equal(Object.hasOwn(call.args, 'adcp_major_version'), false);
       assert.equal(result.data.wholesale_feed_version, 'feed-v1', 'the 4.0 response is read in 3.x names');
       assert.equal(result.data.listing_version, undefined);
+      const reports = (result.debug_logs ?? []).filter(entry => entry.type === 'listing_vocabulary_renamed');
+      assert.equal(reports.length, 1, JSON.stringify(result.debug_logs));
+      assert.equal(reports[0].taskName, 'get_products');
+      assert.equal(reports[0].fromVersion, '4.0');
+      assert.equal(reports[0].toVersion, '3.3');
+      assert.deepEqual(reports[0].movedFields, [{ from: 'listing_version', to: 'wholesale_feed_version' }]);
     });
   }
+});
+
+describe('rename reports and hot-path cost', () => {
+  test('an unchanged tree returns the same references, a change copies only its path', () => {
+    const products = [{ product_id: 'a', pricing_options: [{ pricing_model: 'cpm' }] }, { product_id: 'b' }];
+    const payload = { products, cache_scope: 'public', media_buy: { buying_modes: ['brief', 'wholesale'] } };
+    const report = createListingRenameReport();
+    assert.equal(renameListingVocabulary(payload, 'legacy', report), payload);
+    assert.deepEqual(report, { moved: [], dropped: [] }, 'nothing renamed, nothing reported');
+
+    const listed = renameListingVocabulary(payload, 'listed', report);
+    assert.notEqual(listed, payload);
+    assert.equal(listed.products, products, 'an untouched sibling keeps its identity');
+    assert.equal(listed.products[0], products[0]);
+    assert.deepEqual(listed.media_buy.buying_modes, ['brief', 'listed']);
+    assert.deepEqual(report.moved, [
+      { from: 'media_buy.buying_modes[]=wholesale', to: 'media_buy.buying_modes[]=listed' },
+    ]);
+  });
+
+  test('a renamed field, a renamed value and a dropped duplicate are all reported once', () => {
+    const report = createListingRenameReport();
+    renameListingVocabulary(
+      {
+        listing_webhooks: { event_types: ['listing.bulk_change'] },
+        products: [{ incomplete: [{ scope: 'listing' }] }, { incomplete: [{ scope: 'listing' }] }],
+        listing_version: 'new',
+        wholesale_feed_version: 'old',
+      },
+      'legacy',
+      report
+    );
+    assert.deepEqual(report.moved, [
+      { from: 'listing_webhooks', to: 'wholesale_feed_webhooks' },
+      {
+        from: 'wholesale_feed_webhooks.event_types[]=listing.bulk_change',
+        to: 'wholesale_feed_webhooks.event_types[]=wholesale_feed.bulk_change',
+      },
+      { from: 'products[].incomplete[].scope=listing', to: 'products[].incomplete[].scope=wholesale_feed' },
+    ]);
+    assert.deepEqual(report.dropped, ['listing_version']);
+  });
+
+  test('a 4.x payload sent only as JSON text is read in the 3.x names and reported', () => {
+    const { unwrapProtocolResponse } = require('../../dist/lib/utils/response-unwrapper');
+    const body = { products: [], cache_scope: 'public', listing_version: 'feed-v1' };
+    const textOnly = { content: [{ type: 'text', text: JSON.stringify(body) }] };
+    const report = createListingRenameReport();
+    const data = unwrapProtocolResponse(textOnly, 'get_products', 'mcp', { listingRenameReport: report });
+    assert.equal(data.wholesale_feed_version, 'feed-v1');
+    assert.equal(data.listing_version, undefined);
+    assert.deepEqual(report.moved, [{ from: 'listing_version', to: 'wholesale_feed_version' }]);
+
+    const executor = new SingleAgentClient(AGENT).executor;
+    const debugLogs = [];
+    const extracted = executor.extractResponseData(textOnly, debugLogs, 'get_products');
+    assert.equal(extracted.wholesale_feed_version, 'feed-v1');
+    const drifts = debugLogs.filter(entry => entry.type === 'listing_vocabulary_renamed');
+    assert.equal(drifts.length, 1);
+    assert.deepEqual(drifts[0].movedFields, [{ from: 'listing_version', to: 'wholesale_feed_version' }]);
+
+    const legacyLogs = [];
+    executor.extractResponseData(
+      { content: [{ type: 'text', text: JSON.stringify({ products: [], cache_scope: 'public' }) }] },
+      legacyLogs,
+      'get_products'
+    );
+    assert.equal(
+      legacyLogs.some(entry => entry.type === 'listing_vocabulary_renamed'),
+      false
+    );
+  });
+
+  test('createAdcpServer reports a listed request through onVersionTranslation, and nothing for wholesale', async () => {
+    const events = [];
+    const server = createAdcpServer({
+      name: 'listing-report',
+      version: '1.0.0',
+      resolveAccount: () => ({ account_id: 'acct', mode: 'sandbox' }),
+      resolveAccountFromAuth: () => ({ account_id: 'acct', mode: 'sandbox' }),
+      validation: { requests: 'off', responses: 'off' },
+      onVersionTranslation: event => events.push(event),
+      mediaBuy: { getProducts: async () => ({ products: [], cache_scope: 'public' }) },
+    });
+    const call = mode =>
+      server.dispatchTestRequest({
+        method: 'tools/call',
+        params: {
+          name: 'get_products',
+          arguments: { adcp_version: '3.3', buying_mode: mode, account: { account_id: 'acct' } },
+        },
+      });
+    await call('wholesale');
+    assert.deepEqual(events, []);
+    await call('listed');
+    const renames = events.filter(event => event.drifts.some(drift => drift.type === 'listing_vocabulary_renamed'));
+    assert.equal(renames.length, 1, JSON.stringify(events));
+    assert.equal(renames[0].direction, 'request');
+    assert.equal(renames[0].tool, 'get_products');
+    assert.deepEqual(renames[0].drifts[0].movedFields, [{ from: 'buying_mode=listed', to: 'buying_mode=wholesale' }]);
+  });
 });
 
 describe('createAdcpServer accepts both names', () => {

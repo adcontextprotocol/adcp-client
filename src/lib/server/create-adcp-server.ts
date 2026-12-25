@@ -21,8 +21,11 @@ import { projectErrorsForRelease } from './error-release-projection';
 import { convertErrorToRelease } from '../adapters/version/translate';
 import {
   LISTING_RENAMES_4_0,
+  createListingRenameReport,
+  listingRenameDrift,
+  listingVocabularyForRelease,
   renameListingVocabulary,
-  renameListingVocabularyForRelease,
+  type ListingRenameReport,
   type ListingBuyingMode,
   type ListingDiscoveryMode,
 } from '../adapters/version/listing-renames-4-0';
@@ -4841,16 +4844,24 @@ function installWireVersionAliases(server: McpServer, aliases: ReadonlyMap<strin
  * 'listed'` or `if_listing_version` is therefore served like one that says
  * `'wholesale'` / `if_wholesale_feed_version`, and handlers see one vocabulary.
  */
-function installListingRenameBridge(server: McpServer, defaultRelease: string): void {
+function installListingRenameBridge(
+  server: McpServer,
+  defaultRelease: string,
+  report: (tool: string, release: string, renames: ListingRenameReport) => void
+): void {
   const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
   (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (...args: unknown[]) => {
     const handlerIndex = args.length - 1;
     const handler = args[handlerIndex];
+    const tool = typeof args[0] === 'string' ? args[0] : 'unknown';
     if (typeof handler === 'function') {
       args[handlerIndex] = (params: unknown, extra: unknown) => {
         if (!isPlainObject(params)) return handler(params, extra);
         const claimed = typeof params.adcp_version === 'string' ? params.adcp_version : defaultRelease;
-        return handler(renameListingVocabularyForRelease(params, claimed), extra);
+        const renames = createListingRenameReport();
+        const read = renameListingVocabulary(params, listingVocabularyForRelease(claimed), renames);
+        if (read !== params) report(tool, claimed, renames);
+        return handler(read, extra);
       };
     }
     return register(...args);
@@ -6037,6 +6048,8 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   // Explicitly versioned dispatches replace it with their selected release;
   // `undefined` means the default bundle predates the wire field.
   const protocolBundleKey = resolveBundleKey(adcpVersion);
+  /** The listing names handlers answer in (adcontextprotocol/adcp#9543): the server release's. */
+  const serverListingVocabulary = listingVocabularyForRelease(adcpVersion);
   const frameworkToolMeta = { adcp_version: adcpVersion } as const;
   const servedAdcpVersion = (() => {
     const bundleKey = resolveBundleKey(defaultAdcpVersion);
@@ -6441,7 +6454,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     instructions: resolvedInstructions,
   });
   if (wireVersionAliases.size > 0) installWireVersionAliases(server, wireVersionAliases);
-  installListingRenameBridge(server, defaultAdcpVersion);
+  installListingRenameBridge(server, defaultAdcpVersion, (tool, release, renames) =>
+    reportListingRename(tool, 'request', release, renames, listingVocabularyForRelease(release))
+  );
 
   // The release a framework error is stamped with when the request selected
   // none, matching the spec-tool dispatcher.
@@ -6646,6 +6661,34 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     next.structuredContent = nextBody;
     syncContentJsonText(next, nextBody, mirrors);
     return next;
+  };
+
+  /**
+   * Report a listing rename (adcontextprotocol/adcp#9543) through the same
+   * channel as other version translations. `release` is the release whose
+   * names the payload was rewritten into. Only called when something moved.
+   */
+  const reportListingRename = (
+    tool: string,
+    direction: 'request' | 'response',
+    release: string,
+    renames: ListingRenameReport,
+    to: 'legacy' | 'listed'
+  ): void => {
+    const drift = listingRenameDrift(renames, to);
+    if (!drift) return;
+    const event: AdcpVersionTranslationEvent = {
+      tool,
+      direction,
+      fromVersion: drift.fromVersion,
+      toVersion: release,
+      drifts: [drift],
+    };
+    logger.debug(`Renamed ${tool} ${direction} listing fields to AdCP ${release} names`, {
+      tool,
+      drifts: event.drifts,
+    });
+    reportVersionTranslation(event);
   };
 
   const reportVersionTranslation = (event: AdcpVersionTranslationEvent): void => {
@@ -9305,12 +9348,14 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // or `wholesale_feed_version`, `'listed'` or `'wholesale'`). Read it
           // in the server's release before the conversion below.
           if (formatted.structuredContent) {
-            const bridged = renameListingVocabularyForRelease(formatted.structuredContent, adcpVersion);
+            const renames = createListingRenameReport();
+            const bridged = renameListingVocabulary(formatted.structuredContent, serverListingVocabulary, renames);
             if (bridged !== formatted.structuredContent) {
               const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
               formatted = cloneFormattedResponse(formatted);
               formatted.structuredContent = bridged;
               syncContentJsonText(formatted, bridged, mirrors);
+              reportListingRename(toolName, 'response', adcpVersion, renames, serverListingVocabulary);
             }
           }
 
@@ -9344,17 +9389,24 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
               });
             }
           }
-          // The served release's listing names (a no-op while both are AdCP 3).
-          if (formatted.structuredContent) {
-            const served = renameListingVocabularyForRelease(
-              formatted.structuredContent,
-              requestRelease.validationVersion
-            );
+          // The served release's listing names, when they differ from the
+          // server's (never while both are AdCP 3, so no second walk then).
+          const servedListingVocabulary = listingVocabularyForRelease(requestRelease.validationVersion);
+          if (formatted.structuredContent && servedListingVocabulary !== serverListingVocabulary) {
+            const renames = createListingRenameReport();
+            const served = renameListingVocabulary(formatted.structuredContent, servedListingVocabulary, renames);
             if (served !== formatted.structuredContent) {
               const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
               formatted = cloneFormattedResponse(formatted);
               formatted.structuredContent = served;
               syncContentJsonText(formatted, served, mirrors);
+              reportListingRename(
+                toolName,
+                'response',
+                requestRelease.validationVersion,
+                renames,
+                servedListingVocabulary
+              );
             }
           }
           // The status above was stamped at the server's release. Restamp it at

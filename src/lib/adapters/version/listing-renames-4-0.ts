@@ -214,56 +214,104 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  */
 type Ancestors = WeakSet<object>;
 
+/** One field or value {@link renameListingVocabulary} rewrote, by dot path (`[]` marks array items). */
+export interface ListingRenameEntry {
+  /** The name on the input, e.g. `listing_version` or `media_buy.buying_modes[]=listed`. */
+  from: string;
+  /** The name it was read or sent as, e.g. `wholesale_feed_version`. */
+  to: string;
+}
+
+/** What one {@link renameListingVocabulary} call rewrote. Only filled when something changed. */
+export interface ListingRenameReport {
+  /** Fields moved and values rewritten, deduplicated, in first-seen order. */
+  moved: ListingRenameEntry[];
+  /** Fields dropped because the payload carried both names and the target name won. */
+  dropped: string[];
+}
+
+interface WalkState {
+  vocabulary: CompiledVocabulary;
+  ancestors: Ancestors;
+  /** Present only when the caller asked for a report; paths are built only then. */
+  report?: ListingRenameReport;
+}
+
+function childPath(parent: string | undefined, key: string): string {
+  return parent ? `${parent}.${key}` : key;
+}
+
 /**
  * Map an array's items, read through property descriptors so no getter or
- * custom iterator runs (payloads are untrusted). An array with an accessor or
- * a missing element is returned as is.
+ * custom iterator runs (payloads are untrusted). The copy is made only at the
+ * first item that changes. An array with an accessor or a missing element is
+ * returned as is, and anything its items reported is withdrawn.
  */
-function mapArrayItems(value: unknown[], mapItem: (item: unknown) => unknown): unknown[] {
-  const items: unknown[] = [];
+function mapArrayItems(
+  value: unknown[],
+  report: ListingRenameReport | undefined,
+  mapItem: (item: unknown) => unknown
+): unknown[] {
+  const movedMark = report?.moved.length ?? 0;
+  const droppedMark = report?.dropped.length ?? 0;
+  let out: unknown[] | undefined;
   for (let index = 0; index < value.length; index++) {
     const descriptor = Object.getOwnPropertyDescriptor(value, index);
-    if (!descriptor || !('value' in descriptor)) return value;
-    items.push(descriptor.value);
-  }
-  let changed = false;
-  const out = items.map(item => {
+    if (!descriptor || !('value' in descriptor)) {
+      if (report) {
+        report.moved.length = movedMark;
+        report.dropped.length = droppedMark;
+      }
+      return value;
+    }
+    const item: unknown = descriptor.value;
     const next = mapItem(item);
-    if (next !== item) changed = true;
-    return next;
-  });
-  return changed ? out : value;
+    if (out) out.push(next);
+    else if (next !== item) {
+      out = new Array<unknown>();
+      for (let earlier = 0; earlier < index; earlier++) {
+        out.push((Object.getOwnPropertyDescriptor(value, earlier) as PropertyDescriptor).value);
+      }
+      out.push(next);
+    }
+  }
+  return out ?? value;
 }
 
 /**
  * Map a record's own enumerable entries, read through descriptors. Accessor
  * properties are carried over as accessors, never invoked. `mapEntry` returns
- * the entry's key and value, or `undefined` to drop it.
+ * the entry's key and value, or `undefined` to drop it. The copy is made only
+ * at the first entry that changes.
  */
 function mapRecordEntries(
   value: Record<string, unknown>,
   mapEntry: (key: string, entry: unknown) => [string, unknown] | undefined
 ): Record<string, unknown> {
-  let changed = false;
-  const entries: Array<[string, PropertyDescriptor]> = [];
-  for (const key of Object.keys(value)) {
+  const keys = Object.keys(value);
+  let out: Record<string, unknown> | undefined;
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]!;
     const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
     if (!('value' in descriptor)) {
-      entries.push([key, descriptor]);
+      if (out) Object.defineProperty(out, key, { ...descriptor, enumerable: true });
       continue;
     }
     const mapped = mapEntry(key, descriptor.value);
-    if (mapped === undefined) {
-      changed = true;
-      continue;
+    const unchanged = mapped !== undefined && mapped[0] === key && mapped[1] === descriptor.value;
+    if (!out) {
+      if (unchanged) continue;
+      out = {};
+      for (let earlier = 0; earlier < index; earlier++) {
+        const earlierKey = keys[earlier]!;
+        const earlierDescriptor = Object.getOwnPropertyDescriptor(value, earlierKey)!;
+        Object.defineProperty(out, earlierKey, { ...earlierDescriptor, enumerable: true });
+      }
     }
-    if (mapped[0] !== key || mapped[1] !== descriptor.value) changed = true;
-    entries.push([mapped[0], { value: mapped[1], enumerable: true, configurable: true, writable: true }]);
+    if (mapped === undefined) continue;
+    Object.defineProperty(out, mapped[0], { value: mapped[1], enumerable: true, configurable: true, writable: true });
   }
-  if (!changed) return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, descriptor] of entries) Object.defineProperty(out, key, { ...descriptor, enumerable: true });
-  return out;
+  return out ?? value;
 }
 
 function renameValue(value: string, field: string | undefined, vocabulary: CompiledVocabulary): string {
@@ -275,28 +323,51 @@ function renameValue(value: string, field: string | undefined, vocabulary: Compi
   return value;
 }
 
-function walk(
-  value: unknown,
-  field: string | undefined,
-  vocabulary: CompiledVocabulary,
-  ancestors: Ancestors
-): unknown {
-  if (typeof value === 'string') return renameValue(value, field, vocabulary);
-  if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
+function walk(value: unknown, field: string | undefined, path: string | undefined, state: WalkState): unknown {
+  if (typeof value === 'string') {
+    const renamed = renameValue(value, field, state.vocabulary);
+    if (renamed !== value && state.report) {
+      state.report.moved.push({ from: `${path ?? ''}=${value}`, to: `${path ?? ''}=${renamed}` });
+    }
+    return renamed;
+  }
+  if (value === null || typeof value !== 'object' || state.ancestors.has(value)) return value;
   if (!Array.isArray(value) && !isPlainRecord(value)) return value;
-  ancestors.add(value);
+  state.ancestors.add(value);
   try {
-    if (Array.isArray(value)) return mapArrayItems(value, item => walk(item, field, vocabulary, ancestors));
+    if (Array.isArray(value)) {
+      const itemPath = state.report ? `${path ?? ''}[]` : undefined;
+      return mapArrayItems(value, state.report, item => walk(item, field, itemPath, state));
+    }
     const record = value;
     return mapRecordEntries(record, (key, entry) => {
-      const target = vocabulary.fields.get(key);
+      const target = state.vocabulary.fields.get(key);
       // When both names are present the target name wins and the source is dropped.
-      if (target !== undefined && Object.hasOwn(record, target)) return undefined;
-      return [target ?? key, OPAQUE_KEYS.has(key) ? entry : walk(entry, key, vocabulary, ancestors)];
+      if (target !== undefined && Object.hasOwn(record, target)) {
+        state.report?.dropped.push(childPath(path, key));
+        return undefined;
+      }
+      if (target !== undefined && state.report) {
+        state.report.moved.push({ from: childPath(path, key), to: childPath(path, target) });
+      }
+      if (OPAQUE_KEYS.has(key)) return [target ?? key, entry];
+      const next = walk(entry, key, state.report ? childPath(path, target ?? key) : undefined, state);
+      return [target ?? key, next];
     });
   } finally {
-    ancestors.delete(value);
+    state.ancestors.delete(value);
   }
+}
+
+function dedupeReport(report: ListingRenameReport): void {
+  const seen = new Set<string>();
+  report.moved = report.moved.filter(entry => {
+    const key = `${entry.from}\u0000${entry.to}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  report.dropped = [...new Set(report.dropped)];
 }
 
 /**
@@ -305,10 +376,58 @@ function walk(
  * are moved (the target name wins when both are present), renamed values are
  * rewritten on the fields that carry them, and `context` / `ext` are left
  * alone. Copy-on-write: the input is never mutated, and the same reference is
- * returned when nothing changes.
+ * returned, with nothing allocated, when nothing changes. Getters and custom
+ * iterators never run, and circular references are left as is.
+ *
+ * Pass `report` to learn what was rewritten (DR-0032: a translation reports
+ * every field it moves); it is filled only when something changed.
  */
-export function renameListingVocabulary<T>(payload: T, to: ListingVocabulary): T {
-  return walk(payload, undefined, VOCABULARIES[to], new WeakSet()) as T;
+export function renameListingVocabulary<T>(payload: T, to: ListingVocabulary, report?: ListingRenameReport): T {
+  const state: WalkState = { vocabulary: VOCABULARIES[to], ancestors: new WeakSet(), ...(report && { report }) };
+  const out = walk(payload, undefined, undefined, state) as T;
+  if (report) dedupeReport(report);
+  return out;
+}
+
+/** An empty {@link ListingRenameReport}. */
+export function createListingRenameReport(): ListingRenameReport {
+  return { moved: [], dropped: [] };
+}
+
+/**
+ * A `debug_logs` / version-translation drift entry describing a listing
+ * rename, in the shape of the other version drifts. `undefined` when the
+ * report is empty, so payloads already in the target names add nothing.
+ */
+export function listingRenameDrift(
+  report: ListingRenameReport,
+  to: ListingVocabulary
+):
+  | {
+      type: 'listing_vocabulary_renamed';
+      message: string;
+      movedFields: ListingRenameEntry[];
+      strippedFields?: string[];
+      fromVersion: string;
+      toVersion: string;
+    }
+  | undefined {
+  if (report.moved.length === 0 && report.dropped.length === 0) return undefined;
+  const [fromVersion, toVersion] =
+    to === 'legacy'
+      ? [LISTING_RENAMES_4_0.newer, LISTING_RENAMES_4_0.older]
+      : [LISTING_RENAMES_4_0.older, LISTING_RENAMES_4_0.newer];
+  return {
+    type: 'listing_vocabulary_renamed',
+    message:
+      to === 'legacy'
+        ? `Read AdCP ${fromVersion} listing names as their AdCP ${toVersion} names (adcontextprotocol/adcp#9543).`
+        : `Sent AdCP ${fromVersion} listing names as their AdCP ${toVersion} names (adcontextprotocol/adcp#9543).`,
+    movedFields: report.moved,
+    ...(report.dropped.length > 0 && { strippedFields: report.dropped }),
+    fromVersion,
+    toVersion,
+  };
 }
 
 /** {@link renameListingVocabulary} to the names `release` speaks. */
@@ -334,7 +453,7 @@ function wrapAssets(value: unknown, ancestors: Ancestors): unknown {
   if (!Array.isArray(value) && !isPlainRecord(value)) return value;
   ancestors.add(value);
   try {
-    if (Array.isArray(value)) return mapArrayItems(value, item => wrapAssets(item, ancestors));
+    if (Array.isArray(value)) return mapArrayItems(value, undefined, item => wrapAssets(item, ancestors));
     return mapRecordEntries(value, (key, entry) => {
       if (OPAQUE_KEYS.has(key)) return [key, entry];
       return [key, key === 'assets' && isPlainRecord(entry) ? wrapManifestSlots(entry) : wrapAssets(entry, ancestors)];
