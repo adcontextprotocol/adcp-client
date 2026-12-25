@@ -117,7 +117,7 @@ export const VERSION_INFO = {
   library: '17.6.0',
   adcp: '3.3.0',
   compatibleVersions: COMPATIBLE_ADCP_VERSIONS,
-  generatedAt: '2026-12-25T13:01:19.174Z',
+  generatedAt: '2026-12-25T13:30:09.548Z',
 } as const;
 
 /**
