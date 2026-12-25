@@ -92,6 +92,27 @@ describe('listing vocabulary table and walker', () => {
     assert.equal(toArrayAssetSlots(payload), payload);
   });
 
+  test('getters are carried over, never invoked', () => {
+    const payload = { buying_mode: 'wholesale' };
+    Object.defineProperty(payload, 'trap', {
+      enumerable: true,
+      get() {
+        throw new Error('getter must not run');
+      },
+    });
+    const listed = renameListingVocabulary(payload, 'listed');
+    assert.equal(listed.buying_mode, 'listed');
+    assert.equal(typeof Object.getOwnPropertyDescriptor(listed, 'trap').get, 'function');
+    const items = ['wholesale'];
+    Object.defineProperty(items, '1', {
+      enumerable: true,
+      get() {
+        throw new Error('getter must not run');
+      },
+    });
+    assert.equal(renameListingVocabulary({ buying_modes: items }, 'listed').buying_modes, items);
+  });
+
   test('when both names are present the target name wins', () => {
     assert.deepEqual(renameListingVocabulary({ listing_version: 'new', wholesale_feed_version: 'old' }, 'legacy'), {
       wholesale_feed_version: 'old',

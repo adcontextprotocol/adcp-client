@@ -208,8 +208,62 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function defineEntry(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
+/**
+ * Containers on the current path. A payload that refers back to an ancestor
+ * (a circular object graph) is left as is at the repeat instead of recursing.
+ */
+type Ancestors = WeakSet<object>;
+
+/**
+ * Map an array's items, read through property descriptors so no getter or
+ * custom iterator runs (payloads are untrusted). An array with an accessor or
+ * a missing element is returned as is.
+ */
+function mapArrayItems(value: unknown[], mapItem: (item: unknown) => unknown): unknown[] {
+  const items: unknown[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, index);
+    if (!descriptor || !('value' in descriptor)) return value;
+    items.push(descriptor.value);
+  }
+  let changed = false;
+  const out = items.map(item => {
+    const next = mapItem(item);
+    if (next !== item) changed = true;
+    return next;
+  });
+  return changed ? out : value;
+}
+
+/**
+ * Map a record's own enumerable entries, read through descriptors. Accessor
+ * properties are carried over as accessors, never invoked. `mapEntry` returns
+ * the entry's key and value, or `undefined` to drop it.
+ */
+function mapRecordEntries(
+  value: Record<string, unknown>,
+  mapEntry: (key: string, entry: unknown) => [string, unknown] | undefined
+): Record<string, unknown> {
+  let changed = false;
+  const entries: Array<[string, PropertyDescriptor]> = [];
+  for (const key of Object.keys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+    if (!('value' in descriptor)) {
+      entries.push([key, descriptor]);
+      continue;
+    }
+    const mapped = mapEntry(key, descriptor.value);
+    if (mapped === undefined) {
+      changed = true;
+      continue;
+    }
+    if (mapped[0] !== key || mapped[1] !== descriptor.value) changed = true;
+    entries.push([mapped[0], { value: mapped[1], enumerable: true, configurable: true, writable: true }]);
+  }
+  if (!changed) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, descriptor] of entries) Object.defineProperty(out, key, { ...descriptor, enumerable: true });
+  return out;
 }
 
 function renameValue(value: string, field: string | undefined, vocabulary: CompiledVocabulary): string {
@@ -221,12 +275,6 @@ function renameValue(value: string, field: string | undefined, vocabulary: Compi
   return value;
 }
 
-/**
- * Containers on the current path. A payload that refers back to an ancestor
- * (a circular object graph) is left as is at the repeat instead of recursing.
- */
-type Ancestors = WeakSet<object>;
-
 function walk(
   value: unknown,
   field: string | undefined,
@@ -235,38 +283,20 @@ function walk(
 ): unknown {
   if (typeof value === 'string') return renameValue(value, field, vocabulary);
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
-  if (Array.isArray(value)) {
-    ancestors.add(value);
-    let changed = false;
-    const out = value.map(item => {
-      const next = walk(item, field, vocabulary, ancestors);
-      if (next !== item) changed = true;
-      return next;
-    });
-    ancestors.delete(value);
-    return changed ? out : value;
-  }
-  if (!isPlainRecord(value)) return value;
+  if (!Array.isArray(value) && !isPlainRecord(value)) return value;
   ancestors.add(value);
-  let changed = false;
-  const entries: Array<[string, unknown]> = [];
-  for (const key of Object.keys(value)) {
-    const target = vocabulary.fields.get(key);
-    // When both names are present the target name wins and the source is dropped.
-    if (target !== undefined && Object.hasOwn(value, target)) {
-      changed = true;
-      continue;
-    }
-    const original = value[key];
-    const next = OPAQUE_KEYS.has(key) ? original : walk(original, key, vocabulary, ancestors);
-    if (target !== undefined || next !== original) changed = true;
-    entries.push([target ?? key, next]);
+  try {
+    if (Array.isArray(value)) return mapArrayItems(value, item => walk(item, field, vocabulary, ancestors));
+    const record = value;
+    return mapRecordEntries(record, (key, entry) => {
+      const target = vocabulary.fields.get(key);
+      // When both names are present the target name wins and the source is dropped.
+      if (target !== undefined && Object.hasOwn(record, target)) return undefined;
+      return [target ?? key, OPAQUE_KEYS.has(key) ? entry : walk(entry, key, vocabulary, ancestors)];
+    });
+  } finally {
+    ancestors.delete(value);
   }
-  ancestors.delete(value);
-  if (!changed) return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of entries) defineEntry(out, key, entry);
-  return out;
 }
 
 /**
@@ -301,49 +331,24 @@ export function toArrayAssetSlots<T>(payload: T): T {
 
 function wrapAssets(value: unknown, ancestors: Ancestors): unknown {
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
-  if (Array.isArray(value)) {
-    ancestors.add(value);
-    let changed = false;
-    const out = value.map(item => {
-      const next = wrapAssets(item, ancestors);
-      if (next !== item) changed = true;
-      return next;
-    });
-    ancestors.delete(value);
-    return changed ? out : value;
-  }
-  if (!isPlainRecord(value)) return value;
+  if (!Array.isArray(value) && !isPlainRecord(value)) return value;
   ancestors.add(value);
-  let changed = false;
-  const entries: Array<[string, unknown]> = [];
-  for (const key of Object.keys(value)) {
-    const original = value[key];
-    let next = original;
-    if (!OPAQUE_KEYS.has(key)) {
-      next =
-        key === 'assets' && isPlainRecord(original) ? wrapManifestSlots(original) : wrapAssets(original, ancestors);
-    }
-    if (next !== original) changed = true;
-    entries.push([key, next]);
+  try {
+    if (Array.isArray(value)) return mapArrayItems(value, item => wrapAssets(item, ancestors));
+    return mapRecordEntries(value, (key, entry) => {
+      if (OPAQUE_KEYS.has(key)) return [key, entry];
+      return [key, key === 'assets' && isPlainRecord(entry) ? wrapManifestSlots(entry) : wrapAssets(entry, ancestors)];
+    });
+  } finally {
+    ancestors.delete(value);
   }
-  ancestors.delete(value);
-  if (!changed) return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of entries) defineEntry(out, key, entry);
-  return out;
 }
 
 function wrapManifestSlots(assets: Record<string, unknown>): Record<string, unknown> {
-  let changed = false;
-  const entries: Array<[string, unknown]> = [];
-  for (const key of Object.keys(assets)) {
-    const slot = assets[key];
-    const next = isPlainRecord(slot) && typeof slot.asset_type === 'string' ? [slot] : slot;
-    if (next !== slot) changed = true;
-    entries.push([key, next]);
-  }
-  if (!changed) return assets;
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of entries) defineEntry(out, key, entry);
-  return out;
+  return mapRecordEntries(assets, (key, slot) => [
+    key,
+    isPlainRecord(slot) && typeof Object.getOwnPropertyDescriptor(slot, 'asset_type')?.value === 'string'
+      ? [slot]
+      : slot,
+  ]);
 }
