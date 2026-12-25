@@ -746,7 +746,7 @@ function generateLlmsTxt(
   );
   ln();
   ln(
-    `**Validation hints on every \`VALIDATION_ERROR\` envelope.** \`ValidationIssue\` carries \`hint\` (one-sentence curated recipe for known shape gotchas — \`activation_key\` discriminator nesting, \`account\` discriminator merging, \`budget\` shape, \`format_id\` object, VAST/DAAST \`delivery_type\`, missing \`idempotency_key\`, log_event/CAPI projection), \`discriminator\` (which \`oneOf\` branch the validator inferred), and \`schemaId\` (the \`$id\` of the rejecting schema). Buyer-side recovery order: \`hint\` first, then \`discriminator\`, then \`variants\`, then \`pointer\` + \`keyword\`. \`oneOf\` near-miss diagnostics now point at the Success-arm residuals when a Success-vs-Error envelope payload populates Success-only fields.`
+    `**Validation hints on every schema-validation envelope (\`INVALID_REQUEST\` for a request, \`VALIDATION_ERROR\` for a response).** \`ValidationIssue\` carries \`hint\` (one-sentence curated recipe for known shape gotchas — \`activation_key\` discriminator nesting, \`account\` discriminator merging, \`budget\` shape, \`format_id\` object, VAST/DAAST \`delivery_type\`, missing \`idempotency_key\`, log_event/CAPI projection), \`discriminator\` (which \`oneOf\` branch the validator inferred), and \`schemaId\` (the \`$id\` of the rejecting schema). Buyer-side recovery order: \`hint\` first, then \`discriminator\`, then \`variants\`, then \`pointer\` + \`keyword\`. \`oneOf\` near-miss diagnostics now point at the Success-arm residuals when a Success-vs-Error envelope payload populates Success-only fields.`
   );
   ln();
   ln(

@@ -219,7 +219,7 @@ describe('forbidden-field validation diagnostics (#3114)', () => {
       params: { name: 'update_media_buy', arguments: params },
     });
     assert.equal(called, false);
-    assert.equal(frame.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+    assert.equal(frame.structuredContent.adcp_error.code, 'INVALID_REQUEST');
     const issue = frame.structuredContent.adcp_error.issues[0];
     assert.equal(frame.structuredContent.adcp_error.field, jsonPointerToJsonPathLite(issue.pointer));
     assert.ok(Buffer.byteLength(JSON.stringify(frame)) < 1024 * 1024);

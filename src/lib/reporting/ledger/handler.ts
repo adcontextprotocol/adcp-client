@@ -735,18 +735,18 @@ function reportingPageBounds(): ReportingPageBounds {
 
 /**
  * `pagination` as AdCP defines it: an object whose `max_results` is an integer within the schema's bounds
- * (the schema's default when absent) and whose `cursor` is a string. Anything else is a `VALIDATION_ERROR`, as
- * for any other schema-invalid field, so the same request behaves the same on every seller. (`pagination.limit`
- * is not an AdCP field.)
+ * (the schema's default when absent) and whose `cursor` is a string. Anything else is an `INVALID_REQUEST`, the
+ * code the framework's request validation gives any other schema-invalid field (#3674), so the same request behaves
+ * the same on every seller whether or not that validation runs. (`pagination.limit` is not an AdCP field.)
  */
 function reportingPagination(value: unknown): { pageSize: number; pagination: Record<string, unknown> } {
   const bounds = reportingPageBounds();
   if (value !== undefined && !isRecord(value)) {
-    throw new AdcpError('VALIDATION_ERROR', { message: 'pagination must be an object', field: 'pagination' });
+    throw new AdcpError('INVALID_REQUEST', { message: 'pagination must be an object', field: 'pagination' });
   }
   const pagination = value ?? {};
   if (pagination.cursor !== undefined && typeof pagination.cursor !== 'string') {
-    throw new AdcpError('VALIDATION_ERROR', {
+    throw new AdcpError('INVALID_REQUEST', {
       message: 'pagination.cursor must be a string',
       field: 'pagination.cursor',
     });
@@ -754,7 +754,7 @@ function reportingPagination(value: unknown): { pageSize: number; pagination: Re
   const size = pagination.max_results;
   if (size === undefined) return { pageSize: bounds.default, pagination };
   if (typeof size !== 'number' || !Number.isInteger(size) || size < bounds.minimum || size > bounds.maximum) {
-    throw new AdcpError('VALIDATION_ERROR', {
+    throw new AdcpError('INVALID_REQUEST', {
       message: `pagination.max_results must be an integer from ${bounds.minimum} to ${bounds.maximum}`,
       field: 'pagination.max_results',
       suggestion: `Send an integer from ${bounds.minimum} to ${bounds.maximum}, or omit it for the default of ${bounds.default}.`,

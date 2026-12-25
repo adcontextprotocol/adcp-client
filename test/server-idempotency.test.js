@@ -1856,14 +1856,14 @@ describe("createAdcpServer with idempotency: 'disabled'", () => {
 
   it('strict schema validation still rejects OTHER required fields', async () => {
     // Filter must be surgical — only suppress the missing-idempotency_key
-    // failure. A genuinely malformed payload still fails VALIDATION_ERROR.
+    // failure. A genuinely malformed payload still fails INVALID_REQUEST.
     const { server, calls } = makeDisabledServer({
       validationOverride: { requests: 'strict', responses: 'off' },
     });
     const broken = { ...basePayload };
     delete broken.brand;
     const result = await callTool(server, 'create_media_buy', broken);
-    assert.equal(result.adcp_error?.code, 'VALIDATION_ERROR');
+    assert.equal(result.adcp_error?.code, 'INVALID_REQUEST');
     assert.equal(calls.length, 0);
   });
 

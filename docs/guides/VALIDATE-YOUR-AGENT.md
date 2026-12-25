@@ -746,7 +746,7 @@ createAdcpServerFromPlatform(platform, {
   name: 'My Agent',
   version: '1.0.0',
   validation: {
-    requests: 'strict',      // reject malformed requests with VALIDATION_ERROR
+    requests: 'strict',      // reject malformed requests with INVALID_REQUEST
     responses: 'strict',     // catch handler-returned drift (dev/test canary)
   },
 });

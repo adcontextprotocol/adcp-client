@@ -2429,22 +2429,26 @@ export interface AdcpServerConfig<TAccount = unknown> {
   /**
    * Schema-driven validation of requests and responses against the bundled
    * AdCP JSON schemas. When enabled, the dispatcher rejects bad requests
-   * with `VALIDATION_ERROR` before the handler runs and catches drift in
-   * handler-returned responses before they leave the server.
+   * with `INVALID_REQUEST` before the handler runs and catches drift in
+   * handler-returned responses (`VALIDATION_ERROR`) before they leave the
+   * server.
    *
    * Defaults:
    *   - When `NODE_ENV === 'production'` → both sides `'off'` (zero overhead
    *     in prod; trust the handler after its test suite has exercised it).
-   *   - Otherwise (dev, test, CI) → `responses: 'strict'`, `requests: 'warn'`.
+   *   - Otherwise (dev, test, CI) → both sides `'strict'`.
    *     Strict on responses turns handler-returned drift into a
    *     `VALIDATION_ERROR` with the offending field path — surfaces the
    *     "handler returned a sparse object that fails the wire schema" class
    *     of bug at development time instead of letting it ship and surface
    *     downstream as a cryptic `SERVICE_UNAVAILABLE` or `oneOf`
-   *     discriminator failure. Warn on requests logs incoming payloads that
-   *     don't match the bundled AdCP schema but still dispatches, so
-   *     upstream schema tightenings show up as diagnostics without breaking
-   *     clients that haven't caught up.
+   *     discriminator failure. Strict on requests rejects a payload that
+   *     doesn't match the bundled AdCP schema with `INVALID_REQUEST` before
+   *     the handler runs. Set `requests: 'warn'` to log those payloads and
+   *     still dispatch, so upstream schema tightenings show up as
+   *     diagnostics without breaking clients that haven't caught up.
+   *   - `sync_reporting_status` always validates its envelope strictly,
+   *     whatever `requests` says.
    *
    * Pass an explicit `validation: { requests: 'off', responses: 'off' }` to
    * override the dev-mode default. Set `responses: 'warn'` to keep the
@@ -2455,7 +2459,9 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * `VALIDATION_ERROR` envelope.)
    *
    * Per-side modes:
-   *   - `requests: 'strict'` — reject malformed requests with VALIDATION_ERROR.
+   *   - `requests: 'strict'` — reject malformed requests with INVALID_REQUEST,
+   *     the spec's code for a schema violation (`VALIDATION_ERROR` is for
+   *     failures beyond the schema).
    *     `'warn'` — log a warning, allow the handler to run.
    *     `'off'` — skip.
    *   - `responses: 'strict'` — handler-returned drift throws (dev/test canary).
@@ -3503,8 +3509,10 @@ function accountNotificationFailureRows(
       row = rejectedSyncAccountRow(entry);
       rows.set(index, row);
     }
+    // The event type failed the request schema's enum, so it carries the
+    // same code as a request-level schema rejection (#3674).
     (row.errors as Record<string, unknown>[]).push({
-      code: 'VALIDATION_ERROR',
+      code: 'INVALID_REQUEST',
       recovery: 'correctable',
       message: issue.message,
       field: `notification_configs[${configIndex}].event_types[${eventIndex}]`,
@@ -3656,6 +3664,21 @@ function validateFrameworkPayload(
     schemaId: '/schemas/media-buy/refine-proposals-response.json',
     variant: undefined,
   };
+}
+
+/**
+ * Code for a request the framework rejects in `validateFrameworkPayload`.
+ * The spec reserves `VALIDATION_ERROR` for failures beyond schema validation,
+ * so a request-schema failure is `INVALID_REQUEST` (#3674). `refine_proposals`
+ * runs the SDK's refinement validator instead of the schema; it mixes shape
+ * checks with business rules, so its failures keep the code it assigns.
+ */
+function frameworkRequestRejectionCode(
+  outcome: ReturnType<typeof validateFrameworkPayload>
+): 'INVALID_REQUEST' | 'VALIDATION_ERROR' {
+  // UNSUPPORTED_FEATURE refinement errors are answered before this point.
+  if ('refinementError' in outcome && outcome.refinementError !== undefined) return 'VALIDATION_ERROR';
+  return 'INVALID_REQUEST';
 }
 
 function fieldPathToPointer(path: string | undefined): string {
@@ -6695,7 +6718,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     if (issues.length === 0) return undefined;
     if (validationMode === 'strict' || accountIssues.length > 0) {
       return adcpError(
-        'VALIDATION_ERROR',
+        'INVALID_REQUEST',
         buildAdcpValidationErrorPayload(toolName, 'request', issues, {
           exposeSchemaPath: exposeErrorDetails,
           rootSchemaId: outcome.schemaId,
@@ -7686,7 +7709,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
                   exposeSchemaPath: exposeErrorDetails,
                   rootSchemaId: outcome.schemaId,
                 });
-                return finalize(adcpError('VALIDATION_ERROR', payload));
+                return finalize(adcpError(frameworkRequestRejectionCode(outcome), payload));
               }
               logger.warn(
                 `Schema validation warning (request) for ${toolName}: ${formatIssues(issues, 3, { rootSchemaId: outcome.schemaId })}`,
@@ -10405,7 +10428,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           if (callRequestValidationMode === 'strict') {
             return finalizeCapabilityResponse(
               adcpError(
-                'VALIDATION_ERROR',
+                'INVALID_REQUEST',
                 buildAdcpValidationErrorPayload('get_adcp_capabilities', 'request', requestOutcome.issues, {
                   exposeSchemaPath: exposeErrorDetails,
                   rootSchemaId: requestOutcome.schemaId,

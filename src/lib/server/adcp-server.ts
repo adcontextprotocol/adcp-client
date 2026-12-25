@@ -304,8 +304,9 @@ export interface AdcpServer {
    * — it takes the same principal shape but is explicitly marked
    * test-only in its docstring.
    *
-   * Throws when `toolName` is not registered; schema errors round-trip
-   * as structured `VALIDATION_ERROR` envelopes inside the return value.
+   * Throws when `toolName` is not registered; request-schema errors
+   * round-trip as structured `INVALID_REQUEST` envelopes inside the
+   * return value.
    */
   invoke(options: AdcpInvokeOptions): Promise<McpToolResponse>;
 
