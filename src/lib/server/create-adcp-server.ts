@@ -19,6 +19,13 @@ import {
 } from './capabilities-release-projection';
 import { projectErrorsForRelease } from './error-release-projection';
 import { convertErrorToRelease } from '../adapters/version/translate';
+import {
+  LISTING_RENAMES_4_0,
+  renameListingVocabulary,
+  renameListingVocabularyForRelease,
+  type ListingBuyingMode,
+  type ListingDiscoveryMode,
+} from '../adapters/version/listing-renames-4-0';
 import { validateAgentOnboarding } from '../identity-3.3/lifecycle';
 import { isIdentity33UnboundContext } from '../identity-3.3/server';
 import {
@@ -1501,9 +1508,22 @@ export interface AdcpToolVersionRange {
  * treated as opaque leaves and replace their target rather than merging.
  */
 export interface AdcpCapabilitiesOverrides {
-  media_buy?: Partial<NonNullable<GetAdCPCapabilitiesResponse['media_buy']>> | null;
+  /**
+   * `buying_modes` may name the listed mode by its AdCP 4.0 name (`'listed'`)
+   * or its 3.x name (`'wholesale'`); each buyer receives its release's name.
+   */
+  media_buy?:
+    | (Partial<Omit<NonNullable<GetAdCPCapabilitiesResponse['media_buy']>, 'buying_modes'>> & {
+        buying_modes?: ListingBuyingMode[];
+      })
+    | null;
   creative?: Partial<NonNullable<GetAdCPCapabilitiesResponse['creative']>> | null;
-  signals?: Partial<NonNullable<GetAdCPCapabilitiesResponse['signals']>> | null;
+  /** `discovery_modes` may use `'listed'` (AdCP 4.0) or `'wholesale'` (3.x), as for `media_buy.buying_modes`. */
+  signals?:
+    | (Partial<Omit<NonNullable<GetAdCPCapabilitiesResponse['signals']>, 'discovery_modes'>> & {
+        discovery_modes?: ListingDiscoveryMode[];
+      })
+    | null;
   governance?: Partial<NonNullable<GetAdCPCapabilitiesResponse['governance']>> | null;
   brand?: Partial<NonNullable<GetAdCPCapabilitiesResponse['brand']>> | null;
   sponsored_intelligence?: Partial<NonNullable<GetAdCPCapabilitiesResponse['sponsored_intelligence']>> | null;
@@ -1527,6 +1547,20 @@ export interface AdcpCapabilitiesOverrides {
    * does not derive it: a seller that emits those events declares it here.
    */
   wholesale_feed_webhooks?: GetAdCPCapabilitiesResponse['wholesale_feed_webhooks'] | null;
+  /**
+   * AdCP 4.0 name of {@link AdcpCapabilitiesOverrides.wholesale_feed_versioning}. Set one or the
+   * other; each buyer receives its release's name.
+   */
+  listing_versioning?: GetAdCPCapabilitiesResponse['wholesale_feed_versioning'] | null;
+  /**
+   * AdCP 4.0 name of {@link AdcpCapabilitiesOverrides.wholesale_feed_webhooks}. Set one or the
+   * other; each buyer receives its release's name. `event_types` may use `listing.bulk_change`.
+   */
+  listing_webhooks?:
+    | (Omit<NonNullable<GetAdCPCapabilitiesResponse['wholesale_feed_webhooks']>, 'event_types'> & {
+        event_types?: string[];
+      })
+    | null;
   request_signing?:
     | (NonNullable<GetAdCPCapabilitiesResponse['request_signing']> & {
         profiles?: ('adcp/request-signing/v1' | 'web-bot-auth')[];
@@ -2651,6 +2685,30 @@ interface ToolMeta {
  * objects merge recursively; arrays and primitives replace. `null` at the
  * top-level field explicitly drops the block; `undefined` is a no-op.
  */
+/**
+ * Read capability overrides written in the AdCP 4.0 listing vocabulary
+ * (`listing_versioning`, `listing_webhooks`, `'listed'` modes,
+ * `listing.bulk_change`) as the server's own release (3.3). Responses are
+ * then emitted in each buyer's release. Setting both names of one field is
+ * refused, since the server could not say which one the seller meant.
+ */
+function normalizeListingCapabilityConfig(
+  capabilities: AdcpCapabilitiesConfig | undefined
+): AdcpCapabilitiesConfig | undefined {
+  const overrides = capabilities?.overrides as Record<string, unknown> | undefined;
+  if (!capabilities || !overrides) return capabilities;
+  for (const field of LISTING_RENAMES_4_0.fields) {
+    if (overrides[field.legacy] !== undefined && overrides[field.listed] !== undefined) {
+      throw new ConfigurationError(
+        `createAdcpServer: capabilities.overrides sets both ${field.legacy} and ${field.listed}, ` +
+          `which name the same AdCP field in 3.x and 4.0. Set one.`
+      );
+    }
+  }
+  const normalized = renameListingVocabulary(capabilities.overrides, 'legacy');
+  return normalized === capabilities.overrides ? capabilities : { ...capabilities, overrides: normalized };
+}
+
 function applyCapabilityOverrides(target: GetAdCPCapabilitiesResponse, overrides: AdcpCapabilitiesOverrides): void {
   const targetAny = target as unknown as Record<string, unknown>;
   const allowedKeys = new Set([
@@ -4775,6 +4833,30 @@ function installWireVersionAliases(server: McpServer, aliases: ReadonlyMap<strin
   };
 }
 
+/**
+ * Wrap every tool handler registered on `server` so a request may use either
+ * AdCP listing vocabulary (adcontextprotocol/adcp#9543): it is read in the
+ * names of the release it claims (`adcp_version`, else the server's default),
+ * before validation and dispatch. A 3.x request that says `buying_mode:
+ * 'listed'` or `if_listing_version` is therefore served like one that says
+ * `'wholesale'` / `if_wholesale_feed_version`, and handlers see one vocabulary.
+ */
+function installListingRenameBridge(server: McpServer, defaultRelease: string): void {
+  const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+  (server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (...args: unknown[]) => {
+    const handlerIndex = args.length - 1;
+    const handler = args[handlerIndex];
+    if (typeof handler === 'function') {
+      args[handlerIndex] = (params: unknown, extra: unknown) => {
+        if (!isPlainObject(params)) return handler(params, extra);
+        const claimed = typeof params.adcp_version === 'string' ? params.adcp_version : defaultRelease;
+        return handler(renameListingVocabularyForRelease(params, claimed), extra);
+      };
+    }
+    return register(...args);
+  };
+}
+
 function echoWireVersionAlias(response: unknown, target: string, alias: string): unknown {
   if (!isPlainObject(response)) return response;
   const sc = response.structuredContent;
@@ -5707,7 +5789,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     stateStore = DEFAULT_STATE_STORE,
     taskRegistry,
     logger = noopLogger,
-    capabilities: capConfig,
+    capabilities: configuredCapabilities,
     idempotency: idempotencyConfig,
     resolveIdempotencyPrincipal,
     resolveReportingConsumerId,
@@ -5723,6 +5805,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     responseEnhancer,
     structuredContentTextFallback = 'always',
   } = config;
+  const capConfig = normalizeListingCapabilityConfig(configuredCapabilities);
   if (
     capConfig?.major_versions?.some(major => major < 3) ||
     capConfig?.supported_versions?.some(version => parseAdcpMajorVersion(version) < 3)
@@ -6358,6 +6441,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     instructions: resolvedInstructions,
   });
   if (wireVersionAliases.size > 0) installWireVersionAliases(server, wireVersionAliases);
+  installListingRenameBridge(server, defaultAdcpVersion);
 
   // The release a framework error is stamped with when the request selected
   // none, matching the spec-tool dispatcher.
@@ -9217,6 +9301,19 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
             }
           }
 
+          // A handler may answer in either listing vocabulary (`listing_version`
+          // or `wholesale_feed_version`, `'listed'` or `'wholesale'`). Read it
+          // in the server's release before the conversion below.
+          if (formatted.structuredContent) {
+            const bridged = renameListingVocabularyForRelease(formatted.structuredContent, adcpVersion);
+            if (bridged !== formatted.structuredContent) {
+              const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
+              formatted = cloneFormattedResponse(formatted);
+              formatted.structuredContent = bridged;
+              syncContentJsonText(formatted, bridged, mirrors);
+            }
+          }
+
           // Convert the handler's response down to the served release before
           // validating it against that release. Every removed field is logged.
           // Error-classified bodies (an `errors[]` arm, a failed, rejected or
@@ -9245,6 +9342,19 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
                 toVersion: requestRelease.validationVersion,
                 drifts: downgraded.drifts,
               });
+            }
+          }
+          // The served release's listing names (a no-op while both are AdCP 3).
+          if (formatted.structuredContent) {
+            const served = renameListingVocabularyForRelease(
+              formatted.structuredContent,
+              requestRelease.validationVersion
+            );
+            if (served !== formatted.structuredContent) {
+              const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
+              formatted = cloneFormattedResponse(formatted);
+              formatted.structuredContent = served;
+              syncContentJsonText(formatted, served, mirrors);
             }
           }
           // The status above was stamped at the server's release. Restamp it at

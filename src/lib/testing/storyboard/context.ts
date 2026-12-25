@@ -189,7 +189,9 @@ export const CONTEXT_EXTRACTORS: Record<string, ContextExtractor> = {
     if (proposals?.[0]?.proposal_id) extracted.proposal_id = proposals[0].proposal_id;
     // Wholesale conditional-fetch steps need the response's scope and version
     // metadata even when `unchanged: true` legitimately omits product rows.
-    if (d?.wholesale_feed_version !== undefined) extracted.wholesale_feed_version = d.wholesale_feed_version;
+    // `listing_version` is the AdCP 4.0 name; it is captured under the 3.x name.
+    const feedVersion = d?.wholesale_feed_version ?? d?.listing_version;
+    if (feedVersion !== undefined) extracted.wholesale_feed_version = feedVersion;
     if (d?.pricing_version !== undefined) extracted.pricing_version = d.pricing_version;
     if (d?.cache_scope !== undefined) extracted.cache_scope = d.cache_scope;
     return extracted;

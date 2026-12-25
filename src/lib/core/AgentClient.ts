@@ -10,6 +10,7 @@ import type * as CoreTypes from '../types/core.generated';
 import type { Client as MCPClient } from '@modelcontextprotocol/sdk/client/index.js';
 import { randomUUID } from 'node:crypto';
 import type { AccountReference, AgentConfig } from '../types';
+import type { GetProductsRequestWithListing, GetSignalsRequestWithListing } from '../types/listing-bridge';
 import type { ResolveAccountOptions, ResolveAccountResult } from './account-resolution';
 import type {
   MCPWebhookPayload,
@@ -350,7 +351,7 @@ export type TaskRequestTypeMap = {
   sync_reporting_receipts: MutatingRequestInput<SyncReportingReceiptsRequest>;
   get_creative_delivery: GetCreativeDeliveryRequest;
   provide_performance_feedback: MutatingRequestInput<ProvidePerformanceFeedbackRequest>;
-  get_signals: GetSignalsRequest;
+  get_signals: GetSignalsRequestWithListing;
   activate_signal: MutatingRequestInput<ActivateSignalRequest>;
   get_adcp_capabilities: GetAdCPCapabilitiesRequest;
   list_account_changes: ListAccountChangesRequest;
@@ -1276,7 +1277,7 @@ export class AgentClient {
 
   /** @deprecated Explicit raw-wire escape hatch for migration tooling. */
   async getProductsLegacy(
-    params: GetProductsRequest,
+    params: GetProductsRequestWithListing,
     inputHandler?: InputHandler,
     options?: TaskOptions
   ): Promise<TaskResult<GetProductsResponse>> {
@@ -1617,7 +1618,7 @@ export class AgentClient {
    * Get audience signals
    */
   async getSignals(
-    params: GetSignalsRequest,
+    params: GetSignalsRequestWithListing,
     inputHandler?: InputHandler,
     options?: TaskOptions
   ): Promise<TaskResult<GetSignalsResponse>> {

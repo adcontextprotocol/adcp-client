@@ -10,6 +10,7 @@ import { prefetchOwedPeriods } from './owed-periods-match';
 import { applyStoryboardVerdictExplanation } from './verdict-explanation';
 import { createStoryboardWebBotAuthFetch } from './web-bot-auth';
 import { jwkThumbprint } from '../../signing/web-bot-auth';
+import { isListedMode } from '../../adapters/version/listing-renames-4-0';
 import { createAgentTransportFetch } from '../../net/agent-transport-fetch';
 import { createHash, createHmac } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -9541,10 +9542,12 @@ async function executeStepUnclassified(
   if (
     step.collect_product_pages &&
     (useRawProbe ||
-      request.buying_mode !== 'wholesale' ||
+      !isListedMode(request.buying_mode) ||
       Object.hasOwn(request, 'idempotency_key') ||
       (request.pagination !== null && typeof request.pagination === 'object' && 'cursor' in request.pagination) ||
-      ['if_none_match', 'if_wholesale_feed_version', 'if_pricing_version'].some(field => request[field] !== undefined))
+      ['if_none_match', 'if_wholesale_feed_version', 'if_listing_version', 'if_pricing_version'].some(
+        field => request[field] !== undefined
+      ))
   ) {
     const detail =
       'collect_product_pages requires fresh unkeyed reads and an unconditional wholesale first page through the official SDK client';

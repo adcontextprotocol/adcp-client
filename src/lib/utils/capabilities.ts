@@ -7,8 +7,18 @@
 
 import { ConfigurationError } from '../errors';
 import type { GetAdCPCapabilitiesResponse } from '../types';
+import {
+  LISTED_BUYING_MODE,
+  toLegacyListedMode,
+  type ListingBuyingMode,
+} from '../adapters/version/listing-renames-4-0';
 
-export type BuyingMode = 'brief' | 'wholesale' | 'refine';
+/**
+ * A `get_products` buying mode. Accepts the AdCP 4.0 name of the listed mode
+ * (`'listed'`) alongside its AdCP 3.x name (`'wholesale'`); parsed
+ * capabilities report it under the 3.x name, the SDK's own release.
+ */
+export type BuyingMode = ListingBuyingMode;
 
 /** Published wire declaration retained verbatim inside normalized capabilities. */
 export type AccountChangeFeedCapabilities = NonNullable<
@@ -790,9 +800,12 @@ export function parseCapabilitiesResponse(response: any): AdcpCapabilities {
       ? response.media_buy.lifecycle_tools.filter((tool: unknown): tool is string => typeof tool === 'string')
       : undefined,
     buyingModes: Array.isArray(response.media_buy?.buying_modes)
-      ? response.media_buy.buying_modes.filter(
-          (mode: unknown): mode is BuyingMode => mode === 'brief' || mode === 'wholesale' || mode === 'refine'
-        )
+      ? response.media_buy.buying_modes
+          .filter(
+            (mode: unknown): mode is BuyingMode =>
+              mode === 'brief' || mode === 'wholesale' || mode === 'refine' || mode === LISTED_BUYING_MODE
+          )
+          .map((mode: BuyingMode) => toLegacyListedMode(mode))
       : ['brief'],
     account,
     creative,
@@ -853,7 +866,9 @@ export function supportsSyncCreatives(capabilities: AdcpCapabilities): boolean {
 
 /** Whether a seller explicitly supports this get_products buying mode. */
 export function supportsBuyingMode(capabilities: AdcpCapabilities, mode: BuyingMode): boolean {
-  return mode === 'brief' || (capabilities.buyingModes ?? ['brief']).includes(mode);
+  if (mode === 'brief') return true;
+  const wanted = toLegacyListedMode(mode);
+  return (capabilities.buyingModes ?? ['brief']).some(declared => toLegacyListedMode(declared) === wanted);
 }
 
 /**

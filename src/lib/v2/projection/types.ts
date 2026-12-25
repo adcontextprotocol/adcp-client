@@ -24,8 +24,18 @@ type CanonicalGetProductsField = Exclude<NonNullable<GetProductsRequest['fields'
  * Declared here rather than in `creative-delivery` so the browser-safe
  * `GetProductsRequestSchema` declaration does not pull in Node-only types.
  */
-export type CanonicalGetProductsRequest = Omit<GetProductsRequest, 'fields'> & {
+export type CanonicalGetProductsRequest = Omit<GetProductsRequest, 'fields' | 'buying_mode'> & {
   fields?: CanonicalGetProductsField[];
+  /**
+   * See {@link GetProductsRequest.buying_mode}. `'listed'` is the AdCP 4.0
+   * name of `'wholesale'` (`LISTED_BUYING_MODE`; adcontextprotocol/adcp#9543).
+   * Spelled here rather than imported so this browser-safe declaration stays
+   * self-contained; `src/type-tests/listing-rename-bridge.type-test.ts` keeps
+   * it in step with the constant.
+   */
+  buying_mode: GetProductsRequest['buying_mode'] | 'listed';
+  /** AdCP 4.0 name of `if_wholesale_feed_version`. */
+  if_listing_version?: string;
 };
 
 /** v1 format_id (`{ agent_url, id }`). Same shape in 3.0 and 3.1. */

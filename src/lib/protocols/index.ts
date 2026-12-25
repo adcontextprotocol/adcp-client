@@ -79,6 +79,11 @@ import { withResponseSizeLimit } from './responseSizeLimit';
 import { preparedProtocolToolCallFor } from './prepared-call-context';
 import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 import {
+  listingVocabularyForRelease,
+  renameListingVocabulary,
+  toArrayAssetSlots,
+} from '../adapters/version/listing-renames-4-0';
+import {
   withTransportDiagnostics,
   type TransportActivityHandler as TransportActivityHandlerFn,
 } from './transportDiagnostics';
@@ -188,6 +193,8 @@ function buildVersionEnvelope(
   // the developer to call `toReleasePrecisionWire` instead of silently
   // emitting a non-spec wire string.
   validateAdcpVersionWire(wireValue);
+  // AdCP 4.0 removes `adcp_major_version`, and its request schemas are closed.
+  if (wireMajor >= 4) return { adcp_version: wireValue };
   return { adcp_major_version: wireMajor, adcp_version: wireValue };
 }
 
@@ -200,6 +207,33 @@ function buildVersionEnvelopeForMode(
   if (mode === 'none') return {};
   if (mode === 'major-only') return { adcp_major_version: resolveWireMajor(adcpVersion) };
   return buildVersionEnvelope(adcpVersion, serverVersion);
+}
+
+/**
+ * Bridge a request to the AdCP release it declares on the wire (see
+ * `adapters/version/listing-renames-4-0.ts`). The release is the request's
+ * `adcp_version`, else the wire pin. An AdCP 4 request gets the 4.0 listing
+ * names, array asset slots, and no `adcp_major_version` (4.0 removes the field
+ * and closes its request schemas); any other request gets the 3.x listing
+ * names, so a caller may write either. A `'none'` envelope sends the caller's
+ * own version fields untouched.
+ */
+function bridgeToWireRelease(
+  args: Record<string, unknown>,
+  mode: VersionEnvelopeMode,
+  fallbackRelease: string | undefined
+): Record<string, unknown> {
+  const release = typeof args.adcp_version === 'string' ? args.adcp_version : (fallbackRelease ?? ADCP_VERSION);
+  const vocabulary = listingVocabularyForRelease(release);
+  let bridged = renameListingVocabulary(args, vocabulary);
+  if (vocabulary === 'listed') {
+    bridged = toArrayAssetSlots(bridged);
+    if (mode !== 'none' && Object.prototype.hasOwnProperty.call(bridged, 'adcp_major_version')) {
+      bridged = { ...bridged };
+      delete bridged.adcp_major_version;
+    }
+  }
+  return bridged;
 }
 
 /**
@@ -507,13 +541,15 @@ export function prepareProtocolToolCall(
     | 'versionEnvelope'
   > & { toolName?: string } = {}
 ): PreparedProtocolToolCall {
+  const envelopeMode = options.versionEnvelope ?? 'auto';
   const envelope = buildVersionEnvelopeForMode(
-    options.versionEnvelope ?? 'auto',
+    envelopeMode,
     options.wireAdcpVersion ?? options.adcpVersion,
     options.serverVersion
   );
-  const argsWithVersion = applyVersionEnvelope(args, envelope);
-  applyPublishedSchemaCompatibility(options.toolName, argsWithVersion, args);
+  const enveloped = applyVersionEnvelope(args, envelope);
+  applyPublishedSchemaCompatibility(options.toolName, enveloped, args);
+  const argsWithVersion = bridgeToWireRelease(enveloped, envelopeMode, options.wireAdcpVersion ?? options.adcpVersion);
   const effectiveBundle =
     typeof argsWithVersion.adcp_version === 'string' ? resolveBundleKey(argsWithVersion.adcp_version) : undefined;
   const usesApplicationRegistration = isAdcpVersionAtLeast(effectiveBundle, '3.1.0');
@@ -1020,7 +1056,11 @@ export const createMCPClient = (
           callMCPToolWithTasks(
             agentUrl,
             toolName,
-            applyPublishedSchemaCompatibility(toolName, applyVersionEnvelope(args, versionEnvelope), args),
+            bridgeToWireRelease(
+              applyPublishedSchemaCompatibility(toolName, applyVersionEnvelope(args, versionEnvelope), args),
+              versionEnvelopeMode,
+              adcpVersion
+            ),
             authToken,
             debugLogs,
             headers,
@@ -1053,7 +1093,15 @@ export const createA2AClient = (
           callA2ATool(
             agentUrl,
             toolName,
-            applyPublishedSchemaCompatibility(toolName, applyVersionEnvelope(parameters, versionEnvelope), parameters),
+            bridgeToWireRelease(
+              applyPublishedSchemaCompatibility(
+                toolName,
+                applyVersionEnvelope(parameters, versionEnvelope),
+                parameters
+              ),
+              versionEnvelopeMode,
+              adcpVersion
+            ),
             authToken,
             debugLogs,
             undefined,

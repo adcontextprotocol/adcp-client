@@ -1,6 +1,7 @@
 import type { AdcpErrorInfo } from '../core/ConversationTypes';
 import { EventEmitter } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
+import { renameListingVocabulary } from '../adapters/version/listing-renames-4-0';
 import type { AccountReference } from '../types';
 import type {
   LegacyWholesaleFeedEvent,
@@ -286,6 +287,8 @@ export class WholesaleFeedSync extends EventEmitter<WholesaleFeedSyncEvents> {
    * reads instead of applying a suspect delta.
    */
   async applyWebhook(webhook: LegacyWholesaleFeedWebhook): Promise<void> {
+    // An AdCP 4 seller's webhook carries the 4.0 names; read them as 3.x.
+    webhook = renameListingVocabulary(webhook, 'legacy');
     // JavaScript callers may cross this boundary with decoded `unknown`.
     // Validate before dedupe/version state changes so canonical list_products
     // payloads cannot be acknowledged by this legacy get_products mirror.
@@ -425,7 +428,7 @@ export class WholesaleFeedSync extends EventEmitter<WholesaleFeedSyncEvents> {
       // Fall through to the empty-stanza path below so the sync still
       // boots in manual mode.
     }
-    const data = (caps as { data?: unknown }).data;
+    const data = renameListingVocabulary((caps as { data?: unknown }).data, 'legacy');
     const stanza = (data ?? {}) as {
       wholesale_feed_webhooks?: {
         supported?: boolean;

@@ -82,6 +82,8 @@ import {
   type AccountIdentityDowngrade,
   type NegotiatedAdcpRelease,
 } from '../adapters/version';
+import { isListedMode, renameListingVocabulary } from '../adapters/version/listing-renames-4-0';
+import type { GetProductsRequestWithListing, GetSignalsRequestWithListing } from '../types/listing-bridge';
 import {
   getSchemaValidatorByRef,
   isExternalSchemaRootActive,
@@ -7732,6 +7734,24 @@ export class SingleAgentClient {
   }
 
   /**
+   * Whether this call is explicitly pinned (`wireAdcpVersion`) to a release on
+   * a newer major than the client's own, which the seller advertises: the
+   * opt-in for reaching an AdCP 4 prerelease agent that lists no 3.x release.
+   * The payload stays in the client's shape; the protocol layer bridges what
+   * it can to that release (AdCP 4.0 listing names, array asset slots, no
+   * `adcp_major_version`). Without the pin such a seller is refused as before.
+   */
+  private pinsAdvertisedForwardMajor(capabilities: AdcpCapabilities, options?: TaskOptions): boolean {
+    const wire = options?.wireAdcpVersion ?? this.config.wireAdcpVersion;
+    if (wire === undefined) return false;
+    const wireMajor = parseAdcpMajorVersion(wire);
+    if (!(wireMajor > parseAdcpMajorVersion(this.resolvedAdcpVersion))) return false;
+    const supported = capabilities.supportedVersions;
+    if (supported !== undefined && supported.length > 0) return isAdcpVersionSupported(wire, supported);
+    return capabilities.majorVersions.includes(wireMajor);
+  }
+
+  /**
    * Refuse a tool the negotiated release does not define (a 3.2-only task
    * sent to a 3.1 seller) with a typed error instead of a seller-side schema
    * or unknown-tool failure. Sellers that list the tool anyway are called.
@@ -8213,6 +8233,8 @@ export class SingleAgentClient {
       legacyFormatConverter,
       projectionCatalogs ?? this.config.projectionCatalogs
     );
+    // Accept the AdCP 4.0 listing names; the request is built in the SDK's release.
+    params = renameListingVocabulary(params, 'legacy');
     return this.withTaskConnectionScope(snapshotTaskOptions(taskOptions), async effectiveOptions => {
       this.assertRequestSupportedByConfiguredVersion('get_products', params, effectiveOptions);
       let request = await this.applyAccountPolicy('get_products', params, effectiveOptions);
@@ -8446,11 +8468,12 @@ export class SingleAgentClient {
 
   /** @deprecated Explicit raw-wire escape hatch for migration tooling. */
   async getProductsLegacy(
-    params: GetProductsRequest,
+    params: GetProductsRequestWithListing,
     inputHandler?: InputHandler,
     options?: TaskOptions
   ): Promise<TaskResult<GetProductsResponse>> {
-    const request = params.buying_mode || params.brief ? params : { ...params, buying_mode: 'wholesale' as const };
+    const legacy = renameListingVocabulary(params, 'legacy') as GetProductsRequest;
+    const request = legacy.buying_mode || legacy.brief ? legacy : { ...legacy, buying_mode: 'wholesale' as const };
     return this.executeTaskUnprojected<GetProductsResponse>('get_products', request, inputHandler, options);
   }
 
@@ -9526,14 +9549,14 @@ export class SingleAgentClient {
    * @param options - Task execution options
    */
   async getSignals(
-    params: GetSignalsRequest,
+    params: GetSignalsRequestWithListing,
     inputHandler?: InputHandler,
     options?: TaskOptions
   ): Promise<TaskResult<GetSignalsResponse>> {
     return this.executeAndHandle<GetSignalsResponse>(
       'get_signals',
       'onGetSignalsStatusChange',
-      params,
+      renameListingVocabulary(params, 'legacy') as GetSignalsRequest,
       inputHandler,
       options
     );
@@ -13399,7 +13422,13 @@ export class SingleAgentClient {
 
   /** Reject retired protocol generations before caching or dispatching. */
   private assertSupportedServer(capabilities: AdcpCapabilities): void {
-    if (capabilities.version !== 'v3' || !capabilities.majorVersions.includes(3)) {
+    // A seller only on a newer major (an AdCP 4 prerelease agent) is reached
+    // only when the client pins its wire release; see `pinsAdvertisedForwardMajor`.
+    const forwardMajorOnly =
+      capabilities.majorVersions.length > 0 &&
+      capabilities.majorVersions.every(major => major > 3) &&
+      this.pinsAdvertisedForwardMajor(capabilities);
+    if (capabilities.version !== 'v3' || !(capabilities.majorVersions.includes(3) || forwardMajorOnly)) {
       throw new VersionUnsupportedError('get_adcp_capabilities', 'version', capabilities.version, this.agent.agent_uri);
     }
   }
@@ -13591,7 +13620,7 @@ export class SingleAgentClient {
     const request =
       params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
 
-    if (taskName === 'get_signals' && request.discovery_mode === 'wholesale') {
+    if (taskName === 'get_signals' && isListedMode(request.discovery_mode)) {
       this.throwPre31UnsupportedFeature(taskName, 'discovery_mode', 'get_signals.discovery_mode=wholesale', {
         capabilityPath: 'signals.discovery_modes',
         suffix: 'Probe get_adcp_capabilities at signals.discovery_modes before issuing wholesale calls.',
@@ -13799,7 +13828,7 @@ export class SingleAgentClient {
     if (advertisedVersions.length === 0 && !declaredLegacyV3) return;
     const request =
       params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
-    if (taskName === 'get_signals' && request.discovery_mode === 'wholesale') {
+    if (taskName === 'get_signals' && isListedMode(request.discovery_mode)) {
       this.throwPre31UnsupportedFeature(taskName, 'discovery_mode', 'get_signals.discovery_mode=wholesale', {
         capabilityPath: 'signals.discovery_modes',
         currentVersion: advertisedVersions.join(', ') || responseVersion || '3.0 (not advertised)',
@@ -13964,7 +13993,8 @@ export class SingleAgentClient {
     if (supportedVersions !== undefined && supportedVersions.length > 0) {
       if (
         !isAdcpVersionSupported(this.resolvedAdcpVersion, supportedVersions) &&
-        this.negotiateCallRelease(capabilities, options as TaskOptions | undefined) === undefined
+        this.negotiateCallRelease(capabilities, options as TaskOptions | undefined) === undefined &&
+        !this.pinsAdvertisedForwardMajor(capabilities, options as TaskOptions | undefined)
       ) {
         throw new VersionUnsupportedError(taskType, 'version', capabilities.version, this.agent.agent_uri, {
           dispatched: false,
@@ -13973,7 +14003,10 @@ export class SingleAgentClient {
     } else {
       const expectedMajor = parseAdcpMajorVersion(this.resolvedAdcpVersion);
       const advertisedMajors = capabilities.majorVersions;
-      if (!Number.isFinite(expectedMajor) || !advertisedMajors.includes(expectedMajor)) {
+      if (
+        (!Number.isFinite(expectedMajor) || !advertisedMajors.includes(expectedMajor)) &&
+        !this.pinsAdvertisedForwardMajor(capabilities, options as TaskOptions | undefined)
+      ) {
         throw new VersionUnsupportedError(taskType, 'version', capabilities.version, this.agent.agent_uri, {
           dispatched: false,
         });

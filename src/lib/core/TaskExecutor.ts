@@ -63,6 +63,7 @@ import { applicableRefinementServedVersion } from '../negotiation/version';
 import { selectRefinementSchemaVersion } from '../negotiation/verification';
 import type { ProposalVerificationIssue } from '../negotiation/types';
 import { unwrapProtocolResponse, isAdcpOperationSuccess } from '../utils/response-unwrapper';
+import { renameListingVocabulary } from '../adapters/version/listing-renames-4-0';
 import { extractAdcpErrorInfo, extractCorrelationId } from '../utils/error-extraction';
 import { generateIdempotencyKey, requestUsesIdempotency, redactIdempotencyKeyInArgs } from '../utils/idempotency';
 import { normalizeGetProductsResponse } from '../utils/pricing-adapter';
@@ -2530,6 +2531,28 @@ export class TaskExecutor {
    * @internal Exposed for testing purposes
    */
   public extractResponseData(
+    response: any,
+    debugLogs?: any[],
+    toolName?: string,
+    serverVersion?: 'v2' | 'v3',
+    negotiatedAdcpVersion?: string
+  ): any {
+    // An AdCP 4 peer answers with the 4.0 listing names (`listing_version`,
+    // `buying_modes: ['listed']`). The SDK reads its own release, so both the
+    // protocol envelope and the extracted payload are read in the 3.x names.
+    return renameListingVocabulary(
+      this.extractResponseDataInVocabulary(
+        renameListingVocabulary(response, 'legacy'),
+        debugLogs,
+        toolName,
+        serverVersion,
+        negotiatedAdcpVersion
+      ),
+      'legacy'
+    );
+  }
+
+  private extractResponseDataInVocabulary(
     response: any,
     debugLogs?: any[],
     toolName?: string,

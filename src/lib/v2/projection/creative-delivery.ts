@@ -1515,28 +1515,44 @@ function projectInlineMarkupToLegacyHtml(
   let changed = false;
   const next = Object.fromEntries(
     Object.entries(assets).map(([key, value]) => {
-      const asset = record(value);
-      if (asset?.asset_type !== 'display_tag' || asset.delivery_type !== 'inline_markup') return [key, value];
-      if (typeof asset.markup !== 'string') return [key, value];
-      if (asset.macro_declarations !== undefined) {
-        throw new CreativeFormatProjectionError(
-          operation,
-          creativeId,
-          'legacy HTML cannot preserve macro_declarations; use canonical display_tag delivery for declared macros'
-        );
-      }
-      changed = true;
-      return [
-        key,
-        {
+      const projected = mapAssetSlot(value, item => {
+        const asset = record(item);
+        if (asset?.asset_type !== 'display_tag' || asset.delivery_type !== 'inline_markup') return item;
+        if (typeof asset.markup !== 'string') return item;
+        if (asset.macro_declarations !== undefined) {
+          throw new CreativeFormatProjectionError(
+            operation,
+            creativeId,
+            'legacy HTML cannot preserve macro_declarations; use canonical display_tag delivery for declared macros'
+          );
+        }
+        return {
           asset_type: 'html',
           content: asset.markup,
           ...(asset.provenance !== undefined && { provenance: asset.provenance }),
-        },
-      ];
+        };
+      });
+      if (projected !== value) changed = true;
+      return [key, projected];
     })
   );
   return changed ? next : assetsValue;
+}
+
+/**
+ * Apply `project` to a manifest slot, which holds one asset or (AdCP 4.0, and
+ * accepted by 3.x) an array of assets. The slot keeps its shape, and the same
+ * reference is returned when no asset changes.
+ */
+function mapAssetSlot(value: unknown, project: (asset: unknown) => unknown): unknown {
+  if (!Array.isArray(value)) return project(value);
+  let changed = false;
+  const out = value.map(item => {
+    const next = project(item);
+    if (next !== item) changed = true;
+    return next;
+  });
+  return changed ? out : value;
 }
 
 /** Slot ids a declaration fills with inline-markup `display_tag` assets. */
@@ -1563,20 +1579,21 @@ function legacyHtmlToInlineMarkup(creative: Record<string, unknown>, paramsValue
   let changed = false;
   const next = Object.fromEntries(
     Object.entries(assets).map(([key, value]) => {
-      const asset = record(value);
-      if (!slotIds.has(key) || asset?.asset_type !== 'html' || typeof asset.content !== 'string') return [key, value];
-      changed = true;
-      return [
-        key,
-        {
+      if (!slotIds.has(key)) return [key, value];
+      const projected = mapAssetSlot(value, item => {
+        const asset = record(item);
+        if (asset?.asset_type !== 'html' || typeof asset.content !== 'string') return item;
+        return {
           asset_type: 'display_tag',
           delivery_type: 'inline_markup',
           markup_type: 'standard',
           markup: asset.content,
           ...renderedSizeFields(asset),
           ...(asset.provenance !== undefined && { provenance: asset.provenance }),
-        },
-      ];
+        };
+      });
+      if (projected !== value) changed = true;
+      return [key, projected];
     })
   );
   if (changed) creative.assets = next;

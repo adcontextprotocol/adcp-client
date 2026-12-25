@@ -22,6 +22,7 @@ import type {
   PostalAreaSupport,
 } from '../../types/tools.generated';
 import type { ProductMetricOptimizationLike } from '../../utils/capability-rollups';
+import type { ListedBuyingMode } from '../../adapters/version/listing-renames-4-0';
 import type { MediaBuyFeatures, AccountCapabilities, CreativeCapabilities } from '../../utils/capabilities';
 import type { AccountRequestsCapabilityOptions, AdcpCapabilitiesOverrides } from '../create-adcp-server';
 
@@ -217,8 +218,11 @@ export interface DecisioningCapabilities<TConfig = unknown> {
    * is still overwritten by the framework's value. AdCP treats `brief` as
    * universally supported and implicit, so declaring `['wholesale']` does not
    * say the seller refuses briefs.
+   *
+   * `'listed'` is the AdCP 4.0 name of `'wholesale'` (adcontextprotocol/adcp#9543)
+   * and is accepted in its place; each buyer is sent its release's name.
    */
-  buyingModes?: ReadonlyArray<NonNullable<_MediaBuyCapabilities['buying_modes']>[number]>;
+  buyingModes?: ReadonlyArray<NonNullable<_MediaBuyCapabilities['buying_modes']>[number] | ListedBuyingMode>;
 
   /**
    * Brand-protocol capabilities. Projected onto the wire `brand` block of

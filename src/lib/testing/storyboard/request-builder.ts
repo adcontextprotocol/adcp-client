@@ -30,6 +30,7 @@ import type { TestOptions } from '../types';
 import type { StoryboardContext, StoryboardStep } from './types';
 import { injectContext, type RunnerVariables } from './context';
 import { isFixedPricing, type PricingOptionV3 } from '../../utils/pricing-adapter';
+import { isListedMode } from '../../adapters/version/listing-renames-4-0';
 
 type RequestEnricher = (
   step: StoryboardStep,
@@ -345,7 +346,7 @@ const REQUEST_ENRICHERS: Record<string, RequestEnricher> = {
       : {};
     const fixtureAccount = fixtureFields.account;
     const fixtureWholesaleAccount =
-      fixtureFields.buying_mode === 'wholesale' &&
+      isListedMode(fixtureFields.buying_mode) &&
       fixtureAccount !== undefined &&
       !hasUnresolvedContextReference(fixtureAccount)
         ? fixtureAccount
@@ -353,7 +354,7 @@ const REQUEST_ENRICHERS: Record<string, RequestEnricher> = {
     const resolvedAccount =
       fixtureWholesaleAccount ?? resolveDiscoveryAccount('get_products', fixtureAccount, context.account, options);
 
-    if (fixtureFields.buying_mode === 'wholesale') {
+    if (isListedMode(fixtureFields.buying_mode)) {
       return {
         ...fixtureFields,
         account: resolvedAccount,
@@ -846,7 +847,7 @@ const REQUEST_ENRICHERS: Record<string, RequestEnricher> = {
       : {};
     const fixtureAccount = fixtureFields.account;
     const fixtureWholesaleAccount =
-      fixtureFields.discovery_mode === 'wholesale' &&
+      isListedMode(fixtureFields.discovery_mode) &&
       fixtureAccount !== undefined &&
       !hasUnresolvedContextReference(fixtureAccount)
         ? fixtureAccount
@@ -854,7 +855,7 @@ const REQUEST_ENRICHERS: Record<string, RequestEnricher> = {
     const account =
       fixtureWholesaleAccount ?? resolveDiscoveryAccount('get_signals', fixtureAccount, context.account, options);
 
-    if (fixtureFields.discovery_mode === 'wholesale') {
+    if (isListedMode(fixtureFields.discovery_mode)) {
       return { ...fixtureFields, account };
     }
     if (options.brief) {
