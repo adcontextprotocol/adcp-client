@@ -63,6 +63,12 @@ import { applicableRefinementServedVersion } from '../negotiation/version';
 import { selectRefinementSchemaVersion } from '../negotiation/verification';
 import type { ProposalVerificationIssue } from '../negotiation/types';
 import { unwrapProtocolResponse, isAdcpOperationSuccess } from '../utils/response-unwrapper';
+import {
+  createListingRenameReport,
+  listingRenameDrift,
+  renameListingVocabulary,
+  type ListingRenameReport,
+} from '../adapters/version/listing-renames-4-0';
 import { extractAdcpErrorInfo, extractCorrelationId } from '../utils/error-extraction';
 import { generateIdempotencyKey, requestUsesIdempotency, redactIdempotencyKeyInArgs } from '../utils/idempotency';
 import { normalizeGetProductsResponse } from '../utils/pricing-adapter';
@@ -2536,6 +2542,37 @@ export class TaskExecutor {
     serverVersion?: 'v2' | 'v3',
     negotiatedAdcpVersion?: string
   ): any {
+    // An AdCP 4 peer answers with the 4.0 listing names (`listing_version`,
+    // `buying_modes: ['listed']`). The SDK reads its own release, so the
+    // extracted payload is read in the 3.x names: once, by the unwrapper,
+    // after it has parsed the payload (structuredContent, A2A data part or
+    // JSON text) and before it validates it. Every rename is reported in
+    // `debug_logs` as a `listing_vocabulary_renamed` drift (DR-0032); a
+    // payload already in the 3.x names adds nothing.
+    const report = createListingRenameReport();
+    const data = this.extractResponseDataInVocabulary(
+      response,
+      debugLogs,
+      toolName,
+      serverVersion,
+      negotiatedAdcpVersion,
+      report
+    );
+    const drift = listingRenameDrift(report, 'legacy');
+    if (drift && Array.isArray(debugLogs)) {
+      debugLogs.push({ ...drift, ...(toolName && { taskName: toolName }), timestamp: new Date().toISOString() });
+    }
+    return data;
+  }
+
+  private extractResponseDataInVocabulary(
+    response: any,
+    debugLogs: any[] | undefined,
+    toolName: string | undefined,
+    serverVersion: 'v2' | 'v3' | undefined,
+    negotiatedAdcpVersion: string | undefined,
+    report: ListingRenameReport
+  ): any {
     // MCP error responses (isError: true) flow through here — the response unwrapper
     // extracts structured data (adcp_error, context, ext) from structuredContent or text
 
@@ -2558,7 +2595,7 @@ export class TaskExecutor {
       );
       if (statusDataPart) {
         this.logDebug(debugLogs, 'info', 'Extracted A2A pause data from Task.status.message', { state: a2aState });
-        return statusDataPart.data;
+        return renameListingVocabulary(statusDataPart.data, 'legacy', report);
       }
     }
 
@@ -2603,6 +2640,7 @@ export class TaskExecutor {
       const unwrapped = unwrapProtocolResponse(response, toolName, undefined, {
         filterInvalidProducts: this.config.filterInvalidProducts,
         responseAdcpVersion: this.effectiveResponseAdcpVersion(serverVersion, negotiatedAdcpVersion),
+        listingRenameReport: report,
       });
 
       // Log successful extraction with result details
@@ -2626,15 +2664,20 @@ export class TaskExecutor {
 
       // If toolName was provided, schema validation may have caused the failure.
       // Retry without toolName to extract the payload without schema checks.
+      // Each attempt reports only its own renames.
+      report.moved.length = 0;
+      report.dropped.length = 0;
       if (toolName) {
         try {
-          return unwrapProtocolResponse(response);
+          return unwrapProtocolResponse(response, undefined, undefined, { listingRenameReport: report });
         } catch {
           // Unwrapping itself failed — fall through to raw response
+          report.moved.length = 0;
+          report.dropped.length = 0;
         }
       }
 
-      return response;
+      return renameListingVocabulary(response, 'legacy', report);
     }
   }
 

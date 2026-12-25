@@ -58,6 +58,7 @@ import { existingSyncAccounts, checkSyncAccountRows, projectAccountList } from '
 import { isAccountProvisioningTask } from '../../account-provisioning';
 import { warnAccountReferenceDeprecation } from '../../account-reference-warnings';
 import { randomUUID } from 'node:crypto';
+import { LISTED_BUYING_MODE, isListedMode, toLegacyListedMode } from '../../../adapters/version/listing-renames-4-0';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import type { AdcpServer } from '../../adcp-server';
 import {
@@ -521,16 +522,17 @@ function validateDeclaredBuyingModes(declared: unknown, handlers: BuyingModeHand
   const known: readonly string[] = GetProductsRequest_BuyingModeValues;
   if (!Array.isArray(declared) || declared.length === 0) {
     throw new PlatformConfigError(
-      `${field} must list at least one of ${known.map(m => `'${m}'`).join(', ')}; omit it to derive the modes from the registered handlers`,
+      `${field} must list at least one of ${[...known, LISTED_BUYING_MODE].map(m => `'${m}'`).join(', ')}; omit it to derive the modes from the registered handlers`,
       { configField: field }
     );
   }
-  const modes = [...new Set<unknown>(declared)];
+  // `'listed'` is the AdCP 4.0 name of `'wholesale'`; each buyer is sent its release's name.
+  const modes = [...new Set<unknown>(declared.map(mode => toLegacyListedMode(mode)))];
   const unknown = modes.filter(mode => typeof mode !== 'string' || !known.includes(mode));
   if (unknown.length > 0) {
     throw new PlatformConfigError(
       `${field} contains ${unknown.map(mode => JSON.stringify(mode)).join(', ')}, which ${unknown.length === 1 ? 'is' : 'are'} not a buying mode; ` +
-        `use ${known.map(m => `'${m}'`).join(', ')}`,
+        `use ${[...known, LISTED_BUYING_MODE].map(m => `'${m}'`).join(', ')}`,
       { configField: field }
     );
   }
@@ -7417,7 +7419,7 @@ function buildMediaBuyHandlers<P extends DecisioningPlatform<any, any>>(
         } satisfies Omit<DispatchHitlOpts, 'accountId' | 'ownerScope'>;
         armTaskHandoffPreflight(reqCtx, taskRegistry, productsDelivery, () => {
           // Dispatch refuses these after the method returns; refuse at the call.
-          if ((params as { buying_mode?: string }).buying_mode === 'wholesale') {
+          if (isListedMode((params as { buying_mode?: string }).buying_mode)) {
             throw wholesaleHandoffError('get_products');
           }
           if (reqCtx.account?.id === undefined) {
@@ -7473,7 +7475,7 @@ function buildMediaBuyHandlers<P extends DecisioningPlatform<any, any>>(
         return projectSync(
           async () => {
             const buyingMode = (params as { buying_mode?: string }).buying_mode;
-            if (buyingMode === 'wholesale' && hasPushNotificationConfig(params)) {
+            if (isListedMode(buyingMode) && hasPushNotificationConfig(params)) {
               throw new AdcpError('INVALID_REQUEST', {
                 message:
                   'get_products buying_mode=wholesale is synchronous and does not support push_notification_config; use incomplete[] for partial feed results.',
@@ -7565,7 +7567,7 @@ function buildMediaBuyHandlers<P extends DecisioningPlatform<any, any>>(
                 : wireResponse;
             };
             const isHandoff = isTaskHandoff<GetProductsPayload>(resultForRouting);
-            if (buyingMode === 'wholesale' && isHandoff) throw wholesaleHandoffError('get_products');
+            if (isListedMode(buyingMode) && isHandoff) throw wholesaleHandoffError('get_products');
             if (!isHandoff && push.url === undefined) {
               rejectHandRolledSubmitted(resultForRouting);
               return projectProducts(resultForRouting as GetProductsPayload);
@@ -8498,7 +8500,7 @@ function buildSignalsHandlers<P extends DecisioningPlatform<any, any>>(
       return projectSync(
         async () => {
           const discoveryMode = (params as { discovery_mode?: string }).discovery_mode;
-          if (discoveryMode === 'wholesale' && hasPushNotificationConfig(params)) {
+          if (isListedMode(discoveryMode) && hasPushNotificationConfig(params)) {
             throw new AdcpError('INVALID_REQUEST', {
               message:
                 'get_signals discovery_mode=wholesale is synchronous and does not support push_notification_config; use incomplete[] for partial feed results.',
@@ -8527,7 +8529,7 @@ function buildSignalsHandlers<P extends DecisioningPlatform<any, any>>(
           } satisfies Omit<DispatchHitlOpts, 'accountId' | 'ownerScope'>;
           armTaskHandoffPreflight(reqCtx, taskRegistry, signalsDelivery, () => {
             // Dispatch refuses these after the method returns; refuse at the call.
-            if (discoveryMode === 'wholesale') throw wholesaleHandoffError('get_signals');
+            if (isListedMode(discoveryMode)) throw wholesaleHandoffError('get_signals');
             if (reqCtx.account?.id === undefined) {
               throw missingAccountError('get_signals', platform.accounts.resolution);
             }
@@ -8557,7 +8559,7 @@ function buildSignalsHandlers<P extends DecisioningPlatform<any, any>>(
             return terminalResult;
           };
           const isHandoff = isTaskHandoff<import('../specialisms/signals').GetSignalsPayload>(result);
-          if (discoveryMode === 'wholesale' && isHandoff) throw wholesaleHandoffError('get_signals');
+          if (isListedMode(discoveryMode) && isHandoff) throw wholesaleHandoffError('get_signals');
           if (!isHandoff && push.url === undefined) {
             rejectHandRolledSubmitted(result);
             return projectSignals(result as import('../specialisms/signals').GetSignalsPayload);

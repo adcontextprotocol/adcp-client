@@ -1,0 +1,105 @@
+# Talking to AdCP 4.0 prerelease agents
+
+`@adcp/sdk` 18.x is generated from AdCP 3.3.0 and stays pinned to it: SDK
+releases are generated only from signed AdCP bundles, and no signed 4.0 bundle
+exists yet. AdCP 4.0 renames part of the 3.x vocabulary, so 18.0.0-beta.5 ships
+a hand-written bridge for the renames a 4.0 prerelease agent already speaks.
+
+## What a 3.x user sees
+
+Nothing changes. Requests to a 3.x seller carry exactly the fields and values
+they carried before, and responses are read the same way. The generated types
+are still 3.3.
+
+## The renames the bridge covers
+
+AdCP 4.0 (adcontextprotocol/adcp#9543) renames the "wholesale" vocabulary:
+
+| AdCP 3.x | AdCP 4.0 |
+| --- | --- |
+| `buying_mode` / `discovery_mode`: `wholesale` | `listed` |
+| `buying_modes` / `discovery_modes` items: `wholesale` | `listed` |
+| `wholesale_feed_version`, `if_wholesale_feed_version`, `previous_wholesale_feed_version` | `listing_version`, `if_listing_version`, `previous_listing_version` |
+| `wholesale_feed_versioning`, `wholesale_feed_webhooks` (capabilities) | `listing_versioning`, `listing_webhooks` |
+| `wholesale_feed.bulk_change` (notification type) | `listing.bulk_change` |
+| `incomplete[].scope`: `wholesale_feed` | `listing` |
+| `recommendation`: `wholesale_resync` | `listing_resync` |
+
+The table is data: `LISTING_RENAMES_4_0`, exported from `@adcp/sdk`. The new
+mode name is pending a spec ruling and lives in one constant,
+`LISTED_BUYING_MODE`.
+
+Two other 4.0 wire changes are bridged for 4.x peers:
+
+- creative manifest asset slots are sent as arrays (`assets.image: [{ ... }]`),
+  which 3.x already accepts;
+- `adcp_major_version` is not sent. AdCP 4.0 removes the field and closes its
+  request schemas.
+
+## Writing either name
+
+Every entry point accepts both names. `client.getProducts({ buying_mode: 'listed' })`
+and `{ buying_mode: 'wholesale' }` are the same request, and `if_listing_version`
+is the same as `if_wholesale_feed_version`. The widened types are
+`ListingBuyingMode`, `ListingDiscoveryMode`, `GetProductsRequestWithListing` and
+`GetSignalsRequestWithListing` (exported as `LegacyGetProductsRequest` and
+`GetSignalsRequest` from the root). Use `isListedMode(mode)` to test for the
+listed mode under either name.
+
+Responses are always read in the SDK's own release: a 4.x seller's
+`listing_version` arrives as `result.data.wholesale_feed_version`, and its
+`buying_modes: ['listed']` as `capabilities.buyingModes` containing `'wholesale'`.
+
+## What goes on the wire
+
+The names on the wire follow the AdCP release the request declares
+(`adcp_version`):
+
+- a 3.x release gets the 3.x names, whatever the caller wrote;
+- a 4.x release gets the 4.0 names, array asset slots and no `adcp_major_version`.
+
+The declared release comes from the existing negotiation:
+
+1. An explicit `wireAdcpVersion` (client config or per call) wins. Pin it to
+   the exact 4.x release a seller lists to reach that seller in 4.0 names.
+2. A seller that lists a release on or below the client's major in
+   `supported_versions` (`['3.3', '4.0-beta.1']`, say) negotiates that release,
+   so it gets 3.x names. A seller that supports both is spoken to in 3.3.
+3. A seller that lists only releases on a newer major (`['4.0-beta.1']`) is
+   refused with `VersionUnsupportedError`, as before, unless the client pins
+   `wireAdcpVersion` to a release that seller lists:
+
+   ```ts
+   const client = new AdCPClient([agent], { wireAdcpVersion: '4.0-beta.1' });
+   ```
+
+4. A seller whose release is unknown (no discovery, synthetic capabilities)
+   gets the 3.x names.
+
+The payload is otherwise still built in the 3.3 shape. A 4.0 agent that
+changed something the bridge does not cover will refuse it with its own
+validation error.
+
+## Servers built with `createAdcpServer`
+
+A server answers in the caller's release. Its capabilities may be configured
+in either vocabulary: `capabilities.overrides.listing_versioning` and
+`listing_webhooks` are accepted alongside the `wholesale_feed_*` keys (set one
+name per field), `media_buy.buying_modes` and `signals.discovery_modes` may
+contain `'listed'`, and a `DecisioningPlatform` may declare
+`capabilities.buyingModes: ['brief', 'listed']`.
+
+Requests are read in the release they claim, so a 3.x request that says
+`buying_mode: 'listed'` reaches the handler as `'wholesale'`, the server's own
+release. Handlers may answer in either vocabulary (`listing_version` or
+`wholesale_feed_version`); a 3.x caller receives the 3.x names. Compare modes
+with `isListedMode()` rather than a literal, so a handler keeps working when
+the server moves to a 4.0 pin and its handlers start seeing `'listed'`.
+
+## When the SDK moves to AdCP 4.0
+
+Once the pin moves to a signed 4.0 prerelease, `listingReleaseRenameMap()`
+registers the field moves of the same table as the `4.0` to `3.3` rename map
+(`registerReleaseRenameMap`), and the bridge's direction flips: the SDK's own
+release speaks the 4.0 names and 3.x peers get the 3.x names through the
+translation chain.

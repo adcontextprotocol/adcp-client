@@ -2056,7 +2056,7 @@ export async function collectWholesaleProductPages(
     // identity too. A changed page belongs to a different enumeration.
     const identity = JSON.stringify([
       result.data.cache_scope,
-      result.data.wholesale_feed_version,
+      result.data.wholesale_feed_version ?? (result.data as { listing_version?: unknown }).listing_version,
       result.data.pricing_version,
     ]);
     if (feedIdentity !== undefined && identity !== feedIdentity) {

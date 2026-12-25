@@ -1,4 +1,5 @@
 import { ADCPError } from '../errors';
+import { renameListingVocabulary } from '../adapters/version/listing-renames-4-0';
 import type { LegacyWholesaleFeedEvent, LegacyWholesaleFeedWebhook } from './protocol-types';
 
 export type WholesaleFeedWebhookNotificationType = LegacyWholesaleFeedWebhook['notification_type'];
@@ -84,7 +85,9 @@ const WHOLESALE_FEED_NOTIFICATION_TYPES = new Set<WholesaleFeedWebhookNotificati
  * `notification_id === event.event_id` match.
  */
 export function parseWholesaleFeedWebhookNotification(input: unknown): NormalizedWholesaleFeedWebhookNotification {
-  const parsed = parseInput(input);
+  // An AdCP 4 seller sends the 4.0 names (`listing_version`,
+  // `listing.bulk_change`, `listing_resync`); read them as their 3.x names.
+  const parsed = renameListingVocabulary(parseInput(input), 'legacy');
   const webhook = readRecord(parsed, '$');
   const event = readRecord(webhook.event, 'event');
 

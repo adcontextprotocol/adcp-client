@@ -946,7 +946,6 @@ export * from './types';
 // imports from loading the generated schema declaration bundle.
 export type {
   // Media Buy Domain
-  GetProductsRequest as LegacyGetProductsRequest,
   GetProductsResponse as LegacyGetProductsResponse,
   ListCreativeFormatsRequest as LegacyListCreativeFormatsRequest,
   ListCreativeFormatsResponse as LegacyListCreativeFormatsResponse,
@@ -978,7 +977,6 @@ export type {
   ProvidePerformanceFeedbackSuccess,
   ProvidePerformanceFeedbackError,
   // Signals Domain
-  GetSignalsRequest,
   GetSignalsResponse,
   ActivateSignalRequest,
   ActivateSignalResponse,
@@ -1181,6 +1179,33 @@ export type {
   PricingOption,
   PriceGuidance,
 } from './types/tools.generated';
+// AdCP 4.0 listing rename bridge (adcontextprotocol/adcp#9543): these request
+// types accept `'listed'` / `if_listing_version` alongside the 3.x names.
+export type {
+  GetProductsRequestWithListing as LegacyGetProductsRequest,
+  GetSignalsRequestWithListing as GetSignalsRequest,
+  GetProductsRequestWithListing,
+  GetSignalsRequestWithListing,
+  ListingConditionalFetchFields,
+  ListedBuyingMode,
+  LegacyListedBuyingMode,
+  ListingBuyingMode,
+  ListingDiscoveryMode,
+} from './types/listing-bridge';
+export {
+  LISTED_BUYING_MODE,
+  LEGACY_LISTED_BUYING_MODE,
+  LISTING_RENAMES_4_0,
+  isListedMode,
+  listingVocabularyForRelease,
+  renameListingVocabulary,
+  toArrayAssetSlots,
+} from './adapters/version/listing-renames-4-0';
+export type {
+  ListingRenameEntry,
+  ListingRenameReport,
+  ListingVocabulary,
+} from './adapters/version/listing-renames-4-0';
 
 // Retain migration aliases for wire-level content, artifact, feature, and rights
 // shapes. Their ordinary request/response names and typed client methods are

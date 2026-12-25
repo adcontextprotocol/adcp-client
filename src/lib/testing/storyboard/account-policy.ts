@@ -1,6 +1,7 @@
 import { resolveAccount, resolveBrand } from '../client';
 import { schemaAllowsTopLevelField } from '../../validation/schema-loader';
 import type { StoryboardRunOptions } from './types';
+import { isListedMode } from '../../adapters/version/listing-renames-4-0';
 
 /** Discovery and negotiation must never invent an unprovisioned account. */
 export const ACCOUNT_FREE_DISCOVERY_TASKS: ReadonlySet<string> = new Set([
@@ -206,8 +207,8 @@ export function applyBrandInvariant(
         // feeds while still enforcing the run-scoped top-level brand. Other
         // tools and discovery modes retain the cross-step invariant from #579.
         const preserveWholesaleAccountBrand =
-          ((taskName === 'get_products' && request.buying_mode === 'wholesale') ||
-            (taskName === 'get_signals' && request.discovery_mode === 'wholesale')) &&
+          ((taskName === 'get_products' && isListedMode(request.buying_mode)) ||
+            (taskName === 'get_signals' && isListedMode(request.discovery_mode))) &&
           acct.brand !== undefined;
         // Account-subject requests address one specific account. Its brand is half of a composite
         // natural key, not the run's session scope: overwriting it keeps the resolved `operator`

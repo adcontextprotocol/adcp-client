@@ -14,6 +14,7 @@ import { validateFixtureResolutionDeclarations } from './fixture-resolution';
 import { validateCreativeBuildProbeSpec } from './creative-build-probe';
 import { valid as validSemver } from 'semver';
 import { parsePhaseCondition } from './phase-condition';
+import { LISTED_BUYING_MODE, isListedMode } from '../../adapters/version/listing-renames-4-0';
 
 /**
  * Supported `branch_set.semantics` values. Extend when AdCP adds `all_of`,
@@ -132,10 +133,11 @@ export function validateStoryboardShape(storyboard: Storyboard): void {
         if (
           step.collect_product_pages !== true ||
           step.task !== 'get_products' ||
-          step.sample_request?.buying_mode !== 'wholesale'
+          !isListedMode(step.sample_request?.buying_mode)
         ) {
           throw new Error(
-            `[${storyboard.id}] ${step.id}: collect_product_pages requires get_products with buying_mode: wholesale`
+            `[${storyboard.id}] ${step.id}: collect_product_pages requires get_products with buying_mode: ` +
+              `${LISTED_BUYING_MODE} (or its AdCP 3.x name, wholesale)`
           );
         }
         if (!storyboard.requires?.includes('collect_product_pages_runner')) {
@@ -162,7 +164,7 @@ export function validateStoryboardShape(storyboard: Storyboard): void {
         const pagination = step.sample_request.pagination;
         if (
           (pagination && typeof pagination === 'object' && 'cursor' in pagination) ||
-          ['if_none_match', 'if_wholesale_feed_version', 'if_pricing_version'].some(
+          ['if_none_match', 'if_wholesale_feed_version', 'if_listing_version', 'if_pricing_version'].some(
             field => step.sample_request?.[field] !== undefined
           )
         ) {
