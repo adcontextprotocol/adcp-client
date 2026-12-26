@@ -1421,7 +1421,7 @@ export class VersionUnsupportedError extends ADCPError {
       shared !== undefined && spoken !== toReleasePrecisionVersion(ADCP_VERSION)
         ? `set \`adcpVersion: '${ADCP_VERSION}'\` on the client`
         : `set \`wireAdcpVersion: '${toReleasePrecisionVersion(listed.at(-1)!)}'\` on the client; this SDK version carries no schemas for it`;
-    return `the seller lists AdCP ${listed.join(', ')}, and this client speaks AdCP ${spoken}${spoken.includes("-") ? "" : " or older"}. To speak a release the seller lists, ${optIn}.`;
+    return `the seller lists AdCP ${listed.join(', ')}, and this client speaks AdCP ${spoken}${spoken.includes('-') ? '' : ' or older'}. To speak a release the seller lists, ${optIn}.`;
   }
 
   private static explain(
