@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 
 import { canonicalize, DEFAULT_UNKNOWN_ERROR_RECOVERY, getErrorRecovery, type ErrorRecovery } from '@adcp/sdk';
 import type { ReportingAdjustmentReceipt, ReportingMaterialization, ReportingReceipt } from '@adcp/sdk/types';
@@ -137,6 +139,77 @@ interface ReportingPgClient {
 export interface ReportingPgPool {
   query<Row extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]): Promise<ReportingPgResult<Row>>;
   connect(): Promise<ReportingPgClient>;
+}
+
+export type ConfigurationInsertV1 = Omit<
+  ReportingLedgerConfigurationV1,
+  'historyStart' | 'historyStartOrdinal' | 'subscription' | 'owedSet'
+> & {
+  historyStart?: never;
+  historyStartOrdinal?: never;
+  subscription?: never;
+  owedSet?: never;
+};
+
+export interface ConfigurationScopeRequestV1 {
+  accountId: string;
+  deliveryConfigIds: readonly string[];
+  deadline: Date;
+  signal?: AbortSignal;
+}
+
+export interface ConfigurationRecordV1 {
+  configuration_id: string;
+  account_id: string;
+  delivery_config_id: string;
+  delivery_config_version: number;
+  subscription_key: string;
+  semantic_fingerprint: string;
+  history_start: string | null;
+  created_at: string;
+  data: ReportingLedgerConfigurationV1;
+}
+
+export interface ConfigurationReaderV1 {
+  listConfigurations(): Promise<readonly ConfigurationRecordV1[]>;
+}
+
+export interface ConfigurationWorkV1 extends ConfigurationReaderV1 {
+  putConfiguration(input: ConfigurationInsertV1): Promise<{ inserted: boolean; record: ConfigurationRecordV1 }>;
+}
+
+export interface ConfigurationEffectsV1 {
+  accountId: string;
+  deliveryConfigIds: readonly string[];
+  records: readonly ConfigurationRecordV1[];
+}
+
+export interface ConfigurationCommitV1<Value> {
+  outcome: 'committed';
+  value: Value;
+  effects: ConfigurationEffectsV1;
+  cleanup:
+    | { outcome: 'released' }
+    | { outcome: 'failed'; cause: unknown; connectionDiscardRequested: true };
+}
+
+export interface ConfigurationScopeStoreV1 {
+  withConfigurationScope<Value>(
+    request: ConfigurationScopeRequestV1,
+    work: (scope: ConfigurationWorkV1) => Promise<Value>,
+    validate: (reader: ConfigurationReaderV1, effects: ConfigurationEffectsV1) => Promise<void>
+  ): Promise<ConfigurationCommitV1<Value>>;
+}
+
+export class ReportingConfigurationCommitUnknownError extends Error {
+  readonly name = 'ReportingConfigurationCommitUnknownError';
+  readonly outcome = 'unknown';
+  readonly effects: ConfigurationEffectsV1;
+
+  constructor(effects: ConfigurationEffectsV1, options: { cause: unknown }) {
+    super('Reporting configuration commit outcome is unknown', options);
+    this.effects = freezeConfigurationEvidence(effects);
+  }
 }
 
 /**
@@ -853,7 +926,9 @@ export async function sweepExpiredReportingLedgerState(
 /**
  * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
  */
-export class PostgresReportingLedgerStore implements ReportingLedgerStore, ReportingIssueEventStoreV1 {
+export class PostgresReportingLedgerStore
+  implements ReportingLedgerStore, ReportingIssueEventStoreV1, ConfigurationScopeStoreV1
+{
   /**
    * The ledger migrations, which `createReliableReportingService` surfaces as `service.setup.migrations`.
    * The row-storage and change-feed migrations are separate exports, applied when those options are on.
@@ -1090,20 +1165,22 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
     };
   }
 
-  async putConfiguration(configuration: ReportingLedgerConfigurationV1) {
-    if (configuration.historyStart !== undefined) {
-      const historyStart = new Date(ReportingInstantV1Schema.parse(configuration.historyStart)).toISOString();
-      const schedule = reportingPeriodSchedule(configuration);
-      if (
-        !Number.isSafeInteger(configuration.historyStartOrdinal) ||
-        schedule.boundary(configuration.historyStartOrdinal!) !== Date.parse(historyStart)
-      ) {
-        throw new TypeError('Reporting historyStart must match its schedule ordinal');
-      }
-      configuration = { ...configuration, historyStart };
-    } else if (configuration.historyStartOrdinal !== undefined) {
-      throw new TypeError('Reporting historyStartOrdinal requires historyStart');
+  withConfigurationScope<Value>(
+    request: ConfigurationScopeRequestV1,
+    work: (scope: ConfigurationWorkV1) => Promise<Value>,
+    validate: (reader: ConfigurationReaderV1, effects: ConfigurationEffectsV1) => Promise<void>
+  ): Promise<ConfigurationCommitV1<Value>> {
+    const enclosing = configurationScopeContext.getStore();
+    if (enclosing) return enclosing.refuse(new Error('Nested reporting configuration scopes are not supported'));
+    try {
+      return new ConfigurationScopeSession(this.pool, request).run(work, validate);
+    } catch (error) {
+      return rejectedConfigurationOperation(error);
     }
+  }
+
+  async putConfiguration(configuration: ReportingLedgerConfigurationV1) {
+    configuration = normalizeConfiguration(configuration);
     return this.transaction(
       async client => {
         await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
@@ -1135,38 +1212,20 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
             generations.rows.map(row => row.data)
           );
         }
-        const inserted = await client.query<JsonRow<ReportingLedgerConfigurationV1>>(
-          `INSERT INTO adcp_reporting_configurations
-           (configuration_id, account_id, delivery_config_id, delivery_config_version,
-            semantic_fingerprint, data, created_at, history_start, subscription_key)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), $7, $8)
-         ON CONFLICT DO NOTHING RETURNING data`,
-          [
-            configuration.configurationId,
-            configuration.account.account_id,
-            configuration.delivery_config_id,
-            configuration.delivery_config_version,
-            configuration.semanticFingerprint,
-            JSON.stringify(configuration),
-            configuration.historyStart ?? null,
-            subscriptionKey,
-          ]
+        const inserted = await insertConfiguration<JsonRow<ReportingLedgerConfigurationV1>>(
+          client,
+          configuration,
+          subscriptionKey,
+          'data'
         );
         const value =
           inserted.rows[0]?.data ??
-          (
-            await client.query<JsonRow<ReportingLedgerConfigurationV1>>(
-              `SELECT data FROM adcp_reporting_configurations
-              WHERE account_id = $1 AND delivery_config_id = $2 AND delivery_config_version = $3
-                AND subscription_key = $4`,
-              [
-                configuration.account.account_id,
-                configuration.delivery_config_id,
-                configuration.delivery_config_version,
-                subscriptionKey,
-              ]
-            )
-          ).rows[0]?.data;
+          (await findConfigurationGeneration<JsonRow<ReportingLedgerConfigurationV1>>(
+            client,
+            configuration,
+            subscriptionKey,
+            'data'
+          )).rows[0]?.data;
         if (!value || value.semanticFingerprint !== configuration.semanticFingerprint) {
           throw new Error('Immutable reporting configuration identity names different content');
         }
@@ -7121,6 +7180,587 @@ ${managedDueArm}       )
       throw new Error('PostgresReportingLedgerStore database operation failed', { cause });
     }
   }
+}
+
+const configurationScopeContext = new AsyncLocalStorage<ConfigurationScopeSession>();
+const CONFIGURATION_TIMEOUT_MAX_MILLISECONDS = 2_147_483_647;
+const CONFIGURATION_EXCLUDED_FIELDS = ['historyStart', 'historyStartOrdinal', 'subscription', 'owedSet'] as const;
+
+function rejectedConfigurationOperation<Value>(cause: unknown): Promise<Value> {
+  const rejected = Promise.reject<Value>(cause);
+  void rejected.catch(() => undefined);
+  return rejected;
+}
+
+function freezeConfigurationEvidence<Value>(value: Value): Value {
+  const detached = clone(value);
+  const freeze = (entry: unknown): void => {
+    if (entry === null || typeof entry !== 'object' || Object.isFrozen(entry)) return;
+    Object.freeze(entry);
+    for (const child of Object.values(entry)) freeze(child);
+  };
+  freeze(detached);
+  return detached;
+}
+
+function configurationIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !value.includes('\0') && isWellFormedUnicodeString(value);
+}
+
+function configurationCommand(result: unknown): string | undefined {
+  try {
+    return isRecord(result) && typeof result.command === 'string' ? result.command : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function configurationColumns(): string {
+  return `configuration_id, account_id, delivery_config_id, delivery_config_version,
+          subscription_key, semantic_fingerprint,
+          ${rfc3339Microseconds('history_start')} AS history_start,
+          ${rfc3339Microseconds('created_at')} AS created_at, data`;
+}
+
+type ConfigurationSql = Pick<ReportingPgClient, 'query'>;
+
+async function insertConfiguration<Row extends QueryResultRow>(
+  client: ConfigurationSql,
+  configuration: ReportingLedgerConfigurationV1,
+  subscriptionKey: string,
+  columns: string
+): Promise<ReportingPgResult<Row>> {
+  return client.query<Row>(
+    `INSERT INTO adcp_reporting_configurations
+           (configuration_id, account_id, delivery_config_id, delivery_config_version,
+            semantic_fingerprint, data, created_at, history_start, subscription_key)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), $7, $8)
+         ON CONFLICT DO NOTHING RETURNING ${columns}`,
+    [
+      configuration.configurationId,
+      configuration.account.account_id,
+      configuration.delivery_config_id,
+      configuration.delivery_config_version,
+      configuration.semanticFingerprint,
+      JSON.stringify(configuration),
+      configuration.historyStart ?? null,
+      subscriptionKey,
+    ]
+  );
+}
+
+async function findConfigurationGeneration<Row extends QueryResultRow>(
+  client: ConfigurationSql,
+  configuration: ReportingLedgerConfigurationV1,
+  subscriptionKey: string,
+  columns: string,
+  lock = false
+): Promise<ReportingPgResult<Row>> {
+  return client.query<Row>(
+    `SELECT ${columns} FROM adcp_reporting_configurations
+              WHERE account_id = $1 AND delivery_config_id = $2 AND delivery_config_version = $3
+                AND subscription_key = $4${lock ? '\n              FOR UPDATE' : ''}`,
+    [
+      configuration.account.account_id,
+      configuration.delivery_config_id,
+      configuration.delivery_config_version,
+      subscriptionKey,
+    ]
+  );
+}
+
+class ConfigurationScopeSession {
+  private readonly accountId: string;
+  private readonly families: readonly string[];
+  private readonly deadline: number;
+  private readonly monotonicDeadline: number;
+  private readonly signal?: AbortSignal;
+  private client?: ReportingPgClient;
+  private closed = false;
+  private transactionStarted = false;
+  private accountLocked = false;
+  private acquisitionUncertain = false;
+  private settingsChanged = false;
+  private settings?: { lock_timeout: string; statement_timeout: string };
+  private failure?: { cause: unknown };
+  private interruption?: Error;
+  private readonly interrupts = new Set<(cause: Error) => void>();
+  private readonly pendingSql = new Set<Promise<unknown>>();
+  private operations: Promise<void> = Promise.resolve();
+  private readonly records = new Map<string, ConfigurationRecordV1>();
+  private readonly capabilities = new Set<{ active: boolean }>();
+  private timer?: ReturnType<typeof setTimeout>;
+  private discardRequested = false;
+  private commitSent = false;
+  private commitEvidence?: string;
+  private committed = false;
+  private readonly onAbort = (): void => {
+    this.interrupt(new Error('Reporting configuration scope was aborted', { cause: this.signal?.reason }));
+  };
+
+  constructor(
+    private readonly pool: ReportingPgPool,
+    request: ConfigurationScopeRequestV1
+  ) {
+    if (!request || !configurationIdentifier(request.accountId)) throw new TypeError('Invalid configuration account');
+    if (!Array.isArray(request.deliveryConfigIds) || !request.deliveryConfigIds.length) {
+      throw new TypeError('Configuration scope requires a nonempty fixed family set');
+    }
+    const families = [...request.deliveryConfigIds];
+    if (families.some(family => !configurationIdentifier(family)) || new Set(families).size !== families.length) {
+      throw new TypeError('Configuration scope families must be distinct nonempty identifiers');
+    }
+    const deadline = request.deadline instanceof Date ? request.deadline.getTime() : NaN;
+    if (!Number.isFinite(deadline) || deadline <= Date.now()) throw new RangeError('Configuration deadline has expired');
+    this.accountId = request.accountId;
+    this.families = Object.freeze(families.sort());
+    this.deadline = deadline;
+    this.monotonicDeadline = performance.now() + deadline - Date.now();
+    this.signal = request.signal;
+  }
+
+  refuse<Value>(cause: unknown): Promise<Value> {
+    if (!this.closed) this.failure ??= { cause };
+    return rejectedConfigurationOperation(cause);
+  }
+
+  private remaining(): number {
+    return Math.ceil(Math.min(this.deadline - Date.now(), this.monotonicDeadline - performance.now()));
+  }
+
+  private interrupt(cause: Error): void {
+    this.interruption ??= cause;
+    for (const capability of this.capabilities) capability.active = false;
+    for (const notify of this.interrupts) notify(this.interruption);
+  }
+
+  private armDeadline(): void {
+    const remaining = this.remaining();
+    if (remaining <= 0) {
+      this.interrupt(new Error('Reporting configuration scope deadline exceeded'));
+      return;
+    }
+    this.timer = setTimeout(() => this.armDeadline(), Math.min(remaining, CONFIGURATION_TIMEOUT_MAX_MILLISECONDS));
+  }
+
+  private assertAvailable(cleanup = false): void {
+    if (this.closed && !cleanup) throw new Error('Reporting configuration scope is closed');
+    if (this.remaining() <= 0) throw new Error('Reporting configuration scope deadline exceeded');
+    if (!cleanup && this.signal?.aborted) this.onAbort();
+    if (!cleanup && this.interruption) throw this.interruption;
+    if (!cleanup && this.failure) throw this.failure.cause;
+  }
+
+  private wait<Value>(promise: Promise<Value>, cleanup = false): Promise<Value> {
+    return new Promise<Value>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        this.interrupts.delete(interrupted);
+      };
+      const interrupted = (cause: Error): void => {
+        done();
+        reject(cause);
+      };
+      const expire = (): void => {
+        const remaining = this.remaining();
+        if (remaining <= 0) interrupted(new Error('Reporting configuration scope deadline exceeded'));
+        else timer = setTimeout(expire, Math.min(remaining, CONFIGURATION_TIMEOUT_MAX_MILLISECONDS));
+      };
+      promise.then(
+        value => {
+          done();
+          resolve(value);
+        },
+        cause => {
+          done();
+          reject(cause);
+        }
+      );
+      if (!cleanup) this.interrupts.add(interrupted);
+      expire();
+      if (!cleanup && this.interruption) interrupted(this.interruption);
+    });
+  }
+
+  private async send<Row extends QueryResultRow = QueryResultRow>(
+    sql: string,
+    values?: unknown[],
+    cleanup = false
+  ): Promise<ReportingPgResult<Row>> {
+    this.assertAvailable(cleanup);
+    if (!this.client) throw new Error('Reporting configuration connection is unavailable');
+    if (sql === 'COMMIT') this.commitSent = true;
+    let issued: Promise<ReportingPgResult<Row>>;
+    try {
+      issued = Promise.resolve(this.client.query<Row>(sql, values));
+    } catch (cause) {
+      issued = Promise.reject(cause);
+    }
+    this.pendingSql.add(issued);
+    void issued.then(
+      result => {
+        if (sql === 'COMMIT') this.commitEvidence = configurationCommand(result);
+        this.pendingSql.delete(issued);
+      },
+      () => this.pendingSql.delete(issued)
+    );
+    const result = await this.wait(issued, cleanup);
+    if (sql !== 'COMMIT' && configurationCommand(result) !== sql.trim().split(/\s+/)[0]) {
+      throw new Error('Configuration scope requires PostgreSQL command-completion evidence');
+    }
+    return result;
+  }
+
+  private async enter(): Promise<void> {
+    this.assertAvailable();
+    const opening = this.pool.connect();
+    void opening.then(
+      client => {
+        this.client = client;
+        if (this.closed) {
+          this.discard(new Error('Configuration scope connection arrived after closure'));
+        }
+      },
+      () => undefined
+    );
+    this.client = await this.wait(opening);
+    const settings = await this.send<{ lock_timeout: string; statement_timeout: string }>(
+      "SELECT current_setting('lock_timeout') AS lock_timeout, current_setting('statement_timeout') AS statement_timeout"
+    );
+    const current = settings.rows[0];
+    if (!current || typeof current.lock_timeout !== 'string' || typeof current.statement_timeout !== 'string') {
+      throw new Error('Configuration scope could not retain connection timeout settings');
+    }
+    this.settings = { ...current };
+    this.settingsChanged = true;
+    await this.send("SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $1, false)", [
+      `${Math.min(this.remaining(), CONFIGURATION_TIMEOUT_MAX_MILLISECONDS)}ms`,
+    ]);
+    this.acquisitionUncertain = true;
+    await this.send('SELECT pg_advisory_lock(hashtextextended($1, 0))', [accountLock(this.accountId)]);
+    this.accountLocked = true;
+    this.acquisitionUncertain = false;
+    this.transactionStarted = true;
+    await this.send('BEGIN');
+    for (const family of this.families) {
+      await this.send('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-config:${this.accountId}:${family}`,
+      ]);
+    }
+    await this.read();
+  }
+
+  private admit<Value>(capability: { active: boolean }, capture: () => () => Promise<Value>): Promise<Value> {
+    let operation: () => Promise<Value>;
+    try {
+      if (!capability.active) throw new Error('Reporting configuration capability has expired');
+      this.assertAvailable();
+      operation = capture();
+    } catch (cause) {
+      return this.refuse(cause);
+    }
+    const result = this.operations.then(() => {
+      this.assertAvailable();
+      return operation();
+    });
+    this.operations = result.then(
+      () => undefined,
+      cause => {
+        this.failure ??= { cause };
+      }
+    );
+    return result;
+  }
+
+  private async phase<Value>(
+    callback: (reader: ConfigurationReaderV1 | ConfigurationWorkV1) => Promise<Value>,
+    writable: boolean
+  ): Promise<Value> {
+    const capability = { active: true };
+    this.capabilities.add(capability);
+    const reader: ConfigurationReaderV1 = Object.freeze({
+      listConfigurations: () => this.admit(capability, () => () => this.read()),
+    });
+    const scope: ConfigurationWorkV1 | ConfigurationReaderV1 = writable
+      ? Object.freeze({
+          ...reader,
+          putConfiguration: (input: ConfigurationInsertV1) =>
+            this.admit(capability, () => {
+              const captured = this.capture(input);
+              return () => this.insert(captured);
+            }),
+        })
+      : reader;
+    let callbackResult: Promise<Value>;
+    try {
+      callbackResult = Promise.resolve(configurationScopeContext.run(this, () => callback(scope)));
+    } catch (cause) {
+      callbackResult = Promise.reject(cause);
+    }
+    const settled = callbackResult.then(
+      value => {
+        capability.active = false;
+        return value;
+      },
+      cause => {
+        capability.active = false;
+        this.failure ??= { cause };
+        throw cause;
+      }
+    );
+    try {
+      const value = await this.wait(settled);
+      await this.wait(this.operations);
+      this.assertAvailable();
+      return value;
+    } catch (cause) {
+      capability.active = false;
+      this.failure ??= { cause };
+      try {
+        await this.wait(this.operations);
+      } catch {
+        throw cause;
+      }
+      throw cause;
+    } finally {
+      capability.active = false;
+      this.capabilities.delete(capability);
+    }
+  }
+
+  private capture(input: ConfigurationInsertV1): ConfigurationInsertV1 {
+    if (!isRecord(input) || CONFIGURATION_EXCLUDED_FIELDS.some(field => field in input)) {
+      throw new TypeError('Configuration scope excludes history, subscription and owed-set fields');
+    }
+    const captured = JSON.parse(JSON.stringify(clone(input))) as ConfigurationInsertV1;
+    if (
+      !configurationIdentifier(captured.configurationId) ||
+      captured.account?.account_id !== this.accountId ||
+      !this.families.includes(captured.delivery_config_id) ||
+      !Number.isSafeInteger(captured.delivery_config_version) ||
+      !configurationIdentifier(captured.semanticFingerprint)
+    ) {
+      throw new TypeError('Configuration insert is outside the fixed account/family scope or has invalid identity');
+    }
+    return freezeConfigurationEvidence(captured);
+  }
+
+  private async read(): Promise<readonly ConfigurationRecordV1[]> {
+    const result = await this.send<ConfigurationRecordV1 & QueryResultRow>(
+      `SELECT ${configurationColumns()} FROM adcp_reporting_configurations
+        WHERE account_id = $1 AND delivery_config_id = ANY($2::text[])
+        ORDER BY delivery_config_id, delivery_config_version, subscription_key, configuration_id
+        FOR UPDATE`,
+      [this.accountId, this.families]
+    );
+    return freezeConfigurationEvidence(result.rows);
+  }
+
+  private async insert(configuration: ConfigurationInsertV1): Promise<{ inserted: boolean; record: ConfigurationRecordV1 }> {
+    const highest = await this.send<{ highest: number | null }>(
+      `SELECT MAX(delivery_config_version)::integer AS highest
+             FROM adcp_reporting_configurations
+            WHERE account_id = $1 AND delivery_config_id = $2 AND subscription_key = ''`,
+      [this.accountId, configuration.delivery_config_id]
+    );
+    if ((highest.rows[0]?.highest ?? -1) > configuration.delivery_config_version) {
+      throw new Error('Reporting configuration version cannot regress');
+    }
+    const sql: ConfigurationSql = {
+      query: <Row extends QueryResultRow>(text: string, values?: unknown[]) => this.send<Row>(text, values),
+    };
+    const inserted = await insertConfiguration<ConfigurationRecordV1 & QueryResultRow>(
+      sql,
+      configuration,
+      '',
+      configurationColumns()
+    );
+    const found = inserted.rows.length
+      ? inserted
+      : await findConfigurationGeneration<ConfigurationRecordV1 & QueryResultRow>(
+          sql,
+          configuration,
+          '',
+          configurationColumns(),
+          true
+        );
+    const record = found.rows[0];
+    if (
+      found.rows.length !== 1 ||
+      !record ||
+      typeof record.created_at !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(record.created_at) ||
+      !isDeepStrictEqual(record, {
+        configuration_id: configuration.configurationId,
+        account_id: this.accountId,
+        delivery_config_id: configuration.delivery_config_id,
+        delivery_config_version: configuration.delivery_config_version,
+        subscription_key: '',
+        semantic_fingerprint: configuration.semanticFingerprint,
+        history_start: null,
+        created_at: record.created_at,
+        data: configuration,
+      })
+    ) {
+      throw new Error('Immutable reporting configuration identity names different complete content');
+    }
+    const prior = this.records.get(record.configuration_id);
+    if (prior && !isDeepStrictEqual(prior, record)) throw new Error('Configuration effect changed within its scope');
+    this.records.set(record.configuration_id, freezeConfigurationEvidence(record));
+    return { inserted: inserted.rowCount === 1, record: freezeConfigurationEvidence(record) };
+  }
+
+  private effects(): ConfigurationEffectsV1 {
+    return freezeConfigurationEvidence({
+      accountId: this.accountId,
+      deliveryConfigIds: this.families,
+      records: [...this.records.values()].sort((a, b) =>
+        a.configuration_id < b.configuration_id ? -1 : a.configuration_id > b.configuration_id ? 1 : 0
+      ),
+    });
+  }
+
+  private async verify(effects: ConfigurationEffectsV1): Promise<void> {
+    const current = await this.read();
+    for (const expected of effects.records) {
+      const matches = current.filter(record => record.configuration_id === expected.configuration_id);
+      if (matches.length !== 1 || !isDeepStrictEqual(matches[0], expected)) {
+        throw new Error('Reporting configuration complete effect evidence changed');
+      }
+    }
+  }
+
+  private discard(cause: unknown): unknown {
+    if (!this.client || this.discardRequested) return cause;
+    this.discardRequested = true;
+    const client = this.client;
+    const error = cause instanceof Error ? cause : new Error('Reporting configuration connection discarded', { cause });
+    if (this.pendingSql.size) {
+      void Promise.allSettled([...this.pendingSql]).then(() => {
+        try {
+          client.release(error);
+        } catch {
+          return;
+        }
+      });
+      return new Error('Configuration connection quarantined until outstanding SQL settles; discard requested', {
+        cause: error,
+      });
+    }
+    try {
+      client.release(error);
+      return cause;
+    } catch (releaseCause) {
+      return new AggregateError([cause, releaseCause], 'Configuration connection discard failed', { cause });
+    }
+  }
+
+  private async cleanup(): Promise<ConfigurationCommitV1<unknown>['cleanup']> {
+    if (!this.client) return { outcome: 'released' };
+    try {
+      if (this.pendingSql.size || this.acquisitionUncertain) {
+        throw new Error('Reporting configuration connection state is uncertain');
+      }
+      if (this.transactionStarted) {
+        await this.send('ROLLBACK', undefined, true);
+        this.transactionStarted = false;
+      }
+      if (this.accountLocked) {
+        const unlocked = await this.send<{ unlocked: boolean }>(
+          'SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked',
+          [accountLock(this.accountId)],
+          true
+        );
+        if (unlocked.rows[0]?.unlocked !== true) throw new Error('Configuration account unlock was not confirmed');
+        this.accountLocked = false;
+      }
+      if (this.settingsChanged) {
+        if (!this.settings) throw new Error('Configuration timeout restoration has no saved settings');
+        await this.send(
+          "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+          [this.settings.lock_timeout, this.settings.statement_timeout],
+          true
+        );
+        this.settingsChanged = false;
+      }
+      this.client.release();
+      return { outcome: 'released' };
+    } catch (cause) {
+      return { outcome: 'failed', cause: this.discard(cause), connectionDiscardRequested: true };
+    }
+  }
+
+  async run<Value>(
+    work: (scope: ConfigurationWorkV1) => Promise<Value>,
+    validate: (reader: ConfigurationReaderV1, effects: ConfigurationEffectsV1) => Promise<void>
+  ): Promise<ConfigurationCommitV1<Value>> {
+    let effects = this.effects();
+    let value: Value;
+    this.signal?.addEventListener('abort', this.onAbort, { once: true });
+    this.armDeadline();
+    try {
+      if (typeof work !== 'function' || typeof validate !== 'function') {
+        throw new TypeError('Configuration scope requires work and final validation callbacks');
+      }
+      await this.enter();
+      value = await this.phase(scope => work(scope as ConfigurationWorkV1), true);
+      effects = this.effects();
+      await this.verify(effects);
+      await this.phase(reader => validate(reader, freezeConfigurationEvidence(effects)), false);
+      await this.verify(effects);
+      this.assertAvailable();
+      try {
+        await this.send('COMMIT');
+      } catch (cause) {
+        if (this.commitEvidence !== 'COMMIT' && this.commitEvidence !== 'ROLLBACK') throw cause;
+      }
+      if (this.commitEvidence === 'COMMIT') {
+        this.committed = true;
+        this.transactionStarted = false;
+      } else if (this.commitEvidence === 'ROLLBACK') {
+        this.transactionStarted = false;
+        throw new Error('PostgreSQL rolled back the configuration transaction instead of committing');
+      } else {
+        throw new Error('Configuration COMMIT has no decisive command-completion evidence');
+      }
+      this.closed = true;
+      return { outcome: 'committed', value, effects, cleanup: await this.cleanup() };
+    } catch (cause) {
+      for (const capability of this.capabilities) capability.active = false;
+      this.closed = true;
+      if (this.commitSent && !this.committed && this.commitEvidence !== 'ROLLBACK') {
+        throw new ReportingConfigurationCommitUnknownError(effects, { cause: this.discard(cause) });
+      }
+      const cleanup = await this.cleanup();
+      if (cleanup.outcome === 'failed') {
+        throw new AggregateError([cause, cleanup.cause], 'Reporting configuration scope failed during cleanup', { cause });
+      }
+      throw cause;
+    } finally {
+      this.closed = true;
+      if (this.timer !== undefined) clearTimeout(this.timer);
+      this.signal?.removeEventListener('abort', this.onAbort);
+      this.interrupts.clear();
+    }
+  }
+}
+
+function normalizeConfiguration(configuration: ReportingLedgerConfigurationV1): ReportingLedgerConfigurationV1 {
+  if (configuration.historyStart !== undefined) {
+    const historyStart = new Date(ReportingInstantV1Schema.parse(configuration.historyStart)).toISOString();
+    const schedule = reportingPeriodSchedule(configuration);
+    if (
+      !Number.isSafeInteger(configuration.historyStartOrdinal) ||
+      schedule.boundary(configuration.historyStartOrdinal!) !== Date.parse(historyStart)
+    ) {
+      throw new TypeError('Reporting historyStart must match its schedule ordinal');
+    }
+    configuration = { ...configuration, historyStart };
+  } else if (configuration.historyStartOrdinal !== undefined) {
+    throw new TypeError('Reporting historyStartOrdinal requires historyStart');
+  }
+  return configuration;
 }
 
 async function collectSnapshotRows<Row, Key extends SnapshotRowKey>(
