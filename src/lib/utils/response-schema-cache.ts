@@ -2,7 +2,7 @@ import { LIBRARY_VERSION } from '../version';
 
 export type ResponseSchemasModule = Pick<
   typeof import('./response-schemas'),
-  'prepareResponseForSchemaValidation' | 'TOOL_RESPONSE_SCHEMAS'
+  'prepareResponseForSchemaValidation' | 'responseInSchemaMajor' | 'TOOL_RESPONSE_SCHEMAS'
 >;
 
 const RESPONSE_SCHEMAS_KEY = Symbol.for(`@adcp/sdk@${LIBRARY_VERSION}/response-schemas`);

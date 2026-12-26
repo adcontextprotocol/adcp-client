@@ -66,3 +66,11 @@ const canonicalListed: CanonicalMode = LISTED_BUYING_MODE;
 const canonicalModes: Exclude<CanonicalMode, ListingBuyingMode> extends never ? true : false = true;
 void canonicalListed;
 void canonicalModes;
+
+// GENERATED_LISTING_VOCABULARY names the listing names of the generated types.
+type GeneratedVocabulary =
+  'wholesale_feed_version' extends keyof import('../lib/types/tools.generated').GetProductsResponse
+    ? 'legacy'
+    : 'listed';
+const generatedVocabulary: GeneratedVocabulary = 'legacy';
+void generatedVocabulary;

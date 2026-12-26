@@ -1,4 +1,4 @@
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import type {
   ActionBuy,
   ActionProduct,
@@ -193,12 +193,12 @@ export const mediaBuyActionResolver = {
         });
         continue;
       }
-      if (input.wireVersion !== '3.1' && !supportsChangeTermIdentity(input.adcpVersion ?? ADCP_VERSION)) {
+      if (input.wireVersion !== '3.1' && !supportsChangeTermIdentity(input.adcpVersion ?? DEFAULT_ADCP_VERSION)) {
         blocked('Accepted change-term links require a beta.9-or-newer served schema.', true);
         continue;
       }
       if (
-        !supportsRc3Actions(input.adcpVersion ?? ADCP_VERSION) &&
+        !supportsRc3Actions(input.adcpVersion ?? DEFAULT_ADCP_VERSION) &&
         (term.action === 'update_media_buy_frequency_cap' || decision.applicable_package_ids !== undefined)
       ) {
         blocked('This action or package scope requires an rc.3-or-newer served schema.', true);
@@ -320,7 +320,7 @@ export const mediaBuyActionResolver = {
         ...(metadata.sla && { sla: structuredClone(metadata.sla) }),
       };
       const result = assessActionAvailability({ ...input.buy, available_actions: [entry] }, 'update_name', {
-        adcpVersion: input.adcpVersion ?? ADCP_VERSION,
+        adcpVersion: input.adcpVersion ?? DEFAULT_ADCP_VERSION,
       });
       if (
         metadata.authorization === true &&
@@ -387,7 +387,7 @@ export const mediaBuyActionResolver = {
         { ...input.buy, available_actions: [entry] },
         entry.action as MediaBuyAction,
         {
-          adcpVersion: input.adcpVersion ?? ADCP_VERSION,
+          adcpVersion: input.adcpVersion ?? DEFAULT_ADCP_VERSION,
           request,
         }
       );
@@ -423,7 +423,7 @@ export const mediaBuyActionResolver = {
               assessActionAvailability({ ...input.buy, available_actions }, action, {
                 request: input.request,
                 now: input.now,
-                adcpVersion: input.adcpVersion ?? ADCP_VERSION,
+                adcpVersion: input.adcpVersion ?? DEFAULT_ADCP_VERSION,
               })
           )
         ),

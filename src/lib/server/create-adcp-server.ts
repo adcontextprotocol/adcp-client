@@ -21,6 +21,7 @@ import { projectErrorsForRelease } from './error-release-projection';
 import { convertErrorToRelease } from '../adapters/version/translate';
 import {
   LISTING_RENAMES_4_0,
+  GENERATED_LISTING_VOCABULARY,
   createListingRenameReport,
   listingRenameDrift,
   listingVocabularyForRelease,
@@ -331,7 +332,8 @@ import { registerSignedRequestTransportGuard } from './signed-request-transport'
 import type { ReplayStore } from '../signing/replay';
 import type { RevocationStore } from '../signing/revocation';
 import type { ContentDigestPolicy } from '../signing/types';
-import { ADCP_VERSION, LIBRARY_VERSION } from '../version';
+import { ADCP_VERSION, DEFAULT_ADCP_VERSION, LIBRARY_VERSION } from '../version';
+import type { Adcp3MajorVersions } from '../types/adcp-3x-fields';
 
 // Type-only imports for AdcpToolMap handler signatures (z.input<typeof ...>)
 import type {
@@ -1987,7 +1989,11 @@ export interface AdcpVersionTranslationEvent {
 }
 
 export interface AdcpServerConfig<TAccount = unknown> {
-  /** Experimental 3.3 authorization, invoked before idempotency and handler side effects. */
+  /**
+   * Experimental 3.3 authorization, invoked before idempotency and handler side effects.
+   * It binds the server to AdCP 3.3 and older callers: its draft schemas are overlays on
+   * the 3.3 documents, so an `adcpVersion` on a newer major is refused.
+   */
   identity33?: {
     authorize: (ctx: HandlerContext<TAccount>, tool: string, params: unknown) => Promise<void>;
   };
@@ -2034,10 +2040,17 @@ export interface AdcpServerConfig<TAccount = unknown> {
   exposeToolSchemas?: boolean;
 
   /**
-   * Newest AdCP protocol version this server supports. Defaults to
-   * {@link ADCP_VERSION} — the version the SDK ships against. Override to pin
-   * the entire server to an older stable release or to set the supported
-   * ceiling independently from `defaultAdcpVersion`.
+   * Newest AdCP protocol version this server supports. A server that sets
+   * neither this nor `capabilities.supported_versions` / `major_versions`
+   * serves AdCP 3 callers up to {@link DEFAULT_ADCP_VERSION}, and its handlers
+   * use the shapes of the SDK's generated types ({@link ADCP_VERSION}).
+   *
+   * Set it to `'4.0.0-beta.1'` to also serve that prerelease: the server then
+   * advertises the stable AdCP 3 releases plus `4.0-beta.1`, and still answers
+   * a request that names no release in {@link DEFAULT_ADCP_VERSION}. Listing
+   * `'4.0-beta.1'` in `capabilities.supported_versions` opts in too, with
+   * exactly the listed releases. Set `adcpVersion` to an older release to pin
+   * the entire server to that release.
    *
    * Not the same as `version` (the publisher's app version, e.g., `'1.4.2'`).
    *
@@ -2064,7 +2077,9 @@ export interface AdcpServerConfig<TAccount = unknown> {
 
   /**
    * AdCP release selected when a caller omits both version claims. Defaults
-   * to the newest release this server advertises at or below `adcpVersion`.
+   * to the newest release this server advertises at or below `adcpVersion`,
+   * and never to a newer major than {@link DEFAULT_ADCP_VERSION} while the
+   * server also advertises a release of that major.
    *
    * Set this below `adcpVersion` to keep unversioned callers on a conservative
    * wire contract while allowing explicit callers to opt into newer releases.
@@ -5592,6 +5607,31 @@ function bundledReleasesForMajors(majors: readonly number[], configured: ParsedA
   return [...releases.values()];
 }
 
+/**
+ * The release a request that names none is answered in, on a server whose pin
+ * is a newer major than {@link DEFAULT_ADCP_VERSION}: the newest release the
+ * server lists up to the default, because only a caller of an older release
+ * leaves its release out. `undefined` for any other server, and for one that
+ * lists nothing that old, which keep answering in their newest release.
+ */
+function unversionedRequestRelease(
+  capConfig: AdcpCapabilitiesConfig | undefined,
+  serverPin: string
+): string | undefined {
+  const defaultRelease = parseAdcpRelease(DEFAULT_ADCP_VERSION)!;
+  if (!(parseAdcpMajorVersion(serverPin) > defaultRelease.major)) return undefined;
+  if (!capConfig?.supported_versions?.length) {
+    return capConfig?.major_versions?.includes(defaultRelease.major) ? DEFAULT_ADCP_VERSION : undefined;
+  }
+  let newest: ParsedAdcpRelease | undefined;
+  for (const value of capConfig.supported_versions) {
+    const release = parseAdcpRelease(value);
+    if (!release || release.prerelease || compareAdcpRelease(release, defaultRelease) > 0) continue;
+    if (!newest || compareAdcpRelease(release, newest) > 0) newest = release;
+  }
+  return newest?.value;
+}
+
 function selectServedAdcpRelease(
   params: Record<string, unknown>,
   capConfig: AdcpCapabilitiesConfig | undefined,
@@ -5831,7 +5871,29 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     responseEnhancer,
     structuredContentTextFallback = 'always',
   } = config;
-  const capConfig = normalizeListingCapabilityConfig(configuredCapabilities);
+  const namesNoRelease =
+    !configuredCapabilities?.supported_versions?.length && !configuredCapabilities?.major_versions?.length;
+  // A host that configures no release serves DEFAULT_ADCP_VERSION and the
+  // older releases of its major. Its handlers still read and write the shapes
+  // of the SDK's types, which are ADCP_VERSION's.
+  const servesDefaultRelease = configuredAdcpVersion === undefined && !config.identity33 && namesNoRelease;
+  // `adcpVersion` on a newer major than the default opts into that release. The
+  // default's major stays served beside it.
+  const optsIntoNewerMajor =
+    configuredAdcpVersion !== undefined &&
+    namesNoRelease &&
+    parseAdcpMajorVersion(configuredAdcpVersion) > parseAdcpMajorVersion(DEFAULT_ADCP_VERSION);
+  const capConfig = normalizeListingCapabilityConfig(
+    (servesDefaultRelease || optsIntoNewerMajor) && DEFAULT_ADCP_VERSION !== ADCP_VERSION
+      ? {
+          ...configuredCapabilities,
+          major_versions: [
+            parseAdcpMajorVersion(DEFAULT_ADCP_VERSION),
+            ...(optsIntoNewerMajor ? [parseAdcpMajorVersion(configuredAdcpVersion)] : []),
+          ],
+        }
+      : configuredCapabilities
+  );
   if (
     capConfig?.major_versions?.some(major => major < 3) ||
     capConfig?.supported_versions?.some(version => parseAdcpMajorVersion(version) < 3)
@@ -5946,10 +6008,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   // bundled 3.2 server surface. Keep the SDK-wide client pin unchanged,
   // but make this server instance negotiate and advertise the release it
   // actually serves. An explicit older pin is rejected below.
-  const adcpVersion = resolveAdcpVersion(
-    configuredAdcpVersion ?? (config.identity33 ? '3.3' : config.proposalNegotiation ? ADCP_VERSION : undefined)
-  );
+  const adcpVersion = resolveAdcpVersion(configuredAdcpVersion ?? (config.identity33 ? '3.3' : ADCP_VERSION));
   // Handlers see requests in this release, so 3.3 seller rules key off it.
+  if (config.identity33 && parseAdcpMajorVersion(adcpVersion) > 3) {
+    // Its draft schemas are overlays on the AdCP 3.3 documents.
+    throw new ConfigurationError(
+      `createAdcpServer: identity33 is an AdCP 3.3 experiment and cannot serve ${JSON.stringify(adcpVersion)}. ` +
+        'Serve AdCP 4 from a separate server without identity33.',
+      'adcpVersion'
+    );
+  }
   const handlerRunsAdcp33 = isAdcpVersionAtLeast(adcpVersion, '3.3.0-beta.0');
   const toolVersionRanges = parseToolVersionRanges(config.toolVersions);
   const toolAvailableForRelease = (toolName: string, release: string): boolean =>
@@ -5962,7 +6030,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   }
   const configuredDefaultVersion =
     configuredDefaultAdcpVersion === undefined
-      ? undefined
+      ? unversionedRequestRelease(capConfig, adcpVersion)
       : resolveAdcpVersion(configuredDefaultAdcpVersion, 'defaultAdcpVersion');
   const maximumRelease = parseAdcpRelease(adcpVersion);
   const requestedDefaultRelease =
@@ -6063,7 +6131,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   // Explicitly versioned dispatches replace it with their selected release;
   // `undefined` means the default bundle predates the wire field.
   const protocolBundleKey = resolveBundleKey(adcpVersion);
-  const frameworkToolMeta = { adcp_version: adcpVersion } as const;
+  // What this server tells callers it can serve; `adcpVersion` stays the shape handlers use.
+  const listsNewerThanDefault = [
+    ...(capConfig?.supported_versions ?? []),
+    ...(capConfig?.major_versions ?? []).map(String),
+  ].some(version => parseAdcpMajorVersion(version) > parseAdcpMajorVersion(DEFAULT_ADCP_VERSION));
+  const newestServedRelease =
+    configuredAdcpVersion === undefined && !listsNewerThanDefault && !config.identity33
+      ? DEFAULT_ADCP_VERSION
+      : adcpVersion;
+  const frameworkToolMeta = { adcp_version: newestServedRelease } as const;
   const servedAdcpVersion = (() => {
     const bundleKey = resolveBundleKey(defaultAdcpVersion);
     return bundleSupportsAdcpVersionField(bundleKey) ? bundleKey : undefined;
@@ -8573,11 +8650,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // Handlers are written against the SDK's types, so they see the
           // listing names of the release those are generated from, whatever
           // the pinned release's schemas call them.
-          const handlerVocabulary = listingVocabularyForRelease(ADCP_VERSION);
           const inHandlerNames = <T>(value: T): T =>
-            listingVocabularyForRelease(adcpVersion) === handlerVocabulary
+            listingVocabularyForRelease(adcpVersion) === GENERATED_LISTING_VOCABULARY
               ? value
-              : renameListingVocabulary(value, handlerVocabulary);
+              : renameListingVocabulary(value, GENERATED_LISTING_VOCABULARY);
           const result =
             notificationFailureRows.size > 0 && handlerParams.accounts.length === 0
               ? { accounts: [], ...(params.dry_run === true && { dry_run: true }) }
@@ -10268,20 +10344,26 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   // seller never claimed, and change how older buyers negotiate.
   const advertisedSupportedVersions = capConfig?.supported_versions?.length
     ? withAdvertisedWireVersionAliases(capConfig.supported_versions, wireVersionAliases)
-    : protocolTaskRelease?.prerelease
+    : protocolTaskRelease?.prerelease && !servesDefaultRelease
       ? bundledReleasesForMajors(capConfig?.major_versions ?? [protocolTaskRelease.major], protocolTaskRelease).map(
           release => release.value
         )
       : undefined;
+  // `major_versions` is an AdCP 3 field: required there, removed in 4.0. It is
+  // built for every release and dropped below when a 4.x release is served.
+  const adcpBlock: GetAdCPCapabilitiesResponse['adcp'] & Adcp3MajorVersions = {
+    major_versions: capConfig?.major_versions ?? [3],
+    ...((advertisedSupportedVersions?.length ? { supported_versions: [...advertisedSupportedVersions] } : {}) as Pick<
+      GetAdCPCapabilitiesResponse['adcp'],
+      'supported_versions'
+    >),
+    idempotency: idempotencyCapability,
+    ...(capConfig?.capability_changes && { capability_changes: structuredClone(capConfig.capability_changes) }),
+    ...(capConfig?.principal && { principal: structuredClone(capConfig.principal) }),
+  };
   const capabilitiesData: GetAdCPCapabilitiesResponse = {
     status: 'completed',
-    adcp: {
-      major_versions: capConfig?.major_versions ?? [3],
-      ...(advertisedSupportedVersions?.length && { supported_versions: [...advertisedSupportedVersions] }),
-      idempotency: idempotencyCapability,
-      ...(capConfig?.capability_changes && { capability_changes: structuredClone(capConfig.capability_changes) }),
-      ...(capConfig?.principal && { principal: structuredClone(capConfig.principal) }),
-    },
+    adcp: adcpBlock,
     supported_protocols: protocols as GetAdCPCapabilitiesResponse['supported_protocols'],
   };
 
@@ -10769,9 +10851,11 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           }
         }
       }
+      if (selected !== undefined && selected.major > 3) {
+        delete (data.adcp as Adcp3MajorVersions).major_versions;
+      }
       if (selected !== undefined && selected.major < 3) {
-        delete (data.adcp as GetAdCPCapabilitiesResponse['adcp'] & { supported_versions?: string[] })
-          .supported_versions;
+        delete (data.adcp as { supported_versions?: string[] }).supported_versions;
         if (data.media_buy?.features !== undefined) {
           delete (data.media_buy.features as { canonical_creatives?: boolean }).canonical_creatives;
         }
@@ -10934,7 +11018,8 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       // Compact lifecycle names do not exist before 3.2. Keep a mistakenly
       // supplied forward handler callable only after the configured server
       // pin advances; never advertise it from a 3.0/3.1 endpoint.
-      const frameworkAdcpTool = (tool as { _meta?: Record<string, unknown> })._meta?.adcp_version === adcpVersion;
+      const frameworkAdcpTool =
+        (tool as { _meta?: Record<string, unknown> })._meta?.adcp_version === newestServedRelease;
       if (frameworkAdcpTool && !releaseDefinesTool(toolName, listRelease)) return false;
       if (!toolAvailableForRelease(toolName, listRelease.validationVersion)) return false;
       return listMcpToolProfile === 'all' || mediaBuyProfileTools.has(toolName);
@@ -10944,7 +11029,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       if (typeof toolName !== 'string') return tool;
       const toolRecord = tool as Record<string, unknown>;
       const meta = isPlainObject(toolRecord._meta) ? toolRecord._meta : undefined;
-      const frameworkAdcpTool = meta?.adcp_version === adcpVersion;
+      const frameworkAdcpTool = meta?.adcp_version === newestServedRelease;
       const inputSchema =
         listMcpToolProfile === 'media-buy'
           ? getMcpProfileInputSchema(toolName, 'media-buy', listRelease.validationVersion)
@@ -11067,7 +11152,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       if (taskRegistry?.clear) await taskRegistry.clear();
     },
   };
-  const wrapped: AdcpServerInternal = wrapMcpServer(server, compliance, adcpVersion, {
+  const wrapped: AdcpServerInternal = wrapMcpServer(server, compliance, newestServedRelease, {
     structuredContentTextFallback,
     defaultAdcpVersion,
   });
@@ -11104,7 +11189,11 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   // on the wrapper — it's a private contract between this function and
   // `serve()` for wiring, not part of the AdcpServer public API.
   if (signedRequests) {
-    const preTransport = buildSignedRequestsPreTransport(signedRequests, enforcedRequestSigningPolicy!, adcpVersion);
+    const preTransport = buildSignedRequestsPreTransport(
+      signedRequests,
+      enforcedRequestSigningPolicy!,
+      newestServedRelease
+    );
     const transportPermitted = registerSignedRequestTransportGuard(wrapped, preTransport);
     let preTransportConsumed = false;
     Object.defineProperty(wrapped, ADCP_PRE_TRANSPORT, {

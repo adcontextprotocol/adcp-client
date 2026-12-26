@@ -4,7 +4,7 @@
  * `schemas/cache/{current,...maintained}/` (gitignored, populated by
  * `npm run sync-schemas:all`). The maintained side bundles are every release
  * in scripts/lib/maintained-protocol-bundles.mjs on an older line than the
- * pin: 3.0.25, 3.1.31 and 3.2.8 under a 3.3 pin, plus 3.3.0 under a 4.x pin. Fresh clones, branch switches that wipe
+ * pin: 3.0.25, 3.1.31 and 3.2.8 under a 3.3 pin, plus 3.3.7 under a 4.x pin. Fresh clones, branch switches that wipe
  * the cache, and `git clean -fdx` all leave a dev environment that
  * silently fails test suites with "AdCP schema data for version '3.2'
  * not found" — CI passes because it runs `sync-schemas:all` explicitly,

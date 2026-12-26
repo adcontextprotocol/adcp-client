@@ -174,7 +174,7 @@ const FIRST_3_2_GA_PATCH = 1;
  * after 4.0, so update this alongside the maintained 3.3 schema bundle
  * (`MAINTAINED_SCHEMA_VERSIONS` in scripts/schemas-ensure.ts).
  */
-const LAST_3_3_GA_PATCH = 0;
+const LAST_3_3_GA_PATCH = 7;
 
 /**
  * The final minor of each closed AdCP major. AdCP 3.3 is the last 3.x minor:
@@ -349,6 +349,15 @@ function buildCompatibleVersions(adcpVersion: string): string[] {
   process.exit(1);
 }
 
+/** `DEFAULT_ADCP_VERSION`: the pin itself once it is a GA release, else the last GA release before it. */
+function defaultAdcpVersion(adcpVersion: string): string {
+  const pinned = requireSemver(adcpVersion, 'ADCP_VERSION');
+  if (pinned.prerelease.length === 0) return adcpVersion;
+  const older = olderGaReleases(pinned).at(-1);
+  if (older === undefined) throw new Error(`No GA release precedes AdCP ${adcpVersion}.`);
+  return older;
+}
+
 // Generate version.ts file with library and AdCP versions
 function generateVersionFile(libraryVersion: string, adcpVersion: string): void {
   assertSafeVersion(libraryVersion, 'package.json version');
@@ -356,6 +365,7 @@ function generateVersionFile(libraryVersion: string, adcpVersion: string): void 
   const compatibleVersions = buildCompatibleVersions(adcpVersion);
   const compatibleVersionsLiteral = compatibleVersions.map(v => `  '${v}',`).join('\n');
   const adcpMajorVersion = Number(/^(\d+)\./.exec(adcpVersion)![1]);
+  const defaultVersion = defaultAdcpVersion(adcpVersion);
   const finalMinorLiteral = Object.entries(FINAL_MINOR_BY_MAJOR)
     .map(([closedMajor, finalMinor]) => `${closedMajor}: ${finalMinor}`)
     .join(', ');
@@ -380,6 +390,17 @@ export const ADCP_VERSION = '${adcpVersion}';
  * \`ADCP_VERSION\`; a per-instance pin sends its own major instead.
  */
 export const ADCP_MAJOR_VERSION = ${adcpMajorVersion};
+
+/**
+ * The AdCP release used wherever nothing names one: by a client that sets no
+ * \`adcpVersion\`, by a \`createAdcpServer\` host that configures no release, and
+ * by the storyboard and conformance graders.
+ *
+ * It is not \`ADCP_VERSION\`, the release the types are generated from. While
+ * that is a 4.0 prerelease this stays on the last AdCP 3.3 GA patch, and it
+ * moves to 4.0 when AdCP 4.0 is GA and \`ADCP_VERSION\` is that release.
+ */
+export const DEFAULT_ADCP_VERSION: string = '${defaultVersion}';
 
 /**
  * The final minor of each closed AdCP major: AdCP 3 ends at 3.3, and the next

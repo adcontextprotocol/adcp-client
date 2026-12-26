@@ -3,7 +3,7 @@ const assert = require('node:assert');
 
 const { TaskExecutor } = require('../../dist/lib/core/TaskExecutor.js');
 const { validateResponse } = require('../../dist/lib/validation/schema-validator.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 const { ProtocolClient } = require('../../dist/lib/index.js');
 const { createTestClient, discoverAgentProfile } = require('../../dist/lib/testing/client.js');
 
@@ -123,9 +123,9 @@ describe('TaskExecutor schema violation logging', () => {
     );
 
     assert.strictEqual(calls.length, 1);
-    assert.match(calls[0][0], new RegExp(`against AdCP ${ADCP_VERSION.replaceAll('.', '\\.')}`));
+    assert.match(calls[0][0], new RegExp(`against AdCP ${DEFAULT_ADCP_VERSION.replaceAll('.', '\\.')}`));
     assert.strictEqual(debugLogs.length, 1);
-    assert.strictEqual(debugLogs[0].schemaVersion, ADCP_VERSION);
+    assert.strictEqual(debugLogs[0].schemaVersion, DEFAULT_ADCP_VERSION);
   });
 
   test('3.1-only capability discovery suppresses the provisional 3.0 advisory', async () => {

@@ -3,6 +3,8 @@ const assert = require('node:assert');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { z } = require('zod');
+const { getValidator } = require('../../dist/lib/validation/schema-loader.js');
+const { DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 
 describe('Zod Schema Validation', () => {
   let schemas;
@@ -369,7 +371,7 @@ describe('Zod Schema Validation', () => {
       readFileSync(
         path.resolve(
           __dirname,
-          '../../compliance/cache/latest/test-vectors/products-only-brief-compatibility/vectors.json'
+          '../../compliance/cache/3.3.7/test-vectors/products-only-brief-compatibility/vectors.json'
         ),
         'utf8'
       )
@@ -396,22 +398,26 @@ describe('Zod Schema Validation', () => {
   });
 
   test('beta.4 request-proposals response schema enforces every legacy continuation loss', async () => {
-    if (!schemas) schemas = await import('../../dist/lib/types/schemas.generated.js');
+    // AdCP 4.0 removed the products-only outcome, so 3.3's own schema judges it.
+    const validate = getValidator('request_proposals', 'sync', DEFAULT_ADCP_VERSION);
     const vectors = JSON.parse(
       readFileSync(
         path.resolve(
           __dirname,
-          '../../compliance/cache/latest/test-vectors/products-only-brief-compatibility/vectors.json'
+          '../../compliance/cache/3.3.7/test-vectors/products-only-brief-compatibility/vectors.json'
         ),
         'utf8'
       )
     );
     for (const vector of vectors.cases) {
-      assert.equal(schemas.RequestProposalsResponseSchema.safeParse(vector.compact_projection).success, true);
+      assert.equal(validate(vector.compact_projection), true);
     }
     const listed = vectors.listed_purchase_cases[0].compact_projection;
-    assert.equal(schemas.RequestProposalsResponseSchema.safeParse(listed).success, true);
+    assert.equal(validate(listed), true);
     const v25 = vectors.cases[0].compact_projection;
+    // Not covered since 4.0 removed the outcome: listed `product_ids` that differ from the
+    // returned products. JSON Schema cannot compare the two, and only the generated Zod
+    // schema did. Nothing in the SDK builds or accepts a `listed_purchase` continuation.
     const invalidResponses = [
       { outcome: 'products_available', status: 'completed' },
       { outcome: 'products_available', status: 'completed', products: [] },
@@ -447,22 +453,6 @@ describe('Zod Schema Validation', () => {
       },
       {
         ...listed,
-        purchase_continuation: { ...listed.purchase_continuation, product_ids: ['different-product'] },
-      },
-      {
-        ...listed,
-        purchase_continuation: {
-          ...listed.purchase_continuation,
-          product_ids: [listed.products[0].product_id, 'missing-product'],
-        },
-        products: [listed.products[0], { ...listed.products[0] }],
-      },
-      {
-        ...listed,
-        products: [...listed.products, { ...listed.products[0], product_id: 'extra-product' }],
-      },
-      {
-        ...listed,
         products: listed.products.map(({ pricing_options: _pricing, ...product }) => product),
       },
       {
@@ -475,7 +465,7 @@ describe('Zod Schema Validation', () => {
       },
     ];
     for (const invalid of invalidResponses) {
-      assert.equal(schemas.RequestProposalsResponseSchema.safeParse(invalid).success, false);
+      assert.equal(validate(invalid), false);
     }
   });
 
@@ -1693,19 +1683,19 @@ describe('Zod Schema Validation', () => {
     );
   });
 
-  test('GetMediaBuysRequestSchema validates status_filter as single value', async () => {
+  test('get_media_buys status_filter as a single value is valid in AdCP 3.3, and an array in 4.0', async () => {
     if (!schemas) {
       schemas = await import('../../dist/lib/types/schemas.generated.js');
     }
 
-    const result = schemas.GetMediaBuysRequestSchema.safeParse({
-      account: { account_id: 'acc_123' },
-      status_filter: 'active',
-    });
+    const request = { account: { account_id: 'acc_123' }, status_filter: 'active' };
+    const validate = getValidator('get_media_buys', 'request', DEFAULT_ADCP_VERSION);
     assert.ok(
-      result.success,
-      `GetMediaBuysRequest with single status_filter should succeed: ${JSON.stringify(result.error?.issues)}`
+      validate(request),
+      `GetMediaBuysRequest with single status_filter should succeed: ${JSON.stringify(validate.errors)}`
     );
+    // The generated schema is AdCP 4.0's, which defines only the array.
+    assert.equal(schemas.GetMediaBuysRequestSchema.safeParse(request).success, false);
   });
 
   test('GetMediaBuysRequestSchema validates status_filter as array', async () => {

@@ -1,4 +1,5 @@
 import type { CreativeAsset, PackageRequest } from '../types/tools.generated';
+import type { Adcp3FormatIds } from '../types/adcp-3x-fields';
 import {
   projectCreativeForDelivery,
   type CanonicalCreativeAsset,
@@ -36,7 +37,7 @@ export type InlineCreativePackage = {
  */
 export type LegacyInlineCreativePackage = Omit<InlineCreativePackage, 'creatives' | 'format_ids'> & {
   creatives?: CreativeAsset[];
-  format_ids?: PackageRequest['format_ids'];
+  format_ids?: Adcp3FormatIds['format_ids'];
 };
 
 /**

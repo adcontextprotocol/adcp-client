@@ -19,14 +19,14 @@ const {
   memoryBackend,
   proposalTermsDigest,
 } = require('../../dist/lib/index.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 
 // The SDK's own default pin, plus a synthetic release one step beyond it.
 // Negotiation fail-closed tests are about the *relationship* between what a
 // seller advertises and what the buyer is pinned to, so deriving the "newer"
 // side keeps them meaningful across pin bumps instead of silently inverting
 // into "seller advertises the same version" the next time the pin moves.
-const SDK_PIN = ADCP_VERSION;
+const SDK_PIN = DEFAULT_ADCP_VERSION;
 const ONE_BEYOND_SDK_PIN = (() => {
   const prerelease = /^(\d+\.\d+\.\d+-[0-9A-Za-z-]+\.)(\d+)$/.exec(SDK_PIN);
   if (prerelease) return `${prerelease[1]}${Number(prerelease[2]) + 1}`;
@@ -42,10 +42,7 @@ const {
 
 const PRODUCTS_ONLY_BRIEF_VECTORS = JSON.parse(
   readFileSync(
-    path.resolve(
-      __dirname,
-      '../../compliance/cache/latest/test-vectors/products-only-brief-compatibility/vectors.json'
-    ),
+    path.resolve(__dirname, '../../compliance/cache/3.3.7/test-vectors/products-only-brief-compatibility/vectors.json'),
     'utf8'
   )
 );

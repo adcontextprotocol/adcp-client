@@ -12,7 +12,7 @@
 // only ships major-3 schemas, mistyped versions, etc.) with a clear pointer
 // at `sync-schemas` + `build:lib`.
 
-import { ADCP_VERSION, COMPATIBLE_ADCP_VERSIONS, parseAdcpMajorVersion } from '../version';
+import { ADCP_VERSION, COMPATIBLE_ADCP_VERSIONS, DEFAULT_ADCP_VERSION, parseAdcpMajorVersion } from '../version';
 import { ConfigurationError } from '../errors';
 import { hasSchemaBundle, resolveBundleKey, toReleasePrecisionWire } from '../validation/schema-loader';
 import { gte as semverGte, valid as validSemver } from 'semver';
@@ -51,7 +51,7 @@ export function isValidAdcpVersion(version: string | undefined): version is stri
  * always succeed without an fs check — the bundle is guaranteed.
  */
 export function resolveAdcpVersion(adcpVersion: string | undefined, optionName = 'adcpVersion'): string {
-  if (adcpVersion === undefined) return ADCP_VERSION;
+  if (adcpVersion === undefined) return DEFAULT_ADCP_VERSION;
 
   const currentReleasePrecision = toReleasePrecisionWire(ADCP_VERSION);
   if (isMovingAdcpPrereleaseFamilyAlias(adcpVersion)) {

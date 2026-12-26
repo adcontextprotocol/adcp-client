@@ -25,7 +25,7 @@
 
 import { readFileSync } from 'fs';
 import path from 'path';
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import {
   getToolSchemaDocument,
   getSchemaLoaderGeneration,
@@ -244,7 +244,7 @@ function activeRootIndex(version: string): RootIndex | undefined {
  */
 export function getErrorArmDescriptor(
   toolName: string,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): ErrorArmDescriptor | undefined {
   const index = activeRootIndex(version);
   if (!index) return undefined;
@@ -262,7 +262,7 @@ export function getErrorArmDescriptor(
  * response index for raw external roots. For audits and tests; the
  * dispatcher looks tools up one at a time.
  */
-export function getToolsWithErrorArm(version: string = ADCP_VERSION): ReadonlyMap<string, ErrorArmDescriptor> {
+export function getToolsWithErrorArm(version: string = DEFAULT_ADCP_VERSION): ReadonlyMap<string, ErrorArmDescriptor> {
   const index = activeRootIndex(version);
   if (!index) return new Map();
   if (index.inventory) return index.inventory;

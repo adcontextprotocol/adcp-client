@@ -774,7 +774,7 @@ describe('Capability projections — declarative capability blocks on Decisionin
   });
 });
 
-for (const version of ['3.0', '3.1', '3.2', require('../dist/lib/version').ADCP_VERSION]) {
+for (const version of ['3.0', '3.1', '3.2', require('../dist/lib/version').DEFAULT_ADCP_VERSION]) {
   it(`capability envelopes retain status, context and extension data at ${version}`, async () => {
     const context = { trace_id: 'capability-envelope-regression' };
     const ext = { 'example.com': { capability_test: 'preserved' } };

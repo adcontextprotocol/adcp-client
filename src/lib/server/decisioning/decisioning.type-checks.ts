@@ -1263,7 +1263,6 @@ function _media_buy_delivery_notification_factories_inject_discriminator(): void
   const scheduled = mediaBuyDeliveryNotification.scheduled({
     status: 'completed' as const,
     reporting_period: { start: '2026-05-01T00:00:00Z', end: '2026-05-02T00:00:00Z' },
-    currency: 'USD',
     media_buy_deliveries: [],
   });
   void scheduled;
@@ -1271,7 +1270,6 @@ function _media_buy_delivery_notification_factories_inject_discriminator(): void
     // @ts-expect-error — `notification_type` is omitted from the parameter type.
     notification_type: 'final',
     reporting_period: { start: '2026-05-01T00:00:00Z', end: '2026-05-02T00:00:00Z' },
-    currency: 'USD',
     media_buy_deliveries: [],
   });
 }

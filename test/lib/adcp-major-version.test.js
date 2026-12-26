@@ -9,22 +9,22 @@ const { test, describe } = require('node:test');
 const assert = require('node:assert');
 
 describe('adcp_major_version on requests', () => {
-  test('ADCP_MAJOR_VERSION is exported and equals 3', () => {
+  test('ADCP_MAJOR_VERSION is exported and equals the pinned major', () => {
     const { ADCP_MAJOR_VERSION } = require('../../dist/lib/version.js');
-    assert.strictEqual(ADCP_MAJOR_VERSION, 3);
+    assert.strictEqual(ADCP_MAJOR_VERSION, 4);
     assert.strictEqual(typeof ADCP_MAJOR_VERSION, 'number');
   });
 
   test('ADCP_MAJOR_VERSION is re-exported from main entry point', () => {
     const { ADCP_MAJOR_VERSION } = require('../../dist/lib/index.js');
-    assert.strictEqual(ADCP_MAJOR_VERSION, 3);
+    assert.strictEqual(ADCP_MAJOR_VERSION, 4);
   });
 
   test('ProtocolClient injects adcp_major_version when caller does not set it', async () => {
     const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
     const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
     const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
-    const { ProtocolClient, ADCP_MAJOR_VERSION } = require('../../dist/lib/index.js');
+    const { ProtocolClient, DEFAULT_ADCP_VERSION, parseAdcpMajorVersion } = require('../../dist/lib/index.js');
     const z = require('zod');
 
     let captured;
@@ -51,7 +51,8 @@ describe('adcp_major_version on requests', () => {
       { brief: 'test' }
     );
 
-    assert.strictEqual(captured.adcp_major_version, ADCP_MAJOR_VERSION);
+    // An unpinned call to a peer of unknown release speaks the newest stable one.
+    assert.strictEqual(captured.adcp_major_version, parseAdcpMajorVersion(DEFAULT_ADCP_VERSION));
 
     await mcpClient.close();
     await server.close();

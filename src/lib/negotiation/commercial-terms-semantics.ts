@@ -1,7 +1,8 @@
 /**
  * Reviewed non-JSON-Schema semantics from the 3.2 beta.8 / rc.2 / rc.3 / rc.4 / rc.6 / rc.7 / 3.2.1 / 3.2.3 /
  * 3.2.4 / 3.2.5 / 3.2.6 / 3.2.7 / 3.2.8 / 3.3.0-beta.0 / 3.3.0-beta.1 / 3.3.0-beta.2 / 3.3.0-beta.3 /
- * 3.3.0-beta.4 / 3.3.0-beta.5 / 3.3.0-beta.6 / 3.3.0-rc.0 / 3.3.0-rc.3 / 3.3.0 bundles.
+ * 3.3.0-beta.4 / 3.3.0-beta.5 / 3.3.0-beta.6 / 3.3.0-rc.0 / 3.3.0-rc.3 / 3.3.0 / 3.3.7 /
+ * 4.0.0-beta.1 bundles.
  * These are semantic contracts, NOT a binding-field allowlist: properties and
  * comparison always come from the selected runtime schema. Additions to these
  * annotations require a deliberate implementation/review instead of AJV silently
@@ -174,6 +175,16 @@ export const REVIEWED_COMMERCIAL_TERMS_SEMANTICS: Readonly<Record<string, unknow
         'Minimum result does not exceed maximum result; earliest timestamp does not exceed latest timestamp.',
     },
   },
+};
+
+// 4.0.0-beta.1 restates each `unique_by` as `unique_items: [{ key }]` with the same
+// keys, and changes no other commercial-terms annotation from 3.3.7 (checked against
+// the signed bundle). `commercial-terms-keywords.ts` enforces both forms.
+const SEMANTICS_4_0_BETA_1: Readonly<Record<string, unknown>> = {
+  ...SEMANTICS_3_3_BETA_6,
+  'core/targeting.json/properties/collection_lists': { unique_items: [{ key: ['agent_url', 'list_id'] }] },
+  'core/targeting.json/properties/collection_lists_exclude': { unique_items: [{ key: ['agent_url', 'list_id'] }] },
+  'media-buy/commercial-terms.json/properties/change_terms': { unique_items: [{ key: ['action'] }] },
 };
 
 /** Contracts absent from a deliberately supported historical schema graph. */
@@ -419,6 +430,9 @@ export const COMMERCIAL_SEMANTIC_OVERRIDES_BY_RELEASE: Readonly<Record<string, R
   '3.3.0-rc.3': SEMANTICS_3_3_BETA_6,
   // 3.3.0 GA changes no commercial-terms annotation from rc.3 (checked against the signed bundle).
   '3.3.0': SEMANTICS_3_3_BETA_6,
+  // 3.3.7 changes no commercial-terms annotation from 3.3.0 (checked against the signed bundle).
+  '3.3.7': SEMANTICS_3_3_BETA_6,
+  '4.0.0-beta.1': SEMANTICS_4_0_BETA_1,
 };
 
 /** Binding snapshots keep JSON Schema enum membership even for extensible taxonomies. */

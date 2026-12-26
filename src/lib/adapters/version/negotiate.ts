@@ -11,6 +11,7 @@
 import type { VersionEnvelopeMode } from '../../protocols';
 import type { AdcpCapabilities } from '../../utils/capabilities';
 import { hasSchemaBundle } from '../../validation/schema-loader';
+import { ADCP_VERSION, DEFAULT_ADCP_VERSION } from '../../version';
 
 export interface ParsedAdcpRelease {
   major: number;
@@ -55,7 +56,12 @@ export type AdcpNegotiationSource =
   /** No `supported_versions`; the release the seller served on discovery. */
   | 'served_version'
   /** A declared AdCP 3 seller with no release metadata predates 3.1. */
-  | 'legacy_v3';
+  | 'legacy_v3'
+  /**
+   * No evidence of the seller's release, and the client configured none:
+   * speak {@link DEFAULT_ADCP_VERSION}.
+   */
+  | 'default';
 
 export interface NegotiatedAdcpRelease {
   /**
@@ -182,6 +188,27 @@ export function negotiateAdcpRelease(
     return { version: '3.0', source: 'legacy_v3', downgraded: true };
   }
   return client.prerelease ? { reason: 'no_common_version', advertised: [] } : undefined;
+}
+
+/**
+ * {@link negotiateAdcpRelease} for a client that configured no `adcpVersion`.
+ *
+ * Such a client speaks at most {@link DEFAULT_ADCP_VERSION}, whatever newer
+ * prerelease the seller also lists, and exactly that release to a seller that
+ * gives no evidence of its own. While the default is older than the release the
+ * SDK's types describe, every result is a conversion (`downgraded`).
+ */
+export function negotiateDefaultAdcpRelease(
+  capabilities: NegotiationCapabilities | undefined
+): NegotiatedAdcpRelease | AdcpNegotiationFailure | undefined {
+  const negotiated = negotiateAdcpRelease(DEFAULT_ADCP_VERSION, capabilities);
+  if (DEFAULT_ADCP_VERSION === ADCP_VERSION) return negotiated;
+  const defaultLine = adcpMinorLine(DEFAULT_ADCP_VERSION)!;
+  if (isNegotiationFailure(negotiated)) return negotiated;
+  if (negotiated === undefined || negotiated.source === 'legacy_v3') {
+    return { version: defaultLine, source: 'default', downgraded: true };
+  }
+  return negotiated.downgraded ? negotiated : { ...negotiated, version: defaultLine, downgraded: true };
 }
 
 /**

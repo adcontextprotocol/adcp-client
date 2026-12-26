@@ -1,14 +1,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createReportingStatusHandler, createSyncReportingStatusHandler } = require('../../dist/lib/reporting/ledger');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version');
+const { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version');
 const { getValidator } = require('../../dist/lib/validation/schema-loader');
 const { MemoryLedgerStore } = require('../helpers/memory-reporting-ledger-store');
 
 for (const [requested, served, expected] of [
   ['3.2', undefined, '3.2'],
-  [undefined, undefined, toReleasePrecisionVersion(ADCP_VERSION)],
-  [toReleasePrecisionVersion(ADCP_VERSION), '3.2.7', '3.2'],
+  [undefined, undefined, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION)],
+  [toReleasePrecisionVersion(DEFAULT_ADCP_VERSION), '3.2.7', '3.2'],
 ]) {
   test(`reporting helpers preserve the served contract: request=${requested}, context=${served}`, async () => {
     const store = new MemoryLedgerStore();
@@ -20,7 +20,7 @@ for (const [requested, served, expected] of [
     );
     assert.equal(read.status, 'completed');
     assert.equal(read.adcp_version, expected);
-    const readValidator = getValidator('get_reporting_status', 'sync', served ?? requested ?? ADCP_VERSION);
+    const readValidator = getValidator('get_reporting_status', 'sync', served ?? requested ?? DEFAULT_ADCP_VERSION);
     assert.equal(readValidator(read), true, JSON.stringify(readValidator.errors));
     // The account-denial result is also a complete, versioned sync envelope.
     const write = await createSyncReportingStatusHandler(store, { resolveConsumerId: () => 'consumer' })(
@@ -35,7 +35,7 @@ for (const [requested, served, expected] of [
     assert.equal(write.status, 'completed');
     assert.equal(write.results[0].errors[0].code, 'PERMISSION_DENIED');
     assert.equal(write.adcp_version, expected);
-    const writeValidator = getValidator('sync_reporting_status', 'sync', served ?? requested ?? ADCP_VERSION);
+    const writeValidator = getValidator('sync_reporting_status', 'sync', served ?? requested ?? DEFAULT_ADCP_VERSION);
     assert.equal(writeValidator(write), true, JSON.stringify(writeValidator.errors));
   });
 }

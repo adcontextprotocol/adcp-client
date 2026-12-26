@@ -186,6 +186,7 @@ void rootPackage.format_option_refs;
 // @ts-expect-error Primary Package exposes no typed legacy format IDs (passthrough keys remain unknown).
 const rootPackageFormatIds: FormatReferenceStructuredObject[] = rootPackage.format_ids;
 void rootPackageFormatIds;
+// @ts-expect-error AdCP 4.0 removed format_ids from packages; 3.x peers' values stay untyped.
 void legacyPackage.format_ids;
 // @ts-expect-error The unqualified root FormatID is intentionally unusable.
 const rootFormatId: RootFormatID = legacyFormatId;

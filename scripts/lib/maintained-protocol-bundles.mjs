@@ -4,13 +4,13 @@
  * Each entry is the last GA patch of an older line the SDK keeps schema and
  * compliance bundles for: peers on that line are validated, projected and
  * graded against it. The line the pin is on is never a side bundle; the pin
- * itself is the bundle for that line. So 3.3.0 is carried only once the pin
+ * itself is the bundle for that line. So 3.3.7 is carried only once the pin
  * moves to AdCP 4, which is how SDK 18 serves 3.3 next to 4.0
  * (DR-0024, DR-0039 §6).
  *
  * Bump an entry with the matching `LAST_*_GA_PATCH` in scripts/sync-version.ts.
  */
-export const MAINTAINED_PROTOCOL_VERSIONS = Object.freeze(['3.0.25', '3.1.31', '3.2.8', '3.3.0']);
+export const MAINTAINED_PROTOCOL_VERSIONS = Object.freeze(['3.0.25', '3.1.31', '3.2.8', '3.3.7']);
 
 /** `MAJOR.MINOR` line of a full semver AdCP version. */
 export function protocolLine(version) {

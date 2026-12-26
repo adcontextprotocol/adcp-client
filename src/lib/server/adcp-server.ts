@@ -31,7 +31,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpToolResponse } from './responses';
 import type { AdcpMcpResourceDefinition } from './mcp-app';
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import {
   applyStructuredContentTextFallback,
   type StructuredContentTextFallback,
@@ -312,8 +312,7 @@ export interface AdcpServer {
   /**
    * Returns the newest AdCP protocol version this server can serve.
    *
-   * Defaults to {@link ADCP_VERSION} (the GA version the SDK ships against)
-   * unless overridden via `createAdcpServer({ adcpVersion })`. This is the
+   * Defaults to {@link DEFAULT_ADCP_VERSION} unless overridden via `createAdcpServer({ adcpVersion })`. This is the
    * protocol version, **not** the publisher's app version (`config.version`).
    *
    * Plumbing surface — Stage 2 of the multi-version refactor exposes the
@@ -735,7 +734,7 @@ export function wrapSdkRequestHandler(
 export function wrapMcpServer(
   inner: McpServer | AdcpServerInternal,
   compliance?: AdcpServerComplianceApi,
-  adcpVersion: string = ADCP_VERSION,
+  adcpVersion: string = DEFAULT_ADCP_VERSION,
   options: {
     structuredContentTextFallback?: StructuredContentTextFallback;
     defaultAdcpVersion?: string;

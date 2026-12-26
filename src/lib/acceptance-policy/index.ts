@@ -9,7 +9,7 @@ import type { ErrorObject } from 'ajv';
 import { canonicalJsonSha256 } from '../utils/jcs';
 import { resolveCanonicalReference, type CanonicalReferenceFailureResult } from '../canonical-references';
 import { getSchemaValidatorByRef } from '../validation/schema-loader';
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import { isWellFormedUnicodeString } from '../utils/well-formed-unicode';
 import type { ResolvePolicyResponse } from '../registry/types';
 
@@ -1077,7 +1077,7 @@ async function resolveRegistryProfile(
     return fail(issue('registry_profile_invalid', 'The registry acceptance profile is not safe I-JSON', pointer));
   }
 
-  const requestedVersion = options.adcpVersion ?? ADCP_VERSION;
+  const requestedVersion = options.adcpVersion ?? DEFAULT_ADCP_VERSION;
   let validator;
   try {
     validator = getSchemaValidatorByRef(PROFILE_SCHEMA_REF, requestedVersion, undefined, { allErrors: false });
@@ -1235,7 +1235,7 @@ async function resolveVerifiedAcceptancePolicyProfilesInternal(
     );
   }
 
-  const requestedVersion = options.adcpVersion ?? ADCP_VERSION;
+  const requestedVersion = options.adcpVersion ?? DEFAULT_ADCP_VERSION;
   let catalogSnapshot: AcceptancePolicyCatalog;
   if (catalogAlreadyValidated) {
     catalogSnapshot = catalog;
@@ -1403,7 +1403,7 @@ async function resolveOnce(
 
   // Catalog bytes are counterparty-controlled. Fail on the first schema
   // issue so a bounded body cannot amplify into an unbounded diagnostics set.
-  const requestedVersion = options.adcpVersion ?? ADCP_VERSION;
+  const requestedVersion = options.adcpVersion ?? DEFAULT_ADCP_VERSION;
   const displayVersion = safeVersionLabel(requestedVersion);
   let validator;
   try {

@@ -2,11 +2,11 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
-const { AgentClient, ADCP_VERSION } = require('../../dist/lib/index.js');
+const { AgentClient, DEFAULT_ADCP_VERSION } = require('../../dist/lib/index.js');
 const { toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 
 // The 3.3 release the SDK pins, at release precision ('3.3').
-const WIRE = toReleasePrecisionVersion(ADCP_VERSION);
+const WIRE = toReleasePrecisionVersion(DEFAULT_ADCP_VERSION);
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
 const { InMemoryStateStore } = require('../../dist/lib/server/state-store.js');
 const { convertRequest, releaseDefinesTool } = require('../../dist/lib/adapters/version/index.js');
@@ -26,7 +26,7 @@ test('the official MCP client reaches both 3.3 discovery tools without provision
     stateStore: new InMemoryStateStore(),
     name: 'AdCP 3.3 discovery',
     version: '1.0.0',
-    adcpVersion: ADCP_VERSION,
+    adcpVersion: DEFAULT_ADCP_VERSION,
     validation: { requests: 'strict', responses: 'strict' },
     resolveAccount: async (ref, ctx) => {
       resolutions.push({ ref, provisioning: ctx.provisioning });
@@ -50,7 +50,7 @@ test('the official MCP client reaches both 3.3 discovery tools without provision
     await seller.close();
   });
   const buyer = AgentClient.fromMCPClient(mcp, {
-    adcpVersion: ADCP_VERSION,
+    adcpVersion: DEFAULT_ADCP_VERSION,
     webhookUrlTemplate: 'https://buyer.example/webhooks/{operation_id}',
     handlers: {
       onListCollectionsStatusChange: data => completions.push(data.outcome),
@@ -100,7 +100,7 @@ test('3.3 refuses an unresolved account even when legacy reference pass-through 
     stateStore: new InMemoryStateStore(),
     name: 'Unresolved account guard',
     version: '1.0.0',
-    adcpVersion: ADCP_VERSION,
+    adcpVersion: DEFAULT_ADCP_VERSION,
     strictAccountReferences: false,
     mediaBuy: {
       listProposals: async () => {
@@ -123,8 +123,8 @@ test('3.3 refuses an unresolved account even when legacy reference pass-through 
 });
 
 test('stable 3.2 uses its own schemas and reports a dropped 3.3 discovery option', () => {
-  assert.equal(releaseDefinesTool('list_collections', ADCP_VERSION), true);
-  assert.equal(releaseDefinesTool('list_proposals', ADCP_VERSION), true);
+  assert.equal(releaseDefinesTool('list_collections', DEFAULT_ADCP_VERSION), true);
+  assert.equal(releaseDefinesTool('list_proposals', DEFAULT_ADCP_VERSION), true);
   assert.equal(releaseDefinesTool('list_collections', '3.2'), false);
   assert.equal(releaseDefinesTool('list_proposals', '3.2'), false);
   // beta.6 withdrew get_products' 3.3 options (#8501); list_accounts keeps a 3.3 read flag.
@@ -132,7 +132,7 @@ test('stable 3.2 uses its own schemas and reports a dropped 3.3 discovery option
     'list_accounts',
     { include_requests: true },
     {
-      fromVersion: ADCP_VERSION,
+      fromVersion: DEFAULT_ADCP_VERSION,
       toVersion: '3.2',
     }
   );
@@ -208,7 +208,7 @@ test('a 3.3 buyer negotiates down to a 3.2-only seller', async t => {
     await seller.close();
   });
   const buyer = AgentClient.fromMCPClient(mcp, {
-    adcpVersion: ADCP_VERSION,
+    adcpVersion: DEFAULT_ADCP_VERSION,
     validation: { requests: 'off', responses: 'off' },
   });
   const result = await buyer.getProducts({ buying_mode: 'wholesale' });
@@ -224,7 +224,7 @@ test('a 3.3 buyer negotiates down to a 3.2-only seller', async t => {
 test('a buyer pinned to the 3.3 bundle negotiates 3.3 and sends typed request_account changes', async t => {
   const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
   const { z } = require('zod');
-  assert.equal(ADCP_VERSION, '3.3.0');
+  assert.equal(DEFAULT_ADCP_VERSION, '3.3.7');
   const requests = [];
   const seller = new McpServer({ name: 'AdCP 3.3 beta seller', version: '1.0.0' });
   seller.registerTool('get_adcp_capabilities', { inputSchema: { adcp_version: z.string().optional() } }, async () => ({
@@ -277,7 +277,7 @@ test('a buyer pinned to the 3.3 bundle negotiates 3.3 and sends typed request_ac
     await mcp.close();
     await seller.close();
   });
-  const buyer = AgentClient.fromMCPClient(mcp, { adcpVersion: ADCP_VERSION });
+  const buyer = AgentClient.fromMCPClient(mcp, { adcpVersion: DEFAULT_ADCP_VERSION });
   const result = await buyer.requestAccount({ account_id: 'acct_renault_fr', revision: 4, payment_terms: 'net_60' });
   assert.equal(result.success, true, result.error);
   assert.equal(result.data.request.state, 'in_review');
@@ -293,7 +293,7 @@ test('createAdcpServer serves raw request_account and media-buy issue handlers o
     stateStore: new InMemoryStateStore(),
     name: 'AdCP 3.3 beta account requests',
     version: '1.0.0',
-    adcpVersion: ADCP_VERSION,
+    adcpVersion: DEFAULT_ADCP_VERSION,
     validation: { requests: 'strict', responses: 'strict' },
     // request_account lives in the account block, which requires who bills.
     capabilities: { account: { supportedBilling: ['agent'] } },
@@ -354,7 +354,7 @@ test('a change request may opt in to a separate account and resolve as created',
     stateStore: new InMemoryStateStore(),
     name: 'AdCP 3.3 beta separate account',
     version: '1.0.0',
-    adcpVersion: ADCP_VERSION,
+    adcpVersion: DEFAULT_ADCP_VERSION,
     validation: { requests: 'strict', responses: 'strict' },
     // request_account lives in the account block, which requires who bills.
     capabilities: { account: { supportedBilling: ['agent'] } },
@@ -428,9 +428,9 @@ test('a seller still on an earlier 3.3 beta negotiates a stable release, not the
     features: {},
     extensions: [],
   });
-  assert.equal(negotiateAdcpRelease(ADCP_VERSION, caps(['3.2', WIRE])).version, ADCP_VERSION);
+  assert.equal(negotiateAdcpRelease(DEFAULT_ADCP_VERSION, caps(['3.2', WIRE])).version, DEFAULT_ADCP_VERSION);
   for (const earlier of ['3.3-beta.1', '3.3-beta.2']) {
-    const older = negotiateAdcpRelease(ADCP_VERSION, caps(['3.2', earlier]));
+    const older = negotiateAdcpRelease(DEFAULT_ADCP_VERSION, caps(['3.2', earlier]));
     assert.equal(older.version, '3.2', earlier);
     assert.equal(older.downgraded, true, earlier);
   }

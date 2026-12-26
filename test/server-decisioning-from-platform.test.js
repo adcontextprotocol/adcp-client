@@ -21,11 +21,11 @@ const { getSchemaValidatorByRef } = require('../dist/lib/validation/schema-loade
 const { toCanonicalOnlyResponse } = require('../dist/lib/v2/projection');
 const { createIdempotencyStore, memoryBackend } = require('../dist/lib/server/idempotency');
 const { createInMemoryTaskRegistry } = require('../dist/lib/server/decisioning/runtime/task-registry');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../dist/lib/version');
+const { ADCP_VERSION, DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../dist/lib/version');
 
 const PRODUCTS_ONLY_BRIEF_VECTORS = JSON.parse(
   readFileSync(
-    path.resolve(__dirname, '../compliance/cache/latest/test-vectors/products-only-brief-compatibility/vectors.json'),
+    path.resolve(__dirname, '../compliance/cache/3.3.7/test-vectors/products-only-brief-compatibility/vectors.json'),
     'utf8'
   )
 );
@@ -9469,7 +9469,7 @@ describe('tasks_get wire tool (B9)', () => {
         creatives_processed: 2,
       });
       assert.deepStrictEqual(legacy.structuredContent.progress, canonical.structuredContent.progress);
-      assert.strictEqual(legacy.structuredContent.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(legacy.structuredContent.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
       assert.strictEqual(legacy.structuredContent.adcp_version, canonical.structuredContent.adcp_version);
 
       const legacyPinned = await server.dispatchTestRequest({
@@ -9575,7 +9575,7 @@ describe('tasks_get wire tool (B9)', () => {
       assert.strictEqual(status.structuredContent.status, 'submitted');
       assert.strictEqual(status.structuredContent.has_webhook, true);
       assert.strictEqual(status.structuredContent.result, undefined);
-      assert.strictEqual(status.structuredContent.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(status.structuredContent.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
 
       const listed = await server.dispatchTestRequest({
         method: 'tools/call',
@@ -10980,13 +10980,13 @@ describe('createAdcpServerFromPlatform refuses options.capabilities', () => {
     const result = await dispatchCapabilities(server);
     assert.notStrictEqual(result.isError, true, JSON.stringify(result.structuredContent));
     const advertised = result.structuredContent.adcp.supported_versions;
-    if (ADCP_VERSION.includes('-')) {
-      // A prerelease pin derives the bundled window: ['3.0', '3.1', '3.2', <preview>].
+    if (DEFAULT_ADCP_VERSION.includes('-')) {
+      // A prerelease default derives the bundled window: ['3.0', '3.1', '3.2', <preview>].
       assert.ok(Array.isArray(advertised) && advertised.length > 0, JSON.stringify(advertised));
       assert.strictEqual(advertised[0], '3.0');
-      assert.strictEqual(advertised.at(-1), toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(advertised.at(-1), toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
     } else {
-      // A stable pin (3.3.0 GA) derives no window; the seller advertises its
+      // A stable default (3.3.7) derives no window; the seller advertises its
       // majors. The 3.3-rc.3 wire alias joins only a configured list.
       assert.strictEqual(advertised, undefined, JSON.stringify(advertised));
       assert.deepStrictEqual(result.structuredContent.adcp.major_versions, [3]);

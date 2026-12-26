@@ -61,6 +61,14 @@ export type ListingDiscoveryMode = 'brief' | LegacyListedBuyingMode | ListedBuyi
 /** Which release's names a payload carries. */
 export type ListingVocabulary = 'legacy' | 'listed';
 
+/**
+ * The names the SDK's generated types use. Server handlers are compiled
+ * against those types, so they see these names whatever schema root a host
+ * registers for the release. `src/type-tests/listing-rename-bridge.type-test.ts`
+ * fails when the types move to the other names; change it here then.
+ */
+export const GENERATED_LISTING_VOCABULARY: ListingVocabulary = 'legacy';
+
 /** A field renamed between AdCP 3.3 and 4.0. */
 export interface ListingFieldRename {
   readonly legacy: string;
@@ -493,20 +501,34 @@ export function renameListingVocabularyForRelease<T>(payload: T, release: string
  * treated as a manifest when it is an object whose slots are asset objects
  * (they carry `asset_type`); format definitions, whose `assets` is already an
  * array, are left alone. Copy-on-write, like {@link renameListingVocabulary}.
+ *
+ * `keepSubmittedCreatives` leaves the `assets` of the items of a `creatives`
+ * array as they are: AdCP 4.0 still accepts a lone asset in a creative a buyer
+ * submits.
  */
-export function toArrayAssetSlots<T>(payload: T): T {
-  return wrapAssets(payload, new WeakSet()) as T;
+export function toArrayAssetSlots<T>(payload: T, options?: { keepSubmittedCreatives?: boolean }): T {
+  return wrapAssets(payload, new WeakSet(), options?.keepSubmittedCreatives === true) as T;
 }
 
-function wrapAssets(value: unknown, ancestors: Ancestors): unknown {
+function wrapAssets(value: unknown, ancestors: Ancestors, keepSubmitted: boolean, submitted = false): unknown {
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
   if (!Array.isArray(value) && !isPlainRecord(value)) return value;
   ancestors.add(value);
   try {
-    if (Array.isArray(value)) return mapArrayItems(value, undefined, item => wrapAssets(item, ancestors));
+    if (Array.isArray(value)) {
+      return mapArrayItems(value, undefined, item => wrapAssets(item, ancestors, keepSubmitted, submitted));
+    }
     return mapRecordEntries(value, (key, entry) => {
-      if (OPAQUE_KEYS.has(key)) return [key, entry];
-      return [key, key === 'assets' && isPlainRecord(entry) ? wrapManifestSlots(entry) : wrapAssets(entry, ancestors)];
+      if (OPAQUE_KEYS.has(key) || (key === 'assets' && submitted)) return [key, entry];
+      if (key === 'assets' && isPlainRecord(entry)) return [key, wrapManifestSlots(entry)];
+      // `component_assets` holds one set of slots per component.
+      if (key === 'component_assets' && isPlainRecord(entry)) {
+        return [
+          key,
+          mapRecordEntries(entry, (name, slots) => [name, isPlainRecord(slots) ? wrapManifestSlots(slots) : slots]),
+        ];
+      }
+      return [key, wrapAssets(entry, ancestors, keepSubmitted, keepSubmitted && key === 'creatives')];
     });
   } finally {
     ancestors.delete(value);

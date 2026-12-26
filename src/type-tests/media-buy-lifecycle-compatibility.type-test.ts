@@ -8,18 +8,17 @@ import type {
   RequestProposalsResponse,
 } from '../lib';
 
-type ProductsAvailableResponse = Extract<RequestProposalsResponse, { outcome: 'products_available' }>;
-type RequestContinuation = RequestProposalsResponse['purchase_continuation'];
-type IsNonEmpty<T> = T extends readonly [unknown, ...unknown[]] ? true : false;
+// AdCP 4.0 removed the products_available outcome from the wire. The
+// coordinator still projects an older seller's products-only answer to it.
+type ProductsAvailableResponse = Extract<CompatibleRequestProposalsResponse, { outcome: 'products_available' }>;
+type IsNever<T> = [T] extends [never] ? true : false;
+const wireHasNoProductsAvailable: IsNever<Extract<RequestProposalsResponse, { outcome: 'products_available' }>> = true;
 declare const productsAvailableResponse: ProductsAvailableResponse;
 const projectedProductId: string = productsAvailableResponse.products[0]!.product_id;
 const continuationKind: 'listed_purchase' | 'legacy_create' = productsAvailableResponse.purchase_continuation.kind;
-const productsStayNonEmpty: IsNonEmpty<ProductsAvailableResponse['products']> = true;
-declare const requestContinuation: RequestContinuation;
+void wireHasNoProductsAvailable;
 void projectedProductId;
 void continuationKind;
-void productsStayNonEmpty;
-void requestContinuation;
 
 declare const products: CompatibleProductsResponse;
 const productId: string | undefined = products.products?.[0]?.product_id;

@@ -10,7 +10,7 @@
  * handler call outside protocol dispatch) is the pinned release, as in the Python SDK.
  */
 import { canonicalize } from '../utils/jcs';
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import { getSchemaDocumentByRef } from '../validation/schema-loader';
 
 export interface ReportingSubscriptionReleaseFieldsV1 {
@@ -61,7 +61,7 @@ function read(ref: string, version: string): Schema {
 
 /** The settled fields the served release's bundle defines; absent means the SDK's pinned release. */
 export function reportingSubscriptionReleaseFieldsV1(
-  servedAdcpVersion: string | undefined = ADCP_VERSION
+  servedAdcpVersion: string | undefined = DEFAULT_ADCP_VERSION
 ): ReportingSubscriptionReleaseFieldsV1 {
   const cached = cache.get(servedAdcpVersion);
   if (cached) return cached;

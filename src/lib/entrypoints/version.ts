@@ -12,6 +12,7 @@ export {
   getCompatibleVersions,
   parseAdcpMajorVersion,
   ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   ADCP_MAJOR_VERSION,
   LIBRARY_VERSION,
   COMPATIBLE_ADCP_VERSIONS,

@@ -11,7 +11,13 @@ import { SyncCreativesResponseStrictSchema } from '../validation/sync-creatives'
 import { isPre31AdcpVersion } from './adcp-version-config';
 import { omitsEnvelopeStatusForRelease } from './envelope-status-compat';
 import { GetReportingStatusResponseCurrentSchema } from './reporting-status-response';
-import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import {
+  ADCP_FINAL_MINOR_BY_MAJOR,
+  ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
+  parseAdcpMajorVersion,
+  toReleasePrecisionVersion,
+} from '../version';
 import { cacheResponseSchemas } from './response-schema-cache';
 
 function declaresLegacy30xPayload(response: Record<string, unknown>): boolean {
@@ -22,6 +28,30 @@ function declaresLegacy30xPayload(response: Record<string, unknown>): boolean {
     );
   }
   return response.adcp_major_version === 3;
+}
+
+/**
+ * A response in the names of the major `schemaVersion` belongs to, for
+ * validation only. The generated schemas follow the SDK's pin, and a payload
+ * from the major before it spells some fields differently there (3.x
+ * `created_date` is 4.0's `created_at`). A payload that states no release is
+ * read as {@link DEFAULT_ADCP_VERSION}. Returns `data` itself when nothing differs.
+ */
+export function responseInSchemaMajor<T extends object>(
+  toolName: string,
+  data: T,
+  responseAdcpVersion?: string,
+  schemaVersion: string = ADCP_VERSION
+): T {
+  const served = (data as { adcp_version?: unknown }).adcp_version;
+  const servedMajor = parseAdcpMajorVersion(
+    typeof served === 'string' ? served : (responseAdcpVersion ?? DEFAULT_ADCP_VERSION)
+  );
+  const finalMinor = ADCP_FINAL_MINOR_BY_MAJOR[servedMajor];
+  if (finalMinor === undefined || servedMajor !== parseAdcpMajorVersion(schemaVersion) - 1) return data;
+  const { convertResponse } = require('../adapters/version') as typeof import('../adapters/version');
+  return convertResponse(toolName, data, { fromVersion: `${servedMajor}.${finalMinor}`, toVersion: schemaVersion })
+    .data;
 }
 
 /**
@@ -36,7 +66,7 @@ export function prepareResponseForSchemaValidation(
   schemaVersion: string = ADCP_VERSION
 ): unknown {
   if (data == null || typeof data !== 'object' || Array.isArray(data)) return data;
-
+  data = responseInSchemaMajor(toolName, data, responseAdcpVersion, schemaVersion);
   const response = data as Record<string, unknown>;
   // Legacy 3.0 sellers commonly echoed the SDK/bundle's full semver. Current
   // envelopes correctly require release precision, so normalize only this
@@ -214,4 +244,4 @@ export const TOOL_RESPONSE_SCHEMAS: Partial<Record<string, z.ZodType>> = {
   search_brands: schemas.SearchBrandsResponseSchema,
 };
 
-cacheResponseSchemas({ prepareResponseForSchemaValidation, TOOL_RESPONSE_SCHEMAS });
+cacheResponseSchemas({ prepareResponseForSchemaValidation, responseInSchemaMajor, TOOL_RESPONSE_SCHEMAS });

@@ -8,6 +8,7 @@ import { getBestUnionErrors, type SchemaViolation } from '../utils/union-errors'
 import { getFormatAssets, usesDeprecatedAssetsField } from '../utils/format-assets';
 import { brandManifestToBrandReference } from '../types/compat';
 import type { Product } from '../types/core.generated';
+import type { Adcp3FormatIds } from '../types/adcp-3x-fields';
 import type {
   GetProductsResponse,
   ListCreativeFormatsResponse,
@@ -22,7 +23,7 @@ import { injectLegacyEnvelopeStatus } from '../utils/envelope-status-compat';
 import { parseCapabilitiesResponse, looksLikeV3Capabilities } from '../utils/capabilities';
 import { classifyProbeUrl } from '../utils/probe-policy';
 import { SsrfRefusedError } from '../net/ssrf-fetch';
-import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } from '../version';
 import { capabilityDiscoveryEnvelope } from '../adapters/version/negotiate';
 import type { VersionEnvelopeMode } from '../protocols';
 import { normalizeTransportOptions } from '../protocols';
@@ -293,7 +294,8 @@ export function createTestClient(agentUrl: string, protocol: 'mcp' | 'a2a' = 'mc
       responses: options.strictResponseSchemaValidation === false ? 'warn' : 'strict',
       logSchemaViolations: false,
     },
-    ...(options.adcpVersion !== undefined && { adcpVersion: options.adcpVersion }),
+    // Grade against one release end to end: a run that names none uses the newest stable one.
+    adcpVersion: options.adcpVersion ?? DEFAULT_ADCP_VERSION,
     ...(options.wireAdcpVersion !== undefined && { wireAdcpVersion: options.wireAdcpVersion }),
     ...(options.versionEnvelope !== undefined && { versionEnvelope: options.versionEnvelope }),
     ...(options.userAgent && { userAgent: options.userAgent }),
@@ -392,7 +394,7 @@ function testClientMatchesVersionOptions(client: TestClient, agentUrl: string, o
       effectiveOptions.transport === undefined
     );
   }
-  const expectedAdcpVersion = effectiveOptions.adcpVersion ?? ADCP_VERSION;
+  const expectedAdcpVersion = effectiveOptions.adcpVersion ?? DEFAULT_ADCP_VERSION;
   const expectedWireAdcpVersion = effectiveOptions.wireAdcpVersion;
   return (
     meta.agentUrl === agentUrl &&
@@ -1160,8 +1162,10 @@ export async function discoverAgentCapabilities(
         }
       }
       // Format IDs
-      if (product.format_ids) {
-        for (const fid of product.format_ids) {
+      // Named-format identifiers: AdCP 3 sellers only.
+      const formatIdsOf3x = (product as Adcp3FormatIds).format_ids;
+      if (formatIdsOf3x) {
+        for (const fid of formatIdsOf3x) {
           const id = typeof fid === 'string' ? fid : fid.id;
           if (id) formatIds.add(id);
         }

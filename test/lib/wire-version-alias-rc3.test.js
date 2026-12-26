@@ -175,7 +175,7 @@ describe('schema bundle directory resolver (adcp-client#3855)', () => {
   const fs = require('node:fs');
 
   test('GA bundles resolve at release precision', () => {
-    const root = sdk.getSchemaBundleRoot(sdk.ADCP_VERSION);
+    const root = sdk.getSchemaBundleRoot(sdk.DEFAULT_ADCP_VERSION);
     assert.equal(path.basename(root), '3.3');
     assert.ok(fs.existsSync(path.join(root, 'protocol', 'get-adcp-capabilities-response.json')));
     assert.equal(sdk.getSchemaBundleRoot('3.3'), root);
