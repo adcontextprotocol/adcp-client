@@ -1,6 +1,6 @@
 {
   "name": "@adcp/reporting-storage",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Storage for AdCP Reliable Reporting: the PostgreSQL ledger store, row storage with GCS, S3 and Azure providers, managed delivery, notification activity and the BigQuery warehouse sink. Depends on @adcp/sdk for the protocol layer.",
   "main": "dist/index.js",
   "module": "./dist/index.mjs",
