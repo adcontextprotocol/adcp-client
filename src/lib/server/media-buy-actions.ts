@@ -1,4 +1,4 @@
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import {
   actionFitsErrorDetails,
   liveActionFitsVersion,
@@ -74,7 +74,7 @@ export function assertUpdateMediaBuyAllowed(
       proposal: options.proposal,
       termsRefIsAlias: options.termsRefIsAlias,
       now: options.now,
-      adcpVersion: options.adcpVersion ?? ADCP_VERSION,
+      adcpVersion: options.adcpVersion ?? DEFAULT_ADCP_VERSION,
     });
   } catch (err) {
     if (err instanceof ValidationError) {
@@ -171,7 +171,7 @@ function actionNotAllowed(
   attemptedAction: string,
   reason: ActionNotAllowedReason,
   currentlyAvailable: MediaBuyAvailableAction[],
-  version = ADCP_VERSION
+  version = DEFAULT_ADCP_VERSION
 ): AdcpError {
   // The published details schema is narrower than canonical MediaBuy actions.
   // Never invent a rollup identity or publish a partial authoritative echo.

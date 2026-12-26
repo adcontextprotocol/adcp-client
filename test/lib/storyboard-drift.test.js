@@ -14,6 +14,7 @@ const assert = require('node:assert/strict');
 const { z } = require('zod');
 
 const { listAllComplianceStoryboards } = require('../../dist/lib/testing/storyboard/index.js');
+const { ADCP_VERSION } = require('../../dist/lib/version.js');
 const { parsePath } = require('../../dist/lib/testing/storyboard/path.js');
 const { TOOL_RESPONSE_SCHEMAS } = require('../../dist/lib/utils/response-schemas.js');
 const { CONTEXT_EXTRACTORS } = require('../../dist/lib/testing/storyboard/context.js');
@@ -282,7 +283,8 @@ function collectFieldValidations(storyboards) {
 // ────────────────────────────────────────────────────────────
 
 describe('storyboard schema drift', () => {
-  const storyboards = listAllComplianceStoryboards();
+  // The paths are checked against the generated schemas, so read the storyboards of the release those follow.
+  const storyboards = listAllComplianceStoryboards({ version: ADCP_VERSION });
   const fieldValidations = collectFieldValidations(storyboards);
 
   it('compliance cache storyboards load without errors', () => {

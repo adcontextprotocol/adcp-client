@@ -51,7 +51,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { getActiveSchemaArtifactLocation } from '../../validation/schema-loader';
-import { LATEST_STABLE_ADCP_VERSION } from '../../version';
+import { DEFAULT_ADCP_VERSION } from '../../version';
 import type { CollectionSelectionWitness } from './collection-selection';
 import type { FixtureBindingRegistry } from './fixture-resolution';
 import type {
@@ -696,7 +696,7 @@ function digestSchemaRoot(root: string): string {
 }
 
 /** Resolve the schema artifact identity currently in effect. */
-export function resolveSchemaArtifact(adcpVersion: string = LATEST_STABLE_ADCP_VERSION): PreparedSchemaArtifact {
+export function resolveSchemaArtifact(adcpVersion: string = DEFAULT_ADCP_VERSION): PreparedSchemaArtifact {
   const location = getActiveSchemaArtifactLocation(adcpVersion);
   return {
     adcp_version: adcpVersion,
@@ -758,7 +758,7 @@ export function buildPreparedBinding(input: BuildPreparedBindingInput): Prepared
         input.agentUrls[0] ?? null,
       ])
     ),
-    schema_artifact: resolveSchemaArtifact(input.adcpVersion ?? LATEST_STABLE_ADCP_VERSION),
+    schema_artifact: resolveSchemaArtifact(input.adcpVersion ?? DEFAULT_ADCP_VERSION),
     contract_version: PREPARED_FIXTURES_CONTRACT_VERSION,
     account_scope: input.accountScope,
     brand_scope: input.brandScope,

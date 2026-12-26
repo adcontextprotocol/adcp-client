@@ -10,7 +10,7 @@
  * - Starts on an ephemeral port (HTTP or HTTPS), shuts down cleanly
  */
 
-import { LATEST_STABLE_ADCP_VERSION, toReleasePrecisionVersion } from '../../version';
+import { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } from '../../version';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
@@ -318,10 +318,10 @@ export class GovernanceAgentStub {
           {
             type: 'text' as const,
             text: JSON.stringify({
-              adcp_version: toReleasePrecisionVersion(LATEST_STABLE_ADCP_VERSION),
+              adcp_version: toReleasePrecisionVersion(DEFAULT_ADCP_VERSION),
               adcp: {
                 major_versions: [3],
-                supported_versions: [toReleasePrecisionVersion(LATEST_STABLE_ADCP_VERSION)],
+                supported_versions: [toReleasePrecisionVersion(DEFAULT_ADCP_VERSION)],
               },
               supported_protocols: ['governance'],
             }),

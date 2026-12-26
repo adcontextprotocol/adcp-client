@@ -26,7 +26,7 @@ const {
   createExpressVerifier,
 } = require('../../dist/lib/signing/index.js');
 const { InMemorySigningProvider } = require('../../dist/lib/signing/testing.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 
 // ---------------------------------------------------------------------------
 // Key + request helpers
@@ -622,7 +622,7 @@ describe('createAgentSignedFetch preset', () => {
   it('signs when the capability cache lists the operation as required_for', async () => {
     const cache = new CapabilityCache();
     const { buildCapabilityCacheKey } = require('../../dist/lib/signing/index.js');
-    const cacheKey = buildCapabilityCacheKey(sellerAgentUri, undefined, undefined, ADCP_VERSION);
+    const cacheKey = buildCapabilityCacheKey(sellerAgentUri, undefined, undefined, DEFAULT_ADCP_VERSION);
     cache.set(cacheKey, {
       agentUri: sellerAgentUri,
       requestSigning: {
@@ -666,7 +666,7 @@ describe('createAgentSignedFetch preset', () => {
     async function send({ entry, signingConfig = signing, body = webhookAuthBody }) {
       const cache = new CapabilityCache();
       const { buildCapabilityCacheKey } = require('../../dist/lib/signing/index.js');
-      if (entry) cache.set(buildCapabilityCacheKey(sellerAgentUri, undefined, undefined, ADCP_VERSION), entry);
+      if (entry) cache.set(buildCapabilityCacheKey(sellerAgentUri, undefined, undefined, DEFAULT_ADCP_VERSION), entry);
       const { captured, upstream } = makeCapturingUpstream();
       const signedFetch = createAgentSignedFetch({ signing: signingConfig, sellerAgentUri, cache, upstream });
       await signedFetch('https://seller.example.com/mcp', {
@@ -748,7 +748,7 @@ describe('createAgentSignedFetch preset', () => {
 
       async function primeThenSend(raw) {
         const cache = new CapabilityCache();
-        const capabilityCacheKey = buildCapabilityCacheKey(sellerAgentUri, undefined, undefined, ADCP_VERSION);
+        const capabilityCacheKey = buildCapabilityCacheKey(sellerAgentUri, undefined, undefined, DEFAULT_ADCP_VERSION);
         const entry = await ensureCapabilityLoaded({}, { cache, capabilityCacheKey }, async () => raw);
         const { captured, upstream } = makeCapturingUpstream();
         const signedFetch = createAgentSignedFetch({ signing, sellerAgentUri, cache, upstream });

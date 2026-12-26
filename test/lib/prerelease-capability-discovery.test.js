@@ -566,7 +566,7 @@ describe('testing discovery with a preview pin against a 3.0-only seller', () =>
         assert.equal(error.code, 'unsupported_adcp_version');
         // The synthetic preview has a schema root but no compliance corpus, so
         // comply runs the packaged 3.3 corpus.
-        assert.equal(error.complianceVersion, require('../../dist/lib/version.js').ADCP_VERSION);
+        assert.equal(error.complianceVersion, require('../../dist/lib/version.js').DEFAULT_ADCP_VERSION);
         assert.deepEqual(error.supportedVersions, ['3.0']);
         return true;
       }

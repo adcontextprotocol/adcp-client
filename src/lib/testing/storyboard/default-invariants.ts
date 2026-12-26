@@ -40,7 +40,7 @@
  *     adcontextprotocol/adcp#2859 for the originating spec issue.
  */
 
-import { ADCP_VERSION, LATEST_STABLE_ADCP_VERSION } from '../../version';
+import { DEFAULT_ADCP_VERSION } from '../../version';
 import { CONFLICT_ADCP_ERROR_ALLOWLIST } from '../../server/envelope-allowlist';
 import { STANDARD_ERROR_CODES } from '../../types/error-codes';
 import { getAuthoritativeMediaBuyStatus } from '../../utils/media-buy-status';
@@ -619,7 +619,7 @@ export function registerDefaultInvariants(): void {
   const SCHEMA_URL_BASE = 'https://adcontextprotocol.org';
 
   function buildEnumSchemaUrl(enumFile: string): string {
-    return `${SCHEMA_URL_BASE}/schemas/${ADCP_VERSION}/enums/${enumFile}`;
+    return `${SCHEMA_URL_BASE}/schemas/${DEFAULT_ADCP_VERSION}/enums/${enumFile}`;
   }
 
   // Source of truth for both graphs lives in `server/state-machine.ts` so
@@ -802,7 +802,7 @@ export function registerDefaultInvariants(): void {
     obs: StatusObservation[],
     record: Record<string, unknown>,
     enveloped = false,
-    adcpVersion = LATEST_STABLE_ADCP_VERSION
+    adcpVersion = DEFAULT_ADCP_VERSION
   ): void {
     const id = asString(record.media_buy_id);
     // 3.1+: `media_buy_status` (body) carries MediaBuyStatus; top-level
@@ -961,7 +961,7 @@ export function registerDefaultInvariants(): void {
       const observations = extractStatusObservations(
         stepResult.task,
         body as Record<string, unknown>,
-        ctx.options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
+        ctx.options.adcpVersion ?? DEFAULT_ADCP_VERSION
       );
       if (observations === undefined) return [];
       ctx.state.statusMonotonicEligibleStepCount =

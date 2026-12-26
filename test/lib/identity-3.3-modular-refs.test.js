@@ -22,7 +22,7 @@ const {
   unregisterExternalSchemaRoot,
   withIdentity33SchemaScope,
 } = require('../../dist/lib/validation/schema-loader.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 const { validateIdentity33Payload } = require('../../dist/lib/identity-3.3/validation.js');
 
 function identity33Server() {
@@ -46,7 +46,7 @@ test('the 3.3 bundle is AdCP 3.3.7 and list_accounts is a modular schema with ab
   assert.equal(document.resolvedVersion, '3.3.7');
   assert.match(
     JSON.stringify(document.schema),
-    /"\$ref":"https:\/\/adcontextprotocol\.org\/schemas\/3\.3\.0\/core\/version-envelope\.json"/
+    /"\$ref":"https:\/\/adcontextprotocol\.org\/schemas\/3\.3\.7\/core\/version-envelope\.json"/
   );
 });
 
@@ -129,13 +129,13 @@ test('the dependency documents exclude bundled/ and mcp/ inside the bundle only'
   // `bundled` keeps every document.
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'adcp-identity33-root-'));
   const root = path.join(parent, 'mcp', 'bundled', 'schemas-3.3.7');
-  fs.cpSync(path.resolve(__dirname, '../../schemas/cache', ADCP_VERSION), root, {
+  fs.cpSync(path.resolve(__dirname, '../../schemas/cache', DEFAULT_ADCP_VERSION), root, {
     recursive: true,
     filter: source => !['bundled', 'mcp', '_provenance.json'].includes(path.basename(source)),
   });
-  registerExternalSchemaRoot(ADCP_VERSION, root);
+  registerExternalSchemaRoot(DEFAULT_ADCP_VERSION, root);
   t.after(() => {
-    unregisterExternalSchemaRoot(ADCP_VERSION);
+    unregisterExternalSchemaRoot(DEFAULT_ADCP_VERSION);
     fs.rmSync(parent, { recursive: true, force: true });
   });
 

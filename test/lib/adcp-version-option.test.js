@@ -8,6 +8,7 @@ const assert = require('node:assert');
 
 const {
   ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   ADCP_MAJOR_VERSION,
   SingleAgentClient,
   AgentClient,
@@ -33,9 +34,9 @@ const TEST_AGENT = {
 
 describe('adcpVersion constructor option', () => {
   describe('SingleAgentClient', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const client = new SingleAgentClient(TEST_AGENT);
-      assert.strictEqual(client.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(client.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -45,9 +46,9 @@ describe('adcpVersion constructor option', () => {
   });
 
   describe('AgentClient', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const client = new AgentClient(TEST_AGENT);
-      assert.strictEqual(client.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(client.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -57,9 +58,9 @@ describe('adcpVersion constructor option', () => {
   });
 
   describe('ADCPMultiAgentClient', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const client = new ADCPMultiAgentClient([TEST_AGENT]);
-      assert.strictEqual(client.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(client.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -69,9 +70,9 @@ describe('adcpVersion constructor option', () => {
   });
 
   describe('createAdcpServer', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const server = createAdcpServer({ name: 'test-server', version: '1.0.0' });
-      assert.strictEqual(server.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(server.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -113,7 +114,7 @@ describe('adcpVersion constructor option', () => {
 
   describe('resolveAdcpVersion validation', () => {
     test('returns the default when undefined', () => {
-      assert.strictEqual(resolveAdcpVersion(undefined), ADCP_VERSION);
+      assert.strictEqual(resolveAdcpVersion(undefined), DEFAULT_ADCP_VERSION);
     });
 
     test('accepts pins that resolve to a bundled version', () => {

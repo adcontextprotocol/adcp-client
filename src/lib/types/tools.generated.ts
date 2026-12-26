@@ -13373,6 +13373,9 @@ export interface ControlApplied {
    */
   revision: number;
   media_buy_status?: MediaBuyStatus;
+  /**
+   * @format date-time
+   */
   effective_at?: string | null;
   affected_package_ids?: string[];
   available_actions?: CanonicalMediaBuyAction[];
@@ -18590,6 +18593,7 @@ export interface CreateMediaBuySuccess {
   media_buy_status?: MediaBuyStatus;
   /**
    * ISO 8601 timestamp when this media buy was committed by the seller. Stable after it is set; do not update on later pause/resume/status/reporting transitions. May be null in deferred or manual-approval flows until seller commitment occurs.
+   * @format date-time
    */
   confirmed_at?: string | null;
   /**
@@ -19311,6 +19315,7 @@ export interface UpdateMediaBuySuccess {
   bidding?: BiddingPolicy;
   /**
    * ISO 8601 timestamp when changes take effect (null if pending approval)
+   * @format date-time
    */
   effective_at?: string | null;
   invoice_recipient?: BusinessEntity;
@@ -19533,6 +19538,7 @@ export interface GetMediaBuysResponseMediaBuy {
   status: MediaBuyStatus;
   /**
    * ISO 8601 timestamp indicating when the seller last refreshed the returned media-buy-level `status` from its source of truth. Use this to interpret cached or rolled-up list statuses, especially for curator/storefront aggregators where one buyer-facing buy maps to multiple upstream legs. For rolled-up statuses, this timestamp MUST NOT be later than the oldest upstream status observation that could affect the returned roll-up, so it never overstates freshness. Omit or return null to make no freshness assertion; buyers MUST NOT infer that an omitted or null value means the status is live. This is distinct from `updated_at`, which records when the media buy was last modified.
+   * @format date-time
    */
   status_as_of?: string | null;
   /**
@@ -19593,6 +19599,7 @@ export interface GetMediaBuysResponseMediaBuy {
   creative_deadline?: string;
   /**
    * ISO 8601 timestamp when the seller committed to this media buy. May be null until seller commitment occurs in deferred/manual approval flows. Once populated, remains stable through later pause, resume, activation, completion, cancellation, and reporting transitions.
+   * @format date-time
    */
   confirmed_at?: string | null;
   /**
@@ -21776,6 +21783,7 @@ export type GetReportingStatusResponse = {
   coverage?: ReportingCoverage;
   /**
    * Conservative latest included event time across satisfied obligations in scope, or null when unavailable/unknown.
+   * @format date-time
    */
   data_through?: string | null;
   /**

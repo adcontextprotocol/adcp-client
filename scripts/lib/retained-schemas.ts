@@ -8,8 +8,9 @@ import { maintainedProtocolVersions } from './maintained-protocol-bundles.mjs';
  * serving peers on the older release. They are read from the newest maintained
  * side bundle, which is as signed as the pin.
  *
- * AdCP 4.0 removed the 3.x purchase continuation (adcontextprotocol/adcp#9784);
- * the 3.x purchase coordinator in src/lib/media-buy still takes its input.
+ * AdCP 4.0 removed the 3.x purchase continuation (adcontextprotocol/adcp#9776);
+ * the purchase coordinator in src/lib/media-buy still redeems one for a 2.5, 3.0 or
+ * 3.1 seller, and its public input type is generated from this schema.
  */
 const RETAINED_SCHEMAS = ['media-buy/legacy-purchase-continuation-input.json'] as const;
 

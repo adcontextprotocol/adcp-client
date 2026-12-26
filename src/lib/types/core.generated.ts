@@ -1,5 +1,5 @@
 // Generated AdCP core types from official schemas v4.0.0-beta.1
-// Generated at: 2026-12-26T04:58:05.484Z
+// Generated at: 2026-12-26T11:38:13.956Z
 
 // ACCOUNTCURRENCYMODE CANONICAL ENUM
 /**
@@ -15253,6 +15253,9 @@ export interface CommittedMediaBuy {
    */
   revision: number;
   media_buy_status?: MediaBuyStatus;
+  /**
+   * @format date-time
+   */
   confirmed_at?: string | null;
   accepted_proposal: CanonicalProposal & {
     proposal_status: 'accepted';
@@ -18713,6 +18716,7 @@ export interface MediaBuy {
   rejection_reason?: string;
   /**
    * ISO 8601 timestamp when the seller committed to this media buy. May be null until seller commitment occurs in deferred/manual approval flows. Once populated, remains stable through later pause, resume, activation, completion, cancellation, and reporting transitions.
+   * @format date-time
    */
   confirmed_at: string | null;
   /**
@@ -26227,6 +26231,7 @@ export interface AAODirectoryAgentPublishersInverseLookupResponse {
   agent_url: string;
   /**
    * When the directory last completed a refresh of any publisher in this result. Provenance anchor for the consumer's own cache. NULL on empty pages — there's no per-publisher anchor to report; consumers SHOULD treat a null value as 'no freshness assertion for this response' and not advance their own cache freshness.
+   * @format date-time
    */
   directory_indexed_at: string | null;
   /**
@@ -27816,6 +27821,7 @@ export interface UpdateRightsSuccess {
   paused?: boolean;
   /**
    * When changes take effect (null if pending approval from rights holder)
+   * @format date-time
    */
   effective_at?: string | null;
   context?: ContextObject;
@@ -37703,8 +37709,17 @@ export interface AuthorizationPayload {
   evidence?: 'adagents_json' | 'agent_claim' | 'community' | 'override' | 'adagents_authoritative';
   disputed?: boolean;
   created_by?: string | null;
+  /**
+   * @format date-time
+   */
   expires_at?: string | null;
+  /**
+   * @format date-time
+   */
   created_at?: string | null;
+  /**
+   * @format date-time
+   */
   updated_at?: string | null;
   override_applied?: boolean;
   override_reason?: string | null;
@@ -37748,6 +37763,7 @@ export interface RegistryFeedResponse {
     generated_at: string;
     /**
      * Newest event creation timestamp currently visible in the feed for the requested type filter. Null when no matching event exists inside retention.
+     * @format date-time
      */
     latest_event_created_at: string | null;
     /**
@@ -38543,6 +38559,9 @@ export interface ReportingDeliveryReadyWebhook {
   reporting_materialization_id: string;
   readiness: 'available' | 'delivered';
   finality: ReportingFinality;
+  /**
+   * @format date-time
+   */
   data_through: string | null;
   feed_purpose: ReportingFeedPurpose;
 }
@@ -39422,6 +39441,7 @@ export interface ReportingRevision {
   observed_at: string;
   /**
    * Latest event time conservatively included, or null when precision is unknown.
+   * @format date-time
    */
   data_through: string | null;
   data_through_precision: 'exact' | 'lower_bound' | 'unknown';

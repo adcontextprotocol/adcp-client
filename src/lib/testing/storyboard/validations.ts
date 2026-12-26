@@ -18,7 +18,7 @@ import {
   isExternalSchemaRootActive,
   withServedValidationVersion,
 } from '../../validation/schema-loader';
-import { LATEST_STABLE_ADCP_VERSION, LIBRARY_VERSION } from '../../version';
+import { DEFAULT_ADCP_VERSION, LIBRARY_VERSION } from '../../version';
 import { isPre31AdcpVersion } from '../../utils/adcp-version-config';
 import { gte as semverGte, valid as validSemver } from 'semver';
 import type { TaskResult } from '../types';
@@ -474,7 +474,7 @@ const SCHEMA_URL_BASE = 'https://adcontextprotocol.org';
  */
 function resolveSchemaIdentity(
   schemaRef: string | undefined,
-  adcpVersion: string = LATEST_STABLE_ADCP_VERSION
+  adcpVersion: string = DEFAULT_ADCP_VERSION
 ): { schema_id: string | null; schema_url: string | null } {
   if (!schemaRef) return { schema_id: null, schema_url: null };
   const trimmed = schemaRef.replace(/^\/+/, '');
@@ -589,7 +589,7 @@ function validateResponseSchemaForVersion(
   taskResult: TaskResult
 ): ValidationResult {
   const taskName = ctx.taskName;
-  const schemaIdentityVersion = ctx.adcpVersion ?? ctx.responseAdcpVersion ?? LATEST_STABLE_ADCP_VERSION;
+  const schemaIdentityVersion = ctx.adcpVersion ?? ctx.responseAdcpVersion ?? DEFAULT_ADCP_VERSION;
   const { schema_id, schema_url } = resolveSchemaIdentity(ctx.responseSchemaRef, schemaIdentityVersion);
 
   // Keep the raw payload separately from the object-form one below so the

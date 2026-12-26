@@ -64,7 +64,7 @@ describe('SyncCreativesItemSchema', () => {
             locale_variant_id: 'source',
             locale: 'en-US',
             role: 'source',
-            assets: { headline: { asset_type: 'text', content: 'Hello', language: 'en-US' } },
+            assets: { headline: [{ asset_type: 'text', content: 'Hello', language: 'en-US' }] },
           },
         ],
       },

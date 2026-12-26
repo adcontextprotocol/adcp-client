@@ -1,5 +1,5 @@
 // Generated Zod v4 schemas from TypeScript types
-// Generated at: 2026-12-26T05:02:23.533Z
+// Generated at: 2026-12-26T11:39:45.348Z
 // Sources:
 //   - core.generated.ts (core types)
 //   - tools.generated.ts (tool types)
@@ -3515,7 +3515,7 @@ export const WebhookActivityRecordSchema = /* @__PURE__ */ (() => (z.object({
     notification_id: z.string().min(1).max(255).regex(new RegExp("^[A-Za-z0-9_.:-]{1,255}$")).optional(),
     subscriber_id: z.string().optional(),
     fired_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time"),
-    completed_at: z.string().optional().nullable(),
+    completed_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     notification_type: NotificationTypeSchema,
     sequence_number: z.number().int().gte(0).optional(),
     attempt: z.number().int().gte(1),
@@ -7992,7 +7992,7 @@ export const ReportingDeliveryReadyWebhookSchema = /* @__PURE__ */ (() => (z.obj
     reporting_materialization_id: z.string().min(1).max(255).regex(/^[A-Za-z0-9_.:-]{1,255}$/),
     readiness: z.union([z.literal("available"), z.literal("delivered")]),
     finality: ReportingFinalitySchema,
-    data_through: z.string().nullable(),
+    data_through: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").nullable(),
     feed_purpose: ReportingFeedPurposeSchema
 }).passthrough()))();
 
@@ -10485,7 +10485,7 @@ export const ControlAppliedSchema = /* @__PURE__ */ (() => (z.object({
     media_buy_id: z.string().min(1),
     revision: z.int().min(1),
     media_buy_status: MediaBuyStatusSchema.optional(),
-    effective_at: z.string().optional().nullable(),
+    effective_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     affected_package_ids: z.array(z.string()).optional(),
     available_actions: z.array(CanonicalMediaBuyActionSchema).optional(),
     warnings: nonemptyArray(WarningSchema.and(z.object({
@@ -16330,7 +16330,7 @@ export const PreviewCreativeVariantResponseSchema = /* @__PURE__ */ (() => (z.ob
 
 export const AAODirectoryAgentPublishersInverseLookupResponseSchema = /* @__PURE__ */ (() => (z.object({
     agent_url: z.string().refine(adcpJsonSchemaUri, "Invalid URI"),
-    directory_indexed_at: z.string().nullable(),
+    directory_indexed_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").nullable(),
     publishers: z.array(PublisherEntrySchema),
     next_cursor: z.string().optional().nullable()
 }).passthrough()))();
@@ -16431,7 +16431,7 @@ export const UpdateRightsSuccessSchema = /* @__PURE__ */ (() => (z.object({
     generation_credentials: z.array(GenerationCredentialSchema),
     rights_constraint: RightsConstraintSchema.merge(z.object({}).passthrough()),
     paused: z.boolean().optional(),
-    effective_at: z.string().optional().nullable(),
+    effective_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     context: ContextObjectSchema.optional(),
     ext: ExtensionObjectSchema.optional()
 }).passthrough()))();
@@ -17132,9 +17132,9 @@ export const AuthorizationPayloadSchema = /* @__PURE__ */ (() => (z.object({
     evidence: z.union([z.literal("adagents_json"), z.literal("agent_claim"), z.literal("community"), z.literal("override"), z.literal("adagents_authoritative")]).optional(),
     disputed: z.boolean().optional(),
     created_by: z.string().optional().nullable(),
-    expires_at: z.string().optional().nullable(),
-    created_at: z.string().optional().nullable(),
-    updated_at: z.string().optional().nullable(),
+    expires_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
+    created_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
+    updated_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     override_applied: z.boolean().optional(),
     override_reason: z.string().optional().nullable()
 }).passthrough()))();
@@ -19458,7 +19458,7 @@ export const CommittedMediaBuySchema = /* @__PURE__ */ (() => (z.object({
     name: z.string().min(1).max(255).regex(/\S/).optional(),
     revision: z.int().min(1),
     media_buy_status: MediaBuyStatusSchema.optional(),
-    confirmed_at: z.string().optional().nullable(),
+    confirmed_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     accepted_proposal: CanonicalProposalSchema.and(z.object({
         proposal_status: z.literal("accepted"),
         media_buy_id: z.string().min(1)
@@ -20046,7 +20046,7 @@ export const UpdateMediaBuySuccessSchema: z.ZodType = /* @__PURE__ */ (() => (z.
     budget_allocation: BudgetAllocationSchema.optional(),
     pacing: PacingSchema.optional(),
     bidding: BiddingPolicySchema.optional(),
-    effective_at: z.string().optional().nullable(),
+    effective_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     invoice_recipient: BusinessEntitySchema.optional(),
     affected_packages: z.array(PackageSchema).optional(),
     available_actions: z.array(MediaBuyAvailableActionSchema).optional(),
@@ -22085,7 +22085,7 @@ export const MediaBuySchema: z.ZodType = /* @__PURE__ */ (() => (z.object({
     health: MediaBuyHealthSchema.and(z.string()).optional(),
     impairments: z.array(ImpairmentSchema).optional(),
     rejection_reason: z.string().optional(),
-    confirmed_at: z.string().nullable(),
+    confirmed_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").nullable(),
     expected_confirmation_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     cancellation: z.object({
         canceled_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time"),
@@ -22386,7 +22386,7 @@ export const CreateMediaBuySuccessSchema: z.ZodType = /* @__PURE__ */ (() => (z.
     account: AccountSchema.optional(),
     invoice_recipient: BusinessEntitySchema.optional(),
     media_buy_status: MediaBuyStatusSchema.optional(),
-    confirmed_at: z.string().optional().nullable(),
+    confirmed_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     creative_deadline: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     revision: z.int().min(1).optional(),
     currency: z.string().regex(/^[A-Z]{3}$/).optional(),
@@ -22554,7 +22554,7 @@ export const RegistryFeedResponseSchema = /* @__PURE__ */ (() => (z.object({
     has_more: z.boolean(),
     freshness: z.object({
         generated_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time"),
-        latest_event_created_at: z.string().nullable(),
+        latest_event_created_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").nullable(),
         lag_seconds: z.int().min(0).nullable(),
         retention_days: z.int().min(1)
     }).passthrough()
@@ -22908,7 +22908,7 @@ export const GetMediaBuysResponseMediaBuySchema: z.ZodType = /* @__PURE__ */ (()
     lineage_reason: MediaBuyLineageReasonSchema.optional(),
     invoice_recipient: BusinessEntitySchema.optional(),
     status: MediaBuyStatusSchema,
-    status_as_of: z.string().optional().nullable(),
+    status_as_of: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     health: MediaBuyHealthSchema.and(z.string()).optional(),
     impairments: z.array(ImpairmentSchema).optional(),
     rejection_reason: z.string().optional(),
@@ -22923,7 +22923,7 @@ export const GetMediaBuysResponseMediaBuySchema: z.ZodType = /* @__PURE__ */ (()
     start_time: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     end_time: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     creative_deadline: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
-    confirmed_at: z.string().optional().nullable(),
+    confirmed_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     expected_confirmation_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     cancellation: z.object({
         canceled_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time"),
@@ -22999,7 +22999,7 @@ export const GetReportingStatusResponseSchema = /* @__PURE__ */ (() => (z.object
     }).passthrough().optional(),
     health: ReportingHealthSchema.optional(),
     coverage: ReportingCoverageSchema.optional(),
-    data_through: z.string().optional().nullable(),
+    data_through: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional().nullable(),
     next_expected_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     obligation_counts: z.object({
         total: z.int().min(0),

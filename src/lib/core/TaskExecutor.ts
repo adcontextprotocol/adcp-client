@@ -58,7 +58,13 @@ import {
 } from '../validation/client-hooks';
 import { formatIssues } from '../validation/schema-validator';
 import { withServedValidationVersion } from '../validation/schema-loader';
-import { ADCP_MAJOR_VERSION, ADCP_VERSION, parseAdcpMajorVersion, toReleasePrecisionVersion } from '../version';
+import {
+  ADCP_MAJOR_VERSION,
+  ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
+  parseAdcpMajorVersion,
+  toReleasePrecisionVersion,
+} from '../version';
 import { applicableRefinementServedVersion } from '../negotiation/version';
 import { selectRefinementSchemaVersion } from '../negotiation/verification';
 import type { ProposalVerificationIssue } from '../negotiation/types';
@@ -1119,7 +1125,7 @@ export class TaskExecutor {
        * AdCP version this executor speaks. Selects which schema bundle
        * `validateIncomingResponse` / `validateOutgoingRequest` validate
        * against, and which `adcp_major_version` value goes on the wire.
-       * Defaults to the SDK-pinned `ADCP_VERSION` when omitted.
+       * Defaults to `DEFAULT_ADCP_VERSION` when omitted.
        *
        * Plumbed from `SingleAgentClient.resolvedAdcpVersion` so the
        * client/agent's `getAdcpVersion()` value is the single source of
@@ -1129,8 +1135,8 @@ export class TaskExecutor {
       wireAdcpVersion?: string;
       /**
        * Release to speak when a call neither pins nor negotiated one. Set for a
-       * client that configured no `adcpVersion` while the SDK's own pin is a
-       * prerelease, so such a call goes out at the newest stable release.
+       * client that configured no `adcpVersion`, while `DEFAULT_ADCP_VERSION`
+       * is older than the release the SDK's types describe.
        */
       defaultWireAdcpVersion?: string;
       versionEnvelope?: import('../protocols').VersionEnvelopeMode;
@@ -1348,7 +1354,27 @@ export class TaskExecutor {
       }
       return;
     }
-    validateOutgoingRequest(taskName, params, this.requestValidationMode, debugLogs, this.config.adcpVersion);
+    validateOutgoingRequest(
+      taskName,
+      this.requestInTypedShape(taskName, params),
+      this.requestValidationMode,
+      debugLogs,
+      this.config.adcpVersion
+    );
+  }
+
+  /**
+   * A caller's request in the shape of the SDK's types, for validation only. A
+   * client that configured no release speaks an older one than its types
+   * describe, so a request written in that release's form (a lone creative
+   * asset, a single `status_filter`) is as valid as one written to the types.
+   */
+  requestInTypedShape<T>(taskName: string, params: T): T {
+    const spoken = this.config.defaultWireAdcpVersion;
+    if (spoken === undefined || params === null || typeof params !== 'object') return params;
+    const { upgradeRequest } = require('../adapters/version') as typeof import('../adapters/version');
+    return upgradeRequest(taskName, params, { fromVersion: spoken, toVersion: this.config.adcpVersion ?? ADCP_VERSION })
+      .params;
   }
 
   /**
@@ -1611,8 +1637,8 @@ export class TaskExecutor {
           refinementServedVersion: applicableRefinementServedVersion(
             targetCapabilities.servedVersion,
             params?.adcp_version ??
-              toReleasePrecisionVersion(wireAdcpVersion ?? this.config.adcpVersion ?? ADCP_VERSION),
-            toReleasePrecisionVersion(this.wirePin() ?? this.config.adcpVersion ?? ADCP_VERSION)
+              toReleasePrecisionVersion(wireAdcpVersion ?? this.config.adcpVersion ?? DEFAULT_ADCP_VERSION),
+            toReleasePrecisionVersion(this.wirePin() ?? this.config.adcpVersion ?? DEFAULT_ADCP_VERSION)
           ),
         }),
       idempotencyKey,
@@ -2607,7 +2633,7 @@ export class TaskExecutor {
     const listingOptions = {
       listingRenameReport: report,
       listingVocabulary: this.listingVocabulary(),
-      listingRelease: negotiatedAdcpVersion ?? this.wirePin() ?? this.config.adcpVersion ?? ADCP_VERSION,
+      listingRelease: negotiatedAdcpVersion ?? this.wirePin() ?? this.config.adcpVersion ?? DEFAULT_ADCP_VERSION,
       listingSource: source,
     };
     const read = (payload: unknown): unknown => {
@@ -3872,7 +3898,7 @@ export class TaskExecutor {
     if (agent.protocol === 'mcp') {
       // Own routing, signing and scalar configuration across discovery awaits.
       agent = { ...agent, ...(agent.headers && { headers: { ...agent.headers } }) };
-      const version = this.wirePin() ?? this.config.adcpVersion ?? ADCP_VERSION;
+      const version = this.wirePin() ?? this.config.adcpVersion ?? DEFAULT_ADCP_VERSION;
       let signingContext = buildAgentSigningContext(agent, { adcpVersion: version });
       if (signingContext) agent = { ...agent, request_signing: signingContext.signing };
       const syncTokens = () => {
@@ -4063,7 +4089,7 @@ export class TaskExecutor {
     const resultAdcpVersion =
       (versionEnvelope ?? this.config.versionEnvelope) === 'major-only'
         ? '3.0'
-        : (this.wirePin(wireAdcpVersion) ?? this.config.adcpVersion ?? ADCP_VERSION);
+        : (this.wirePin(wireAdcpVersion) ?? this.config.adcpVersion ?? DEFAULT_ADCP_VERSION);
     const task = mapTasksGetResponseToTaskInfo(response, resultAdcpVersion);
     if (!task.taskId || task.taskId !== taskId) {
       throw new TaskBindingMismatchError(
@@ -4169,7 +4195,7 @@ export class TaskExecutor {
               cancelTransport?.trustedFetchFn,
               cancelTransport?.allowPrivateIp,
               cancelTransport?.legacyCompat,
-              this.wirePin(wireAdcpVersion) ?? this.config.adcpVersion ?? ADCP_VERSION
+              this.wirePin(wireAdcpVersion) ?? this.config.adcpVersion ?? DEFAULT_ADCP_VERSION
             ).catch(() => {
               /* see SECURITY note above */
             });
@@ -6807,7 +6833,10 @@ export class TaskExecutor {
       // A negotiated release is the release on the wire; validate the seller's
       // payload against it before the client converts it up.
       const pinnedValidationVersion =
-        this.responseAdcpVersionForValidation() ?? negotiatedAdcpVersion ?? this.config.adcpVersion ?? ADCP_VERSION;
+        this.responseAdcpVersionForValidation() ??
+        negotiatedAdcpVersion ??
+        this.config.adcpVersion ??
+        DEFAULT_ADCP_VERSION;
       // Capabilities are negotiated before any pin applies: a 3.0 pin (or a
       // major-only envelope) is served the seller's highest release in the
       // major, echoed in `adcp_version`. Validate against that release, as the
@@ -6961,14 +6990,19 @@ export class TaskExecutor {
 
   /** The listing names of the client's own release, which its requests and results use. */
   private listingVocabulary(): ListingVocabulary {
-    return listingVocabularyForRelease(this.config.adcpVersion ?? ADCP_VERSION);
+    return listingVocabularyForRelease(this.config.adcpVersion ?? DEFAULT_ADCP_VERSION);
   }
 
   /** Payloads whose listing names were read as the client's, by the object returned: what the seller sent. */
   private readonly payloadsAsSent = new WeakMap<object, unknown>();
 
   private effectiveResponseAdcpVersion(serverVersion?: 'v2' | 'v3', negotiatedAdcpVersion?: string): string {
-    return this.responseAdcpVersionForValidation() ?? negotiatedAdcpVersion ?? this.config.adcpVersion ?? ADCP_VERSION;
+    return (
+      this.responseAdcpVersionForValidation() ??
+      negotiatedAdcpVersion ??
+      this.config.adcpVersion ??
+      DEFAULT_ADCP_VERSION
+    );
   }
 
   /**

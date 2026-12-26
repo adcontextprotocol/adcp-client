@@ -33,7 +33,7 @@ import type {
   SinglePublisherPropertySelector,
 } from './types';
 import { resolveInlinePublisherProperties } from './inline-publisher-properties';
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 
 /**
@@ -213,7 +213,7 @@ function stripRootDot(parsed: URL, url: string, origin: string): { url: string; 
  * Whether `adcpVersion` (default: the SDK's pinned `ADCP_VERSION`) applies
  * the 3.3 origin-only rule to `authorized_agents[].url` (adcp#8862).
  */
-export function usesOriginOnlyAgentMatching(adcpVersion: string = ADCP_VERSION): boolean {
+export function usesOriginOnlyAgentMatching(adcpVersion: string = DEFAULT_ADCP_VERSION): boolean {
   return isAdcpVersionAtLeast(adcpVersion, ORIGIN_ONLY_AGENT_MATCHING_SINCE);
 }
 

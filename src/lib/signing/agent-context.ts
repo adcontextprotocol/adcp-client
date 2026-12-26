@@ -11,7 +11,7 @@ import {
 } from './capability-cache';
 import { freezeSigningProvider, type SigningProvider } from './provider';
 import type { AdcpSignAlg } from './types';
-import { LATEST_STABLE_ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import { assertSigningPolicy, hasUnsignedCapabilityBootstrap } from './protocol-methods';
 
 const CAPABILITY_SCOPE_SALT = randomBytes(32);
@@ -130,7 +130,7 @@ export function buildAgentSigningContext(
           .digest('hex')
           .slice(0, 32)
       : deriveCacheFingerprint(identity);
-  const adcpVersion = options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION;
+  const adcpVersion = options.adcpVersion ?? DEFAULT_ADCP_VERSION;
   const connectionPartitionKey =
     'connectionPartition' in options
       ? mcpConnectionPartitionKey(options.connectionPartition)

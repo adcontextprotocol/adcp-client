@@ -48,9 +48,30 @@ const SHARED_SCALAR_PATTERNS = new Set([
   '^\\d{4}-\\d{2}-\\d{2}$',
 ]);
 
-/** Replace a `$ref` to a shared scalar with the scalar, keeping the referring site's annotations. */
+/** The shared scalar in `anyOf: [<shared scalar>, { type: 'null' }]`, which is how 4.0 writes a nullable date. */
+function nullableSharedScalar(members: unknown): SchemaDocument | undefined {
+  if (!Array.isArray(members) || members.length !== 2) return undefined;
+  const scalar = members.find(member => isDocument(member) && member.type === 'string');
+  const isNull = members.some(
+    member => isDocument(member) && member.type === 'null' && Object.keys(member).length === 1
+  );
+  return isNull && Object.values(SHARED_SCALARS).some(shared => JSON.stringify(shared) === JSON.stringify(scalar))
+    ? scalar
+    : undefined;
+}
+
+/**
+ * Replace a `$ref` to a shared scalar with the scalar, keeping the referring
+ * site's annotations. A nullable one becomes `type: ['string', 'null']`, the
+ * 3.x spelling, so its format still reaches the generated types and schemas.
+ */
 export function inlineSharedScalarRefs(schema: unknown): unknown {
   return mapSchemaObjects(schema, node => {
+    const nullable = nullableSharedScalar(node.anyOf);
+    if (nullable) {
+      const { anyOf: _anyOf, ...annotations } = node;
+      return { ...nullable, type: ['string', 'null'], ...annotations };
+    }
     if ((node.format === 'date-time' || node.format === 'date') && SHARED_SCALAR_PATTERNS.has(node.pattern as string)) {
       const { pattern: _pattern, ...scalar } = node;
       return scalar;

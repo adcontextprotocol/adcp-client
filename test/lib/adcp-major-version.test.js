@@ -24,7 +24,7 @@ describe('adcp_major_version on requests', () => {
     const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
     const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
     const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
-    const { ProtocolClient, LATEST_STABLE_ADCP_VERSION, parseAdcpMajorVersion } = require('../../dist/lib/index.js');
+    const { ProtocolClient, DEFAULT_ADCP_VERSION, parseAdcpMajorVersion } = require('../../dist/lib/index.js');
     const z = require('zod');
 
     let captured;
@@ -52,7 +52,7 @@ describe('adcp_major_version on requests', () => {
     );
 
     // An unpinned call to a peer of unknown release speaks the newest stable one.
-    assert.strictEqual(captured.adcp_major_version, parseAdcpMajorVersion(LATEST_STABLE_ADCP_VERSION));
+    assert.strictEqual(captured.adcp_major_version, parseAdcpMajorVersion(DEFAULT_ADCP_VERSION));
 
     await mcpClient.close();
     await server.close();

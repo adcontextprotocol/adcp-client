@@ -7,7 +7,7 @@ import { terminateSessionBestEffort } from '../../protocols/session-termination'
 import { getSchemaValidatorByRef } from '../../validation/schema-loader';
 import { SECRET_KEY_PATTERN } from '../../utils/redact-secrets';
 import { globalAsyncLocalStorage } from '../../utils/global-async-local-storage';
-import { LATEST_STABLE_ADCP_VERSION } from '../../version';
+import { DEFAULT_ADCP_VERSION } from '../../version';
 import { resolvePath } from './path';
 import type { StoryboardValidation, ValidationResult, RunnerRequestRecord, RunnerResponseRecord } from './types';
 
@@ -233,7 +233,7 @@ export async function verifyPropertyListReference(
   let schemaRef: string | undefined;
   let expectedResult: unknown = 'complete token-only resolution and two authorization denials';
   let actualResult: unknown = null;
-  const version = options.version ?? LATEST_STABLE_ADCP_VERSION;
+  const version = options.version ?? DEFAULT_ADCP_VERSION;
   const fail = (message: string): never => {
     throw new Error(message);
   };

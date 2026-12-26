@@ -1,5 +1,5 @@
 const { describe, it } = require('node:test');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../dist/lib/version.js');
 const assert = require('node:assert');
 const express = require('express');
 const { Role, SendMessageRequest, TaskState } = require('@a2a-js/sdk');
@@ -624,9 +624,9 @@ describe('createA2AAdapter', () => {
       const adcp = createAdcpServer({
         name: 'Preview',
         version: '1.0.0',
-        adcpVersion: ADCP_VERSION,
+        adcpVersion: DEFAULT_ADCP_VERSION,
         defaultAdcpVersion: '3.2.1',
-        capabilities: { supported_versions: ['3.2.1', ADCP_VERSION] },
+        capabilities: { supported_versions: ['3.2.1', DEFAULT_ADCP_VERSION] },
         mediaBuy: { getProducts: async () => ({ products: [], cache_scope: 'public' }) },
       });
       const app = mountAdapter(createA2AAdapter({ server: adcp, agentCard: baseCard() }));
@@ -634,8 +634,8 @@ describe('createA2AAdapter', () => {
       // the SDK's 3.3 pin. (A preview SDK pin would never be selected by a stable
       // pin, so this expectation assumes the GA pin.)
       for (const [pin, expected] of [
-        ['3.4', toReleasePrecisionVersion(ADCP_VERSION)],
-        [ADCP_VERSION, toReleasePrecisionVersion(ADCP_VERSION)],
+        ['3.4', toReleasePrecisionVersion(DEFAULT_ADCP_VERSION)],
+        [DEFAULT_ADCP_VERSION, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION)],
         ['3.2', '3.2'],
       ]) {
         const res = await postJsonRpc(app, messageSend(dataPartMessage('get_products', { adcp_version: pin })));

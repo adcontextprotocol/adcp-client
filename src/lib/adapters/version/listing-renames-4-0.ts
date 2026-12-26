@@ -514,7 +514,15 @@ function wrapAssets(value: unknown, ancestors: Ancestors): unknown {
     if (Array.isArray(value)) return mapArrayItems(value, undefined, item => wrapAssets(item, ancestors));
     return mapRecordEntries(value, (key, entry) => {
       if (OPAQUE_KEYS.has(key)) return [key, entry];
-      return [key, key === 'assets' && isPlainRecord(entry) ? wrapManifestSlots(entry) : wrapAssets(entry, ancestors)];
+      if (key === 'assets' && isPlainRecord(entry)) return [key, wrapManifestSlots(entry)];
+      // `component_assets` holds one set of slots per component.
+      if (key === 'component_assets' && isPlainRecord(entry)) {
+        return [
+          key,
+          mapRecordEntries(entry, (name, slots) => [name, isPlainRecord(slots) ? wrapManifestSlots(slots) : slots]),
+        ];
+      }
+      return [key, wrapAssets(entry, ancestors)];
     });
   } finally {
     ancestors.delete(value);

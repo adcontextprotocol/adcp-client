@@ -5,7 +5,7 @@ const path = require('node:path');
 
 const {
   ADCP_VERSION,
-  LATEST_STABLE_ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   COMPATIBLE_ADCP_VERSIONS,
   LIBRARY_VERSION,
   VERSION_INFO,
@@ -29,8 +29,8 @@ test('the 4.0 beta pin retains every stable 3.x alias and advertises only its ow
   assert.equal(ADCP_VERSION, '4.0.0-beta.1');
   assert.equal(toReleasePrecisionVersion(ADCP_VERSION), '4.0-beta.1');
   // A client or server that chose no release falls back to the last 3.3 GA.
-  assert.equal(LATEST_STABLE_ADCP_VERSION, '3.3.7');
-  assert.ok(COMPATIBLE_ADCP_VERSIONS.includes(LATEST_STABLE_ADCP_VERSION));
+  assert.equal(DEFAULT_ADCP_VERSION, '3.3.7');
+  assert.ok(COMPATIBLE_ADCP_VERSIONS.includes(DEFAULT_ADCP_VERSION));
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.0.25'));
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.1.18'));
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.1.24'));

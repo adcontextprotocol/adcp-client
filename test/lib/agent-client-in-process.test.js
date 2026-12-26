@@ -10,13 +10,15 @@ const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 
 describe('AgentClient.fromMCPClient — in-process transport', () => {
-  let McpServer, Client, InMemoryTransport, AgentClient, ADCP_MAJOR_VERSION, z;
+  let McpServer, Client, InMemoryTransport, AgentClient, defaultMajor, z;
 
   before(() => {
     ({ McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js'));
     ({ Client } = require('@modelcontextprotocol/sdk/client/index.js'));
     ({ InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js'));
-    ({ AgentClient, ADCP_MAJOR_VERSION } = require('../../dist/lib/index.js'));
+    ({ AgentClient } = require('../../dist/lib/index.js'));
+    const { DEFAULT_ADCP_VERSION, parseAdcpMajorVersion } = require('../../dist/lib/index.js');
+    defaultMajor = parseAdcpMajorVersion(DEFAULT_ADCP_VERSION);
     z = require('zod');
   });
 
@@ -141,8 +143,8 @@ describe('AgentClient.fromMCPClient — in-process transport', () => {
     );
     assert.strictEqual(
       captured.adcp_major_version,
-      ADCP_MAJOR_VERSION,
-      `adcp_major_version should equal ADCP_MAJOR_VERSION (${ADCP_MAJOR_VERSION})`
+      defaultMajor,
+      `adcp_major_version should equal the default release's major (${defaultMajor})`
     );
 
     await mcpClient.close();

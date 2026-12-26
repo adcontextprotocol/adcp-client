@@ -2,7 +2,7 @@
 
 import type { AcceptanceContext } from '../types/core.generated';
 import { getSchemaValidatorByRef } from '../validation/schema-loader';
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import type {
   AcceptancePolicyProfile,
   AcceptancePolicyProfileResolution,
@@ -390,7 +390,7 @@ export function assessAcceptancePolicy(input: AssessAcceptancePolicyInput): Acce
   let contextValidator;
   let profileValidator;
   try {
-    const adcpVersion = input.adcpVersion ?? ADCP_VERSION;
+    const adcpVersion = input.adcpVersion ?? DEFAULT_ADCP_VERSION;
     contextValidator = getSchemaValidatorByRef(CONTEXT_SCHEMA_REF, adcpVersion);
     profileValidator = getSchemaValidatorByRef(PROFILE_SCHEMA_REF, adcpVersion);
   } catch {

@@ -22,7 +22,7 @@ import path from 'path';
 import { createRequire } from 'module';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { ADCP_VERSION, LIBRARY_VERSION } from '../version';
+import { ADCP_VERSION, DEFAULT_ADCP_VERSION, LIBRARY_VERSION } from '../version';
 import { ConfigurationError } from '../errors';
 import { bindEnvelopeSchemaLoader } from '../utils/envelope-status-compat';
 import {
@@ -1931,7 +1931,10 @@ function acceptEnvelopeFromRelease(schema: LoadedSchema, root: string, documents
  *
  * @internal
  */
-export function responseSchemaComposesEnvelope(toolName: string, version: string = ADCP_VERSION): boolean | undefined {
+export function responseSchemaComposesEnvelope(
+  toolName: string,
+  version: string = DEFAULT_ADCP_VERSION
+): boolean | undefined {
   let document: ResolvedToolSchemaDocument | undefined;
   try {
     document = getToolSchemaDocument(toolName, 'sync', version);
@@ -1944,7 +1947,7 @@ export function responseSchemaComposesEnvelope(toolName: string, version: string
 /** @internal Same widening for a caller that holds only the requested version. */
 export function acceptEnvelopeOnClosedResponseRootForVersion(
   schema: LoadedSchema,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): LoadedSchema {
   const state = ensureInit(version);
   return acceptEnvelopeFromRelease(schema, state.root, state.documents);
@@ -2255,7 +2258,7 @@ function selectCoreDocuments(s: LoaderState, add: (schema: LoadedSchema) => void
 export function getValidator(
   toolName: string,
   direction: Direction,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): ValidateFunction | undefined {
   return validatorForState(ensureInit(version), toolName, direction);
 }
@@ -2340,7 +2343,7 @@ function validatorForState(s: LoaderState, toolName: string, direction: Directio
  * here every time, as do bundled request schemas and every schema with the
  * cache off.
  */
-export function definesToolRequest(toolName: string, version: string = ADCP_VERSION): boolean {
+export function definesToolRequest(toolName: string, version: string = DEFAULT_ADCP_VERSION): boolean {
   const s = ensureInit(version);
   const key = `${toolName}::request`;
   if (s.validators.has(key) || s.cachedCompiles?.has(key)) return true;
@@ -3018,7 +3021,7 @@ function compactSchemaForValidation(schema: LoadedSchema): LoadedSchema {
 export function getToolSchemaDocument(
   toolName: string,
   direction: Direction,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): ResolvedToolSchemaDocument | undefined {
   const state = ensureInit(version);
   const file = state.fileIndex.get(`${toolName}::${direction}`);
@@ -3052,7 +3055,7 @@ export function getToolSchemaDocument(
  * callers that cache per bundle. Callers must clone a document before
  * changing it.
  */
-export function getSchemaDependencyDocuments(version: string = ADCP_VERSION): {
+export function getSchemaDependencyDocuments(version: string = DEFAULT_ADCP_VERSION): {
   root: string;
   documents: readonly Readonly<LoadedSchema>[];
 } {
@@ -3163,7 +3166,7 @@ export function firstDeclaredProperty(
  */
 export function getSchemaDocumentByRef(
   schemaRef: string,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): ResolvedSchemaDocument | undefined {
   const state = ensureInit(version);
   const normalized = normalizeSchemaRef(schemaRef);
@@ -3203,7 +3206,7 @@ export function getSchemaDocumentByRef(
  */
 export function getSchemaValidatorByRef(
   schemaRef: string,
-  version: string = ADCP_VERSION,
+  version: string = DEFAULT_ADCP_VERSION,
   keywords?: ReadonlyArray<KeywordDefinition>,
   options: { allErrors?: boolean } = {}
 ): ValidateFunction | undefined {
@@ -3555,7 +3558,7 @@ function scanSchemaRefDocuments(documents: DocumentStore, root: string, version:
 export function getCanonicalToolValidatorForVersion(
   toolName: string,
   direction: Direction,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): ValidateFunction | undefined {
   const state = ensureInit(version);
   const cacheKey = `${toolName}::${direction}`;
@@ -3719,7 +3722,7 @@ function stripNestedIds(schema: LoadedSchema): LoadedSchema {
 }
 
 /** List of (toolName, direction) pairs that have schemas. Used by tests. */
-export function listValidatorKeys(version: string = ADCP_VERSION): string[] {
+export function listValidatorKeys(version: string = DEFAULT_ADCP_VERSION): string[] {
   const s = ensureInit(version);
   return [...s.fileIndex.keys()].sort();
 }
@@ -3736,7 +3739,7 @@ export function listValidatorKeys(version: string = ADCP_VERSION): string[] {
  * compile new tool roots — callers should read it AFTER the validate call
  * they're projecting errors from.
  */
-export function getRegisteredSchemaIds(version: string = ADCP_VERSION): readonly string[] {
+export function getRegisteredSchemaIds(version: string = DEFAULT_ADCP_VERSION): readonly string[] {
   const s = ensureInit(version);
   flushDeferredCompiles(s);
   // Ajv 8 keeps registered schemas at `ajv.schemas` (URI → SchemaEnv). Returning
@@ -4053,7 +4056,7 @@ export function getMcpToolSchema(
   toolName: string,
   direction: 'input' | 'output',
   options: { profile?: string; protocolVersion?: string } = {},
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): Readonly<Record<string, unknown>> | undefined {
   const root = resolveSchemaRoot(version);
   const profile = options.profile ?? 'all';
@@ -4100,7 +4103,7 @@ export function getMcpToolSchema(
 export function getMcpToolSummary(
   toolName: string,
   options: { profile?: string; protocolVersion?: string } = {},
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): string | undefined {
   const root = resolveSchemaRoot(version);
   const profile = options.profile ?? 'all';
@@ -4144,7 +4147,7 @@ export function getMcpToolSummary(
 export function getMcpProfileInputSchema(
   toolName: string,
   profile: string,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): Readonly<Record<string, unknown>> | undefined {
   return getMcpToolSchema(toolName, 'input', { profile }, version);
 }
@@ -4166,7 +4169,7 @@ const requestTopLevelFieldsCache = new Map<string, ReadonlySet<string> | null>()
  */
 export function getToolRequestTopLevelFields(
   toolName: string,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): ReadonlySet<string> | undefined {
   let root: string;
   try {
@@ -4294,7 +4297,11 @@ export function _resetValidationLoader(version?: string): void {
  *
  * @internal — not part of the public API surface; may change without a major bump.
  */
-export function schemaAllowsTopLevelField(toolName: string, field: string, version: string = ADCP_VERSION): boolean {
+export function schemaAllowsTopLevelField(
+  toolName: string,
+  field: string,
+  version: string = DEFAULT_ADCP_VERSION
+): boolean {
   try {
     const s = ensureInit(version);
     const cacheKey = `${toolName}::request`;
@@ -4326,7 +4333,7 @@ export interface SchemaEntityPath {
  */
 export function getRequestSchemaEntityPaths(
   toolName: string,
-  version: string = ADCP_VERSION
+  version: string = DEFAULT_ADCP_VERSION
 ): readonly SchemaEntityPath[] {
   try {
     const s = ensureInit(version);
@@ -4477,7 +4484,11 @@ export function getRequestSchemaEntityPaths(
  *
  * @internal — not part of the public API surface; may change without a major bump.
  */
-export function getSchemaDefaultByPath(schemaRef: string, dottedPath: string, version: string = ADCP_VERSION): unknown {
+export function getSchemaDefaultByPath(
+  schemaRef: string,
+  dottedPath: string,
+  version: string = DEFAULT_ADCP_VERSION
+): unknown {
   try {
     const s = ensureInit(version);
     const normalized = normalizeSchemaRef(schemaRef);

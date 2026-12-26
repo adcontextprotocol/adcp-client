@@ -212,25 +212,36 @@ function withPath(value: Record<string, unknown>, path: string[], entry: unknown
   return out;
 }
 
-/** Copy-on-write: apply `edit` to every object of `value`, outermost first. */
-function atAnyDepth(value: unknown, edit: (node: unknown) => unknown): unknown {
-  if (Array.isArray(value)) {
-    let changed = false;
-    const out = value.map(item => {
-      const next = atAnyDepth(item, edit);
-      if (next !== item) changed = true;
-      return next;
-    });
-    return changed ? out : value;
+/**
+ * Copy-on-write: apply `edit` to every object of `value`, outermost first.
+ * Payloads are untrusted: a value that refers back to an ancestor is left as is
+ * at the repeat, and accessor properties are never read.
+ */
+function atAnyDepth(value: unknown, edit: (node: unknown) => unknown, ancestors = new WeakSet<object>()): unknown {
+  if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let changed = false;
+      const out = value.map(item => {
+        const next = atAnyDepth(item, edit, ancestors);
+        if (next !== item) changed = true;
+        return next;
+      });
+      return changed ? out : value;
+    }
+    let current = edit(value) as Record<string, unknown>;
+    for (const key of Object.keys(current)) {
+      if (OPAQUE_KEYS.has(key)) continue;
+      const descriptor = Object.getOwnPropertyDescriptor(current, key)!;
+      if (!('value' in descriptor)) continue;
+      const next = atAnyDepth(descriptor.value, edit, ancestors);
+      if (next !== descriptor.value) current = { ...current, [key]: next };
+    }
+    return current;
+  } finally {
+    ancestors.delete(value);
   }
-  if (!isRecord(value)) return value;
-  let current = edit(value) as Record<string, unknown>;
-  for (const [key, child] of Object.entries(current)) {
-    if (OPAQUE_KEYS.has(key)) continue;
-    const next = atAnyDepth(child, edit);
-    if (next !== child) current = { ...current, [key]: next };
-  }
-  return current;
 }
 
 /** Copy-on-write: replace the string `from` with `to` where `path` ends. */

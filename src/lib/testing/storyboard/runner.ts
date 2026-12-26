@@ -135,7 +135,7 @@ import {
   withExternalSchemaRoot,
   withServedReleaseSchemaRoots,
 } from '../../validation/schema-loader';
-import { LATEST_STABLE_ADCP_VERSION, parseAdcpMajorVersion } from '../../version';
+import { DEFAULT_ADCP_VERSION, parseAdcpMajorVersion } from '../../version';
 import {
   PROBE_TASKS,
   probeProtectedResourceMetadata,
@@ -8770,10 +8770,7 @@ export function buildStepRequest(
   // 5. Empty object (only reachable for non-mutating tasks with neither fixture nor enricher)
   let request: Record<string, unknown>;
   const governedSource = options.request ?? step.sample_request;
-  const payloadBoundGovernance = isAdcpVersionAtLeast(
-    options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION,
-    '3.2.0-beta.1'
-  );
+  const payloadBoundGovernance = isAdcpVersionAtLeast(options.adcpVersion ?? DEFAULT_ADCP_VERSION, '3.2.0-beta.1');
   const contextGovernance =
     step.context_inputs?.length &&
     Object.prototype.hasOwnProperty.call(applyContextInputs({}, step.context_inputs, context), 'governance_context');
@@ -9395,7 +9392,7 @@ async function executeStepUnclassified(
   // A governed request with no authored key must do the same: minting a key
   // after check_governance approved the payload would change its wire hash.
   const governedRequest =
-    isAdcpVersionAtLeast(options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION, '3.2.0-beta.1') &&
+    isAdcpVersionAtLeast(options.adcpVersion ?? DEFAULT_ADCP_VERSION, '3.2.0-beta.1') &&
     effectiveStep.task !== 'check_governance' &&
     effectiveStep.task !== 'report_plan_outcome' &&
     Object.prototype.hasOwnProperty.call(request, 'governance_context');
@@ -9822,7 +9819,7 @@ async function executeStepUnclassified(
             phaseId,
             context,
             observation,
-            options._serverAdcpVersion ?? options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
+            options._serverAdcpVersion ?? options.adcpVersion ?? DEFAULT_ADCP_VERSION
           );
           await runState.onCollectedProductPage?.(physical, observation.page_index);
           pagesPassed &&= physical.passed;
@@ -11565,7 +11562,7 @@ export function applyFixtureBindingsSafely(
       request,
       task,
       runState.fixtureBindings,
-      options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
+      options.adcpVersion ?? DEFAULT_ADCP_VERSION
     );
     // check_governance.payload is schema-opaque, so its fixture handles need
     // the downstream tool schema that will also bind the governed request.
@@ -11585,7 +11582,7 @@ export function applyFixtureBindingsSafely(
             boundRequest.payload as Record<string, unknown>,
             boundRequest.tool,
             runState.fixtureBindings,
-            options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
+            options.adcpVersion ?? DEFAULT_ADCP_VERSION
           ),
         },
       };

@@ -349,8 +349,8 @@ function buildCompatibleVersions(adcpVersion: string): string[] {
   process.exit(1);
 }
 
-/** The pin itself when it is a GA release, else the last GA release of the line before it. */
-function latestStableVersion(adcpVersion: string): string {
+/** `DEFAULT_ADCP_VERSION`: the pin itself once it is a GA release, else the last GA release before it. */
+function defaultAdcpVersion(adcpVersion: string): string {
   const pinned = requireSemver(adcpVersion, 'ADCP_VERSION');
   if (pinned.prerelease.length === 0) return adcpVersion;
   const older = olderGaReleases(pinned).at(-1);
@@ -365,7 +365,7 @@ function generateVersionFile(libraryVersion: string, adcpVersion: string): void 
   const compatibleVersions = buildCompatibleVersions(adcpVersion);
   const compatibleVersionsLiteral = compatibleVersions.map(v => `  '${v}',`).join('\n');
   const adcpMajorVersion = Number(/^(\d+)\./.exec(adcpVersion)![1]);
-  const stableVersion = latestStableVersion(adcpVersion);
+  const defaultVersion = defaultAdcpVersion(adcpVersion);
   const finalMinorLiteral = Object.entries(FINAL_MINOR_BY_MAJOR)
     .map(([closedMajor, finalMinor]) => `${closedMajor}: ${finalMinor}`)
     .join(', ');
@@ -392,12 +392,15 @@ export const ADCP_VERSION = '${adcpVersion}';
 export const ADCP_MAJOR_VERSION = ${adcpMajorVersion};
 
 /**
- * The newest stable AdCP release this library carries: \`ADCP_VERSION\` itself,
- * or the last GA release before it while the pin is a prerelease. A peer that
- * gives no evidence of its release is spoken to in this one, because only a
- * peer that lists a prerelease can be expected to understand it.
+ * The AdCP release used wherever nothing names one: by a client that sets no
+ * \`adcpVersion\`, by a \`createAdcpServer\` host that configures no release, and
+ * by the storyboard and conformance graders.
+ *
+ * It is not \`ADCP_VERSION\`, the release the types are generated from. While
+ * that is a 4.0 prerelease this stays on the last AdCP 3.3 GA patch, and it
+ * moves to 4.0 when AdCP 4.0 is GA and \`ADCP_VERSION\` is that release.
  */
-export const LATEST_STABLE_ADCP_VERSION: string = '${stableVersion}';
+export const DEFAULT_ADCP_VERSION: string = '${defaultVersion}';
 
 /**
  * The final minor of each closed AdCP major: AdCP 3 ends at 3.3, and the next

@@ -57,7 +57,7 @@ import { accountKeySites, naturalAccountKey, reducedFields, valueAt, withReduced
 import { ADCP_ENVELOPE_FIELDS } from '../types/adcp';
 import {
   ADCP_VERSION,
-  LATEST_STABLE_ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   parseAdcpMajorVersion,
   toReleasePrecisionVersion,
   type AdcpVersion,
@@ -1804,15 +1804,16 @@ export interface SingleAgentClientConfig extends ConversationConfig {
   /** Resolver for persisted canonical selections when a negotiated legacy wire is required. */
   canonicalFormatLegacyResolver?: CanonicalFormatLegacyResolver;
   /**
-   * AdCP protocol version this client speaks to agents. Defaults to
-   * {@link ADCP_VERSION} — the GA version the SDK ships against. Override
-   * to pin to an older stable (e.g., `'3.0.0'`) or opt into a beta channel
-   * (`'3.1.0-beta.1'`) once that registry ships.
+   * AdCP protocol version this client speaks to agents.
    *
-   * Stage 2 plumbs the option through and validates it at construction
-   * time; cross-major pins (e.g. `'4.0.0-beta.1'` while the SDK ships
-   * against major 3) throw `ConfigurationError`. Stage 3 wires per-instance
-   * schema/validator selection off this field.
+   * When unset, the client speaks {@link DEFAULT_ADCP_VERSION} or the newest
+   * older release the seller lists, and never a prerelease. Requests are
+   * written and results are read in the shapes of the SDK's generated types
+   * ({@link ADCP_VERSION}); the client converts between the two.
+   *
+   * Set it to an older release (`'3.2'`) to pin the client to that release, or
+   * to an exact prerelease (`'4.0.0-beta.1'`) to speak it to sellers that list
+   * it. A release this SDK carries no schemas for throws `ConfigurationError`.
    *
    * Typed as `AdcpVersion | (string & {})` so editors autocomplete
    * canonical values from {@link COMPATIBLE_ADCP_VERSIONS} while still
@@ -2552,7 +2553,7 @@ export class SingleAgentClient {
     if (capabilities._synthetic) return false;
     return (
       capabilities.account?.stableAccountId === true ||
-      (isAdcpVersionAtLeast(this.config.wireAdcpVersion ?? this.resolvedAdcpVersion, '4.0.0') &&
+      (isAdcpVersionAtLeast(this.getWireAdcpVersion(), '4.0.0') &&
         (isAdcpVersionAtLeast(capabilities.servedVersion, '4.0.0') ||
           (!capabilities.servedVersion &&
             capabilities.supportedVersions?.some(version => isAdcpVersionAtLeast(version, '4.0.0')) === true)))
@@ -2578,7 +2579,7 @@ export class SingleAgentClient {
           : negotiateAdcpRelease(this.resolvedAdcpVersion, capabilities);
     const release =
       pinned ??
-      (negotiated && !isNegotiationFailure(negotiated) && negotiated.source !== 'stable_default'
+      (negotiated && !isNegotiationFailure(negotiated) && negotiated.source !== 'default'
         ? negotiated.version
         : undefined);
     return isAdcpVersionAtLeast(release, ACCOUNT_ID_REFERENCE_MIN_ADCP_VERSION);
@@ -2809,7 +2810,7 @@ export class SingleAgentClient {
     // ConfigurationError if the pin's major differs from ADCP_MAJOR_VERSION
     // — cross-major support lands in Stage 3 of the multi-version refactor.
     this.resolvedAdcpVersion = resolveAdcpVersion(
-      config.adcpVersion ?? (config.experimentalIdentity33 ? '3.3' : undefined)
+      config.adcpVersion ?? (config.experimentalIdentity33 ? '3.3' : ADCP_VERSION)
     );
     if (config.accountIdentityDowngrade === 'reduce' && typeof config.accountStorage?.compareAndSet !== 'function') {
       // The no-merge guarantee is a claim on a reduced key that every
@@ -3159,7 +3160,7 @@ export class SingleAgentClient {
           'get_adcp_capabilities',
           {},
           {
-            adcpVersion: this.resolvedAdcpVersion,
+            adcpVersion: this.getAdcpVersion(),
             ...(this.config.wireAdcpVersion !== undefined && { wireAdcpVersion: this.config.wireAdcpVersion }),
             ...(this.config.versionEnvelope !== undefined && { versionEnvelope: this.config.versionEnvelope }),
             transport: {
@@ -3647,15 +3648,15 @@ export class SingleAgentClient {
   /**
    * Returns the AdCP protocol version this client is configured to speak.
    *
-   * Defaults to {@link ADCP_VERSION} (the GA version the SDK ships against)
-   * unless overridden via `new SingleAgentClient(agent, { adcpVersion })`.
+   * Defaults to {@link DEFAULT_ADCP_VERSION}, the newest release a client that
+   * names none speaks, unless overridden via `new SingleAgentClient(agent, { adcpVersion })`.
    *
    * Plumbing surface — Stage 2 of the multi-version refactor exposes the
    * configured value but does not yet vary validator/schema selection by
    * version. Wire-shape adapters key off this method in subsequent stages.
    */
   getAdcpVersion(): string {
-    return this.resolvedAdcpVersion;
+    return this.unpinnedWireRelease ?? this.resolvedAdcpVersion;
   }
 
   /**
@@ -3992,20 +3993,20 @@ export class SingleAgentClient {
   }
 
   /**
-   * The release a client that configured no `adcpVersion` speaks when nothing
-   * is negotiated, while the SDK's own pin is a prerelease it did not choose.
+   * The newest release a client that configured no `adcpVersion` speaks, while
+   * that is older than the release the SDK's types describe.
    */
   private get unpinnedWireRelease(): string | undefined {
     return this.config.adcpVersion === undefined &&
       !this.config.experimentalIdentity33 &&
-      LATEST_STABLE_ADCP_VERSION !== ADCP_VERSION
-      ? LATEST_STABLE_ADCP_VERSION
+      DEFAULT_ADCP_VERSION !== ADCP_VERSION
+      ? DEFAULT_ADCP_VERSION
       : undefined;
   }
 
   /** Effective release pin emitted in protocol envelopes. @internal */
   getWireAdcpVersion(): string {
-    return this.config.wireAdcpVersion ?? this.unpinnedWireRelease ?? this.resolvedAdcpVersion;
+    return this.config.wireAdcpVersion ?? this.getAdcpVersion();
   }
 
   /** @internal Read only current, auth-scoped actual discovery evidence; never fetch. */
@@ -4890,12 +4891,12 @@ export class SingleAgentClient {
           const { prepareMediaBuyDeliveryWebhookValidation } =
             require('../webhooks/media-buy-delivery') as typeof import('../webhooks/media-buy-delivery');
           reportingAdcpVersion = prepareMediaBuyDeliveryWebhookValidation(
-            options.adcpVersion ?? this.resolvedAdcpVersion
+            options.adcpVersion ?? this.getAdcpVersion()
           ).adcpVersion;
         } else {
           artifactPayloadValidator = getSchemaValidatorByRef(
             'content-standards/artifact-webhook-payload.json',
-            this.resolvedAdcpVersion
+            this.getAdcpVersion()
           );
           if (!artifactPayloadValidator)
             throw new ConfigurationError('Bundled artifact webhook schema is unavailable.');
@@ -7752,12 +7753,6 @@ export class SingleAgentClient {
         },
       });
     }
-    if (unpinned && isNegotiationFailure(negotiated) && LATEST_STABLE_ADCP_VERSION !== ADCP_VERSION) {
-      // The seller lists releases, none of which this client can speak.
-      throw new VersionUnsupportedError('request', 'version', capabilities?.version ?? 'v3', this.agent.agent_uri, {
-        dispatched: false,
-      });
-    }
     if (!negotiated || isNegotiationFailure(negotiated)) return undefined;
     if (negotiated.source === 'legacy_v3' && !parseAdcpRelease(this.resolvedAdcpVersion)?.prerelease) return undefined;
     return negotiated;
@@ -7795,7 +7790,7 @@ export class SingleAgentClient {
     const wire = options?.wireAdcpVersion ?? this.config.wireAdcpVersion;
     if (wire === undefined) return false;
     const wireMajor = parseAdcpMajorVersion(wire);
-    if (!(wireMajor > parseAdcpMajorVersion(this.resolvedAdcpVersion))) return false;
+    if (!(wireMajor > parseAdcpMajorVersion(this.getAdcpVersion()))) return false;
     const supported = capabilities.supportedVersions;
     if (supported !== undefined && supported.length > 0) return isAdcpVersionSupported(wire, supported);
     return capabilities.majorVersions.includes(wireMajor);
@@ -8205,8 +8200,8 @@ export class SingleAgentClient {
           timestamp,
         });
       }
-      if (negotiated.source !== 'stable_default') return { params: translation.params, driftLogs };
-      // No evidence of the seller's release: the request is now in the stable
+      if (negotiated.source !== 'default') return { params: translation.params, driftLogs };
+      // No evidence of the seller's release: the request is now in the default
       // release, and the 3.0 fallback below applies as it does for a client
       // pinned to it.
       adapted = translation.params;
@@ -8216,7 +8211,7 @@ export class SingleAgentClient {
     if (adapterKey) {
       const versionAdapter = getVersionAdapter(adapterKey, taskType);
       const adaptRequest =
-        negotiated && negotiated.source !== 'stable_default'
+        negotiated && negotiated.source !== 'default'
           ? versionAdapter?.adaptRequest
           : (versionAdapter?.adaptUnnegotiatedRequest ?? versionAdapter?.adaptRequest);
       if (adaptRequest) {
@@ -9116,7 +9111,7 @@ export class SingleAgentClient {
     // Capabilities `adcp.build_version` is advisory deployment metadata. The
     // protocol schema explicitly forbids using it for negotiation, so wire
     // guarantees follow the release pin this client actually emits.
-    const wireRelease = this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
+    const wireRelease = this.getWireAdcpVersion();
     const declared = resolveCreativeFormatWireMode(capabilities, wireRelease);
     if (releaseContext) {
       releaseContext.formatOptionRefs = releaseCarriesPackageFormatOptionRefs(capabilities, wireRelease);
@@ -9334,7 +9329,7 @@ export class SingleAgentClient {
           if (groups.size > 0) {
             const fitting = new Set(
               fitCreativeToPackages(creative as unknown as import('../types/tools.generated').CreativeAsset, relevant, {
-                adcpVersion: this.config.wireAdcpVersion ?? this.resolvedAdcpVersion,
+                adcpVersion: this.getWireAdcpVersion(),
                 wireMode: 'canonical',
                 legacyFormatConverter: options?.legacyFormatConverter,
                 canonicalFormatLegacyResolver: options?.canonicalFormatLegacyResolver,
@@ -10501,7 +10496,7 @@ export class SingleAgentClient {
       explicitEnvelope !== undefined ||
       requested.adcp_version !== undefined ||
       requested.adcp_major_version !== undefined;
-    const wirePin = options.wireAdcpVersion ?? this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
+    const wirePin = options.wireAdcpVersion ?? this.getWireAdcpVersion();
     const envelope = capabilityDiscoveryEnvelope(explicitEnvelope);
     const result = await this.executor.executeTask<T>(agent, 'get_adcp_capabilities', params, inputHandler, {
       ...options,
@@ -12818,7 +12813,7 @@ export class SingleAgentClient {
     this.synchronizeCapabilityEvidenceAuthorizationScope();
     return Object.freeze({
       agentUri: this.normalizedAgent.agent_uri,
-      adcpVersion: this.resolvedAdcpVersion,
+      adcpVersion: this.getAdcpVersion(),
       scopeKey: this.capabilityEvidenceScopeKey,
     });
   }
@@ -13055,7 +13050,7 @@ export class SingleAgentClient {
    */
   /** Whether this client's discovery probe targets a preview release. */
   private discoversPreviewRelease(): boolean {
-    const pin = this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
+    const pin = this.getWireAdcpVersion();
     return pin !== undefined && parseAdcpRelease(pin)?.prerelease !== undefined;
   }
 
@@ -13082,7 +13077,7 @@ export class SingleAgentClient {
     return agentDiscoveryCacheKey({
       protocol: this.normalizedAgent.protocol,
       agentUri: this.normalizedAgent.agent_uri,
-      adcpVersion: this.resolvedAdcpVersion,
+      adcpVersion: this.getAdcpVersion(),
       wireAdcpVersion: this.config.wireAdcpVersion,
       ...(versionEnvelope !== undefined && { versionEnvelope }),
       authIdentity: config.authIdentity,
@@ -13486,7 +13481,7 @@ export class SingleAgentClient {
       capabilities.majorVersions.length > 0 &&
       capabilities.majorVersions.every(major => major > 3) &&
       this.pinsAdvertisedForwardMajor(capabilities);
-    const ownMajor = parseAdcpMajorVersion(this.resolvedAdcpVersion);
+    const ownMajor = parseAdcpMajorVersion(this.getAdcpVersion());
     const wirePin = this.config.wireAdcpVersion;
     const listed = capabilities.supportedVersions;
     // An explicit wire pin has to name a release the seller lists.
@@ -13661,7 +13656,7 @@ export class SingleAgentClient {
     options?: TaskOptions,
     canonicalCreativeInvocation = false
   ): void {
-    const configuredVersion = this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
+    const configuredVersion = this.getWireAdcpVersion();
     const accountWireVersion = options?.wireAdcpVersion ?? configuredVersion;
     if (isPre32AdcpVersion(this.resolvedAdcpVersion) || isPre32AdcpVersion(accountWireVersion)) {
       this.assertLegacySyncAccountsIdentity(
@@ -13677,9 +13672,9 @@ export class SingleAgentClient {
     if (
       taskName === 'preview_creative' &&
       canonicalCreativeInvocation &&
-      isPre32AdcpVersion(this.config.wireAdcpVersion ?? this.resolvedAdcpVersion)
+      isPre32AdcpVersion(this.getWireAdcpVersion())
     ) {
-      this.throwCanonicalPreviewUnsupported(this.config.wireAdcpVersion ?? this.resolvedAdcpVersion);
+      this.throwCanonicalPreviewUnsupported(this.getWireAdcpVersion());
     }
     if (!isPre31AdcpVersion(this.resolvedAdcpVersion)) return;
     const request =
@@ -14057,7 +14052,7 @@ export class SingleAgentClient {
     const supportedVersions = capabilities.supportedVersions;
     if (supportedVersions !== undefined && supportedVersions.length > 0) {
       if (
-        !isAdcpVersionSupported(this.resolvedAdcpVersion, supportedVersions) &&
+        !isAdcpVersionSupported(this.getAdcpVersion(), supportedVersions) &&
         this.negotiateCallRelease(capabilities, options as TaskOptions | undefined) === undefined &&
         !this.pinsAdvertisedForwardMajor(capabilities, options as TaskOptions | undefined)
       ) {
@@ -14066,7 +14061,7 @@ export class SingleAgentClient {
         });
       }
     } else {
-      const expectedMajor = parseAdcpMajorVersion(this.resolvedAdcpVersion);
+      const expectedMajor = parseAdcpMajorVersion(this.getAdcpVersion());
       const advertisedMajors = capabilities.majorVersions;
       if (
         (!Number.isFinite(expectedMajor) || !advertisedMajors.includes(expectedMajor)) &&
@@ -14192,7 +14187,7 @@ export class SingleAgentClient {
       return; // No schema available for this task type
     }
 
-    const result = schema.safeParse(params);
+    const result = schema.safeParse(this.executor.requestInTypedShape(taskType, params));
     if (!result.success) {
       const issues = result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
       // Typed so callers can tell a local refusal from an agent failure

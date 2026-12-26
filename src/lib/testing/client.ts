@@ -23,7 +23,7 @@ import { injectLegacyEnvelopeStatus } from '../utils/envelope-status-compat';
 import { parseCapabilitiesResponse, looksLikeV3Capabilities } from '../utils/capabilities';
 import { classifyProbeUrl } from '../utils/probe-policy';
 import { SsrfRefusedError } from '../net/ssrf-fetch';
-import { LATEST_STABLE_ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } from '../version';
 import { capabilityDiscoveryEnvelope } from '../adapters/version/negotiate';
 import type { VersionEnvelopeMode } from '../protocols';
 import { normalizeTransportOptions } from '../protocols';
@@ -295,7 +295,7 @@ export function createTestClient(agentUrl: string, protocol: 'mcp' | 'a2a' = 'mc
       logSchemaViolations: false,
     },
     // Grade against one release end to end: a run that names none uses the newest stable one.
-    adcpVersion: options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION,
+    adcpVersion: options.adcpVersion ?? DEFAULT_ADCP_VERSION,
     ...(options.wireAdcpVersion !== undefined && { wireAdcpVersion: options.wireAdcpVersion }),
     ...(options.versionEnvelope !== undefined && { versionEnvelope: options.versionEnvelope }),
     ...(options.userAgent && { userAgent: options.userAgent }),
@@ -394,7 +394,7 @@ function testClientMatchesVersionOptions(client: TestClient, agentUrl: string, o
       effectiveOptions.transport === undefined
     );
   }
-  const expectedAdcpVersion = effectiveOptions.adcpVersion ?? LATEST_STABLE_ADCP_VERSION;
+  const expectedAdcpVersion = effectiveOptions.adcpVersion ?? DEFAULT_ADCP_VERSION;
   const expectedWireAdcpVersion = effectiveOptions.wireAdcpVersion;
   return (
     meta.agentUrl === agentUrl &&

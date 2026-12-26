@@ -20,12 +20,15 @@ export const ADCP_VERSION = '4.0.0-beta.1';
 export const ADCP_MAJOR_VERSION = 4;
 
 /**
- * The newest stable AdCP release this library carries: `ADCP_VERSION` itself,
- * or the last GA release before it while the pin is a prerelease. A peer that
- * gives no evidence of its release is spoken to in this one, because only a
- * peer that lists a prerelease can be expected to understand it.
+ * The AdCP release used wherever nothing names one: by a client that sets no
+ * `adcpVersion`, by a `createAdcpServer` host that configures no release, and
+ * by the storyboard and conformance graders.
+ *
+ * It is not `ADCP_VERSION`, the release the types are generated from. While
+ * that is a 4.0 prerelease this stays on the last AdCP 3.3 GA patch, and it
+ * moves to 4.0 when AdCP 4.0 is GA and `ADCP_VERSION` is that release.
  */
-export const LATEST_STABLE_ADCP_VERSION: string = '3.3.7';
+export const DEFAULT_ADCP_VERSION: string = '3.3.7';
 
 /**
  * The final minor of each closed AdCP major: AdCP 3 ends at 3.3, and the next
@@ -142,7 +145,7 @@ export const VERSION_INFO = {
   library: '18.0.0-beta.6',
   adcp: '4.0.0-beta.1',
   compatibleVersions: COMPATIBLE_ADCP_VERSIONS,
-  generatedAt: '2026-12-26T03:56:06.799Z',
+  generatedAt: '2026-12-26T11:07:18.957Z',
 } as const;
 
 /**

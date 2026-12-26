@@ -63,7 +63,7 @@ const {
   formatStoryboardResultsAsJUnit,
   routedStoryboardResultGroup,
 } = require('../dist/lib/testing/storyboard/junit.js');
-const { ADCP_VERSION, LIBRARY_VERSION } = require('../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION, LIBRARY_VERSION } = require('../dist/lib/version.js');
 const { sharedLegacyJsonSchemaValidator } = require('../dist/lib/protocols/mcp-schema-validator.js');
 const { isAdcpVersionSupported } = require('../dist/lib/utils/adcp-version-config.js');
 const { appendBuiltInVersionUnsupportedHint } = require('./adcp-version-unsupported-hint.js');
@@ -5197,7 +5197,7 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     formatComplianceSummaryText,
     formatComplianceSummaryMarkdown,
   } = await import('../dist/lib/testing/compliance/index.js');
-  const { ADCP_VERSION } = await import('../dist/lib/version.js');
+  const { DEFAULT_ADCP_VERSION } = await import('../dist/lib/version.js');
 
   function emitSummary(summary) {
     process.stderr.write(formatComplianceSummaryText(summary));
@@ -5247,7 +5247,7 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     // `|| true` shenanigans.
     const summary = buildComplianceSummary(result, {
       sdkVersion: LIBRARY_VERSION,
-      adcpVersion: result.adcp_version || ADCP_VERSION,
+      adcpVersion: result.adcp_version || DEFAULT_ADCP_VERSION,
     });
     emitSummary(summary);
 
@@ -5296,7 +5296,7 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     try {
       const crashSummary = buildCrashSummary({
         sdkVersion: LIBRARY_VERSION,
-        adcpVersion: ADCP_VERSION,
+        adcpVersion: DEFAULT_ADCP_VERSION,
         agentUrl,
         error,
         startedAt,
@@ -5896,7 +5896,7 @@ async function main() {
       args.slice(1).filter(arg => arg !== '--allow-http'),
       {
         libraryVersion: LIBRARY_VERSION,
-        adcpVersion: ADCP_VERSION,
+        adcpVersion: DEFAULT_ADCP_VERSION,
         AdCPClient,
         detectProtocol,
         isAdcpVersionSupported,

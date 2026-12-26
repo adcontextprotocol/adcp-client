@@ -11,7 +11,13 @@ import { SyncCreativesResponseStrictSchema } from '../validation/sync-creatives'
 import { isPre31AdcpVersion } from './adcp-version-config';
 import { omitsEnvelopeStatusForRelease } from './envelope-status-compat';
 import { GetReportingStatusResponseCurrentSchema } from './reporting-status-response';
-import { ADCP_FINAL_MINOR_BY_MAJOR, ADCP_VERSION, parseAdcpMajorVersion, toReleasePrecisionVersion } from '../version';
+import {
+  ADCP_FINAL_MINOR_BY_MAJOR,
+  ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
+  parseAdcpMajorVersion,
+  toReleasePrecisionVersion,
+} from '../version';
 import { cacheResponseSchemas } from './response-schema-cache';
 
 function declaresLegacy30xPayload(response: Record<string, unknown>): boolean {
@@ -41,7 +47,9 @@ export function prepareResponseForSchemaValidation(
   // spells some fields differently there, so show the judging schema the
   // newer major's names (a 3.x `created_date` as 4.0's `created_at`).
   const served = (data as { adcp_version?: unknown }).adcp_version;
-  const servedMajor = parseAdcpMajorVersion(typeof served === 'string' ? served : (responseAdcpVersion ?? ''));
+  const servedMajor = parseAdcpMajorVersion(
+    typeof served === 'string' ? served : (responseAdcpVersion ?? DEFAULT_ADCP_VERSION)
+  );
   const finalMinor = ADCP_FINAL_MINOR_BY_MAJOR[servedMajor];
   if (finalMinor !== undefined && servedMajor === parseAdcpMajorVersion(schemaVersion) - 1) {
     const { convertResponse } = require('../adapters/version') as typeof import('../adapters/version');
