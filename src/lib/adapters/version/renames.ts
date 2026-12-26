@@ -7,28 +7,42 @@
  * hand-written upward adapter on the way up, so a renamed field reaches the
  * older release under its own name instead of being removed as undeclared.
  *
- * AdCP 4.0 renames and removes fields that 3.x defines, and the spec plans a
- * machine-readable rename map for them. The SDK registers no renames of its
- * own: a map is registered here once the spec publishes it, one per step
- * between consecutive lines (`4.0` to `3.3`, say). Until then every
- * cross-major difference is handled by the schema projection, which removes
- * and reports what the older release cannot express.
+ * AdCP 4.0 renames and removes fields that 3.x defines. The SDK ships the
+ * `4.0` to `3.3` renames (`release-renames-4-0.ts`) until the spec publishes a
+ * machine-readable map, which can replace them through
+ * {@link registerReleaseRenameMap}. Every other cross-major difference is
+ * handled by the schema projection, which removes and reports what the older
+ * release cannot express.
  */
 
 import { adcpMinorLine } from './negotiate';
 
 /** One field rename between a newer and an older release. */
 export interface ReleaseFieldRename {
-  /** AdCP tool whose payload carries the field (snake_case, e.g. `get_products`). */
+  /** AdCP tool whose payload carries the field (snake_case, e.g. `get_products`), or `*` for every tool. */
   tool: string;
   /** Which payload the field is in. */
   direction: 'request' | 'response';
   /**
    * Path in the newer release, dot-separated. `[]` walks every item of an
-   * array (`packages[].bid_price`).
+   * array (`packages[].bid_price`). A leading `**` matches at any depth
+   * (`**.postings[].occurred_date`), outside the buyer-owned `context` and `ext`.
    */
   newer: string;
   /** Path in the older release, in the same form. */
+  older: string;
+}
+
+/** One enum value renamed between a newer and an older release. */
+export interface ReleaseValueRename {
+  /** AdCP tool whose payload carries the value, or `*` for every tool. */
+  tool: string;
+  direction: 'request' | 'response';
+  /** Path of the string, in the form of {@link ReleaseFieldRename.newer}. `[]` may end it. */
+  path: string;
+  /** Value in the newer release. */
+  newer: string;
+  /** Value in the older release. */
   older: string;
 }
 
@@ -39,6 +53,8 @@ export interface ReleaseRenameMap {
   /** Older `MAJOR.MINOR` line, e.g. `'3.3'`. */
   older: string;
   renames: readonly ReleaseFieldRename[];
+  /** Enum values renamed between the two lines, applied after the field renames. */
+  values?: readonly ReleaseValueRename[];
 }
 
 interface CompiledRename {
@@ -54,7 +70,15 @@ interface CompiledRename {
   olderTail: string[];
 }
 
-const REGISTRY = new Map<string, CompiledRename[]>();
+interface CompiledValueRename extends Omit<ReleaseValueRename, 'path'> {
+  path: string;
+  segments: string[];
+}
+
+const REGISTRY = new Map<string, { fields: CompiledRename[]; values: CompiledValueRename[] }>();
+
+const ANY_DEPTH = '**';
+const OPAQUE_KEYS = new Set(['context', 'ext']);
 
 function stepKey(newer: string, older: string): string {
   return `${newer}>${older}`;
@@ -65,7 +89,8 @@ function parsePath(path: string, field: string): string[] {
     throw new TypeError(`${field} must be a non-empty dot path`);
   }
   const segments = path.replace(/\[\]/g, '.[]').split('.');
-  for (const segment of segments) {
+  for (const [index, segment] of segments.entries()) {
+    if (segment === ANY_DEPTH && index === 0 && segments.length > 1) continue;
     if (segment.length === 0 || (segment !== '[]' && !/^[A-Za-z0-9_$-]+$/.test(segment))) {
       throw new TypeError(`${field} ${JSON.stringify(path)} is not a dot path of field names and [] array steps`);
     }
@@ -105,6 +130,20 @@ function compile(rename: ReleaseFieldRename): CompiledRename {
   };
 }
 
+function compileValue(rename: ReleaseValueRename): CompiledValueRename {
+  if (rename === null || typeof rename !== 'object') throw new TypeError('a value rename must be an object');
+  if (typeof rename.tool !== 'string' || rename.tool.length === 0) throw new TypeError('rename tool must be set');
+  if (rename.direction !== 'request' && rename.direction !== 'response') {
+    throw new TypeError(`rename direction must be request or response; received ${String(rename.direction)}`);
+  }
+  for (const side of ['newer', 'older'] as const) {
+    if (typeof rename[side] !== 'string' || rename[side].length === 0)
+      throw new TypeError(`rename ${side} must be set`);
+  }
+  if (rename.newer === rename.older) throw new TypeError(`value rename at ${rename.path} does not change the value`);
+  return { ...rename, segments: parsePath(rename.path, 'value rename path') };
+}
+
 function requireLine(value: string, field: string): string {
   const line = typeof value === 'string' ? adcpMinorLine(value) : undefined;
   if (!line || line !== value) throw new TypeError(`${field} must be a MAJOR.MINOR line such as '4.0'`);
@@ -122,7 +161,11 @@ export function registerReleaseRenameMap(map: ReleaseRenameMap): void {
   const newer = requireLine(map.newer, 'newer');
   const older = requireLine(map.older, 'older');
   if (!Array.isArray(map.renames)) throw new TypeError('renames must be an array');
-  REGISTRY.set(stepKey(newer, older), map.renames.map(compile));
+  if (map.values !== undefined && !Array.isArray(map.values)) throw new TypeError('values must be an array');
+  REGISTRY.set(stepKey(newer, older), {
+    fields: map.renames.map(compile),
+    values: (map.values ?? []).map(compileValue),
+  });
 }
 
 /** Remove the renames registered between two lines. */
@@ -169,6 +212,51 @@ function withPath(value: Record<string, unknown>, path: string[], entry: unknown
   return out;
 }
 
+/** Copy-on-write: apply `edit` to every object of `value`, outermost first. */
+function atAnyDepth(value: unknown, edit: (node: unknown) => unknown): unknown {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map(item => {
+      const next = atAnyDepth(item, edit);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  if (!isRecord(value)) return value;
+  let current = edit(value) as Record<string, unknown>;
+  for (const [key, child] of Object.entries(current)) {
+    if (OPAQUE_KEYS.has(key)) continue;
+    const next = atAnyDepth(child, edit);
+    if (next !== child) current = { ...current, [key]: next };
+  }
+  return current;
+}
+
+/** Copy-on-write: replace the string `from` with `to` where `path` ends. */
+function replaceValue(value: unknown, path: string[], from: string, to: string, moved: { count: number }): unknown {
+  const [head, ...rest] = path;
+  if (head === undefined) {
+    if (value !== from) return value;
+    moved.count++;
+    return to;
+  }
+  if (head === ANY_DEPTH) return atAnyDepth(value, node => replaceValue(node, rest, from, to, moved));
+  if (head === '[]') {
+    if (!Array.isArray(value)) return value;
+    let changed = false;
+    const out = value.map(item => {
+      const next = replaceValue(item, rest, from, to, moved);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  if (!isRecord(value) || !Object.hasOwn(value, head)) return value;
+  const next = replaceValue(value[head], rest, from, to, moved);
+  return next === value[head] ? value : { ...value, [head]: next };
+}
+
 /**
  * Move `from` to `to` inside `value`, below `shared`. A value is moved only
  * when the source exists and the target does not, so a payload that already
@@ -177,6 +265,7 @@ function withPath(value: Record<string, unknown>, path: string[], entry: unknown
 function move(value: unknown, shared: string[], from: string[], to: string[], moved: { count: number }): unknown {
   if (shared.length > 0) {
     const [head, ...rest] = shared;
+    if (head === ANY_DEPTH) return atAnyDepth(value, node => move(node, rest, from, to, moved));
     if (head === '[]') {
       if (!Array.isArray(value)) return value;
       let changed = false;
@@ -214,16 +303,25 @@ export function applyReleaseRenames<T>(
   const lower = adcpMinorLine(step.lower);
   const renames = upper && lower ? REGISTRY.get(stepKey(upper, lower)) : undefined;
   const moved: Array<{ from: string; to: string }> = [];
-  if (!renames?.length) return { value: payload, moved };
+  if (!renames || renames.fields.length + renames.values.length === 0) return { value: payload, moved };
+  const applies = (rename: { tool: string; direction: 'request' | 'response' }): boolean =>
+    (rename.tool === toolName || rename.tool === '*') && rename.direction === direction;
   let current: unknown = payload;
-  for (const rename of renames) {
-    if (rename.tool !== toolName || rename.direction !== direction) continue;
+  for (const rename of renames.fields) {
+    if (!applies(rename)) continue;
     const counter = { count: 0 };
     const [from, to] = mode === 'down' ? [rename.newerTail, rename.olderTail] : [rename.olderTail, rename.newerTail];
     current = move(current, rename.shared, from, to, counter);
     if (counter.count > 0) {
       moved.push(mode === 'down' ? { from: rename.newer, to: rename.older } : { from: rename.older, to: rename.newer });
     }
+  }
+  for (const rename of renames.values) {
+    if (!applies(rename)) continue;
+    const counter = { count: 0 };
+    const [from, to] = mode === 'down' ? [rename.newer, rename.older] : [rename.older, rename.newer];
+    current = replaceValue(current, rename.segments, from, to, counter);
+    if (counter.count > 0) moved.push({ from: `${rename.path}=${from}`, to: `${rename.path}=${to}` });
   }
   return { value: current as T, moved };
 }

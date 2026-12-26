@@ -11,7 +11,7 @@
 
 AdCP is an open protocol for AI agents to buy, manage, and optimize advertising programmatically. It defines MCP tools that agents call on publisher ad servers — discover inventory, create media buys, sync creatives, manage brand safety, and track delivery. Every tool follows request/response JSON schemas; the TypeScript client wraps them with async task handling, conversation context, and governance middleware.
 
-## Start here: AdCP 3.3.0
+## Start here: AdCP 4.0.0-beta.1
 
 The SDK requires Node.js `^20.19.0 || >=22.12.0`. Install this reference's release train with `npm install @adcp/sdk@beta`; use the documentation from the exact published SDK version you install. For reproducible CLI runs, pin that exact SDK version. After installation, `node -p "require('@adcp/sdk').ADCP_VERSION"` reports its protocol pin; `ls node_modules/@adcp/sdk/compliance/cache` lists its packaged compliance versions. The `adcp-3.2` npm tag selects the maintained SDK 16 line. SDK 17 previews use `beta` and are intended for development and staging.
 
@@ -299,7 +299,7 @@ Every tool is an MCP tool called via `agent.<methodName>(params)`. Returns `Task
 Request parameters for cross-protocol capability discovery.
 
 **Request:**
-- Optional: `protocols: ('media_buy' | 'signals' | 'governance' | 'sponsored_intelligence' | 'creative')[]`, `context: Context`
+- Optional: `protocols: ('media_buy' | 'signals' | 'governance' | 'sponsored_intelligence' | 'creative' | 'brand' | 'measurement')[]`, `context: Context`
 
 **Response (success branch):**
 - Required: `adcp: object`, `supported_protocols: ('media_buy' | 'signals' | 'governance' | 'sponsored_intelligence' | 'creative' | 'brand' | 'measurement')[]`
@@ -314,8 +314,8 @@ Request parameters for get_task_status, the 3.
 - Optional: `account: Account Ref`, `include_history: boolean`, `include_result: boolean`, `context: Context`
 
 **Response (success branch):**
-- Required: `task_type: Task Type`, `protocol: Adcp Protocol`, `created_at: string`, `updated_at: string`
-- Optional: `completed_at: string`, `has_webhook: boolean`, `progress: object`, `error: object`, `history: object[]`, `result: object`, `context: Context`
+- Required: `task_type: Task Type`, `protocol: Adcp Protocol`, `created_at: Timestamp`, `updated_at: Timestamp`
+- Optional: `completed_at: Timestamp`, `has_webhook: boolean`, `progress: object`, `error: object`, `history: object[]`, `result: object`, `context: Context`
 
 #### `list_tasks`
 
@@ -374,7 +374,7 @@ Request parameters for reading the durable account change feed.
 - Optional: `adcp_version: string`, `cursor: string`, `starting_position: 'earliest' | 'latest'`, `resource_types: string[]`, `max_results: integer`, `context: Context`
 
 **Response (success branch):**
-- Required: `changes: Account Change[]`, `cursor: string`, `has_more: boolean`, `available_since: string`, `generated_at: string`, `status: 'completed'`
+- Required: `changes: Account Change[]`, `cursor: string`, `has_more: boolean`, `available_since: Timestamp`, `generated_at: Timestamp`, `status: 'completed'`
 - Optional: `source_coverage: object[]`, `errors: Error[]`, `context: Context`
 
 #### `list_accounts`
@@ -520,7 +520,7 @@ Request parameters for creating one or more proposal revisions.
 
 **Request:**
 - Required: `idempotency_key: string`, `refinements: Proposal Refinement[]`
-- Optional: `adcp_version: string`, `context_id: string`, `context: Context`, `governance_context: string`, `push_notification_config: Push Notification Config`, `include_collections: boolean`
+- Optional: `adcp_version: string`, `context_id: string`, `context: Context`, `governance_context: string`, `push_notification_config: Push Notification Config`, `account: Canonical Account Ref`, `include_collections: boolean`
 
 **Response (success branch):**
 - Required: `results: union[]`, `products: Canonical Product[]`
@@ -543,7 +543,7 @@ Request parameters for terminally declining one or more proposals.
 Create a MediaBuy directly from canonical published product offers.
 
 **Request:**
-- Required: `idempotency_key: string`, `account: Canonical Account Ref`, `feed_version: string`, `purchases: Product Purchase Input[]`, `start_time: Start Timing`, `end_time: string`
+- Required: `idempotency_key: string`, `account: Canonical Account Ref`, `feed_version: string`, `purchases: Product Purchase Input[]`, `start_time: Start Timing`, `end_time: Timestamp`
 - Optional: `adcp_version: string`, `name: string`, `brand: Brand Key`, `advertiser_industry: Advertiser Industry`, `pricing_version: string`, `total_budget: object`, `daily_budget_cap: number`, `frequency_cap: Media Buy Frequency Cap`, +15 more
 
 #### `accept_proposal`
@@ -564,14 +564,14 @@ Apply operational controls inside accepted commercial terms.
 
 **Response (success branch):**
 - Required: `status: 'completed'`, `media_buy_id: string`, `revision: integer`
-- Optional: `media_buy_status: Media Buy Status`, `implementation_date: string,null`, `affected_package_ids: string[]`, `available_actions: Canonical Media Buy Action[]`, `warnings: Warning[]`, `context: Context`
+- Optional: `media_buy_status: Media Buy Status`, `effective_at: Timestamp | null`, `affected_package_ids: string[]`, `available_actions: Canonical Media Buy Action[]`, `warnings: Warning[]`, `context: Context`
 
 #### `list_creative_formats`
 
 Deprecated 3.
 
 **Request:**
-- Optional: `format_ids: Format Id[]`, `asset_types: Asset Content Type[]`, `max_width: integer`, `max_height: integer`, `min_width: integer`, `min_height: integer`, `is_responsive: boolean`, `name_search: string`, +10 more
+- Optional: `asset_types: Asset Content Type[]`, `max_width: integer`, `max_height: integer`, `min_width: integer`, `min_height: integer`, `is_responsive: boolean`, `name_search: string`, `publisher_domain: string`, +9 more
 
 **Response (success branch):**
 - Required: `formats: Format[]`
@@ -587,12 +587,12 @@ Deprecated 3.
 AdCP 3.
 
 **Request:**
-- Required: `idempotency_key: string`, `account: Account Ref`, `brand: Brand Ref`, `start_time: Start Timing`, `end_time: string`
-- Optional: `governance_context: string`, `plan_id: string`, `proposal_id: string`, `opportunity: Opportunity Context`, `total_budget: object`, `daily_budget_cap: number`, `frequency_cap: Media Buy Frequency Cap`, `budget_cap_timezone: string`, +15 more
+- Required: `idempotency_key: string`, `account: Account Ref`, `brand: Brand Ref`, `start_time: Start Timing`, `end_time: Timestamp`
+- Optional: `governance_context: string`, `proposal_id: string`, `opportunity: Opportunity Context`, `total_budget: object`, `daily_budget_cap: number`, `frequency_cap: Media Buy Frequency Cap`, `budget_cap_timezone: string`, `budget_allocation: Budget Allocation`, +14 more
 
 **Response (success branch):**
-- Required: `media_buy_id: string`, `confirmed_at: string,null`, `revision: integer`, `packages: Package[]`
-- Optional: `proposal_id: string`, `name: string`, `account: Account`, `invoice_recipient: Business Entity`, `media_buy_status: Media Buy Status`, `creative_deadline: string`, `currency: string`, `total_budget: number`, +12 more
+- Required: `media_buy_id: string`, `confirmed_at: Timestamp | null`, `revision: integer`, `packages: Package[]`
+- Optional: `proposal_id: string`, `name: string`, `account: Account`, `invoice_recipient: Business Entity`, `media_buy_status: Media Buy Status`, `creative_deadline: Timestamp`, `currency: string`, `total_budget: number`, +11 more
 
 **Watch out:**
 - Server handlers should return business lifecycle state as `media_buy_status`. The framework owns the task envelope `status`; do not return top-level `status` as the media-buy state.
@@ -603,11 +603,11 @@ AdCP 3.
 
 **Request:**
 - Required: `account: Account Ref`, `media_buy_id: string`, `idempotency_key: string`
-- Optional: `governance_context: string`, `name: string`, `revision: integer`, `paused: boolean`, `canceled: 'true'`, `cancellation_reason: string`, `start_time: Start Timing`, `end_time: string`, +13 more
+- Optional: `governance_context: string`, `name: string`, `revision: integer`, `paused: boolean`, `canceled: 'true'`, `cancellation_reason: string`, `start_time: Start Timing`, `end_time: Timestamp`, +13 more
 
 **Response (success branch):**
 - Required: `media_buy_id: string`, `revision: integer`
-- Optional: `name: string`, `media_buy_status: Media Buy Status`, `currency: string`, `total_budget: number`, `daily_budget_cap: number`, `frequency_cap: Media Buy Frequency Cap`, `budget_cap_timezone: string`, `budget_allocation: Budget Allocation`, +10 more
+- Optional: `name: string`, `media_buy_status: Media Buy Status`, `currency: string`, `total_budget: number`, `daily_budget_cap: number`, `frequency_cap: Media Buy Frequency Cap`, `budget_cap_timezone: string`, `budget_allocation: Budget Allocation`, +9 more
 
 **Watch out:**
 - Server handlers should return business lifecycle state as `media_buy_status`. The framework owns the task envelope `status`; do not return top-level `status` as the media-buy state.
@@ -617,7 +617,7 @@ AdCP 3.
 Request parameters for retrieving media buy status, creative approvals, and delivery snapshots.
 
 **Request:**
-- Optional: `account: Account Ref`, `media_buy_ids: string[]`, `predecessor_media_buy_id: string`, `status_filter: Media Buy Status | Media Buy Status[]`, `indicator_types: Indicator Type[]`, `include_snapshot: boolean`, `include_history: integer`, `include_webhook_activity: boolean`, +3 more
+- Optional: `account: Account Ref`, `media_buy_ids: string[]`, `predecessor_media_buy_id: string`, `status_filter: Media Buy Status[]`, `indicator_types: Indicator Type[]`, `include_snapshot: boolean`, `include_history: integer`, `include_webhook_activity: boolean`, +3 more
 
 **Response (success branch):**
 - Required: `media_buys: Indicator Bearing[]`
@@ -628,11 +628,11 @@ Request parameters for retrieving media buy status, creative approvals, and deli
 Request parameters for retrieving comprehensive delivery metrics.
 
 **Request:**
-- Optional: `account: Account Ref`, `media_buy_ids: string[]`, `reporting_revision_id: string`, `pagination: Pagination Request`, `status_filter: Media Buy Status | Media Buy Status[]`, `start_date: string`, `end_date: string`, `include_package_daily_breakdown: boolean`, +6 more
+- Optional: `account: Account Ref`, `media_buy_ids: string[]`, `reporting_revision_id: string`, `pagination: Pagination Request`, `status_filter: Media Buy Status[]`, `start_date: string`, `end_date: string`, `include_package_daily_breakdown: boolean`, +6 more
 
 **Response (success branch):**
 - Required: `reporting_period: object`, `media_buy_deliveries: object[]`
-- Optional: `notification_type: 'scheduled' | 'final' | 'delayed' | 'adjusted' | 'window_update'`, `partial_data: boolean`, `unavailable_count: integer`, `sequence_number: integer`, `next_expected_at: string`, `reporting_revision_binding: object`, `reporting_revision: Reporting Revision`, `reporting_rows: object[]`, +7 more
+- Optional: `notification_type: 'scheduled' | 'final' | 'delayed' | 'adjusted' | 'window_update'`, `partial_data: boolean`, `unavailable_count: integer`, `sequence_number: integer`, `next_expected_at: Timestamp`, `reporting_revision_binding: object`, `reporting_revision: Reporting Revision`, `reporting_rows: object[]`, +5 more
 
 #### `get_reporting_status`
 
@@ -644,7 +644,7 @@ Request parameters for reconciling managed reporting obligations, revisions, and
 
 **Response (success branch):**
 - Required: `status: 'completed'`
-- Optional: `view: 'summary' | 'periods' | 'revision'`, `ledger_snapshot_id: string`, `ledger_as_of: string`, `changes_checkpoint: string`, `account_id: string`, `scope: object`, `health: Reporting Health`, `coverage: Reporting Coverage`, +16 more
+- Optional: `view: 'summary' | 'periods' | 'revision'`, `ledger_snapshot_id: string`, `ledger_as_of: Timestamp`, `changes_checkpoint: string`, `account_id: string`, `scope: object`, `health: Reporting Health`, `coverage: Reporting Coverage`, +16 more
 
 #### `sync_reporting_status`
 
@@ -708,7 +708,7 @@ Request parameters for sharing performance outcomes with publishers.
 
 **Response (success branch):**
 - Required: `success: 'true'`
-- Optional: `feedback_id: string`, `application_status: 'accepted' | 'applied' | 'not_applied'`, `status_reason: string`, `received_at: string`, `applied_at: string`, `sandbox: boolean`, `context: Context`
+- Optional: `feedback_id: string`, `application_status: 'accepted' | 'applied' | 'not_applied'`, `status_reason: string`, `received_at: Timestamp`, `applied_at: Timestamp`, `sandbox: boolean`, `context: Context`
 
 #### `sync_event_sources`
 
@@ -776,7 +776,7 @@ Request parameters for AI-powered creative generation.
 
 **Response (success branch):**
 - Required: `creative_manifest: Creative Manifest`
-- Optional: `build_variant_id: string`, `recipe_hash: string`, `sandbox: boolean`, `expires_at: string`, `preview: object`, `preview_error: Error`, `pricing_option_id: string`, `vendor_cost: number`, +4 more
+- Optional: `build_variant_id: string`, `recipe_hash: string`, `sandbox: boolean`, `expires_at: Timestamp`, `preview: object`, `preview_error: Error`, `pricing_option_id: string`, `vendor_cost: number`, +4 more
 
 **Watch out:**
 - Response is ALWAYS `{ creative_manifest }` (single) or `{ creative_manifests }` (multi). Platform-native fields at the top level (`tag_url`, `creative_id`, `media_type`) are invalid.
@@ -793,7 +793,7 @@ Request parameters for generating creative previews.
 
 **Response (success branch):**
 - Required: `response_type: 'single'`, `previews: object[]`
-- Optional: `quality_used: Creative Quality`, `interactive_url: string`, `expires_at: string`, `context: Context`
+- Optional: `quality_used: Creative Quality`, `interactive_url: string`, `expires_at: Timestamp`, `context: Context`
 
 **Watch out:**
 - Each `renders[]` entry is a oneOf on `output_format` — use `urlRender({...})`, `htmlRender({...})`, or `bothRender({...})` to inject the discriminator and require the matching `preview_url`/`preview_html` field.
@@ -803,7 +803,7 @@ Request parameters for generating creative previews.
 Deprecated 3.
 
 **Request:**
-- Optional: `format_ids: Format Id[]`, `type: 'audio' | 'video' | 'display' | 'dooh'`, `asset_types: Asset Content Type[]`, `max_width: integer`, `max_height: integer`, `min_width: integer`, `min_height: integer`, `is_responsive: boolean`, +10 more
+- Optional: `type: 'audio' | 'video' | 'display' | 'dooh'`, `asset_types: Asset Content Type[]`, `max_width: integer`, `max_height: integer`, `min_width: integer`, `min_height: integer`, `is_responsive: boolean`, `name_search: string`, +8 more
 
 **Response (success branch):**
 - Required: `formats: Format[]`
@@ -881,7 +881,7 @@ Request parameters for validating a creative manifest against canonical formats 
 Request parameters for discovering signals based on description.
 
 **Request:**
-- Optional: `discovery_mode: 'brief' | 'wholesale'`, `account: Account Ref`, `signal_spec: string`, `signal_refs: Signal Ref[]`, `signal_ids: Signal Id[]`, `destinations: Destination[]`, `countries: string[]`, `filters: Signal Filters`, +7 more
+- Optional: `discovery_mode: 'brief' | 'wholesale'`, `account: Account Ref`, `signal_spec: string`, `signal_refs: Signal Ref[]`, `signal_ids: Signal Id[]`, `destinations: Destination[]`, `countries: string[]`, `filters: Signal Filters`, +6 more
 
 **Response (success branch):**
 - Optional: `signals: Signal Listing[]`, `signal_pricing_group_rules: Signal Pricing Group Rule[]`, `errors: Error[]`, `incomplete: object[]`, `wholesale_feed_version: string`, `pricing_version: string`, `cache_scope: 'public' | 'account'`, `unchanged: 'true'`, +3 more
@@ -921,7 +921,7 @@ Request parameters for updating an existing property list.
 
 **Request:**
 - Required: `list_id: string`, `idempotency_key: string`
-- Optional: `account: Account Ref`, `name: string`, `description: string`, `base_properties: Base Property Source[]`, `filters: Property List Filters`, `brand: Brand Ref`, `webhook_url: string`, `context: Context`
+- Optional: `account: Account Ref`, `name: string`, `description: string`, `base_properties: Base Property Source[]`, `filters: Property List Filters`, `brand: Brand Ref`, `webhook_url: string,null`, `context: Context`
 
 **Response (success branch):**
 - Required: `list: Property List`
@@ -937,7 +937,7 @@ Request parameters for retrieving a property list with resolved properties.
 
 **Response (success branch):**
 - Required: `list: Property List`
-- Optional: `identifiers: Identifier[]`, `pagination: Pagination Response`, `resolved_at: string`, `cache_valid_until: string`, `coverage_gaps: object`, `context: Context`
+- Optional: `identifiers: Identifier[]`, `pagination: Pagination Response`, `resolved_at: Timestamp`, `cache_valid_until: Timestamp`, `coverage_gaps: object`, `context: Context`
 
 #### `list_property_lists`
 
@@ -980,7 +980,7 @@ Request parameters for updating an existing collection list.
 
 **Request:**
 - Required: `list_id: string`, `idempotency_key: string`
-- Optional: `account: Account Ref`, `name: string`, `description: string`, `base_collections: Base Collection Source[]`, `filters: Collection List Filters`, `brand: Brand Ref`, `webhook_url: string`, `context: Context`
+- Optional: `account: Account Ref`, `name: string`, `description: string`, `base_collections: Base Collection Source[]`, `filters: Collection List Filters`, `brand: Brand Ref`, `webhook_url: string,null`, `context: Context`
 
 **Response (success branch):**
 - Required: `list: Collection List`
@@ -996,7 +996,7 @@ Request parameters for retrieving a collection list with resolved collections.
 
 **Response (success branch):**
 - Required: `list: Collection List`
-- Optional: `collections: object[]`, `pagination: Pagination Response`, `resolved_at: string`, `cache_valid_until: string`, `coverage_gaps: object`, `context: Context`
+- Optional: `collections: object[]`, `pagination: Pagination Response`, `resolved_at: Timestamp`, `cache_valid_until: Timestamp`, `coverage_gaps: object`, `context: Context`
 
 #### `list_collection_lists`
 
@@ -1172,7 +1172,7 @@ Orchestrator or seller calls the governance agent to validate an action against 
 
 **Response (success branch):**
 - Required: `check_id: string`, `verdict: Governance Decision`, `explanation: string`
-- Optional: `check_type: 'intent' | 'execution'`, `plan_id: string`, `budget_period_id: string`, `findings: object[]`, `conditions: object[]`, `consultation_context: string`, `expires_at: string`, `next_check: string`, +7 more
+- Optional: `check_type: 'intent' | 'execution'`, `plan_id: string`, `budget_period_id: string`, `findings: object[]`, `conditions: object[]`, `consultation_context: string`, `expires_at: Timestamp`, `next_check: Timestamp`, +7 more
 
 **Deep dive:**
 - docs/guides/HANDLER-PATTERNS-GUIDE.md — input handler patterns for governance flows
@@ -1189,7 +1189,7 @@ Get offering details, availability, and optionally matching products before sess
 
 **Response (success branch):**
 - Required: `available: boolean`
-- Optional: `offering_token: string`, `ttl_seconds: integer`, `checked_at: string`, `offering: object`, `matching_products: object[]`, `sponsored_context: Si Sponsored Context`, `total_matching: integer`, `unavailable_reason: string`, +3 more
+- Optional: `offering_token: string`, `ttl_seconds: integer`, `checked_at: Timestamp`, `offering: object`, `matching_products: object[]`, `sponsored_context: Si Sponsored Context`, `total_matching: integer`, `unavailable_reason: string`, +3 more
 
 #### `si_initiate_session`
 
@@ -1371,6 +1371,9 @@ Flow: `sync_plans → check_governance → report_plan_outcome → check_governa
 
 **Governance preserves bounded failed-outcome audit evidence** — Verifies that a buyer-reported failed seller interaction is accepted without spend mutation and is emitted verbatim as untrusted audit evidence.
 Flow: `sync_plans → check_governance → report_plan_outcome → get_plan_audit_logs`
+
+**Governance requires human_override to lower human review on a re-sync** — Verifies that a re-sync cannot take a plan out of human review without a human_override artifact: lowering the flag by omitting it or by sending false is rejected with VALIDATION_ERROR and leaves the plan unchanged, and the same re-sync carrying human_override succeeds.
+Flow: `sync_plans`
 
 **Campaign governance — delivery monitoring with drift detection** — Governance agent monitors delivery, detects budget drift past thresholds, and triggers re-evaluation.
 Flow: `get_adcp_capabilities → sync_plans → check_governance → create_media_buy → report_plan_outcome → get_media_buy_delivery → check_governance → report_plan_adjustment → report_plan_outcome → report_plan_adjustment → report_plan_outcome → report_plan_adjustment → check_governance → report_plan_outcome → report_plan_adjustment`
@@ -1714,8 +1717,8 @@ Flow: `sync_accounts → get_products → create_media_buy → get_media_buys`
 **Seller-assigned account_id is a durable AccountRef for a buyer-declared account** — Provisions a fresh buyer-declared account, then verifies the returned account_id resolves the same account as its natural key is accepted as an AccountRef on an account-scoped task, and, as a SHOULD, comes back when the provisioning entry is sent again.
 Flow: `get_adcp_capabilities → sync_accounts → list_accounts → get_media_buys → sync_accounts`
 
-**Seller resolves targeting during discovery and persists inventory selection** — Verifies targeting-scoped discovery forecasts, future overlay support, sparse configured-product modifications, opaque product acceptance, and inventory targeting across create/update/readback.
-Flow: `get_products → create_media_buy → update_media_buy → get_media_buys → update_media_buy → create_media_buy → get_products → create_media_buy → update_media_buy → get_media_buys → update_media_buy → get_media_buys`
+**Seller resolves targeting during discovery and persists inventory selection** — Verifies targeting-scoped discovery forecasts, future overlay support, sparse configured-product modifications, opaque product acceptance, and inventory targeting across create/update/readback. Optional targeting dimensions are graded only when the seller declares or exhibits them.
+Flow: `get_products → get_adcp_capabilities → get_products → create_media_buy → update_media_buy → get_media_buys → get_products → update_media_buy → get_media_buys → get_products → create_media_buy → get_products → create_media_buy → update_media_buy → get_media_buys → get_products → create_media_buy → update_media_buy → get_media_buys → update_media_buy → create_media_buy → get_products → create_media_buy → get_products → create_media_buy → get_media_buys → get_products → create_media_buy → get_media_buys → get_products → create_media_buy → get_media_buys → get_products → create_media_buy → get_media_buys → get_products → create_media_buy → get_media_buys → get_products → create_media_buy → update_media_buy → get_media_buys → get_products → create_media_buy → get_products → create_media_buy → update_media_buy → get_media_buys`
 
 **Canceled buys retain recorded package identities and configuration** — Verifies that individual and whole-buy cancellation preserve the complete recorded package set, updated configuration, and earlier cancellation timestamp and party.
 Flow: `get_media_buys → update_media_buy → get_media_buys → update_media_buy → get_media_buys`
@@ -1971,7 +1974,7 @@ Flow: `get_adcp_capabilities → get_products → create_media_buy`
 **v3 envelope integrity — no legacy status fields** — v3 protocol envelopes MUST NOT carry task_status or response_status — v2 legacy field names that have no semantics in v3.
 Flow: `get_adcp_capabilities`
 
-**Release-precision version negotiation** — Sellers advertise supported releases on capabilities and echo the served release on every response.
+**Release-precision version negotiation** — Validates that get_adcp_capabilities advertises supported releases and echoes the served release. The spec asks for the echo on every response at SHOULD; only the capabilities echo is graded here.
 Flow: `get_adcp_capabilities`
 
 **Webhook emission — outbound webhook conformance (operation ID + signing + idempotency + sync silence)** — Any agent that emits webhooks MUST echo the caller-supplied operation_id in every payload, carry a stable idempotency_key across retries, avoid duplicate webhook side effects on request replay, and — when the buyer has not opted into the deprecated HMAC fallback — MUST sign deliveries under the RFC 9421 webhook profile. Sellers MUST NOT emit task webhooks for inline terminal responses; any future sync-completion notification mode would be explicit and capability-advertised. Graded by a runner hosting a webhook receiver during storyboard execution.

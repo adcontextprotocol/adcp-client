@@ -1,11 +1,11 @@
 /**
  * The identity33 validator compiles each tool schema in its own Ajv instance
- * with the draft overlays applied. AdCP 3.3.0 ships many tool schemas only in
+ * with the draft overlays applied. AdCP 3.3.7 ships many tool schemas only in
  * modular form (account/, brand/, governance/, collection/, ...), and those
  * name other documents by absolute `$ref`, starting with
  * `core/version-envelope.json`. 17.0.0 compiled them without those documents,
  * so every such call on an identity33 server threw
- * "can't resolve reference https://adcontextprotocol.org/schemas/3.3.0/core/version-envelope.json".
+ * "can't resolve reference https://adcontextprotocol.org/schemas/3.3.7/core/version-envelope.json".
  */
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -41,16 +41,16 @@ function identity33Server() {
   });
 }
 
-test('the 3.3 bundle is AdCP 3.3.0 and list_accounts is a modular schema with absolute refs', () => {
+test('the 3.3 bundle is AdCP 3.3.7 and list_accounts is a modular schema with absolute refs', () => {
   const document = getToolSchemaDocument('list_accounts', 'request', '3.3');
-  assert.equal(document.resolvedVersion, '3.3.0');
+  assert.equal(document.resolvedVersion, '3.3.7');
   assert.match(
     JSON.stringify(document.schema),
     /"\$ref":"https:\/\/adcontextprotocol\.org\/schemas\/3\.3\.0\/core\/version-envelope\.json"/
   );
 });
 
-test('an identity33 server validates a real 3.3.0 list_accounts call against the referenced documents', async t => {
+test('an identity33 server validates a real 3.3.7 list_accounts call against the referenced documents', async t => {
   const previousEnv = process.env.NODE_ENV;
   process.env.NODE_ENV = 'test';
   t.after(() => {
@@ -78,9 +78,9 @@ test('an identity33 server validates a real 3.3.0 list_accounts call against the
   assert.equal(invalid.structuredContent.adcp_error.field, 'pagination.max_results');
 });
 
-test('every modular 3.3.0 tool schema compiles in the identity33 validator', () => {
+test('every modular 3.3.7 tool schema compiles in the identity33 validator', () => {
   // Pre-bundled tool schemas are self-contained and always compiled; the
-  // modular ones are the 17.0.0 regression (58 of them in 3.3.0).
+  // modular ones are the 17.0.0 regression (58 of them in 3.3.7).
   const hasExternalRef = node =>
     !!node &&
     typeof node === 'object' &&
@@ -128,7 +128,7 @@ test('the dependency documents exclude bundled/ and mcp/ inside the bundle only'
   // A schema root that itself lives under directories named `mcp` and
   // `bundled` keeps every document.
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'adcp-identity33-root-'));
-  const root = path.join(parent, 'mcp', 'bundled', 'schemas-3.3.0');
+  const root = path.join(parent, 'mcp', 'bundled', 'schemas-3.3.7');
   fs.cpSync(path.resolve(__dirname, '../../schemas/cache', ADCP_VERSION), root, {
     recursive: true,
     filter: source => !['bundled', 'mcp', '_provenance.json'].includes(path.basename(source)),

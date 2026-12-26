@@ -11,7 +11,7 @@ import { SyncCreativesResponseStrictSchema } from '../validation/sync-creatives'
 import { isPre31AdcpVersion } from './adcp-version-config';
 import { omitsEnvelopeStatusForRelease } from './envelope-status-compat';
 import { GetReportingStatusResponseCurrentSchema } from './reporting-status-response';
-import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import { ADCP_FINAL_MINOR_BY_MAJOR, ADCP_VERSION, parseAdcpMajorVersion, toReleasePrecisionVersion } from '../version';
 import { cacheResponseSchemas } from './response-schema-cache';
 
 function declaresLegacy30xPayload(response: Record<string, unknown>): boolean {
@@ -37,6 +37,19 @@ export function prepareResponseForSchemaValidation(
 ): unknown {
   if (data == null || typeof data !== 'object' || Array.isArray(data)) return data;
 
+  // The generated schemas follow the SDK's pin. A payload from an older major
+  // spells some fields differently there, so show the judging schema the
+  // newer major's names (a 3.x `created_date` as 4.0's `created_at`).
+  const served = (data as { adcp_version?: unknown }).adcp_version;
+  const servedMajor = parseAdcpMajorVersion(typeof served === 'string' ? served : (responseAdcpVersion ?? ''));
+  const finalMinor = ADCP_FINAL_MINOR_BY_MAJOR[servedMajor];
+  if (finalMinor !== undefined && servedMajor === parseAdcpMajorVersion(schemaVersion) - 1) {
+    const { convertResponse } = require('../adapters/version') as typeof import('../adapters/version');
+    data = convertResponse(toolName, data, {
+      fromVersion: `${servedMajor}.${finalMinor}`,
+      toVersion: schemaVersion,
+    }).data;
+  }
   const response = data as Record<string, unknown>;
   // Legacy 3.0 sellers commonly echoed the SDK/bundle's full semver. Current
   // envelopes correctly require release precision, so normalize only this

@@ -12,7 +12,7 @@ import { readFileSync, readdirSync, existsSync, statSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { loadStoryboardFile } from './loader';
 import { parseStoryboardYaml } from './yaml-cache';
-import { ADCP_VERSION } from '../../version';
+import { ADCP_VERSION, LATEST_STABLE_ADCP_VERSION } from '../../version';
 import { ADCPError } from '../../errors';
 import { isAdcpVersionSupported } from '../../utils/adcp-version-config';
 import { hasSchemaBundle, resolveBundleKey } from '../../validation/schema-loader';
@@ -245,7 +245,7 @@ function readAdcpVersion(): string {
   // Compile-time ADCP_VERSION from src/lib/version.ts is the single source of truth
   // at runtime. scripts/sync-schemas.ts still reads the text file — sync-version.ts
   // keeps them aligned so the cache directory the lib expects matches what sync wrote.
-  return ADCP_VERSION;
+  return LATEST_STABLE_ADCP_VERSION;
 }
 
 function complianceMissingMessage(what: string, path: string): string {
@@ -418,7 +418,7 @@ function schemaRootCandidatesForComplianceDir(complianceDir: string, adcpVersion
   const add = (candidate: string) => candidates.add(candidate);
 
   for (const packageRoot of packageRoots) {
-    addVersionedSchemaRoots(packageRoot, adcpVersion ?? ADCP_VERSION, add);
+    addVersionedSchemaRoots(packageRoot, adcpVersion ?? LATEST_STABLE_ADCP_VERSION, add);
   }
   if (adcpVersion === undefined) {
     for (const packageRoot of packageRoots) {
@@ -744,7 +744,7 @@ function complianceScope(options: ResolveOptions): ComplianceScope {
   const inventory = customRoot ? customComplianceInventory(dir) : null;
   const key = JSON.stringify([
     dir,
-    options.version ?? ADCP_VERSION,
+    options.version ?? LATEST_STABLE_ADCP_VERSION,
     schemaRoot ? resolve(schemaRoot) : null,
     options.hostedStableLineAlias ?? null,
     stamp?.mtimeMs ?? null,

@@ -31,14 +31,34 @@ function validate(
     ];
     return false;
   }
-  if (Array.isArray(metadata.unique_by) && Array.isArray(data)) {
+  const duplicate = (entries: Array<[string, unknown]>, fields: unknown[]): string | undefined => {
     const seen = new Set<string>();
-    for (const [index, entry] of data.entries()) {
+    for (const [suffix, entry] of entries) {
       if (!record(entry)) continue;
-      const key = canonicalize(metadata.unique_by.map(field => entry[String(field)] ?? null));
-      if (seen.has(key)) return fail(`/${index}`, 'reference identities must be unique');
+      const key = canonicalize(fields.map(field => entry[String(field)] ?? null));
+      if (seen.has(key)) return suffix;
       seen.add(key);
     }
+    return undefined;
+  };
+  const items = (list: unknown, prefix = ''): Array<[string, unknown]> =>
+    Array.isArray(list) ? list.map((entry, index) => [`${prefix}/${index}`, entry]) : [];
+  if (Array.isArray(metadata.unique_by)) {
+    const at = duplicate(items(data), metadata.unique_by);
+    if (at !== undefined) return fail(at, 'reference identities must be unique');
+  }
+  // AdCP 4.0 spells the same rule `unique_items: [{ key, arrays? }]`; `arrays`
+  // names the lists of an object that share one key space.
+  for (const rule of Array.isArray(metadata.unique_items) ? metadata.unique_items : []) {
+    if (!record(rule) || !Array.isArray(rule.key)) continue;
+    const entries = Array.isArray(rule.arrays)
+      ? rule.arrays.flatMap(name => (record(data) ? items(data[String(name)], `/${pointer(String(name))}`) : []))
+      : items(data);
+    const at = duplicate(entries, rule.key);
+    if (at === undefined) continue;
+    // A single key names the field at fault; a composite one, the entry.
+    const field = rule.key.length === 1 ? `/${pointer(String(rule.key[0]))}` : '';
+    return fail(`${at}${field}`, 'reference identities must be unique');
   }
   // This synchronous snapshot comparator cannot re-resolve third-party
   // definitions. Refuse pins rather than certify stale source digests.

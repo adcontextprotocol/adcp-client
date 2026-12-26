@@ -9,7 +9,7 @@ export const LIBRARY_VERSION = '18.0.0-beta.6';
 /**
  * AdCP specification version this library is built for
  */
-export const ADCP_VERSION = '3.3.0';
+export const ADCP_VERSION = '4.0.0-beta.1';
 
 /**
  * AdCP major version sent with every request (adcp_major_version field).
@@ -17,7 +17,15 @@ export const ADCP_VERSION = '3.3.0';
  * VERSION_UNSUPPORTED if the version is not in range. Derived from
  * `ADCP_VERSION`; a per-instance pin sends its own major instead.
  */
-export const ADCP_MAJOR_VERSION = 3;
+export const ADCP_MAJOR_VERSION = 4;
+
+/**
+ * The newest stable AdCP release this library carries: `ADCP_VERSION` itself,
+ * or the last GA release before it while the pin is a prerelease. A peer that
+ * gives no evidence of its release is spoken to in this one, because only a
+ * peer that lists a prerelease can be expected to understand it.
+ */
+export const LATEST_STABLE_ADCP_VERSION: string = '3.3.7';
 
 /**
  * The final minor of each closed AdCP major: AdCP 3 ends at 3.3, and the next
@@ -106,6 +114,15 @@ export const COMPATIBLE_ADCP_VERSIONS = [
   '3.2.8',
   '3.3.0',
   '3.3',
+  '3.3.1',
+  '3.3.2',
+  '3.3.3',
+  '3.3.4',
+  '3.3.5',
+  '3.3.6',
+  '3.3.7',
+  '4.0.0-beta.1',
+  '4.0-beta.1',
 ] as const;
 
 /**
@@ -123,9 +140,9 @@ export type AdcpVersion = (typeof COMPATIBLE_ADCP_VERSIONS)[number];
  */
 export const VERSION_INFO = {
   library: '18.0.0-beta.6',
-  adcp: '3.3.0',
+  adcp: '4.0.0-beta.1',
   compatibleVersions: COMPATIBLE_ADCP_VERSIONS,
-  generatedAt: '2026-12-26T07:43:30.243Z',
+  generatedAt: '2026-12-26T03:56:06.799Z',
 } as const;
 
 /**

@@ -261,7 +261,7 @@ export class LegacyContentStandardsAdapter implements LegacyIContentStandardsAda
       },
       results: request.records.map(record => ({
         record_id: record.record_id,
-        verdict: 'pass' as const,
+        verdict: 'passed' as const,
       })),
       context: request.context,
     };

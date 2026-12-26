@@ -54,7 +54,7 @@ import { InMemoryReplayStore, type ReplayStore } from '../../signing/replay';
 import { InMemoryRevocationStore, type RevocationStore } from '../../signing/revocation';
 import type { RequestLike } from '../../signing/canonicalize';
 import { getSchemaDocumentByRef, getSchemaValidatorByRef } from '../../validation/schema-loader';
-import { ADCP_VERSION } from '../../version';
+import { LATEST_STABLE_ADCP_VERSION } from '../../version';
 import { ConfigurationError } from '../../errors';
 
 const RUN_STATE_REPLAY_KEY = '__webhook_signing_replay_store';
@@ -573,7 +573,12 @@ export async function executeWebhookAssertionStep(
   } else
     switch (step.task) {
       case 'expect_webhook': {
-        const outcome = await runExpectWebhook(step, filter, receiver, options.adcpVersion ?? ADCP_VERSION);
+        const outcome = await runExpectWebhook(
+          step,
+          filter,
+          receiver,
+          options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
+        );
         validations = outcome.validations;
         passed = outcome.passed;
         let changeKey: string | undefined;

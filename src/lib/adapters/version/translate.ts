@@ -21,9 +21,11 @@ import { ADCP_FINAL_MINOR_BY_MAJOR } from '../../version';
 import { adcpMinorLine, parseAdcpRelease } from './negotiate';
 import {
   createListingRenameReport,
+  isAdcp4OrLater,
   listingRenameDrift,
   listingVocabularyForRelease,
   renameListingVocabulary,
+  toArrayAssetSlots,
 } from './listing-renames-4-0';
 import { applyReleaseRenames } from './renames';
 import { projectSchemaPayload, projectToolPayload, type ProjectionDrop } from './schema-projection';
@@ -211,6 +213,19 @@ function renameStep(
     renamed.value = renameListingVocabulary(renamed.value, vocabulary, report);
     const drift = listingRenameDrift(report, vocabulary);
     if (drift) drifts.push({ ...drift, message: `${toolName}: ${drift.message}`, fromVersion, toVersion });
+  }
+  if (mode === 'up' && isAdcp4OrLater(toVersion) && !isAdcp4OrLater(fromVersion)) {
+    // 3.x lets a creative asset slot hold one asset; 4.0 defines only the list.
+    const wrapped = toArrayAssetSlots(renamed.value);
+    if (wrapped !== renamed.value) {
+      renamed.value = wrapped;
+      drifts.push({
+        type: 'single_value_wrapped',
+        message: `${toolName}: AdCP ${adcpMinorLine(toVersion) ?? toVersion} defines creative asset slots as arrays; single assets were wrapped.`,
+        fromVersion,
+        toVersion,
+      });
+    }
   }
   if (renamed.moved.length === 0) return renamed.value;
   drifts.push({

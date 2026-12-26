@@ -71,7 +71,7 @@ import { getSignedRequestRejection } from './signedRequestRejection';
 import { isLikelyPrivateUrl } from '../net';
 import { validateAgentUrl } from '../validation';
 import { withSpan } from '../observability/tracing';
-import { ADCP_MAJOR_VERSION, ADCP_VERSION, parseAdcpMajorVersion } from '../version';
+import { LATEST_STABLE_ADCP_VERSION, parseAdcpMajorVersion } from '../version';
 import { ConfigurationError } from '../errors';
 import { resolveBundleKey, toReleasePrecisionWire, validateAdcpVersionWire } from '../validation/schema-loader';
 import { buildAgentSigningContext, CAPABILITY_OP, ensureCapabilityLoaded } from '../signing/client';
@@ -119,7 +119,7 @@ function hasStaticAgentCredentials(agent: AgentConfig, authToken: string | undef
 
 /**
  * Derive the wire-level `adcp_major_version` integer from a caller-supplied
- * pin. Returns the SDK default when no pin is provided; throws on a pin
+ * pin. Returns the newest stable release's major when no pin is provided; throws on a pin
  * that doesn't parse so misuse surfaces at the factory boundary instead
  * of silently emitting the SDK's major.
  *
@@ -128,7 +128,7 @@ function hasStaticAgentCredentials(agent: AgentConfig, authToken: string | undef
  * `resolveAdcpVersion` — one shape for all pin-misuse paths.
  */
 function resolveWireMajor(adcpVersion: string | undefined): number {
-  if (adcpVersion === undefined) return ADCP_MAJOR_VERSION;
+  if (adcpVersion === undefined) return parseAdcpMajorVersion(LATEST_STABLE_ADCP_VERSION);
   const parsed = parseAdcpMajorVersion(adcpVersion);
   if (!Number.isFinite(parsed)) {
     throw new ConfigurationError(
@@ -184,7 +184,7 @@ function buildVersionEnvelope(
 ): Record<string, unknown> {
   if (serverVersion === 'v2') throw new VersionUnsupportedError('request', 'version', 'v2');
   const wireMajor = resolveWireMajor(adcpVersion);
-  const bundleKey = resolveBundleKey(adcpVersion ?? ADCP_VERSION);
+  const bundleKey = resolveBundleKey(adcpVersion ?? LATEST_STABLE_ADCP_VERSION);
   if (!bundleSupportsAdcpVersionField(bundleKey)) {
     return { adcp_major_version: wireMajor };
   }
@@ -229,7 +229,8 @@ function bridgeToWireRelease(
   mode: VersionEnvelopeMode,
   fallbackRelease: string | undefined
 ): Record<string, unknown> {
-  const release = typeof args.adcp_version === 'string' ? args.adcp_version : (fallbackRelease ?? ADCP_VERSION);
+  const release =
+    typeof args.adcp_version === 'string' ? args.adcp_version : (fallbackRelease ?? LATEST_STABLE_ADCP_VERSION);
   let bridged = renameListingVocabulary(args, listingVocabularyForRelease(release));
   if (isAdcp4OrLater(release)) {
     bridged = toArrayAssetSlots(bridged);
@@ -675,7 +676,7 @@ export class ProtocolClient {
           tool: toolName,
           taskType: toolName,
           // Same pin as the signing context below.
-          adcpVersion: wireAdcpVersion ?? adcpVersion ?? ADCP_VERSION,
+          adcpVersion: wireAdcpVersion ?? adcpVersion ?? LATEST_STABLE_ADCP_VERSION,
           ...transportActivityContext,
           onTransportActivity,
         },
@@ -738,7 +739,7 @@ export class ProtocolClient {
               // triggers cache priming for any other op on agents with
               // `request_signing` configured.
               const signingContext = buildAgentSigningContext(agent, {
-                adcpVersion: wireAdcpVersion ?? adcpVersion ?? ADCP_VERSION,
+                adcpVersion: wireAdcpVersion ?? adcpVersion ?? LATEST_STABLE_ADCP_VERSION,
               });
               if (signingContext && toolName !== CAPABILITY_OP) {
                 await ensureCapabilityLoaded(agent, signingContext, primeArgs =>

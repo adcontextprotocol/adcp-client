@@ -1,7 +1,7 @@
 import { AdcpError } from '../../server/decisioning/async-outcome';
 import { getToolSchemaDocument } from '../../validation/schema-loader';
 import { resolveAdcpVersion } from '../../utils/adcp-version-config';
-import { ADCP_VERSION, toReleasePrecisionVersion } from '../../version';
+import { LATEST_STABLE_ADCP_VERSION, toReleasePrecisionVersion } from '../../version';
 
 /** Preserve the selected reporting contract when helpers are used outside the framework dispatcher. */
 export function withReportingResponseVersion<TRequest, TContext, TResponse extends object>(
@@ -11,7 +11,8 @@ export function withReportingResponseVersion<TRequest, TContext, TResponse exten
   return async (request, context) => {
     const served = (context as { servedAdcpVersion?: unknown } | null)?.servedAdcpVersion;
     const requested = (request as { adcp_version?: unknown } | null)?.adcp_version;
-    const candidate = typeof served === 'string' ? served : typeof requested === 'string' ? requested : ADCP_VERSION;
+    const candidate =
+      typeof served === 'string' ? served : typeof requested === 'string' ? requested : LATEST_STABLE_ADCP_VERSION;
     let version: string;
     try {
       version = resolveAdcpVersion(candidate);

@@ -40,6 +40,7 @@
  */
 
 import type { GetAdCPCapabilitiesResponse } from '../types/tools.generated';
+import type { Adcp3ValidActions } from '../types/adcp-3x-fields';
 import type { GetMediaBuyDeliveryResponse } from '../types/tools.generated';
 import type { RequireCacheScopeWhenProducts, ServerPayload } from '../types/server-payload';
 import { validActionsForStatus } from './media-buy-helpers';
@@ -382,7 +383,10 @@ export function productsResponse(
  *   `status` is provided but `valid_actions` is not
  */
 /** @deprecated v6: `createAdcpServerFromPlatform` constructs wire responses from typed platform returns. Direct use is for v5 raw-handler adopters mid-migration only. */
-export function mediaBuyResponse(data: ServerPayload<CreateMediaBuySuccess>, summary?: string): McpToolResponse {
+export function mediaBuyResponse(
+  data: ServerPayload<CreateMediaBuySuccess> & Adcp3ValidActions,
+  summary?: string
+): McpToolResponse {
   assertNoTopLevelSetup(data, 'mediaBuyResponse');
   const withDefaults = { ...stripMediaBuyWriteOnlyFields(data) };
   const legacyStatus = (withDefaults as typeof withDefaults & { status?: unknown }).status;
@@ -456,7 +460,10 @@ export function listCreativeFormatsResponse(
  * `valid_actions` from `validActionsForStatus()`.
  */
 /** @deprecated v6: `createAdcpServerFromPlatform` constructs wire responses from typed platform returns. Direct use is for v5 raw-handler adopters mid-migration only. */
-export function updateMediaBuyResponse(data: ServerPayload<UpdateMediaBuySuccess>, summary?: string): McpToolResponse {
+export function updateMediaBuyResponse(
+  data: ServerPayload<UpdateMediaBuySuccess> & Adcp3ValidActions,
+  summary?: string
+): McpToolResponse {
   assertNoTopLevelSetup(data, 'updateMediaBuyResponse');
   const withDefaults = { ...stripBusinessEntityBank(data, 'invoice_recipient') };
   const legacyStatus = (withDefaults as typeof withDefaults & { status?: unknown }).status;
@@ -892,10 +899,15 @@ export function acquireRightsRejected(
  */
 /** @deprecated v6: `createAdcpServerFromPlatform` constructs wire responses from typed platform returns. Direct use is for v5 raw-handler adopters mid-migration only. */
 export function updateRightsResponse(data: ServerPayload<UpdateRightsResponse>, summary?: string): McpToolResponse {
+  // AdCP 3 calls `effective_at` `implementation_date`.
+  const effectiveAt =
+    'errors' in data
+      ? undefined
+      : (data.effective_at ?? (data as { implementation_date?: string | null }).implementation_date);
   const defaultSummary =
     'errors' in data
       ? 'Rights update error'
-      : data.implementation_date == null
+      : effectiveAt == null
         ? `Rights ${data.rights_id} update pending approval`
         : `Rights ${data.rights_id} updated`;
   return {

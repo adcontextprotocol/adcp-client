@@ -8,7 +8,7 @@ import type {
   SkipReason,
 } from './types';
 import { schemaToArbitrary } from './schemaArbitrary';
-import { ADCP_VERSION, parseAdcpMajorVersion, toReleasePrecisionVersion } from '../version';
+import { LATEST_STABLE_ADCP_VERSION, parseAdcpMajorVersion, toReleasePrecisionVersion } from '../version';
 import { loadRequestSchema, type ConformanceSchemaOptions } from './schemaLoader';
 import { evaluate, prepareResponseValidator } from './oracle';
 
@@ -173,7 +173,7 @@ export function prepareConformanceProbeRequest(
   request: Record<string, unknown>,
   options: Pick<RunnerOptions, 'adcpVersion' | 'fixtures'>
 ): Record<string, unknown> {
-  const adcpVersion = options.adcpVersion ?? ADCP_VERSION;
+  const adcpVersion = options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION;
   const versionedRequest = {
     ...request,
     ...('adcp_version' in request && { adcp_version: toReleasePrecisionVersion(adcpVersion) }),

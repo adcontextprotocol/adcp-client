@@ -61,6 +61,14 @@ export type ListingDiscoveryMode = 'brief' | LegacyListedBuyingMode | ListedBuyi
 /** Which release's names a payload carries. */
 export type ListingVocabulary = 'legacy' | 'listed';
 
+/**
+ * The names the SDK's generated types use. Server handlers are compiled
+ * against those types, so they see these names whatever schema root a host
+ * registers for the release. `src/type-tests/listing-rename-bridge.type-test.ts`
+ * fails when the types move to the other names; change it here then.
+ */
+export const GENERATED_LISTING_VOCABULARY: ListingVocabulary = 'legacy';
+
 /** A field renamed between AdCP 3.3 and 4.0. */
 export interface ListingFieldRename {
   readonly legacy: string;

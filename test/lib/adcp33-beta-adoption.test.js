@@ -224,7 +224,6 @@ test('a 3.3 buyer negotiates down to a 3.2-only seller', async t => {
 test('a buyer pinned to the 3.3 bundle negotiates 3.3 and sends typed request_account changes', async t => {
   const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
   const { z } = require('zod');
-  assert.equal(ADCP_VERSION, '3.3.0');
   const requests = [];
   const seller = new McpServer({ name: 'AdCP 3.3 beta seller', version: '1.0.0' });
   seller.registerTool('get_adcp_capabilities', { inputSchema: { adcp_version: z.string().optional() } }, async () => ({

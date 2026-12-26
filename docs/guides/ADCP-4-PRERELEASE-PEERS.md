@@ -1,15 +1,17 @@
 # Talking to AdCP 4.0 prerelease agents
 
-`@adcp/sdk` 18.x is generated from AdCP 3.3.0 and stays pinned to it: SDK
-releases are generated only from signed AdCP bundles. AdCP 4.0 renames part of
-the 3.x vocabulary and changes some wire shapes, so 18.0.0-beta.5 and later ship
-a hand-written bridge for what a 4.0 prerelease agent speaks.
+`@adcp/sdk` 18.x is generated from the signed AdCP 4.0.0-beta.1 bundle. A client
+or server that names no release still speaks AdCP 3.x, because a peer that lists
+no prerelease cannot be expected to understand one. AdCP 4.0 also renames part of
+the 3.x vocabulary in a later prerelease, which the SDK bridges by hand until its
+pin reaches that release.
 
 ## What a 3.x user sees
 
-Nothing changes. Requests to a 3.x seller carry exactly the fields and values
-they carried before, and responses are read the same way. The generated types
-are still 3.3.
+Requests to a 3.x seller go out in the release it lists, 3.3 when it gives no
+evidence, and its answers are validated against that release. The generated types
+are 4.0.0-beta.1, so fields 4.0 removed (`format_ids`, `valid_actions`,
+`implementation_date`, ...) are no longer in the TypeScript types.
 
 ## The renames the bridge covers
 
@@ -72,7 +74,7 @@ is the same as `if_wholesale_feed_version`. The widened types are
 `GetSignalsRequest` from the root). Use `isListedMode(mode)` to test for the
 listed mode under either name.
 
-A client whose own release uses the 3.x names (3.3, unless it pins
+A client whose own release uses the 3.x names (4.0.0-beta.1, unless it pins
 `adcpVersion`) reads an answer from a release that uses the 4.0 names in the 3.x
 ones: `listing_version` arrives as `result.data.wholesale_feed_version`, and
 `buying_modes: ['listed']` as `capabilities.buyingModes` containing `'wholesale'`.
@@ -127,7 +129,7 @@ name per field), `media_buy.buying_modes` and `signals.discovery_modes` may
 contain `'listed'`, and a `DecisioningPlatform` may declare
 `capabilities.buyingModes: ['brief', 'listed']`.
 
-A handler always sees a request in the names of the SDK's own types, 3.3 today,
+A handler always sees a request in the names of the SDK's own types, 4.0.0-beta.1 today,
 so `buying_mode: 'listed'` and `if_listing_version` reach it as `'wholesale'` and
 `if_wholesale_feed_version` whatever release the caller speaks. Handlers may answer in either vocabulary (`listing_version` or `wholesale_feed_version`);
 each caller receives the names of its release, and `tools/list` advertises the

@@ -27,6 +27,9 @@ import type { VersionAdapter } from './types';
 import { v30Adapters } from './3.0/index';
 import { v31Adapters } from './3.1/index';
 import { v32Adapters } from './3.2/index';
+import { v33Adapters } from './3.3/index';
+import { RELEASE_RENAMES_4_0 } from './release-renames-4-0';
+import { registerReleaseRenameMap } from './renames';
 import {
   convertRequestFromRelease,
   convertRequestToRelease,
@@ -44,6 +47,7 @@ export {
   advertisesExactAdcpRelease,
   capabilityDiscoveryEnvelope,
   negotiateAdcpRelease,
+  negotiateDefaultAdcpRelease,
   isNegotiationFailure,
   parseAdcpRelease,
   adcpMinorLine,
@@ -81,7 +85,8 @@ export type {
   ListingVocabulary,
   ListingVocabularyOptions,
 } from './listing-renames-4-0';
-export type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
+export type { ReleaseFieldRename, ReleaseRenameMap, ReleaseValueRename } from './renames';
+export { RELEASE_RENAMES_4_0 } from './release-renames-4-0';
 export type { ProjectionDrop, ProjectionResult } from './schema-projection';
 
 const REGISTRY = new Map<string, ReadonlyMap<string, VersionAdapter>>();
@@ -93,6 +98,8 @@ function register(version: string, adapters: ReadonlyArray<VersionAdapter>): voi
 register('3.0', v30Adapters);
 register('3.1', v31Adapters);
 register('3.2', v32Adapters);
+register('3.3', v33Adapters);
+registerReleaseRenameMap(RELEASE_RENAMES_4_0);
 
 /**
  * Look up the version adapter for a given (adapterKey, toolName) pair.

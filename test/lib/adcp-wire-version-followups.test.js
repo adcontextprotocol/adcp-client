@@ -78,8 +78,8 @@ describe('resolveBundleKey accepts release-precision pins', () => {
   test('non-matching release-precision pin returns false', () => {
     // No cached directory has prerelease tag starting with `nomatch`.
     assert.strictEqual(hasSchemaBundle('98.0-nomatch'), false);
-    // No 4.x prerelease cached.
-    assert.strictEqual(hasSchemaBundle('4.0-beta'), false);
+    // No 4.x release candidate cached.
+    assert.strictEqual(hasSchemaBundle('4.0-rc'), false);
   });
 });
 

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ADCP_VERSION } from '../../version';
+import { LATEST_STABLE_ADCP_VERSION } from '../../version';
 import { getRequestSchemaEntityPaths, type SchemaEntityPath } from '../../validation/schema-loader';
 import { productCanonicalFormatSatisfies } from './canonical-format-satisfaction';
 import {
@@ -767,7 +767,7 @@ export function applyFixtureBindingsToRequest(
   request: Record<string, unknown>,
   toolName: string,
   bindings: FixtureBindingRegistry | undefined,
-  version: string = ADCP_VERSION,
+  version: string = LATEST_STABLE_ADCP_VERSION,
   entityPaths?: readonly SchemaEntityPath[]
 ): Record<string, unknown> {
   if (!bindings) return request;

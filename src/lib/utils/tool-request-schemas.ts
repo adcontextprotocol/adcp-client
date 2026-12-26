@@ -42,7 +42,6 @@ type CreateMediaBuyToolRequestKey =
   | 'adcp_major_version'
   | 'governance_context'
   | 'idempotency_key'
-  | 'plan_id'
   | 'account'
   | 'proposal_id'
   | 'opportunity'

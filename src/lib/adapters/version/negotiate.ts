@@ -11,6 +11,7 @@
 import type { VersionEnvelopeMode } from '../../protocols';
 import type { AdcpCapabilities } from '../../utils/capabilities';
 import { hasSchemaBundle } from '../../validation/schema-loader';
+import { ADCP_VERSION, LATEST_STABLE_ADCP_VERSION } from '../../version';
 
 export interface ParsedAdcpRelease {
   major: number;
@@ -55,7 +56,12 @@ export type AdcpNegotiationSource =
   /** No `supported_versions`; the release the seller served on discovery. */
   | 'served_version'
   /** A declared AdCP 3 seller with no release metadata predates 3.1. */
-  | 'legacy_v3';
+  | 'legacy_v3'
+  /**
+   * No evidence of the seller's release, and the client did not choose its
+   * prerelease pin: speak the newest stable release.
+   */
+  | 'stable_default';
 
 export interface NegotiatedAdcpRelease {
   /**
@@ -182,6 +188,26 @@ export function negotiateAdcpRelease(
     return { version: '3.0', source: 'legacy_v3', downgraded: true };
   }
   return client.prerelease ? { reason: 'no_common_version', advertised: [] } : undefined;
+}
+
+/**
+ * {@link negotiateAdcpRelease} for a client that configured no `adcpVersion`.
+ *
+ * While the SDK's own pin is a prerelease, such a client did not opt into it,
+ * so a seller that gives no evidence of its release is spoken to in the newest
+ * stable one, as an SDK pinned to that release would. A client that pins a
+ * prerelease itself still fails closed.
+ */
+export function negotiateDefaultAdcpRelease(
+  capabilities: NegotiationCapabilities | undefined
+): NegotiatedAdcpRelease | AdcpNegotiationFailure | undefined {
+  const negotiated = negotiateAdcpRelease(ADCP_VERSION, capabilities);
+  if (LATEST_STABLE_ADCP_VERSION === ADCP_VERSION) return negotiated;
+  const noEvidence =
+    negotiated === undefined ||
+    (isNegotiationFailure(negotiated) ? negotiated.advertised.length === 0 : negotiated.source === 'legacy_v3');
+  if (!noEvidence) return negotiated;
+  return { version: adcpMinorLine(LATEST_STABLE_ADCP_VERSION)!, source: 'stable_default', downgraded: true };
 }
 
 /**

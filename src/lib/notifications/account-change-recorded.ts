@@ -5,6 +5,7 @@ export type { AccountChangeRecordedWebhook } from '../types/core.generated';
 import type { AdvisoryThroughCursor } from '../client/account-change-cursor';
 import { getSchemaValidatorByRef } from '../validation/schema-loader';
 import { assertAccountChangeJsonSize } from '../client/account-change-json';
+import { LATEST_STABLE_ADCP_VERSION } from '../version';
 
 export type AccountChangeNotificationErrorCode =
   | 'account_change_body_malformed'
@@ -77,7 +78,7 @@ export function parseAccountChangeNotification(
   } catch {
     throw new AccountChangeNotificationError('account_change_body_malformed', '$');
   }
-  const validator = getSchemaValidatorByRef('core/account-change-recorded-webhook.json');
+  const validator = getSchemaValidatorByRef('core/account-change-recorded-webhook.json', LATEST_STABLE_ADCP_VERSION);
   if (!validator) throw new ConfigurationError('Bundled account.change_recorded schema is unavailable.', 'schemas');
   if (!validator(parsed)) {
     throw new AccountChangeNotificationError(

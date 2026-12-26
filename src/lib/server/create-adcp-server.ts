@@ -21,6 +21,7 @@ import { projectErrorsForRelease } from './error-release-projection';
 import { convertErrorToRelease } from '../adapters/version/translate';
 import {
   LISTING_RENAMES_4_0,
+  GENERATED_LISTING_VOCABULARY,
   createListingRenameReport,
   listingRenameDrift,
   listingVocabularyForRelease,
@@ -331,7 +332,8 @@ import { registerSignedRequestTransportGuard } from './signed-request-transport'
 import type { ReplayStore } from '../signing/replay';
 import type { RevocationStore } from '../signing/revocation';
 import type { ContentDigestPolicy } from '../signing/types';
-import { ADCP_VERSION, LIBRARY_VERSION } from '../version';
+import { ADCP_VERSION, LATEST_STABLE_ADCP_VERSION, LIBRARY_VERSION } from '../version';
+import type { Adcp3MajorVersions } from '../types/adcp-3x-fields';
 
 // Type-only imports for AdcpToolMap handler signatures (z.input<typeof ...>)
 import type {
@@ -5831,7 +5833,25 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     responseEnhancer,
     structuredContentTextFallback = 'always',
   } = config;
-  const capConfig = normalizeListingCapabilityConfig(configuredCapabilities);
+  // A prerelease of a new major does not replace the stable releases. A server
+  // on such a pin that lists no releases of its own keeps serving the stable
+  // major's callers beside it, and answers a request that names no release in
+  // the stable one: only a caller of an older release omits it.
+  const servesStableByDefault =
+    parseAdcpMajorVersion(configuredAdcpVersion ?? (config.identity33 ? '3.3' : ADCP_VERSION)) >
+      parseAdcpMajorVersion(LATEST_STABLE_ADCP_VERSION) &&
+    !configuredCapabilities?.supported_versions?.length &&
+    !configuredCapabilities?.major_versions?.length;
+  const capConfig = normalizeListingCapabilityConfig(
+    servesStableByDefault
+      ? {
+          ...configuredCapabilities,
+          major_versions: [
+            ...new Set([parseAdcpMajorVersion(LATEST_STABLE_ADCP_VERSION), parseAdcpMajorVersion(ADCP_VERSION)]),
+          ],
+        }
+      : configuredCapabilities
+  );
   if (
     capConfig?.major_versions?.some(major => major < 3) ||
     capConfig?.supported_versions?.some(version => parseAdcpMajorVersion(version) < 3)
@@ -5962,7 +5982,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   }
   const configuredDefaultVersion =
     configuredDefaultAdcpVersion === undefined
-      ? undefined
+      ? servesStableByDefault
+        ? LATEST_STABLE_ADCP_VERSION
+        : undefined
       : resolveAdcpVersion(configuredDefaultAdcpVersion, 'defaultAdcpVersion');
   const maximumRelease = parseAdcpRelease(adcpVersion);
   const requestedDefaultRelease =
@@ -8573,11 +8595,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // Handlers are written against the SDK's types, so they see the
           // listing names of the release those are generated from, whatever
           // the pinned release's schemas call them.
-          const handlerVocabulary = listingVocabularyForRelease(ADCP_VERSION);
           const inHandlerNames = <T>(value: T): T =>
-            listingVocabularyForRelease(adcpVersion) === handlerVocabulary
+            listingVocabularyForRelease(adcpVersion) === GENERATED_LISTING_VOCABULARY
               ? value
-              : renameListingVocabulary(value, handlerVocabulary);
+              : renameListingVocabulary(value, GENERATED_LISTING_VOCABULARY);
           const result =
             notificationFailureRows.size > 0 && handlerParams.accounts.length === 0
               ? { accounts: [], ...(params.dry_run === true && { dry_run: true }) }
@@ -10273,15 +10294,21 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           release => release.value
         )
       : undefined;
+  // `major_versions` is an AdCP 3 field: required there, removed in 4.0. It is
+  // built for every release and dropped below when a 4.x release is served.
+  const adcpBlock: GetAdCPCapabilitiesResponse['adcp'] & Adcp3MajorVersions = {
+    major_versions: capConfig?.major_versions ?? [3],
+    ...((advertisedSupportedVersions?.length ? { supported_versions: [...advertisedSupportedVersions] } : {}) as Pick<
+      GetAdCPCapabilitiesResponse['adcp'],
+      'supported_versions'
+    >),
+    idempotency: idempotencyCapability,
+    ...(capConfig?.capability_changes && { capability_changes: structuredClone(capConfig.capability_changes) }),
+    ...(capConfig?.principal && { principal: structuredClone(capConfig.principal) }),
+  };
   const capabilitiesData: GetAdCPCapabilitiesResponse = {
     status: 'completed',
-    adcp: {
-      major_versions: capConfig?.major_versions ?? [3],
-      ...(advertisedSupportedVersions?.length && { supported_versions: [...advertisedSupportedVersions] }),
-      idempotency: idempotencyCapability,
-      ...(capConfig?.capability_changes && { capability_changes: structuredClone(capConfig.capability_changes) }),
-      ...(capConfig?.principal && { principal: structuredClone(capConfig.principal) }),
-    },
+    adcp: adcpBlock,
     supported_protocols: protocols as GetAdCPCapabilitiesResponse['supported_protocols'],
   };
 
@@ -10769,9 +10796,11 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           }
         }
       }
+      if (selected !== undefined && selected.major > 3) {
+        delete (data.adcp as Adcp3MajorVersions).major_versions;
+      }
       if (selected !== undefined && selected.major < 3) {
-        delete (data.adcp as GetAdCPCapabilitiesResponse['adcp'] & { supported_versions?: string[] })
-          .supported_versions;
+        delete (data.adcp as { supported_versions?: string[] }).supported_versions;
         if (data.media_buy?.features !== undefined) {
           delete (data.media_buy.features as { canonical_creatives?: boolean }).canonical_creatives;
         }

@@ -14,7 +14,7 @@ import {
 import type { ContentDigestPolicy, VerifierCapability } from './types';
 import type { SignerKey } from './signer';
 import { containsWebhookAuthentication } from './webhook-auth-detection';
-import { ADCP_VERSION } from '../version';
+import { LATEST_STABLE_ADCP_VERSION } from '../version';
 import { requestSigningEncodingForVersion } from './content-digest';
 import { resolveRequestOperation } from './operation-resolution';
 import { parseStrictJson } from './agent-resolver/strict-json';
@@ -317,7 +317,7 @@ export function buildAgentSigningFetch(options: BuildAgentSigningFetchOptions): 
   // factory-call time.
   const explicitUpstream = options.upstream;
   const upstream: FetchLike = explicitUpstream ?? ((input, init) => defaultUpstream()(input, init));
-  const pinnedVersion = options.adcpVersion ?? ADCP_VERSION;
+  const pinnedVersion = options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION;
 
   // A Web Bot Auth signature is about to be required. Below 3.3 the profile
   // does not exist, so name the negotiated release before blaming the
@@ -510,7 +510,7 @@ export interface CreateAgentSignedFetchOptions {
  */
 export function createAgentSignedFetch(options: CreateAgentSignedFetchOptions): FetchLike {
   const cache = options.cache ?? defaultCapabilityCache;
-  const adcpVersion = options.adcpVersion ?? ADCP_VERSION;
+  const adcpVersion = options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION;
   const cacheKey = buildCapabilityCacheKey(options.sellerAgentUri, options.sellerAuthToken, undefined, adcpVersion);
   return buildAgentSigningFetch({
     signing: options.signing,

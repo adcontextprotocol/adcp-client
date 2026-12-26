@@ -25,7 +25,7 @@ import { resolveAccount, resolveBrand, validateResponseSchema, type TestClient }
 import type { TaskResult } from '../types';
 import type { DebugLogEntry } from '../../types/adcp';
 import { getValidator } from '../../validation/schema-loader';
-import { ADCP_VERSION } from '../../version';
+import { LATEST_STABLE_ADCP_VERSION } from '../../version';
 import { resolveCreativeFormatWireMode } from '../../v2/projection/creative-delivery';
 import { injectLegacyEnvelopeStatus } from '../../utils/envelope-status-compat';
 import { readExtractionPath, unwrapProtocolResponse } from '../../utils/response-unwrapper';
@@ -1079,7 +1079,7 @@ async function runDeclaredFixtureResolution(
             { scenario: call.scenario, params: call.params },
             'comply_test_controller',
             bindings,
-            options.adcpVersion ?? ADCP_VERSION
+            options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
           );
           const raw = await callControllerRaw(
             seedClient,
@@ -1709,7 +1709,7 @@ function describeDiscoverySchemaFailure(
   options: StoryboardRunOptions
 ): { error: string; schemaFailure?: { detail: string; schema_id: string; schema_url: string } } | undefined {
   try {
-    const version = options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION;
+    const version = options._serverAdcpVersion ?? options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION;
     const validator = getValidator('get_products', 'sync', version);
     let detail: string;
     if (validator) {
@@ -1750,7 +1750,7 @@ async function discoverProductCatalog(
     pagination: { max_results: 100 },
     ...(resolveCreativeFormatWireMode(
       options._profile?.raw_capabilities,
-      options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION
+      options._serverAdcpVersion ?? options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
     ) === 'canonical' && { ext: { adcp: { creative_wire: 'canonical' } } }),
   });
   return collectWholesaleProductPages(client, options, query);
@@ -1978,7 +1978,7 @@ export async function collectWholesaleProductPages(
     if (!result.success && wireResponse !== undefined && result._extraction_path !== 'error') {
       try {
         // The page as sent: it is judged in the names of the release graded.
-        const release = options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION;
+        const release = options._serverAdcpVersion ?? options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION;
         schemaData = unwrapProtocolResponse(wireResponse, undefined, options.protocol === 'a2a' ? 'a2a' : 'mcp', {
           listingVocabulary: listingVocabularyForRelease(release),
           listingRelease: release,
@@ -2013,8 +2013,11 @@ export async function collectWholesaleProductPages(
         !sellerRejected &&
         result.success && {
           strict_schema_validated:
-            getValidator('get_products', 'sync', options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION) !==
-            undefined,
+            getValidator(
+              'get_products',
+              'sync',
+              options._serverAdcpVersion ?? options.adcpVersion ?? LATEST_STABLE_ADCP_VERSION
+            ) !== undefined,
         }),
       ...(schemaCheck?.schemaFailure && { schemaFailure: schemaCheck.schemaFailure }),
     };

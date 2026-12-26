@@ -55,7 +55,13 @@ function isNonterminalTaskResult(result: unknown): boolean {
 import type { AccountReference, AgentConfig } from '../types';
 import { accountKeySites, naturalAccountKey, reducedFields, valueAt, withReducedKeyAt } from './account-reduction';
 import { ADCP_ENVELOPE_FIELDS } from '../types/adcp';
-import { parseAdcpMajorVersion, toReleasePrecisionVersion, type AdcpVersion } from '../version';
+import {
+  ADCP_VERSION,
+  LATEST_STABLE_ADCP_VERSION,
+  parseAdcpMajorVersion,
+  toReleasePrecisionVersion,
+  type AdcpVersion,
+} from '../version';
 import {
   isAdcpVersionSupported,
   isAdcpVersionAtLeast,
@@ -76,6 +82,7 @@ import {
   getVersionAdapter,
   isNegotiationFailure,
   negotiateAdcpRelease,
+  negotiateDefaultAdcpRelease,
   parseAdcpRelease,
   releaseDefinesTool,
   resolveAdapterKey,
@@ -2563,8 +2570,17 @@ export class SingleAgentClient {
     if (capabilities._synthetic) return false;
     if (this.declaresStableAccountIds(capabilities)) return true;
     const pinned = options?.wireAdcpVersion ?? this.config.wireAdcpVersion;
-    const negotiated = pinned === undefined ? negotiateAdcpRelease(this.resolvedAdcpVersion, capabilities) : undefined;
-    const release = pinned ?? (negotiated && !isNegotiationFailure(negotiated) ? negotiated.version : undefined);
+    const negotiated =
+      pinned !== undefined
+        ? undefined
+        : this.config.adcpVersion === undefined
+          ? negotiateDefaultAdcpRelease(capabilities)
+          : negotiateAdcpRelease(this.resolvedAdcpVersion, capabilities);
+    const release =
+      pinned ??
+      (negotiated && !isNegotiationFailure(negotiated) && negotiated.source !== 'stable_default'
+        ? negotiated.version
+        : undefined);
     return isAdcpVersionAtLeast(release, ACCOUNT_ID_REFERENCE_MIN_ADCP_VERSION);
   }
 
@@ -2895,6 +2911,7 @@ export class SingleAgentClient {
       governance: config.governance,
       adcpVersion: this.resolvedAdcpVersion,
       ...(config.wireAdcpVersion !== undefined && { wireAdcpVersion: config.wireAdcpVersion }),
+      ...(this.unpinnedWireRelease !== undefined && { defaultWireAdcpVersion: this.unpinnedWireRelease }),
       ...(config.versionEnvelope !== undefined && { versionEnvelope: config.versionEnvelope }),
       transport: config.transport,
       resolveTaskStatusTool: async (pollAgent, options) => {
@@ -2902,7 +2919,7 @@ export class SingleAgentClient {
           pollAgent.id === this.normalizedAgent.id
             ? this
             : new SingleAgentClient(pollAgent, {
-                adcpVersion: this.resolvedAdcpVersion,
+                adcpVersion: this.config.adcpVersion,
                 wireAdcpVersion: this.config.wireAdcpVersion,
                 versionEnvelope: this.config.versionEnvelope,
                 userAgent: this.config.userAgent,
@@ -3974,9 +3991,21 @@ export class SingleAgentClient {
     };
   }
 
+  /**
+   * The release a client that configured no `adcpVersion` speaks when nothing
+   * is negotiated, while the SDK's own pin is a prerelease it did not choose.
+   */
+  private get unpinnedWireRelease(): string | undefined {
+    return this.config.adcpVersion === undefined &&
+      !this.config.experimentalIdentity33 &&
+      LATEST_STABLE_ADCP_VERSION !== ADCP_VERSION
+      ? LATEST_STABLE_ADCP_VERSION
+      : undefined;
+  }
+
   /** Effective release pin emitted in protocol envelopes. @internal */
   getWireAdcpVersion(): string {
-    return this.config.wireAdcpVersion ?? this.resolvedAdcpVersion;
+    return this.config.wireAdcpVersion ?? this.unpinnedWireRelease ?? this.resolvedAdcpVersion;
   }
 
   /** @internal Read only current, auth-scoped actual discovery evidence; never fetch. */
@@ -7707,8 +7736,11 @@ export class SingleAgentClient {
   ): NegotiatedAdcpRelease | undefined {
     if (this.config.wireAdcpVersion !== undefined || options?.wireAdcpVersion !== undefined) return undefined;
     if (options?.preserveGovernedPayload || this.config.experimentalIdentity33) return undefined;
-    const negotiated = negotiateAdcpRelease(this.resolvedAdcpVersion, capabilities);
-    if (isNegotiationFailure(negotiated) && parseAdcpRelease(this.resolvedAdcpVersion)?.prerelease) {
+    const unpinned = this.config.adcpVersion === undefined;
+    const negotiated = unpinned
+      ? negotiateDefaultAdcpRelease(capabilities)
+      : negotiateAdcpRelease(this.resolvedAdcpVersion, capabilities);
+    if (!unpinned && isNegotiationFailure(negotiated) && parseAdcpRelease(this.resolvedAdcpVersion)?.prerelease) {
       const requiredVersion = toReleasePrecisionWire(this.resolvedAdcpVersion);
       throw new ProtocolFeatureUnsupportedError(['adcp_version'], [], this.agent.agent_uri, {
         message: `The seller has not advertised the exact AdCP ${requiredVersion} preview. No request was sent.`,
@@ -7718,6 +7750,12 @@ export class SingleAgentClient {
           required_version: requiredVersion,
           capability_path: 'adcp.supported_versions',
         },
+      });
+    }
+    if (unpinned && isNegotiationFailure(negotiated) && LATEST_STABLE_ADCP_VERSION !== ADCP_VERSION) {
+      // The seller lists releases, none of which this client can speak.
+      throw new VersionUnsupportedError('request', 'version', capabilities?.version ?? 'v3', this.agent.agent_uri, {
+        dispatched: false,
       });
     }
     if (!negotiated || isNegotiationFailure(negotiated)) return undefined;
@@ -8107,7 +8145,9 @@ export class SingleAgentClient {
         if (
           declaredFields.has(key) ||
           envelopeFields.has(key) ||
-          schemaAllowsTopLevelField(taskType, key, this.resolvedAdcpVersion)
+          schemaAllowsTopLevelField(taskType, key, this.resolvedAdcpVersion) ||
+          // A field this client's release dropped is still canonical on an older wire.
+          (negotiated !== undefined && schemaAllowsTopLevelField(taskType, key, negotiated.version))
         ) {
           filtered[key] = value;
         } else {
@@ -8165,15 +8205,20 @@ export class SingleAgentClient {
           timestamp,
         });
       }
-      return { params: translation.params, driftLogs };
+      if (negotiated.source !== 'stable_default') return { params: translation.params, driftLogs };
+      // No evidence of the seller's release: the request is now in the stable
+      // release, and the 3.0 fallback below applies as it does for a client
+      // pinned to it.
+      adapted = translation.params;
     }
 
     const adapterKey = resolveAdapterKey(this.resolvedAdcpVersion, perCallCapabilities ?? this.cachedCapabilities);
     if (adapterKey) {
       const versionAdapter = getVersionAdapter(adapterKey, taskType);
-      const adaptRequest = negotiated
-        ? versionAdapter?.adaptRequest
-        : (versionAdapter?.adaptUnnegotiatedRequest ?? versionAdapter?.adaptRequest);
+      const adaptRequest =
+        negotiated && negotiated.source !== 'stable_default'
+          ? versionAdapter?.adaptRequest
+          : (versionAdapter?.adaptUnnegotiatedRequest ?? versionAdapter?.adaptRequest);
       if (adaptRequest) {
         const result = adaptRequest(adapted);
         adapted = result.params;
@@ -13441,7 +13486,14 @@ export class SingleAgentClient {
       capabilities.majorVersions.length > 0 &&
       capabilities.majorVersions.every(major => major > 3) &&
       this.pinsAdvertisedForwardMajor(capabilities);
-    if (capabilities.version !== 'v3' || !(capabilities.majorVersions.includes(3) || forwardMajorOnly)) {
+    const ownMajor = parseAdcpMajorVersion(this.resolvedAdcpVersion);
+    const wirePin = this.config.wireAdcpVersion;
+    const listed = capabilities.supportedVersions;
+    // An explicit wire pin has to name a release the seller lists.
+    const wirePinListed = wirePin === undefined || !listed?.length || isAdcpVersionSupported(wirePin, listed);
+    const supported =
+      capabilities.majorVersions.includes(3) || (wirePinListed && capabilities.majorVersions.includes(ownMajor));
+    if (capabilities.version !== 'v3' || !(supported || forwardMajorOnly)) {
       throw new VersionUnsupportedError('get_adcp_capabilities', 'version', capabilities.version, this.agent.agent_uri);
     }
   }
@@ -14018,6 +14070,7 @@ export class SingleAgentClient {
       const advertisedMajors = capabilities.majorVersions;
       if (
         (!Number.isFinite(expectedMajor) || !advertisedMajors.includes(expectedMajor)) &&
+        this.negotiateCallRelease(capabilities, options as TaskOptions | undefined) === undefined &&
         !this.pinsAdvertisedForwardMajor(capabilities, options as TaskOptions | undefined)
       ) {
         throw new VersionUnsupportedError(taskType, 'version', capabilities.version, this.agent.agent_uri, {

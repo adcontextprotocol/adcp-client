@@ -95,7 +95,7 @@ describe('adcpVersion constructor option', () => {
 
   describe('parseAdcpMajorVersion', () => {
     test('extracts major from semver', () => {
-      assert.strictEqual(parseAdcpMajorVersion(ADCP_VERSION), 3);
+      assert.strictEqual(parseAdcpMajorVersion(ADCP_VERSION), 4);
       assert.strictEqual(parseAdcpMajorVersion('3.0.0'), 3);
       assert.strictEqual(parseAdcpMajorVersion('4.0.0'), 4);
     });
@@ -122,7 +122,7 @@ describe('adcpVersion constructor option', () => {
       // deliberately rejects its moving prerelease-family alias.
       assert.strictEqual(resolveAdcpVersion(ADCP_VERSION), ADCP_VERSION);
       assert.strictEqual(resolveAdcpVersion(ADCP_RELEASE_PRECISION), ADCP_RELEASE_PRECISION);
-      if (/^3\.(?:2|3)\.0-/.test(ADCP_VERSION)) {
+      if (/^(?:3\.(?:2|3)|4\.0)\.0-/.test(ADCP_VERSION)) {
         assert.throws(() => resolveAdcpVersion(ADCP_PRERELEASE_FAMILY), /moving prerelease-family alias/);
       } else {
         assert.strictEqual(resolveAdcpVersion(ADCP_PRERELEASE_FAMILY), ADCP_PRERELEASE_FAMILY);
@@ -135,7 +135,7 @@ describe('adcpVersion constructor option', () => {
 
       assert.ok(getCompatibleVersions().includes(ADCP_RELEASE_PRECISION));
       assert.strictEqual(isCompatibleWith(ADCP_RELEASE_PRECISION), true);
-      if (/^3\.(?:2|3)\.0-/.test(ADCP_VERSION)) {
+      if (/^(?:3\.(?:2|3)|4\.0)\.0-/.test(ADCP_VERSION)) {
         assert.ok(!getCompatibleVersions().includes(ADCP_PRERELEASE_FAMILY));
         assert.strictEqual(isCompatibleWith(ADCP_PRERELEASE_FAMILY), false);
         assert.strictEqual(isAdcpVersionSupported(ADCP_VERSION, [ADCP_PRERELEASE_FAMILY]), false);
@@ -146,7 +146,7 @@ describe('adcpVersion constructor option', () => {
     });
 
     test('server capabilities reject the moving prerelease-family alias', () => {
-      if (!/^3\.(?:2|3)\.0-/.test(ADCP_VERSION)) return;
+      if (!/^(?:3\.(?:2|3)|4\.0)\.0-/.test(ADCP_VERSION)) return;
       assert.throws(
         () =>
           createAdcpServer({

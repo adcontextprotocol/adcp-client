@@ -6,7 +6,7 @@ import type { ReportingConsumerStatus, SyncReportingStatusRequest, SyncReporting
 import { canonicalJsonSha256PreservingLoneSurrogates } from '../../utils/jcs';
 import { DEFAULT_UNKNOWN_ERROR_RECOVERY, getErrorRecovery, type ErrorRecovery } from '../../types/error-codes';
 import { validateSyncReportingStatusEnvelope } from '../../validation/sync-reporting-status-envelope';
-import { ADCP_MAJOR_VERSION, ADCP_VERSION, toReleasePrecisionVersion } from '../../version';
+import { LATEST_STABLE_ADCP_VERSION, parseAdcpMajorVersion, toReleasePrecisionVersion } from '../../version';
 import { isWellFormedUnicodeString } from '../../utils/well-formed-unicode';
 import { jsonPointerToJsonPathLite } from '../../utils/pointer-utils';
 import {
@@ -709,7 +709,7 @@ function failed(
   if (results.length === 0) throw new TypeError('sync_reporting_status requires at least one result');
   return {
     adcp_version: wireAdcpVersion(),
-    adcp_major_version: ADCP_MAJOR_VERSION,
+    adcp_major_version: parseAdcpMajorVersion(LATEST_STABLE_ADCP_VERSION),
     status: 'completed',
     results: results as [FailedReportingConsumerStatusV1, ...FailedReportingConsumerStatusV1[]],
   };
@@ -729,7 +729,7 @@ function completed(
   if (wireResults.length === 0) throw new TypeError('sync_reporting_status store returned no item results');
   return {
     adcp_version: wireAdcpVersion(),
-    adcp_major_version: ADCP_MAJOR_VERSION,
+    adcp_major_version: parseAdcpMajorVersion(LATEST_STABLE_ADCP_VERSION),
     status: 'completed',
     results: wireResults as [ReportingConsumerStatusResultV1, ...ReportingConsumerStatusResultV1[]],
   };
@@ -985,5 +985,5 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function wireAdcpVersion(): string {
-  return toReleasePrecisionVersion(ADCP_VERSION);
+  return toReleasePrecisionVersion(LATEST_STABLE_ADCP_VERSION);
 }

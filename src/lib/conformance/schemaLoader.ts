@@ -1,6 +1,6 @@
 import * as path from 'path';
 import type { ConformanceToolName } from './types';
-import { ADCP_VERSION } from '../version';
+import { LATEST_STABLE_ADCP_VERSION } from '../version';
 import { resolveBundleKey } from '../validation/schema-loader';
 import { hasBundledSchemaStore, loadBundledSchemaFile } from '../validation/bundled-schema-store';
 
@@ -77,7 +77,7 @@ function findBundledDir(options: ConformanceSchemaOptions = {}): string {
     throw new Error(`Conformance schema bundle not found at ${options.schemaRoot}. Expected a root with bundled/.`);
   }
 
-  const version = options.version ?? ADCP_VERSION;
+  const version = options.version ?? LATEST_STABLE_ADCP_VERSION;
   const bundleKey = resolveBundleKey(version);
   const distCandidate = path.resolve(__dirname, '..', 'schemas-data', bundleKey, 'bundled');
   if (hasBundledSchemaStore(distCandidate)) return distCandidate;
@@ -179,5 +179,5 @@ export function detectSchemaVersion(options: ConformanceSchemaOptions = {}): str
       path.basename(options.schemaRoot) === 'bundled' ? path.dirname(options.schemaRoot) : options.schemaRoot;
     return path.basename(root);
   }
-  return ADCP_VERSION;
+  return LATEST_STABLE_ADCP_VERSION;
 }

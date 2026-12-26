@@ -1,7 +1,7 @@
 import { withReportingResponseVersion } from './response-version';
 import { createHash } from 'node:crypto';
 
-import { ADCP_MAJOR_VERSION, ADCP_VERSION, toReleasePrecisionVersion } from '../../version';
+import { LATEST_STABLE_ADCP_VERSION, parseAdcpMajorVersion, toReleasePrecisionVersion } from '../../version';
 import { AdcpError } from '../../server/decisioning/async-outcome';
 import { getSchemaDocumentByRef } from '../../validation/schema-loader';
 import type { GetReportingStatusResponse } from '../../types';
@@ -458,7 +458,7 @@ export function createReportingStatusHandler<TContext = unknown>(
       const base = {
         status: 'completed',
         adcp_version: wireAdcpVersion(),
-        adcp_major_version: ADCP_MAJOR_VERSION,
+        adcp_major_version: parseAdcpMajorVersion(LATEST_STABLE_ADCP_VERSION),
         view,
         ledger_snapshot_id: page.snapshot.snapshotId,
         ledger_as_of: page.snapshot.ledgerAsOf,
@@ -1687,7 +1687,7 @@ function scopedConfigurations(
 }
 
 function wireAdcpVersion(): string {
-  return toReleasePrecisionVersion(ADCP_VERSION);
+  return toReleasePrecisionVersion(LATEST_STABLE_ADCP_VERSION);
 }
 
 function uniqueIssues(issues: ReportingLedgerIssueV1[]): ReportingLedgerIssueV1[] {
