@@ -23,6 +23,12 @@ const JSON_RPC_REFUSALS = {
     challenge: 'Bearer realm="adcp", error="insufficient_scope", error_description="Not your list"',
   },
   'rpc-403-adcp-denial': { error: { code: -32001, message: 'Denied', data: { code: 'PERMISSION_DENIED' } } },
+  'rpc-403-cross-not-found': {
+    error: { code: -32001, message: 'No such list', data: { code: 'REFERENCE_NOT_FOUND' } },
+    mutationError: { code: -32001, message: 'Denied' },
+  },
+  // Only the cross-list read may hide behind "not found"; the shared list the credential can read does exist.
+  'rpc-403-not-found': { error: { code: -32001, message: 'No such list', data: { code: 'REFERENCE_NOT_FOUND' } } },
   'rpc-403-unsupported': { error: { code: -32601, message: 'Method not found' } },
   'rpc-403-unrelated-adcp': { error: { code: -32001, message: 'Bad request', data: { code: 'INVALID_REQUEST' } } },
   'rpc-403-unrelated-challenge': {
@@ -223,13 +229,13 @@ before(async () => {
       return;
     }
     if (JSON_RPC_REFUSALS[mode]) {
-      const { error, challenge } = JSON_RPC_REFUSALS[mode];
+      const { error, mutationError = error, challenge } = JSON_RPC_REFUSALS[mode];
       res
         .writeHead(403, {
           'content-type': 'application/json',
           ...(challenge && { 'www-authenticate': challenge }),
         })
-        .end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error }));
+        .end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: mutation ? mutationError : error }));
       return;
     }
     if (mode === 'http-denial') {
@@ -367,6 +373,7 @@ for (const successMode of [
   'rpc-403',
   'rpc-403-challenge',
   'rpc-403-adcp-denial',
+  'rpc-403-cross-not-found',
 ]) {
   test(`accepts ${successMode} through the official transport`, async () => {
     reset(successMode);
@@ -404,6 +411,7 @@ for (const failureMode of [
   'http-array-leak',
   'http-unrelated-error',
   'rpc-method-error',
+  'rpc-403-not-found',
   'rpc-403-unsupported',
   'rpc-403-unrelated-adcp',
   'rpc-403-unrelated-challenge',
