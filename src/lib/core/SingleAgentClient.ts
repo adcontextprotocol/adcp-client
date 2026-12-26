@@ -7738,8 +7738,9 @@ export class SingleAgentClient {
    * a newer major than the client's own, which the seller advertises: the
    * opt-in for reaching an AdCP 4 prerelease agent that lists no 3.x release.
    * The payload stays in the client's shape; the protocol layer bridges what
-   * it can to that release (AdCP 4.0 listing names, array asset slots, no
-   * `adcp_major_version`). Without the pin such a seller is refused as before.
+   * it can to that release (array asset slots, no `adcp_major_version`, and the
+   * AdCP 4.0 listing names from the first release that defines them). Without
+   * the pin such a seller is refused as before.
    */
   private pinsAdvertisedForwardMajor(capabilities: AdcpCapabilities, options?: TaskOptions): boolean {
     const wire = options?.wireAdcpVersion ?? this.config.wireAdcpVersion;

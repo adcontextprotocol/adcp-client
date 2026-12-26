@@ -54,6 +54,7 @@ export { projectToolPayload, releaseDefinesTool } from './schema-projection';
 export { applyReleaseRenames, registerReleaseRenameMap, unregisterReleaseRenameMap } from './renames';
 export {
   LISTED_BUYING_MODE,
+  LISTED_VOCABULARY_SINCE,
   LEGACY_LISTED_BUYING_MODE,
   LISTING_FIELD_STEM,
   LISTING_RENAMES_4_0,

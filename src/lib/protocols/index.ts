@@ -79,6 +79,7 @@ import { withResponseSizeLimit } from './responseSizeLimit';
 import { preparedProtocolToolCallFor } from './prepared-call-context';
 import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 import {
+  isAdcp4OrLater,
   listingVocabularyForRelease,
   renameListingVocabulary,
   toArrayAssetSlots,
@@ -194,7 +195,7 @@ function buildVersionEnvelope(
   // emitting a non-spec wire string.
   validateAdcpVersionWire(wireValue);
   // AdCP 4.0 removes `adcp_major_version`, and its request schemas are closed.
-  if (wireMajor >= 4) return { adcp_version: wireValue };
+  if (isAdcp4OrLater(wireValue)) return { adcp_version: wireValue };
   return { adcp_major_version: wireMajor, adcp_version: wireValue };
 }
 
@@ -212,11 +213,16 @@ function buildVersionEnvelopeForMode(
 /**
  * Bridge a request to the AdCP release it declares on the wire (see
  * `adapters/version/listing-renames-4-0.ts`). The release is the request's
- * `adcp_version`, else the wire pin. An AdCP 4 request gets the 4.0 listing
- * names, array asset slots, and no `adcp_major_version` (4.0 removes the field
- * and closes its request schemas); any other request gets the 3.x listing
- * names, so a caller may write either. A `'none'` envelope sends the caller's
- * own version fields untouched.
+ * `adcp_version`, else the wire pin. Two separate decisions follow from it:
+ *
+ * - Listing names: the 4.0 names from the first release that defines them
+ *   (`LISTED_VOCABULARY_SINCE`), the 3.x names before it, 4.0.0-beta.1
+ *   included. A caller may write either.
+ * - Wire shapes: every AdCP 4 request gets array asset slots and no
+ *   `adcp_major_version` (4.0 removes the field and closes its request
+ *   schemas).
+ *
+ * A `'none'` envelope sends the caller's own version fields untouched.
  */
 function bridgeToWireRelease(
   args: Record<string, unknown>,
@@ -224,9 +230,8 @@ function bridgeToWireRelease(
   fallbackRelease: string | undefined
 ): Record<string, unknown> {
   const release = typeof args.adcp_version === 'string' ? args.adcp_version : (fallbackRelease ?? ADCP_VERSION);
-  const vocabulary = listingVocabularyForRelease(release);
-  let bridged = renameListingVocabulary(args, vocabulary);
-  if (vocabulary === 'listed') {
+  let bridged = renameListingVocabulary(args, listingVocabularyForRelease(release));
+  if (isAdcp4OrLater(release)) {
     bridged = toArrayAssetSlots(bridged);
     if (mode !== 'none' && Object.prototype.hasOwnProperty.call(bridged, 'adcp_major_version')) {
       bridged = { ...bridged };

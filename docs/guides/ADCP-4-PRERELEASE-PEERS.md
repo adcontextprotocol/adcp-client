@@ -1,9 +1,9 @@
 # Talking to AdCP 4.0 prerelease agents
 
 `@adcp/sdk` 18.x is generated from AdCP 3.3.0 and stays pinned to it: SDK
-releases are generated only from signed AdCP bundles, and no signed 4.0 bundle
-exists yet. AdCP 4.0 renames part of the 3.x vocabulary, so 18.0.0-beta.5 ships
-a hand-written bridge for the renames a 4.0 prerelease agent already speaks.
+releases are generated only from signed AdCP bundles. AdCP 4.0 renames part of
+the 3.x vocabulary and changes some wire shapes, so 18.0.0-beta.5 and later ship
+a hand-written bridge for what a 4.0 prerelease agent speaks.
 
 ## What a 3.x user sees
 
@@ -13,7 +13,9 @@ are still 3.3.
 
 ## The renames the bridge covers
 
-AdCP 4.0 (adcontextprotocol/adcp#9543) renames the "wholesale" vocabulary:
+AdCP 4.0 (adcontextprotocol/adcp#9543) renames the "wholesale" vocabulary. The
+rename is expected in 4.0.0-beta.2: 4.0.0-beta.1 was published and signed
+without it, so a 4.0.0-beta.1 peer still speaks the 3.x names.
 
 | AdCP 3.x | AdCP 4.0 |
 | --- | --- |
@@ -27,9 +29,12 @@ AdCP 4.0 (adcontextprotocol/adcp#9543) renames the "wholesale" vocabulary:
 
 The table is data: `LISTING_RENAMES_4_0`, exported from `@adcp/sdk`. The new
 mode name is pending a spec ruling and lives in one constant,
-`LISTED_BUYING_MODE`.
+`LISTED_BUYING_MODE`. The first release that uses the new names is a constant
+too, `LISTED_VOCABULARY_SINCE` (`4.0.0-beta.2`), and moves if the rename lands in
+a later release.
 
-Two other 4.0 wire changes are bridged for 4.x peers:
+Two other 4.0 wire changes are bridged for every 4.x peer, 4.0.0-beta.1
+included:
 
 - creative manifest asset slots are sent as arrays (`assets.image: [{ ... }]`),
   which 3.x already accepts;
@@ -55,22 +60,25 @@ Responses are always read in the SDK's own release: a 4.x seller's
 The names on the wire follow the AdCP release the request declares
 (`adcp_version`):
 
-- a 3.x release gets the 3.x names, whatever the caller wrote;
-- a 4.x release gets the 4.0 names, array asset slots and no `adcp_major_version`.
+| Declared release | Listing names | Asset slots | `adcp_major_version` |
+| --- | --- | --- | --- |
+| 3.x | 3.x names, whatever the caller wrote | as the caller wrote them | sent |
+| `4.0-beta.1` | 3.x names, whatever the caller wrote | arrays | not sent |
+| `4.0-beta.2` and later, `4.0` (GA) and later | 4.0 names | arrays | not sent |
 
 The declared release comes from the existing negotiation:
 
 1. An explicit `wireAdcpVersion` (client config or per call) wins. Pin it to
-   the exact 4.x release a seller lists to reach that seller in 4.0 names.
+   the exact 4.x release a seller lists to reach that seller in that release.
 2. A seller that lists a release on or below the client's major in
-   `supported_versions` (`['3.3', '4.0-beta.1']`, say) negotiates that release,
+   `supported_versions` (`['3.3', '4.0-beta.2']`, say) negotiates that release,
    so it gets 3.x names. A seller that supports both is spoken to in 3.3.
-3. A seller that lists only releases on a newer major (`['4.0-beta.1']`) is
+3. A seller that lists only releases on a newer major (`['4.0-beta.2']`) is
    refused with `VersionUnsupportedError`, as before, unless the client pins
    `wireAdcpVersion` to a release that seller lists:
 
    ```ts
-   const client = new AdCPClient([agent], { wireAdcpVersion: '4.0-beta.1' });
+   const client = new AdCPClient([agent], { wireAdcpVersion: '4.0-beta.2' });
    ```
 
 4. A seller whose release is unknown (no discovery, synthetic capabilities)
@@ -94,11 +102,13 @@ Requests are read in the release they claim, so a 3.x request that says
 release. Handlers may answer in either vocabulary (`listing_version` or
 `wholesale_feed_version`); a 3.x caller receives the 3.x names. Compare modes
 with `isListedMode()` rather than a literal, so a handler keeps working when
-the server moves to a 4.0 pin and its handlers start seeing `'listed'`.
+the server moves to a 4.0 pin that defines the new names and its handlers start
+seeing `'listed'`.
 
 ## When the SDK moves to AdCP 4.0
 
-Once the pin moves to a signed 4.0 prerelease, `listingReleaseRenameMap()`
+Once the pin moves to a signed 4.0 prerelease that contains the rename
+(`LISTED_VOCABULARY_SINCE` or later), `listingReleaseRenameMap()`
 registers the field moves of the same table as the `4.0` to `3.3` rename map
 (`registerReleaseRenameMap`), and the bridge's direction flips: the SDK's own
 release speaks the 4.0 names and 3.x peers get the 3.x names through the
