@@ -57,7 +57,7 @@ import {
   type ValidationMode,
 } from '../validation/client-hooks';
 import { formatIssues } from '../validation/schema-validator';
-import { withServedValidationVersion } from '../validation/schema-loader';
+import { hasSchemaBundle, withServedValidationVersion } from '../validation/schema-loader';
 import {
   ADCP_MAJOR_VERSION,
   ADCP_VERSION,
@@ -6856,7 +6856,7 @@ export class TaskExecutor {
           negotiatedAdcpVersion === undefined &&
           !(typeof echoed === 'string' && parseAdcpMajorVersion(echoed) === ADCP_MAJOR_VERSION)
             ? stableDefault
-            : pinnedValidationVersion;
+            : this.forwardWirePin(pinnedValidationVersion);
         return withServedValidationVersion(response, capabilitiesPin, validationVersion =>
           this.validateResponseSchemaAgainst(response, taskName, debugLogs, mode, logViolations, validationVersion)
         );
@@ -6976,6 +6976,17 @@ export class TaskExecutor {
       console.error(`Schema validation failed for ${taskName} against AdCP ${validationVersion}:`, errorStrings);
     }
     return { valid: false, errors: errorStrings };
+  }
+
+  /**
+   * The client's wire pin when it is on a newer major than `version`: the
+   * release such a client asked the seller for. Otherwise `version`.
+   */
+  private forwardWirePin(version: string): string {
+    const wire = this.config.wireAdcpVersion;
+    return wire !== undefined && parseAdcpMajorVersion(wire) > parseAdcpMajorVersion(version) && hasSchemaBundle(wire)
+      ? wire
+      : version;
   }
 
   private responseAdcpVersionForValidation(): string | undefined {

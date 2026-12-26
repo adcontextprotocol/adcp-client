@@ -2,8 +2,8 @@
  * Fields AdCP 4.0 removed that AdCP 3.x still defines.
  *
  * The generated types follow the pinned release, so they no longer declare
- * these. SDK code that reads an AdCP 3 peer's payload, or answers one, names
- * the field through these types instead of widening the generated ones.
+ * these. Code that reads an AdCP 3 peer's payload, or answers one, intersects
+ * the generated type with the one here: `Product & Adcp3FormatIds`.
  */
 
 import type { FormatReferenceStructuredObject, MediaBuyValidAction, ReachUnit } from './core.generated';
@@ -21,6 +21,11 @@ export interface Adcp3ValidActions {
 /** Named-format identifiers on products, packages and filters: AdCP 3 only; 4.0 selects formats by `format_options`. */
 export interface Adcp3FormatIds {
   format_ids?: FormatReferenceStructuredObject[];
+}
+
+/** `get_signals` top-level page size: AdCP 3 only; 4.0 keeps `pagination.max_results`. */
+export interface Adcp3MaxResults {
+  max_results?: number;
 }
 
 /** `get_media_buy_delivery` cross-buy totals: AdCP 3 only. */
@@ -42,6 +47,15 @@ export type Adcp3AggregatedTotals = {
   reach_unit?: ReachUnit;
   frequency?: number;
 };
+
+/**
+ * Response-wide fields of `get_media_buy_delivery`: AdCP 3 only. AdCP 3.0 and
+ * 3.1 require `currency`, so a server that answers those callers still returns it.
+ */
+export interface Adcp3DeliveryTotals {
+  currency?: string;
+  aggregated_totals?: Adcp3AggregatedTotals;
+}
 
 type LegacyPurchaseLoss =
   | 'feed_version_not_atomic'

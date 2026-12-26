@@ -51,6 +51,7 @@ import {
   type SyncCreativesRow,
 } from '@adcp/sdk/server';
 import type {
+  Adcp3DeliveryTotals,
   CanonicalSyncCreativeAsset,
   CreateMediaBuyRequest,
   GetProductsRequest,
@@ -197,8 +198,9 @@ const SHARED_SYNC_CREATIVES = async (creatives: CanonicalSyncCreativeAsset[]): P
 
 const SHARED_GET_MEDIA_BUY_DELIVERY = async (
   filter: GetMediaBuyDeliveryRequest
-): Promise<GetMediaBuyDeliveryResponse> => ({
+): Promise<GetMediaBuyDeliveryResponse & Adcp3DeliveryTotals> => ({
   status: 'completed' as const,
+  // AdCP 3.0 and 3.1 callers require the response-wide currency.
   currency: 'USD',
   reporting_period: {
     start: filter.start_date ?? '2026-04-01',

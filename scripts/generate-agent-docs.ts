@@ -10,6 +10,7 @@
  * CI:  npm run ci:docs-check
  */
 
+import { ADCP_VERSION, DEFAULT_ADCP_VERSION } from '../src/lib/version';
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from 'fs';
 import path from 'path';
 import { applySdkErrorCodeProseOverlay } from './lib/error-code-prose-overlays';
@@ -605,7 +606,7 @@ function generateLlmsTxt(
   ln();
   ln(`> Generated at: ${now}`);
   ln(`> Library: @adcp/sdk v${version}`);
-  ln(`> AdCP major version: 3`);
+  ln(`> AdCP version: types generated from ${ADCP_VERSION}; ${DEFAULT_ADCP_VERSION} is spoken by default`);
   ln(`> Canonical URL: ${DOCS_BASE_URL}/llms.txt`);
   ln(
     `> Note: the \`Library\` stamp reflects the package.json version at doc-generation time. The narrative below describes the surface that lands on the next-published minor — including any 6.7 helpers documented here ahead of the release tag.`

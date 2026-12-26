@@ -387,7 +387,7 @@ export function unwrapProtocolResponse(
 
   // Validate success responses against tool schema if tool name provided
   if (toolName) {
-    const { prepareResponseForSchemaValidation, TOOL_RESPONSE_SCHEMAS } = loadResponseSchemas();
+    const { prepareResponseForSchemaValidation, responseInSchemaMajor, TOOL_RESPONSE_SCHEMAS } = loadResponseSchemas();
     const schema = TOOL_RESPONSE_SCHEMAS[toolName];
     if (schema) {
       // Strip _message before validation — it's a text summary added by the unwrapper,
@@ -397,11 +397,15 @@ export function unwrapProtocolResponse(
       // in 3.1.0-beta.2). Inject a synthetic status only when the response
       // declares itself as 3.0.x (or carries no version field at all).
       const compatOptions = { toolName, adcpVersion: options?.responseAdcpVersion };
+      const compatible = injectLegacyEnvelopeStatus(stripped, compatOptions) as Record<string, unknown>;
       const dataToValidate = prepareResponseForSchemaValidation(
         toolName,
-        injectLegacyEnvelopeStatus(stripped, compatOptions),
+        compatible,
         options?.responseAdcpVersion
       ) as Record<string, unknown>;
+      // The schemas are the SDK's own release's. A payload shown to them in that
+      // release's names is returned in the names the seller used.
+      const renamedForSchema = responseInSchemaMajor(toolName, compatible, options?.responseAdcpVersion) !== compatible;
       const result = schema.safeParse(dataToValidate);
       if (!result.success) {
         // When filterInvalidArrayItems is enabled and this is a get_products response,
@@ -409,7 +413,12 @@ export function unwrapProtocolResponse(
         if (options?.filterInvalidProducts && toolName === 'get_products') {
           const filtered = filterInvalidProducts(schema, dataToValidate);
           if (filtered) {
-            let validated = filtered as unknown as AdCPResponse & { _message?: string };
+            let validated = (renamedForSchema
+              ? {
+                  ...compatible,
+                  products: (compatible.products as unknown[]).filter((_, index) => filtered.kept.has(index)),
+                }
+              : filtered.data) as unknown as AdCPResponse & { _message?: string };
             // Strip compat-injected `status` before returning — same rationale as
             // the main success path below. See adcp-client#1961.
             if (!('status' in stripped)) {
@@ -450,7 +459,7 @@ export function unwrapProtocolResponse(
       // it into taskResult.data causes storyboard field_value_or_absent checks
       // on the deprecated legacy `status` field to fail with a false positive
       // (sees injected "completed" instead of absent). See adcp-client#1961.
-      let validated = result.data as AdCPResponse & { _message?: string };
+      let validated = (renamedForSchema ? { ...compatible } : result.data) as AdCPResponse & { _message?: string };
       if (!('status' in stripped)) {
         const { status: _s, ...rest } = validated as unknown as Record<string, unknown>;
         validated = rest as unknown as typeof validated;
@@ -516,9 +525,12 @@ function restoreLegacyMediaBuyStatusForReturn<T extends AdCPResponse & { _messag
  *
  * Validates each product individually against the ProductSchema,
  * keeps only valid ones, and re-validates the full response.
- * Returns the filtered response, or null if filtering can't help.
+ * Returns the filtered response and the indexes it kept, or null if filtering can't help.
  */
-function filterInvalidProducts(schema: z.ZodType, data: Record<string, unknown>): Record<string, unknown> | null {
+function filterInvalidProducts(
+  schema: z.ZodType,
+  data: Record<string, unknown>
+): { data: Record<string, unknown>; kept: ReadonlySet<number> } | null {
   const { z } = require('zod') as typeof import('zod');
   const products = data.products;
   if (!Array.isArray(products)) return null;
@@ -536,12 +548,11 @@ function filterInvalidProducts(schema: z.ZodType, data: Record<string, unknown>)
   if (!(ProductSchema instanceof z.ZodArray)) return null;
 
   const elementSchema = (ProductSchema as z.ZodArray<any>).element;
-  const validProducts: unknown[] = [];
-  for (const product of products) {
-    if (elementSchema.safeParse(product).success) {
-      validProducts.push(product);
-    }
-  }
+  const kept = new Set<number>();
+  products.forEach((product, index) => {
+    if (elementSchema.safeParse(product).success) kept.add(index);
+  });
+  const validProducts: unknown[] = products.filter((_, index) => kept.has(index));
 
   // Nothing was filtered — all products are individually valid, so the validation
   // error is at the response level (not caused by invalid products). Fall through
@@ -555,7 +566,7 @@ function filterInvalidProducts(schema: z.ZodType, data: Record<string, unknown>)
     console.warn(
       `[adcp-client] Filtered ${droppedCount} invalid product(s) from get_products response (${validProducts.length} valid, ${products.length} total)`
     );
-    return revalidated.data as Record<string, unknown>;
+    return { data: revalidated.data as Record<string, unknown>, kept };
   }
 
   return null;

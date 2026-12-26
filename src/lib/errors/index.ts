@@ -1,5 +1,6 @@
 // Custom error classes for ADCP client library
 import { RequestSigningErrorCodeMetadata } from '../types/enums.generated';
+import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
 
 /**
  * Base class for all ADCP client errors
@@ -1353,7 +1354,14 @@ export interface VersionUnsupportedErrorOptions {
    * See {@link isPreDispatchError}.
    */
   dispatched?: false;
+  /** The releases the seller lists (`adcp.supported_versions`), when it lists any. */
+  supportedVersions?: readonly string[];
+  /** The newest release the client speaks. */
+  clientVersion?: string;
 }
+
+/** An AdCP release as a seller may list it, before it is quoted in a message. */
+const LISTED_RELEASE = /^\d{1,3}\.\d{1,3}(?:\.\d{1,3})?(?:-[a-zA-Z0-9.-]{1,32})?$/;
 
 /**
  * Error thrown when a mutating call would dispatch to a seller whose
@@ -1373,6 +1381,8 @@ export class VersionUnsupportedError extends ADCPError {
    * a task that was already sent. See {@link isPreDispatchError}.
    */
   declare readonly dispatched?: false;
+  /** The releases the seller lists, when the refusal is about them. */
+  declare readonly supportedVersions?: readonly string[];
 
   constructor(
     public readonly taskType: string,
@@ -1384,19 +1394,46 @@ export class VersionUnsupportedError extends ADCPError {
     super(
       (taskType === 'get_adcp_capabilities'
         ? 'Cannot discover supported AdCP capabilities: '
-        : `Refusing to dispatch task '${taskType}': `) + VersionUnsupportedError.explain(reason, actualVersion)
+        : `Refusing to dispatch task '${taskType}': `) + VersionUnsupportedError.explain(reason, actualVersion, options)
     );
     if (options.dispatched === false) {
       Object.defineProperty(this, 'dispatched', { value: false, enumerable: true });
     }
+    if (options.supportedVersions !== undefined) {
+      Object.defineProperty(this, 'supportedVersions', {
+        value: Object.freeze([...options.supportedVersions]),
+        enumerable: true,
+      });
+    }
   }
 
-  private static explain(reason: VersionUnsupportedReason, actualVersion: 'v2' | 'v3'): string {
+  /** Why no release is shared, from the seller's own list, and how to choose one it lists. */
+  private static explainReleases({ supportedVersions, clientVersion }: VersionUnsupportedErrorOptions): string {
+    const listed = (supportedVersions ?? []).filter(version => LISTED_RELEASE.test(version)).slice(0, 10);
+    if (listed.length === 0 || clientVersion === undefined) {
+      return 'the seller and this client share no AdCP release. Set `adcpVersion` on the client to a release the seller supports.';
+    }
+    const spoken = toReleasePrecisionVersion(clientVersion);
+    const shared = listed.find(
+      version => toReleasePrecisionVersion(version) === toReleasePrecisionVersion(ADCP_VERSION)
+    );
+    const optIn =
+      shared !== undefined && spoken !== toReleasePrecisionVersion(ADCP_VERSION)
+        ? `set \`adcpVersion: '${ADCP_VERSION}'\` on the client`
+        : `set \`wireAdcpVersion: '${toReleasePrecisionVersion(listed.at(-1)!)}'\` on the client; this SDK version carries no schemas for it`;
+    return `the seller lists AdCP ${listed.join(', ')}, and this client speaks AdCP ${spoken}${spoken.includes("-") ? "" : " or older"}. To speak a release the seller lists, ${optIn}.`;
+  }
+
+  private static explain(
+    reason: VersionUnsupportedReason,
+    actualVersion: 'v2' | 'v3',
+    options: VersionUnsupportedErrorOptions
+  ): string {
     switch (reason) {
       case 'version':
         return actualVersion === 'v2'
           ? 'AdCP 2 reached end of life on 2026-08-01. Upgrade the agent to AdCP 3. Migration and older SDK pins: https://github.com/adcontextprotocol/adcp-client/blob/main/docs/migration-drop-adcp-2.md'
-          : `seller does not support the configured AdCP 3 release.`;
+          : VersionUnsupportedError.explainReleases(options);
       case 'idempotency':
         return 'seller reports v3 but omits adcp.idempotency.replay_ttl_seconds (required by spec). Upgrade the agent to publish its replay guarantee. If your application does not require this guarantee, configure requireV3ForMutations: false.';
       case 'synthetic':

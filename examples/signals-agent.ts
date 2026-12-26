@@ -19,7 +19,7 @@
 import { createAdcpServer, serve } from '@adcp/sdk/server/legacy/v5';
 import { createIdempotencyStore, memoryBackend } from '@adcp/sdk/server';
 import { activationKey, signalId } from '@adcp/sdk';
-import type { GetSignalsResponse } from '@adcp/sdk';
+import type { Adcp3MaxResults, GetSignalsResponse } from '@adcp/sdk';
 import type { ServeContext } from '@adcp/sdk/server';
 
 // ---------------------------------------------------------------------------
@@ -154,7 +154,8 @@ function createSignalsAgent({ taskStore }: ServeContext) {
           signal_spec: params.signal_spec,
           signal_ids: params.signal_ids,
           catalog_types: params.filters?.catalog_types,
-          max_results: params.max_results,
+          // AdCP 3 callers may send the top-level form, which 4.0 removed.
+          max_results: params.pagination?.max_results ?? (params as Adcp3MaxResults).max_results,
         });
         return { signals, sandbox: true };
       },

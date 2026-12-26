@@ -2,7 +2,7 @@
 
 > Generated at: 2026-12-26
 > Library: @adcp/sdk v18.0.0-beta.6
-> AdCP major version: 3
+> AdCP version: types generated from 4.0.0-beta.1; 3.3.7 is spoken by default
 > Canonical URL: https://adcontextprotocol.github.io/adcp-client/llms.txt
 > Note: the `Library` stamp reflects the package.json version at doc-generation time. The narrative below describes the surface that lands on the next-published minor — including any 6.7 helpers documented here ahead of the release tag.
 > Note: generated error-code prose may include explicit SDK compatibility overlays applied by `scripts/lib/error-code-prose-overlays.ts` when bundled beta manifest wording lags SDK behavior.

@@ -154,7 +154,7 @@ async function buyer(t, supportedVersions, config = {}) {
     await seller.close();
   });
   const client = AgentClient.fromMCPClient(mcp, { validation: { requests: 'strict', responses: 'strict' }, ...config });
-  return { client, calls };
+  return { client, calls, seller };
 }
 
 describe('a client that sets no adcpVersion', () => {
@@ -183,6 +183,48 @@ describe('a client that sets no adcpVersion', () => {
     const result = await pinned.client.getMediaBuys({ status_filter: ['active'] });
     assert.equal(result.success, true, result.error);
     assert.equal(pinned.calls[0].adcp_version, PRERELEASE);
+  });
+});
+
+describe('results from an AdCP 3.3 seller', () => {
+  const RESPONSE = {
+    status: 'completed',
+    adcp_version: '3.3',
+    query_summary: { total_matching: 1, returned: 1 },
+    pagination: { has_more: false },
+    creatives: [
+      {
+        creative_id: 'c1',
+        name: 'Banner',
+        status: 'approved',
+        format_kind: 'image',
+        created_date: '2027-01-01T00:00:00Z',
+        updated_date: '2027-01-02T00:00:00Z',
+        assets: { image: { asset_type: 'image', url: 'https://cdn.example/a.png', width: 300, height: 250 } },
+      },
+    ],
+  };
+  const read = async (t, config) => {
+    const { client, seller } = await buyer(t, ['3.3'], config);
+    seller.registerTool('list_creatives', { inputSchema: z.object({}).passthrough() }, async () => ({
+      content: [],
+      structuredContent: RESPONSE,
+    }));
+    const result = await client.executeTask('list_creatives', { account: { account_id: 'a' } });
+    assert.equal(result.success, true, result.error);
+    return result.data.creatives[0];
+  };
+
+  test('are read in the shapes of the generated types when the client sets no adcpVersion', async t => {
+    const creative = await read(t, {});
+    assert.equal(creative.created_at, '2027-01-01T00:00:00Z');
+    assert.equal(creative.updated_at, '2027-01-02T00:00:00Z');
+    assert.equal(Object.hasOwn(creative, 'created_date'), false);
+    assert.equal(creative.assets.image[0].url, 'https://cdn.example/a.png');
+  });
+
+  test('are read as the seller sent them when the client pins 3.3', async t => {
+    assert.deepEqual(await read(t, { adcpVersion: '3.3' }), RESPONSE.creatives[0]);
   });
 });
 

@@ -1,17 +1,60 @@
 # Talking to AdCP 4.0 prerelease agents
 
-`@adcp/sdk` 18.x is generated from the signed AdCP 4.0.0-beta.1 bundle. A client
-or server that names no release still speaks AdCP 3.x, because a peer that lists
-no prerelease cannot be expected to understand one. AdCP 4.0 also renames part of
-the 3.x vocabulary in a later prerelease, which the SDK bridges by hand until its
-pin reaches that release.
+`@adcp/sdk` 18.x is generated from the signed AdCP 4.0.0-beta.1 bundle, and
+speaks AdCP 3.3 unless you ask for 4.0. Two constants say so:
 
-## What a 3.x user sees
+| Constant | Today | Meaning |
+| --- | --- | --- |
+| `ADCP_VERSION` | `4.0.0-beta.1` | The release the types and Zod schemas are generated from |
+| `DEFAULT_ADCP_VERSION` | `3.3.7` | The release used when nothing names one. It moves to 4.0 when AdCP 4.0 is GA |
 
-Requests to a 3.x seller go out in the release it lists, 3.3 when it gives no
-evidence, and its answers are validated against that release. The generated types
-are 4.0.0-beta.1, so fields 4.0 removed (`format_ids`, `valid_actions`,
-`implementation_date`, ...) are no longer in the TypeScript types.
+AdCP 4.0 also renames part of the 3.x vocabulary in a later prerelease. The SDK
+bridges that by hand until its pin reaches that release.
+
+## Opting in to 4.0.0-beta.1
+
+A client speaks the prerelease when it names it, to a seller that lists it:
+
+```ts
+const client = new AdCPClient([agent], { adcpVersion: '4.0.0-beta.1' });
+```
+
+A server advertises and serves it when the host names it. This serves AdCP 3.0
+to 3.3 and 4.0-beta.1:
+
+```ts
+createAdcpServer({ name, version, adcpVersion: '4.0.0-beta.1', ...handlers });
+```
+
+This serves exactly the listed releases. Use the release-precision form here,
+`4.0-beta.1`:
+
+```ts
+createAdcpServer({
+  name,
+  version,
+  capabilities: { supported_versions: ['3.2', '3.3', '4.0-beta.1'] },
+  ...handlers,
+});
+```
+
+Either way, a request that names no release is answered in 3.3. An `identity33`
+server cannot opt in: its draft schemas are overlays on the AdCP 3.3 documents.
+Serve AdCP 4 from a separate server.
+
+## Without opting in
+
+A client that sets no `adcpVersion` never speaks a prerelease, even to a seller
+that lists one. A server that names no release does not advertise one and refuses
+a 4.0-beta.1 request with `VERSION_UNSUPPORTED`. What goes on the wire to a 3.x
+peer is what 18.0.0-beta.6 sent.
+
+Your own code works with the shapes of the generated types, so an answer from a
+3.x seller is read as AdCP 4.0 (`implementation_date` as `effective_at`, a
+creative asset slot as an array), and a server's handlers receive requests the
+same way. Set `adcpVersion: '3.3'` to work with the 3.3 shapes instead. For a
+field 4.0 removed that a 3.x peer still uses, intersect the type with the
+exported helper, such as `Product & Adcp3FormatIds`.
 
 ## The renames the bridge covers
 
@@ -102,9 +145,10 @@ The declared release comes from the existing negotiation:
 
 1. An explicit `wireAdcpVersion` (client config or per call) wins. Pin it to
    the exact 4.x release a seller lists to reach that seller in that release.
-2. A seller that lists a release on or below the client's major in
-   `supported_versions` (`['3.3', '4.0-beta.2']`, say) negotiates that release,
-   so it gets 3.x names. A seller that supports both is spoken to in 3.3.
+2. A client that sets no `adcpVersion` speaks the newest AdCP 3 release a seller
+   lists. A seller that lists both (`['3.3', '4.0-beta.2']`) is spoken to in 3.3.
+   A client that sets `adcpVersion` to a prerelease speaks it to a seller that
+   lists it exactly, and otherwise the newest older release the seller lists.
 3. A seller that lists only releases on a newer major (`['4.0-beta.2']`) is
    refused with `VersionUnsupportedError`, as before, unless the client pins
    `wireAdcpVersion` to a release that seller lists:
@@ -116,7 +160,7 @@ The declared release comes from the existing negotiation:
 4. A seller whose release is unknown (no discovery, synthetic capabilities)
    gets the 3.x names.
 
-The payload is otherwise still built in the 3.3 shape. A 4.0 agent that
+The payload is otherwise built in the 4.0.0-beta.1 shape. A 4.0 agent that
 changed something the bridge does not cover will refuse it with its own
 validation error.
 
@@ -155,9 +199,9 @@ served, when the answer lists that release in `supported_versions` and it is of
 the graded release's major or an older one. A 4.x agent asked for 3.1 is checked
 against 3.1.
 
-## When the SDK moves to AdCP 4.0
+## When the SDK's pin defines the listing names
 
-The direction flips by itself once the SDK's pin defines the new names: the
+The listing names flip by themselves once the SDK's pin defines them: the
 SDK's own release then speaks them, and 3.x peers get the 3.x names. The
 translation chain between two releases applies the renames wherever their
 schemas disagree, so nothing has to be registered.

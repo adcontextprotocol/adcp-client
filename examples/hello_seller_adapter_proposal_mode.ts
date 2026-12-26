@@ -52,6 +52,7 @@ import {
   type SalesCorePlatform,
 } from '@adcp/sdk/server';
 import type {
+  Adcp3DeliveryTotals,
   CanonicalCreateMediaBuyRequest,
   CanonicalProduct,
   CanonicalUpdateMediaBuyRequest,
@@ -578,7 +579,10 @@ const sales: SalesCorePlatform<NetworkMeta> = {
     };
   },
 
-  async getMediaBuyDelivery(req: GetMediaBuyDeliveryRequest, ctx): Promise<GetMediaBuyDeliveryResponse> {
+  async getMediaBuyDelivery(
+    req: GetMediaBuyDeliveryRequest,
+    ctx
+  ): Promise<GetMediaBuyDeliveryResponse & Adcp3DeliveryTotals> {
     const networkCode = ctx.account.ctx_metadata.network_code;
     const ids = req.media_buy_ids ?? [];
     const deliveries: GetMediaBuyDeliveryResponse['media_buy_deliveries'] = [];
@@ -599,6 +603,7 @@ const sales: SalesCorePlatform<NetworkMeta> = {
     return {
       status: 'completed',
       reporting_period: { start: '2026-04-01T00:00:00Z', end: '2026-06-30T23:59:59Z' },
+      // AdCP 3.0 and 3.1 callers require the response-wide currency.
       currency: 'USD',
       media_buy_deliveries: deliveries,
     };

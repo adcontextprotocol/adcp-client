@@ -12467,7 +12467,7 @@ export class SingleAgentClient {
     // Return cached if available
     if (!usesScopedFetch && this.cachedCapabilities) {
       if (discoveryContext) discoveryContext.toolSchemas = this.cachedToolSchemas;
-      this.assertSupportedServer(this.cachedCapabilities);
+      this.assertSupportedServer(this.cachedCapabilities, options);
       return this.cachedCapabilities;
     }
 
@@ -12505,7 +12505,7 @@ export class SingleAgentClient {
       const installed =
         entry &&
         (!readEpoch || this.discoveryEpochIs(readEpoch)) &&
-        this.installSharedCapabilities(entry, key, discoveryContext);
+        this.installSharedCapabilities(entry, key, discoveryContext, options);
       if (installed) return installed;
 
       const flight = flights.get(key);
@@ -12539,7 +12539,8 @@ export class SingleAgentClient {
   private installSharedCapabilities(
     entry: AgentDiscoveryEntry,
     key: string,
-    discoveryContext: CapabilityDiscoveryContext | undefined
+    discoveryContext: CapabilityDiscoveryContext | undefined,
+    options: ReadRequestOptions | undefined
   ): AdcpCapabilities | undefined {
     const capabilities = entry.capabilities;
     if (!isCapabilityEvidence(capabilities) || capabilities._synthetic) return undefined;
@@ -12575,7 +12576,7 @@ export class SingleAgentClient {
     this.capabilitiesFromSharedCache = true;
     this.recordSharedEvidence(key);
     if (discoveryContext) discoveryContext.toolSchemas = this.cachedToolSchemas;
-    this.assertSupportedServer(installed);
+    this.assertSupportedServer(installed, options);
     return installed;
   }
 
@@ -12670,7 +12671,7 @@ export class SingleAgentClient {
 
         if (result.success && result.data) {
           const capabilities = augmentCapabilitiesFromTools(parseCapabilitiesResponse(result.data), tools);
-          this.assertSupportedServer(capabilities);
+          this.assertSupportedServer(capabilities, options);
           if (!usesScopedFetch && !superseded()) {
             this.cachedCapabilities = capabilities;
             this.capabilitiesFromSharedCache = false;
@@ -12703,7 +12704,7 @@ export class SingleAgentClient {
               }
             }
           }
-          this.assertSupportedServer(capabilities);
+          this.assertSupportedServer(capabilities, options);
           return capabilities;
         }
         if (!advertisesCapabilitiesTool) {
@@ -12717,7 +12718,7 @@ export class SingleAgentClient {
         // identifiers that flow through the clear-text-logging tracker.
         if (result.data && looksLikeV3Capabilities(result.data)) {
           const capabilities = augmentCapabilitiesFromTools(parseCapabilitiesResponse(result.data), tools);
-          this.assertSupportedServer(capabilities);
+          this.assertSupportedServer(capabilities, options);
           console.warn(
             `[AdCP] Agent "${this.agent.id}" returned a get_adcp_capabilities response that ` +
               `failed validation, but the response is structurally v3-shaped. Treating as v3 ` +
@@ -12729,7 +12730,7 @@ export class SingleAgentClient {
             this.capabilitiesFromSharedCache = false;
             this.recordSharedEvidence(this.sharedDiscoveryKey(options));
           }
-          this.assertSupportedServer(capabilities);
+          this.assertSupportedServer(capabilities, options);
           return capabilities;
         }
         // The call returned non-success and the response wasn't even
@@ -12793,7 +12794,7 @@ export class SingleAgentClient {
           this.capabilitiesFromSharedCache = false;
           this.recordSharedEvidence(this.sharedDiscoveryKey(options));
         }
-        this.assertSupportedServer(capabilities);
+        this.assertSupportedServer(capabilities, options);
         return capabilities;
       }
     }
@@ -13473,23 +13474,38 @@ export class SingleAgentClient {
     await this.invalidateDiscoveryCache(options);
   }
 
+  /** What a refusal over releases tells the caller. */
+  private releaseMismatch(capabilities: AdcpCapabilities): { supportedVersions?: string[]; clientVersion: string } {
+    return {
+      ...(capabilities.supportedVersions?.length && { supportedVersions: [...capabilities.supportedVersions] }),
+      clientVersion: this.getWireAdcpVersion(),
+    };
+  }
+
   /** Reject retired protocol generations before caching or dispatching. */
-  private assertSupportedServer(capabilities: AdcpCapabilities): void {
+  private assertSupportedServer(capabilities: AdcpCapabilities, options?: ReadRequestOptions): void {
+    const callPin = (options as Pick<TaskOptions, 'wireAdcpVersion'> | undefined)?.wireAdcpVersion;
     // A seller only on a newer major (an AdCP 4 prerelease agent) is reached
     // only when the client pins its wire release; see `pinsAdvertisedForwardMajor`.
     const forwardMajorOnly =
       capabilities.majorVersions.length > 0 &&
       capabilities.majorVersions.every(major => major > 3) &&
-      this.pinsAdvertisedForwardMajor(capabilities);
+      this.pinsAdvertisedForwardMajor(capabilities, callPin === undefined ? undefined : { wireAdcpVersion: callPin });
     const ownMajor = parseAdcpMajorVersion(this.getAdcpVersion());
-    const wirePin = this.config.wireAdcpVersion;
+    const wirePin = callPin ?? this.config.wireAdcpVersion;
     const listed = capabilities.supportedVersions;
     // An explicit wire pin has to name a release the seller lists.
     const wirePinListed = wirePin === undefined || !listed?.length || isAdcpVersionSupported(wirePin, listed);
     const supported =
       capabilities.majorVersions.includes(3) || (wirePinListed && capabilities.majorVersions.includes(ownMajor));
     if (capabilities.version !== 'v3' || !(supported || forwardMajorOnly)) {
-      throw new VersionUnsupportedError('get_adcp_capabilities', 'version', capabilities.version, this.agent.agent_uri);
+      throw new VersionUnsupportedError(
+        'get_adcp_capabilities',
+        'version',
+        capabilities.version,
+        this.agent.agent_uri,
+        this.releaseMismatch(capabilities)
+      );
     }
   }
 
@@ -13525,7 +13541,7 @@ export class SingleAgentClient {
     const capabilities = await this.getCapabilities(options);
     const discoveryContext = (options as InternalReadRequestOptions | undefined)?.[CAPABILITY_DISCOVERY_CONTEXT];
     if (discoveryContext) discoveryContext.capabilities = capabilities;
-    this.assertSupportedServer(capabilities);
+    this.assertSupportedServer(capabilities, options);
     return capabilities.version;
   }
 
@@ -14035,7 +14051,7 @@ export class SingleAgentClient {
   async requireSupportedMajor(taskType: string = 'request', options?: ReadRequestOptions): Promise<void> {
     const capabilities = await this.getCapabilities(options);
 
-    this.assertSupportedServer(capabilities);
+    this.assertSupportedServer(capabilities, options);
     if (capabilities._synthetic) {
       this.maybeWarnSyntheticV3();
       return;
@@ -14058,6 +14074,7 @@ export class SingleAgentClient {
       ) {
         throw new VersionUnsupportedError(taskType, 'version', capabilities.version, this.agent.agent_uri, {
           dispatched: false,
+          ...this.releaseMismatch(capabilities),
         });
       }
     } else {
@@ -14070,6 +14087,7 @@ export class SingleAgentClient {
       ) {
         throw new VersionUnsupportedError(taskType, 'version', capabilities.version, this.agent.agent_uri, {
           dispatched: false,
+          ...this.releaseMismatch(capabilities),
         });
       }
     }

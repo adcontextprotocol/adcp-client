@@ -43,8 +43,10 @@ const GROWTH_METRICS = ['packedBytes', 'files'];
 
 // Compact local-ref archives replaced the expanded bundled schemas (tens of
 // MiB). The ceiling leaves room for a protocol-version swap while still
-// failing loudly if expanded bundles return.
-const MAX_BUNDLED_SCHEMA_BYTES = 2_200_000;
+// failing loudly if expanded bundles return. Five bundles measured 2,811,597
+// bytes at the AdCP 4.0.0-beta.1 pin; this is 5% more. Review it, and whether to
+// keep the 3.0 bundle, before AdCP 4.0 GA.
+const MAX_BUNDLED_SCHEMA_BYTES = 2_950_000;
 const MAX_CJS_SCHEMA_DECLARATION_BYTES = 45 * 1024 * 1024;
 // Declarations whose `.d.mts` is a one-line facade over the CJS declaration
 // (see scripts/generate-dmts-declarations.ts). Copying the generated ones would

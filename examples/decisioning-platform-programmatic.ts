@@ -32,6 +32,7 @@ import {
   type SyncCreativesRow,
 } from '@adcp/sdk/server';
 import type {
+  Adcp3DeliveryTotals,
   CanonicalSyncCreativeAsset,
   CreateMediaBuyRequest,
   GetProductsRequest,
@@ -244,8 +245,11 @@ export class ProgrammaticSeller implements DecisioningPlatform<ProgrammaticConfi
       });
     },
 
-    getMediaBuyDelivery: async (filter: GetMediaBuyDeliveryRequest): Promise<GetMediaBuyDeliveryResponse> => ({
+    getMediaBuyDelivery: async (
+      filter: GetMediaBuyDeliveryRequest
+    ): Promise<GetMediaBuyDeliveryResponse & Adcp3DeliveryTotals> => ({
       status: 'completed' as const,
+      // AdCP 3.0 and 3.1 callers require the response-wide currency.
       currency: 'USD',
       reporting_period: {
         start: filter.start_date ?? '2026-04-01',

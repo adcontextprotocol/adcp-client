@@ -86,6 +86,7 @@ import {
   type GetProductsRequest,
   type UpdateMediaBuyRequest,
 } from '@adcp/sdk';
+import type { Adcp3DeliveryTotals } from '@adcp/sdk';
 import { toCanonicalFormatOptionsWithRoutes, type V2ProductFormatDeclaration } from '@adcp/sdk/v2/projection';
 import type {
   CreateMediaBuySuccess,
@@ -1084,7 +1085,8 @@ class SalesNonGuaranteedAdapter implements DecisioningPlatform<Record<string, ne
           `[sales-non-guaranteed] get_media_buy_delivery: ${missing.length} unknown media_buy_id(s) returned no delivery rows: ${missing.join(', ')}`
         );
       }
-      const response: GetMediaBuyDeliveryPayload = {
+      const response: GetMediaBuyDeliveryPayload & Adcp3DeliveryTotals = {
+        // AdCP 3 only: 3.0 and 3.1 callers require `currency`.
         currency: filtered[0]?.currency ?? 'USD',
         reporting_period: {
           start: toAdcpDateTime(filtered[0]?.reporting_period.start ?? 'asap', new Date().toISOString()),
