@@ -213,6 +213,21 @@ function withPath(value: Record<string, unknown>, path: string[], entry: unknown
 }
 
 /**
+ * Copy-on-write `map`, read through property descriptors so no getter or custom
+ * iterator runs. An array with an accessor or a missing element is left as is.
+ */
+function mapItems(value: unknown[], mapItem: (item: unknown) => unknown): unknown[] {
+  const items: unknown[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, index);
+    if (!descriptor || !('value' in descriptor)) return value;
+    items.push(descriptor.value);
+  }
+  const out = items.map(mapItem);
+  return out.some((item, index) => item !== items[index]) ? out : value;
+}
+
+/**
  * Copy-on-write: apply `edit` to every object of `value`, outermost first.
  * Payloads are untrusted: a value that refers back to an ancestor is left as is
  * at the repeat, and accessor properties are never read.
@@ -221,15 +236,7 @@ function atAnyDepth(value: unknown, edit: (node: unknown) => unknown, ancestors 
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
   ancestors.add(value);
   try {
-    if (Array.isArray(value)) {
-      let changed = false;
-      const out = value.map(item => {
-        const next = atAnyDepth(item, edit, ancestors);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? out : value;
-    }
+    if (Array.isArray(value)) return mapItems(value, item => atAnyDepth(item, edit, ancestors));
     let current = edit(value) as Record<string, unknown>;
     for (const key of Object.keys(current)) {
       if (OPAQUE_KEYS.has(key)) continue;
@@ -254,14 +261,7 @@ function replaceValue(value: unknown, path: string[], from: string, to: string, 
   }
   if (head === ANY_DEPTH) return atAnyDepth(value, node => replaceValue(node, rest, from, to, moved));
   if (head === '[]') {
-    if (!Array.isArray(value)) return value;
-    let changed = false;
-    const out = value.map(item => {
-      const next = replaceValue(item, rest, from, to, moved);
-      if (next !== item) changed = true;
-      return next;
-    });
-    return changed ? out : value;
+    return Array.isArray(value) ? mapItems(value, item => replaceValue(item, rest, from, to, moved)) : value;
   }
   if (!isRecord(value) || !Object.hasOwn(value, head)) return value;
   const next = replaceValue(value[head], rest, from, to, moved);
@@ -278,14 +278,7 @@ function move(value: unknown, shared: string[], from: string[], to: string[], mo
     const [head, ...rest] = shared;
     if (head === ANY_DEPTH) return atAnyDepth(value, node => move(node, rest, from, to, moved));
     if (head === '[]') {
-      if (!Array.isArray(value)) return value;
-      let changed = false;
-      const out = value.map(item => {
-        const next = move(item, rest, from, to, moved);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? out : value;
+      return Array.isArray(value) ? mapItems(value, item => move(item, rest, from, to, moved)) : value;
     }
     if (!isRecord(value) || !Object.hasOwn(value, head!)) return value;
     const next = move(value[head!], rest, from, to, moved);

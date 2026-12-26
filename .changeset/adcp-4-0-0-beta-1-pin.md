@@ -8,7 +8,7 @@ feat: generate the SDK from the signed AdCP 4.0.0-beta.1 bundle
 
 - TypeScript that names a field AdCP 4.0 removed no longer compiles. The table below lists every one.
 - A client that sets no `adcpVersion` now returns results in the 4.0 shapes, also from a 3.x seller: `implementation_date` arrives as `effective_at`, `created_date` as `created_at`, a creative asset slot as an array.
-- Handlers of a server that sets no `adcpVersion` now receive requests in the 4.0 shapes: `status_filter: 'active'` arrives as `['active']`, and a creative asset slot is always an array. A handler may still answer with the 3.x field names.
+- Handlers of a server that sets no `adcpVersion` now receive requests in the 4.0 shapes: `status_filter: 'active'` arrives as `['active']`, and an asset slot of a `creative_manifest` is always an array. A creative in `sync_creatives` or a package keeps the form the buyer sent. A handler may still answer with the 3.x field names.
 - The generated Zod schemas are AdCP 4.0's. They refuse a lone `status_filter` and a lone asset in a creative manifest.
 
 Set `adcpVersion: '3.3'` on the client or server to keep the 3.3 shapes at runtime. The types are 4.0's either way.

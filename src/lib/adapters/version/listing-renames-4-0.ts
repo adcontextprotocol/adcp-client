@@ -501,19 +501,25 @@ export function renameListingVocabularyForRelease<T>(payload: T, release: string
  * treated as a manifest when it is an object whose slots are asset objects
  * (they carry `asset_type`); format definitions, whose `assets` is already an
  * array, are left alone. Copy-on-write, like {@link renameListingVocabulary}.
+ *
+ * `keepSubmittedCreatives` leaves the `assets` of the items of a `creatives`
+ * array as they are: AdCP 4.0 still accepts a lone asset in a creative a buyer
+ * submits.
  */
-export function toArrayAssetSlots<T>(payload: T): T {
-  return wrapAssets(payload, new WeakSet()) as T;
+export function toArrayAssetSlots<T>(payload: T, options?: { keepSubmittedCreatives?: boolean }): T {
+  return wrapAssets(payload, new WeakSet(), options?.keepSubmittedCreatives === true) as T;
 }
 
-function wrapAssets(value: unknown, ancestors: Ancestors): unknown {
+function wrapAssets(value: unknown, ancestors: Ancestors, keepSubmitted: boolean, submitted = false): unknown {
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
   if (!Array.isArray(value) && !isPlainRecord(value)) return value;
   ancestors.add(value);
   try {
-    if (Array.isArray(value)) return mapArrayItems(value, undefined, item => wrapAssets(item, ancestors));
+    if (Array.isArray(value)) {
+      return mapArrayItems(value, undefined, item => wrapAssets(item, ancestors, keepSubmitted, submitted));
+    }
     return mapRecordEntries(value, (key, entry) => {
-      if (OPAQUE_KEYS.has(key)) return [key, entry];
+      if (OPAQUE_KEYS.has(key) || (key === 'assets' && submitted)) return [key, entry];
       if (key === 'assets' && isPlainRecord(entry)) return [key, wrapManifestSlots(entry)];
       // `component_assets` holds one set of slots per component.
       if (key === 'component_assets' && isPlainRecord(entry)) {
@@ -522,7 +528,7 @@ function wrapAssets(value: unknown, ancestors: Ancestors): unknown {
           mapRecordEntries(entry, (name, slots) => [name, isPlainRecord(slots) ? wrapManifestSlots(slots) : slots]),
         ];
       }
-      return [key, wrapAssets(entry, ancestors)];
+      return [key, wrapAssets(entry, ancestors, keepSubmitted, keepSubmitted && key === 'creatives')];
     });
   } finally {
     ancestors.delete(value);

@@ -215,8 +215,9 @@ function renameStep(
     if (drift) drifts.push({ ...drift, message: `${toolName}: ${drift.message}`, fromVersion, toVersion });
   }
   if (mode === 'up' && isAdcp4OrLater(toVersion) && !isAdcp4OrLater(fromVersion)) {
-    // 3.x lets a creative asset slot hold one asset; 4.0 defines only the list.
-    const wrapped = toArrayAssetSlots(renamed.value);
+    // 3.x lets a creative asset slot hold one asset; 4.0 defines only the list,
+    // except in a creative a request submits (`core/creative-asset.json`).
+    const wrapped = toArrayAssetSlots(renamed.value, { keepSubmittedCreatives: direction === 'request' });
     if (wrapped !== renamed.value) {
       renamed.value = wrapped;
       drifts.push({
