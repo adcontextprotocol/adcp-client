@@ -202,14 +202,18 @@ function hasBearerDenialChallenge(header: string | undefined): boolean {
  * denial. The status carries the denial (runner-output-contract.yaml: "HTTP
  * 401/403 ... is acceptable"), so the body only has to be a well-formed error
  * that doesn't name another cause: not one of JSON-RPC's own errors, and not
- * an AdCP code other than an authorization denial.
+ * an AdCP code other than an authorization denial. A cross-list read may also
+ * answer REFERENCE_NOT_FOUND, so as not to reveal that the list exists.
  */
-function isJsonRpcDenial(body: Record<string, unknown>): boolean {
+function isJsonRpcDenial(body: Record<string, unknown>, crossList: boolean): boolean {
   const error = record(body.error);
   if (body.jsonrpc !== '2.0' || !Number.isInteger(error.code) || typeof error.message !== 'string') return false;
   if (JSON_RPC_PROTOCOL_ERRORS.has(error.code as number)) return false;
   const adcpCode = record(error.data).code;
-  return adcpCode === undefined || (typeof adcpCode === 'string' && AUTH_DENIALS.has(adcpCode));
+  if (adcpCode === undefined) return true;
+  return (
+    typeof adcpCode === 'string' && (AUTH_DENIALS.has(adcpCode) || (crossList && adcpCode === 'REFERENCE_NOT_FOUND'))
+  );
 }
 
 function isHttpScopeDenial(capture: WireResponseEvidence, crossList: boolean, version: string): boolean {
@@ -230,7 +234,7 @@ function isHttpScopeDenial(capture: WireResponseEvidence, crossList: boolean, ve
   if ('error' in body) {
     if (typeof body.error === 'string' && OAUTH_DENIALS.has(body.error)) return true;
     if (hasBearerDenialChallenge(capture.headers['www-authenticate'])) return true;
-    return isJsonRpcDenial(body);
+    return isJsonRpcDenial(body, crossList);
   }
   if ('code' in body)
     return isScopeDenial(
