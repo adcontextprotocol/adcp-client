@@ -15,7 +15,7 @@ const {
   unavailable,
 } = require('./helpers/reporting-snapshot-accounts.js');
 
-describe('reporting snapshot memory bounds', { skip, timeout: 600_000 }, () => {
+describe('reporting snapshot memory bounds', { skip, timeout: 240_000 }, () => {
   const database = snapshotDatabase('adcp_snapshot_bounds');
   const { seedAccount, otherProcess, replaceStored } = database;
   let ledger;

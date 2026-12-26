@@ -13,7 +13,7 @@ test(
   'reporting snapshots preserve revisions, adjustments, and consumer statuses beyond 10,000',
   {
     skip: !connectionString && 'PostgreSQL URL not set',
-    timeout: 300_000,
+    timeout: 240_000,
   },
   async t => {
     const ledger = require('./helpers/ledger.js');
