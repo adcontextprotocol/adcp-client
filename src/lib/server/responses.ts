@@ -363,7 +363,11 @@ export function productsResponse(
 ): McpToolResponse {
   const structured = completedStructuredContent(data);
   const defaultSummary =
-    data.unchanged === true ? 'Product feed unchanged' : `Found ${(data.products ?? []).length} products`;
+    'status' in data && data.status === 'input-required'
+      ? 'Product search needs input'
+      : data.unchanged === true
+        ? 'Product feed unchanged'
+        : `Found ${(data.products ?? []).length} products`;
   const response: McpToolResponse = {
     content: [{ type: 'text', text: summary ?? defaultSummary }],
     structuredContent: structured,
