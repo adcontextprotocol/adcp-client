@@ -21,7 +21,8 @@
  * one-time fetch token sellers store in their secret manager; `delete_*`
  * revokes the token. Tokens are scoped per-seller for revocation.
  *
- * For standalone list-token reads, use registerPropertyListTool from @adcp/sdk/server.
+ * For standalone list-token reads, use registerPropertyListTool or
+ * registerCollectionListTool from @adcp/sdk/server.
  *
  * @public
  */
