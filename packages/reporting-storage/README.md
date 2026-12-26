@@ -152,3 +152,86 @@ from `@adcp/reporting-storage/service`.
 - [Seller reporting ledger](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-LEDGER.md)
 - [Production operations](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-OPERATIONS.md)
 - [Migrating from `@adcp/sdk/reporting/*`](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/migration-reporting-storage-package.md)
+
+## Inactive configuration transaction scope
+
+`PostgresReportingLedgerStore.withConfigurationScope(request, work, validate)` is an optional concrete-store
+capability. No SDK service or host calls it automatically. It has no schema migration, lifecycle callback,
+obligation planning, financial effect or host-readiness integration. Existing `putConfiguration` and
+`listConfigurations` retain their standalone signatures and behavior.
+
+The request declares one account, a nonempty list of distinct delivery configuration IDs, an absolute `Date`
+deadline and an optional abort signal. The scope checks out one real PostgreSQL client, takes the existing
+account session advisory lock before `BEGIN`, takes sorted configuration-family transaction locks, then locks
+the existing configuration rows. Its methods never dispatch through the pool or a public standalone method.
+The supplied pool determines the existing schema and role; the scope does not change either.
+
+The work callback receives only these methods:
+
+| Method | Result |
+| --- | --- |
+| `listConfigurations()` | Complete stored records for the declared account/families, in deterministic order. Historical and subscription records remain readable as data. |
+| `putConfiguration(input)` | `{ inserted, record }` for a prepared immutable configuration in that fixed scope. |
+
+`ConfigurationInsertV1` excludes `historyStart`, `historyStartOrdinal`, `subscription` and `owedSet`.
+Their presence is rejected even when explicitly set to `undefined`. There is no scope expansion, nested scope,
+raw SQL handle, host callback, history operation, retirement helper, binder or partial owed-plan entry.
+The existing non-subscription version-regression rule applies. The caller supplies the semantic fingerprint;
+the scope does not recompute calendars or claim that a configuration is ready for host use.
+
+An exact replay must match both primary and generation identity, all persisted identity columns, and the entire
+persisted JSON content. Fingerprint equality alone is insufficient. Replay retains the stored `created_at`;
+timestamps are read as UTC strings with PostgreSQL microsecond precision. Repeated identical operations coalesce
+by primary key in the effect manifest. Different content poisons the transaction.
+
+Work arguments are captured on admission. Returned records and effect manifests are detached and frozen.
+Every admitted operation is tracked, including an ignored promise; catching its error does not permit commit.
+When work settles, its capabilities expire before admitted operations drain. The mandatory final validator gets
+a separate expiring read capability and the complete frozen effect set. Its reads also drain, and the store
+compares every effect again after validation. Callback values remain provisional inside the callbacks. Only a
+positively acknowledged committed result exposes the callback value, preserving its identity and type, including
+class instances and functions. Callback values are not cloned or frozen; records and effect manifests remain
+detached and frozen. Unknown and noncommit paths do not expose the callback value.
+
+Callbacks are trusted consumers. Calling a captured standalone store, opening another transaction, performing
+network work or publishing external effects inside a callback is unsupported. Hiding the client is not a
+JavaScript security boundary. Validation here concerns configurations, not concurrent host authority.
+
+| Settlement | Result |
+| --- | --- |
+| Failure before COMMIT | Reject; attempt rollback and safe cleanup within the original deadline. Cleanup failures retain the original cause in an `AggregateError`. No provisional value or automatic retry. |
+| Acknowledged COMMIT and confirmed cleanup | `{ outcome: 'committed', value, effects, cleanup: { outcome: 'released' } }`. Account unlock must return `true`. |
+| Acknowledged COMMIT with failed cleanup | A committed result with `cleanup.outcome: 'failed'`, its cause, and `connectionDiscardRequested: true`. This is not a retryable transaction failure or permission for an after-unlock effect. |
+| Sent COMMIT without decisive acknowledgement | `ReportingConfigurationCommitUnknownError` with frozen complete `effects`, no callback value and no automatic replay. A later rollback cannot prove the COMMIT failed. |
+| Trustworthy PostgreSQL ROLLBACK command tag in response to COMMIT | Noncommit failure, never a successful commit. |
+
+The scoped engine checks actual PostgreSQL command-completion results without extending the structural
+`ReportingPgPool` contract for standalone callers. An adapter that demonstrably drops this evidence is refused
+before the work callback. Evidence lost only after COMMIT is sent still produces an unknown outcome.
+
+The deadline bounds local waits and configures finite PostgreSQL lock/statement timeouts. It is not proof that
+an unresponsive server has terminated. When a query remains unsettled, the connection is quarantined and every
+capability stays closed. Discard is requested locally and forwarded to `release(error)` only after that issued
+query settles, so a connection is never returned healthy while accepted SQL can still use it. An adapter whose
+query never settles can retain that quarantined connection indefinitely. A late checkout is discarded without
+issuing SQL. Neither deferred discard nor `release(error)` returning confirms server-session termination;
+asynchronous discard failure cannot retroactively change a returned outcome. No lifecycle work follows it.
+
+### Complete-effects recovery
+
+Retain the unknown operation's complete manifest, including replayed records. In a fresh invocation with the
+same account/families and a fresh actual checkout, use only the read capability to compare every expected primary
+and generation identity, indexed column, full JSON value and exact creation timestamp. Require each expected
+record exactly once; unrelated additional generations cannot substitute. Recheck the finding through that
+invocation's final validator before returning a newly derived recovery value.
+
+All equal proves that the complete attempted immutable effects are present. It does not identify which
+transaction committed or recover the original callback value. Partial, changed, missing or unavailable evidence
+stays unresolved; all-absent is not permission to replay. An empty effect manifest cannot prove a historical
+read-only transaction committed. Process-loss recovery needs the caller's retained complete manifest: there is
+no durable outcome table or automatic crash-recovery guarantee.
+
+Unreviewed triggers, cascades or other hidden writes defeat the complete configuration-effect contract and block
+adoption. Existing history/progress writers can change later evidence; direct or older writers need separate
+cutover and lock-participation proof. Host parent gates, C2/P2/P3 ordering, authority checks, lifecycle timing,
+adoption and release remain separate decisions.
