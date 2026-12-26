@@ -73,6 +73,8 @@ schema set up by applying the migration constants by hand migrates cleanly. The 
 `REPORTING_MANAGED_DELIVERY_MIGRATION` and the others below) stay exported as deprecated re-exports
 for one beta; where this guide says to apply or re-apply one, `migrate` does it.
 
+If a source offering reports `spend`, [declare its currency](REPORTING-SOURCE-EXECUTOR.md#declare-the-currency-of-spend). Buyers refuse spend totals that carry none, and the service warns about such an offering at setup.
+
 The service advertises Reliable Reporting Core only. `sync_reporting_status` is advertised only when
 `resolveConsumerId` is installed and the supplied ledger implements its
 atomic consumer-status methods. Do not place higher tiers in a manual
