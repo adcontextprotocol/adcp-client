@@ -188,9 +188,7 @@ export interface ConfigurationCommitV1<Value> {
   outcome: 'committed';
   value: Value;
   effects: ConfigurationEffectsV1;
-  cleanup:
-    | { outcome: 'released' }
-    | { outcome: 'failed'; cause: unknown; connectionDiscardRequested: true };
+  cleanup: { outcome: 'released' } | { outcome: 'failed'; cause: unknown; connectionDiscardRequested: true };
 }
 
 export interface ConfigurationScopeStoreV1 {
@@ -1220,12 +1218,14 @@ export class PostgresReportingLedgerStore
         );
         const value =
           inserted.rows[0]?.data ??
-          (await findConfigurationGeneration<JsonRow<ReportingLedgerConfigurationV1>>(
-            client,
-            configuration,
-            subscriptionKey,
-            'data'
-          )).rows[0]?.data;
+          (
+            await findConfigurationGeneration<JsonRow<ReportingLedgerConfigurationV1>>(
+              client,
+              configuration,
+              subscriptionKey,
+              'data'
+            )
+          ).rows[0]?.data;
         if (!value || value.semanticFingerprint !== configuration.semanticFingerprint) {
           throw new Error('Immutable reporting configuration identity names different content');
         }
@@ -7311,7 +7311,8 @@ class ConfigurationScopeSession {
       throw new TypeError('Configuration scope families must be distinct nonempty identifiers');
     }
     const deadline = request.deadline instanceof Date ? request.deadline.getTime() : NaN;
-    if (!Number.isFinite(deadline) || deadline <= Date.now()) throw new RangeError('Configuration deadline has expired');
+    if (!Number.isFinite(deadline) || deadline <= Date.now())
+      throw new RangeError('Configuration deadline has expired');
     this.accountId = request.accountId;
     this.families = Object.freeze(families.sort());
     this.deadline = deadline;
@@ -7557,7 +7558,9 @@ class ConfigurationScopeSession {
     return freezeConfigurationEvidence(result.rows);
   }
 
-  private async insert(configuration: ConfigurationInsertV1): Promise<{ inserted: boolean; record: ConfigurationRecordV1 }> {
+  private async insert(
+    configuration: ConfigurationInsertV1
+  ): Promise<{ inserted: boolean; record: ConfigurationRecordV1 }> {
     const highest = await this.send<{ highest: number | null }>(
       `SELECT MAX(delivery_config_version)::integer AS highest
              FROM adcp_reporting_configurations
@@ -7734,7 +7737,9 @@ class ConfigurationScopeSession {
       }
       const cleanup = await this.cleanup();
       if (cleanup.outcome === 'failed') {
-        throw new AggregateError([cause, cleanup.cause], 'Reporting configuration scope failed during cleanup', { cause });
+        throw new AggregateError([cause, cleanup.cause], 'Reporting configuration scope failed during cleanup', {
+          cause,
+        });
       }
       throw cause;
     } finally {

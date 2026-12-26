@@ -11,22 +11,27 @@ import {
 } from '../../src/postgres';
 
 type Assert<Value extends true> = Value;
-type Equal<Left, Right> = (<Value>() => Value extends Left ? 1 : 2) extends
-  (<Value>() => Value extends Right ? 1 : 2) ? true : false;
+type Equal<Left, Right> =
+  (<Value>() => Value extends Left ? 1 : 2) extends <Value>() => Value extends Right ? 1 : 2 ? true : false;
 
 type ReaderHasOnlyEnlistedRead = Assert<Equal<keyof ConfigurationReaderV1, 'listConfigurations'>>;
 type WorkHasOnlyReadAndInsert = Assert<Equal<keyof ConfigurationWorkV1, 'listConfigurations' | 'putConfiguration'>>;
-type UnsupportedInputFieldsAreAbsent = Assert<Equal<
-  NonNullable<ConfigurationInsertV1['subscription' | 'owedSet' | 'historyStart' | 'historyStartOrdinal']>,
-  never
->>;
+type UnsupportedInputFieldsAreAbsent = Assert<
+  Equal<NonNullable<ConfigurationInsertV1['subscription' | 'owedSet' | 'historyStart' | 'historyStartOrdinal']>, never>
+>;
 type OuterOutcomeRequiresCommit = Assert<Equal<ConfigurationCommitV1<string>['outcome'], 'committed'>>;
-type UnknownHasNoProvisionalValue = Assert<Equal<'value' extends keyof ReportingConfigurationCommitUnknownError ? true : false, false>>;
-type FinalValidationIsMandatory = Assert<Equal<Parameters<ConfigurationScopeStoreV1['withConfigurationScope']>['length'], 3>>;
-type StandaloneResultRetained = Assert<Equal<
-  Awaited<ReturnType<PostgresReportingLedgerStore['putConfiguration']>>,
-  { inserted: boolean; value: ReportingLedgerConfigurationV1 }
->>;
+type UnknownHasNoProvisionalValue = Assert<
+  Equal<'value' extends keyof ReportingConfigurationCommitUnknownError ? true : false, false>
+>;
+type FinalValidationIsMandatory = Assert<
+  Equal<Parameters<ConfigurationScopeStoreV1['withConfigurationScope']>['length'], 3>
+>;
+type StandaloneResultRetained = Assert<
+  Equal<
+    Awaited<ReturnType<PostgresReportingLedgerStore['putConfiguration']>>,
+    { inserted: boolean; value: ReportingLedgerConfigurationV1 }
+  >
+>;
 
 declare const pool: ReportingPgPool;
 declare const input: ConfigurationInsertV1;

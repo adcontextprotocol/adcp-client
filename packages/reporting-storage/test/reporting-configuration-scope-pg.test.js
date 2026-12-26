@@ -4,13 +4,18 @@ const assert = require('node:assert/strict');
 const { isDeepStrictEqual } = require('node:util');
 const { randomUUID } = require('node:crypto');
 const { before, after, describe, test } = require('node:test');
-const { newReportingLedgerStoreForTest, reportingLedgerMigrationForTest } = require('./helpers/reporting-row-storage-mode.js');
+const {
+  newReportingLedgerStoreForTest,
+  reportingLedgerMigrationForTest,
+} = require('./helpers/reporting-row-storage-mode.js');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 
 function deferred() {
   let resolve;
-  const promise = new Promise(yes => { resolve = yes; });
+  const promise = new Promise(yes => {
+    resolve = yes;
+  });
   return { promise, resolve };
 }
 
@@ -86,46 +91,57 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
     const input = configuration(account, randomUUID());
     const observations = [];
     let connections = 0;
-    const observed = newReportingLedgerStoreForTest(ledger, {
-      query() { throw new Error('Scope used pooled query'); },
-      async connect() {
-        connections++;
-        const client = await pool.connect();
-        let transaction = false;
-        return {
-          async query(sql, values) {
-            if (transaction && sql.includes('adcp_reporting_configurations')) {
-              const identity = await client.query('SELECT pg_backend_pid() AS pid, txid_current()::text AS xid');
-              observations.push(identity.rows[0]);
-            }
-            const result = await client.query(sql, values);
-            if (sql === 'BEGIN') transaction = true;
-            if (sql === 'COMMIT' || sql === 'ROLLBACK') transaction = false;
-            return result;
-          },
-          release: error => client.release(error),
-        };
+    const observed = newReportingLedgerStoreForTest(
+      ledger,
+      {
+        query() {
+          throw new Error('Scope used pooled query');
+        },
+        async connect() {
+          connections++;
+          const client = await pool.connect();
+          let transaction = false;
+          return {
+            async query(sql, values) {
+              if (transaction && sql.includes('adcp_reporting_configurations')) {
+                const identity = await client.query('SELECT pg_backend_pid() AS pid, txid_current()::text AS xid');
+                observations.push(identity.rows[0]);
+              }
+              const result = await client.query(sql, values);
+              if (sql === 'BEGIN') transaction = true;
+              if (sql === 'COMMIT' || sql === 'ROLLBACK') transaction = false;
+              return result;
+            },
+            release: error => client.release(error),
+          };
+        },
       },
-    }, { acknowledgeIsolatedDatabase: true });
-    const result = await observed.withConfigurationScope(request(account, [input.delivery_config_id]), async scope => {
-      assert.deepEqual(await scope.listConfigurations(), []);
-      const first = await scope.putConfiguration(input);
-      const replay = await scope.putConfiguration(input);
-      assert.equal(first.inserted, true);
-      assert.equal(replay.inserted, false);
-      assert.deepEqual(first.record, replay.record);
-      assert.match(first.record.created_at, /\.\d{6}Z$/);
-      return first.record;
-    }, async (reader, effects) => {
-      assert.deepEqual(await reader.listConfigurations(), effects.records);
-    });
+      { acknowledgeIsolatedDatabase: true }
+    );
+    const result = await observed.withConfigurationScope(
+      request(account, [input.delivery_config_id]),
+      async scope => {
+        assert.deepEqual(await scope.listConfigurations(), []);
+        const first = await scope.putConfiguration(input);
+        const replay = await scope.putConfiguration(input);
+        assert.equal(first.inserted, true);
+        assert.equal(replay.inserted, false);
+        assert.deepEqual(first.record, replay.record);
+        assert.match(first.record.created_at, /\.\d{6}Z$/);
+        return first.record;
+      },
+      async (reader, effects) => {
+        assert.deepEqual(await reader.listConfigurations(), effects.records);
+      }
+    );
     assert.equal(result.cleanup.outcome, 'released');
     assert.equal(connections, 1);
     assert.ok(observations.length >= 7);
     assert.equal(new Set(observations.map(value => `${value.pid}/${value.xid}`)).size, 1);
     const timestamp = await pool.query(
       `SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS value
-       FROM adcp_reporting_configurations WHERE configuration_id = $1`, [input.configurationId]
+       FROM adcp_reporting_configurations WHERE configuration_id = $1`,
+      [input.configurationId]
     );
     assert.equal(result.value.created_at, timestamp.rows[0].value);
   });
@@ -135,11 +151,15 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
     const family = randomUUID();
     const entered = deferred();
     const finish = deferred();
-    const first = store.withConfigurationScope(request(account, [family]), async scope => {
-      assert.deepEqual(await scope.listConfigurations(), []);
-      entered.resolve();
-      await finish.promise;
-    }, async () => undefined);
+    const first = store.withConfigurationScope(
+      request(account, [family]),
+      async scope => {
+        assert.deepEqual(await scope.listConfigurations(), []);
+        entered.resolve();
+        await finish.promise;
+      },
+      async () => undefined
+    );
     await entered.promise;
     const probe = await pool.connect();
     try {
@@ -152,10 +172,14 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
       assert.deepEqual(locks.rows[0], { account: false, family: false });
       await probe.query('ROLLBACK');
       let secondEntered = false;
-      const second = store.withConfigurationScope(request(account, [family]), async scope => {
-        secondEntered = true;
-        return scope.listConfigurations();
-      }, async () => undefined);
+      const second = store.withConfigurationScope(
+        request(account, [family]),
+        async scope => {
+          secondEntered = true;
+          return scope.listConfigurations();
+        },
+        async () => undefined
+      );
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(secondEntered, false);
       finish.resolve();
@@ -172,10 +196,19 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
     const account = randomUUID();
     const a = configuration(account, randomUUID());
     const b = configuration(account, randomUUID());
-    await assert.rejects(store.withConfigurationScope(request(account, [a.delivery_config_id, b.delivery_config_id]), async scope => {
-      await scope.putConfiguration(a);
-      await scope.putConfiguration(b);
-    }, async () => { throw new Error('validation refused'); }), /validation refused/);
+    await assert.rejects(
+      store.withConfigurationScope(
+        request(account, [a.delivery_config_id, b.delivery_config_id]),
+        async scope => {
+          await scope.putConfiguration(a);
+          await scope.putConfiguration(b);
+        },
+        async () => {
+          throw new Error('validation refused');
+        }
+      ),
+      /validation refused/
+    );
     assert.deepEqual(await store.listConfigurations(account), []);
     const first = await store.putConfiguration(a);
     assert.deepEqual(Object.keys(first).sort(), ['inserted', 'value']);
@@ -183,16 +216,45 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
     const replay = await store.putConfiguration({ ...a, offeringId: 'standalone fingerprint replay' });
     assert.equal(replay.inserted, false);
     assert.equal(replay.value.offeringId, a.offeringId);
-    await assert.rejects(store.withConfigurationScope(request(account, [a.delivery_config_id]), scope =>
-      scope.putConfiguration({ ...a, offeringId: 'unequal content with equal fingerprint' }), async () => undefined), /complete content/);
-    await assert.rejects(store.withConfigurationScope(request(account, [a.delivery_config_id]), scope =>
-      scope.putConfiguration({ ...a, configurationId: randomUUID() }), async () => undefined), /complete content/);
+    await assert.rejects(
+      store.withConfigurationScope(
+        request(account, [a.delivery_config_id]),
+        scope => scope.putConfiguration({ ...a, offeringId: 'unequal content with equal fingerprint' }),
+        async () => undefined
+      ),
+      /complete content/
+    );
+    await assert.rejects(
+      store.withConfigurationScope(
+        request(account, [a.delivery_config_id]),
+        scope => scope.putConfiguration({ ...a, configurationId: randomUUID() }),
+        async () => undefined
+      ),
+      /complete content/
+    );
     const otherFamily = randomUUID();
-    await assert.rejects(store.withConfigurationScope(request(account, [otherFamily]), scope =>
-      scope.putConfiguration({ ...a, delivery_config_id: otherFamily }), async () => undefined), /complete content/);
+    await assert.rejects(
+      store.withConfigurationScope(
+        request(account, [otherFamily]),
+        scope => scope.putConfiguration({ ...a, delivery_config_id: otherFamily }),
+        async () => undefined
+      ),
+      /complete content/
+    );
     const successor = { ...a, configurationId: randomUUID(), delivery_config_version: 2 };
-    await store.withConfigurationScope(request(account, [a.delivery_config_id]), scope => scope.putConfiguration(successor), async () => undefined);
-    await assert.rejects(store.withConfigurationScope(request(account, [a.delivery_config_id]), scope => scope.putConfiguration(a), async () => undefined), /cannot regress/);
+    await store.withConfigurationScope(
+      request(account, [a.delivery_config_id]),
+      scope => scope.putConfiguration(successor),
+      async () => undefined
+    );
+    await assert.rejects(
+      store.withConfigurationScope(
+        request(account, [a.delivery_config_id]),
+        scope => scope.putConfiguration(a),
+        async () => undefined
+      ),
+      /cannot regress/
+    );
   });
 
   test('unknown COMMIT recovery compares every exact effect and never recovers the provisional value', async () => {
@@ -201,59 +263,95 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
     const b = configuration(account, randomUUID());
     await store.putConfiguration(a);
     let lost = false;
-    const uncertain = newReportingLedgerStoreForTest(ledger, {
-      query: (...args) => pool.query(...args),
-      async connect() {
-        const client = await pool.connect();
-        return {
-          async query(sql, values) {
-            const result = await client.query(sql, values);
-            if (sql === 'COMMIT' && !lost) {
-              lost = true;
-              throw new Error('acknowledgement lost after actual PostgreSQL COMMIT');
-            }
-            return result;
-          },
-          release: error => client.release(error),
-        };
+    const uncertain = newReportingLedgerStoreForTest(
+      ledger,
+      {
+        query: (...args) => pool.query(...args),
+        async connect() {
+          const client = await pool.connect();
+          return {
+            async query(sql, values) {
+              const result = await client.query(sql, values);
+              if (sql === 'COMMIT' && !lost) {
+                lost = true;
+                throw new Error('acknowledgement lost after actual PostgreSQL COMMIT');
+              }
+              return result;
+            },
+            release: error => client.release(error),
+          };
+        },
       },
-    }, { acknowledgeIsolatedDatabase: true });
+      { acknowledgeIsolatedDatabase: true }
+    );
     let manifest;
-    await assert.rejects(uncertain.withConfigurationScope(request(account, [a.delivery_config_id, b.delivery_config_id]), async scope => {
-      assert.equal((await scope.putConfiguration(a)).inserted, false);
-      assert.equal((await scope.putConfiguration(b)).inserted, true);
-      return { provisional: randomUUID() };
-    }, async () => undefined), error => {
-      assert.ok(error instanceof ledger.ReportingConfigurationCommitUnknownError);
-      assert.equal('value' in error, false);
-      manifest = error.effects;
-      assert.equal(manifest.records.length, 2);
-      return true;
-    });
+    await assert.rejects(
+      uncertain.withConfigurationScope(
+        request(account, [a.delivery_config_id, b.delivery_config_id]),
+        async scope => {
+          assert.equal((await scope.putConfiguration(a)).inserted, false);
+          assert.equal((await scope.putConfiguration(b)).inserted, true);
+          return { provisional: randomUUID() };
+        },
+        async () => undefined
+      ),
+      error => {
+        assert.ok(error instanceof ledger.ReportingConfigurationCommitUnknownError);
+        assert.equal('value' in error, false);
+        manifest = error.effects;
+        assert.equal(manifest.records.length, 2);
+        return true;
+      }
+    );
     const inspect = () => {
       let finding;
-      return store.withConfigurationScope(request(account, manifest.deliveryConfigIds), async reader => {
-        finding = containsCompleteEffects(await reader.listConfigurations(), manifest);
-        return finding;
-      }, async reader => {
-        assert.equal(containsCompleteEffects(await reader.listConfigurations(), manifest), finding);
-      });
+      return store.withConfigurationScope(
+        request(account, manifest.deliveryConfigIds),
+        async reader => {
+          finding = containsCompleteEffects(await reader.listConfigurations(), manifest);
+          return finding;
+        },
+        async reader => {
+          assert.equal(containsCompleteEffects(await reader.listConfigurations(), manifest), finding);
+        }
+      );
     };
     assert.equal((await inspect()).value, true);
     const unrelatedGeneration = configuration(account, randomUUID(), b.delivery_config_id, 2);
-    await store.withConfigurationScope(request(account, [b.delivery_config_id]), scope =>
-      scope.putConfiguration(unrelatedGeneration), async () => undefined);
+    await store.withConfigurationScope(
+      request(account, [b.delivery_config_id]),
+      scope => scope.putConfiguration(unrelatedGeneration),
+      async () => undefined
+    );
     assert.equal((await inspect()).value, true);
-    await pool.query("UPDATE adcp_reporting_configurations SET created_at = created_at + interval '1 microsecond' WHERE configuration_id = $1", [b.configurationId]);
+    await pool.query(
+      "UPDATE adcp_reporting_configurations SET created_at = created_at + interval '1 microsecond' WHERE configuration_id = $1",
+      [b.configurationId]
+    );
     assert.equal((await inspect()).value, false);
-    await pool.query('UPDATE adcp_reporting_configurations SET created_at = $2 WHERE configuration_id = $1',
-      [b.configurationId, manifest.records.find(record => record.configuration_id === b.configurationId).created_at]);
-    await pool.query("UPDATE adcp_reporting_configurations SET data = jsonb_set(data, '{offeringId}', '\"changed\"'::jsonb) WHERE configuration_id = $1", [b.configurationId]);
+    await pool.query('UPDATE adcp_reporting_configurations SET created_at = $2 WHERE configuration_id = $1', [
+      b.configurationId,
+      manifest.records.find(record => record.configuration_id === b.configurationId).created_at,
+    ]);
+    await pool.query(
+      "UPDATE adcp_reporting_configurations SET data = jsonb_set(data, '{offeringId}', '\"changed\"'::jsonb) WHERE configuration_id = $1",
+      [b.configurationId]
+    );
     assert.equal((await inspect()).value, false);
-    await pool.query('UPDATE adcp_reporting_configurations SET data = $2::jsonb WHERE configuration_id = $1', [b.configurationId, JSON.stringify(b)]);
-    await store.extendConfigurationHistory({ configurationId: a.configurationId, historyStart: '2026-12-19T00:00:00.000Z', historyStartOrdinal: -1 });
+    await pool.query('UPDATE adcp_reporting_configurations SET data = $2::jsonb WHERE configuration_id = $1', [
+      b.configurationId,
+      JSON.stringify(b),
+    ]);
+    await store.extendConfigurationHistory({
+      configurationId: a.configurationId,
+      historyStart: '2026-12-19T00:00:00.000Z',
+      historyStartOrdinal: -1,
+    });
     assert.equal((await inspect()).value, false);
-    await pool.query('UPDATE adcp_reporting_configurations SET data = $2::jsonb, history_start = NULL WHERE configuration_id = $1', [a.configurationId, JSON.stringify(a)]);
+    await pool.query(
+      'UPDATE adcp_reporting_configurations SET data = $2::jsonb, history_start = NULL WHERE configuration_id = $1',
+      [a.configurationId, JSON.stringify(a)]
+    );
     await pool.query('DELETE FROM adcp_reporting_configurations WHERE configuration_id = $1', [b.configurationId]);
     assert.equal((await inspect()).value, false);
     await pool.query('DELETE FROM adcp_reporting_configurations WHERE account_id = $1', [account]);
@@ -264,27 +362,37 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
   test('treats an actual aborted-transaction COMMIT rollback tag as noncommit', async () => {
     const account = randomUUID();
     const input = configuration(account, randomUUID());
-    const aborted = newReportingLedgerStoreForTest(ledger, {
-      query: (...args) => pool.query(...args),
-      async connect() {
-        const client = await pool.connect();
-        return {
-          async query(sql, values) {
-            if (sql === 'COMMIT') {
-              await assert.rejects(client.query('SELECT 1 / 0'));
-            }
-            return client.query(sql, values);
-          },
-          release: error => client.release(error),
-        };
+    const aborted = newReportingLedgerStoreForTest(
+      ledger,
+      {
+        query: (...args) => pool.query(...args),
+        async connect() {
+          const client = await pool.connect();
+          return {
+            async query(sql, values) {
+              if (sql === 'COMMIT') {
+                await assert.rejects(client.query('SELECT 1 / 0'));
+              }
+              return client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
       },
-    }, { acknowledgeIsolatedDatabase: true });
-    await assert.rejects(aborted.withConfigurationScope(request(account, [input.delivery_config_id]), scope =>
-      scope.putConfiguration(input), async () => undefined), error => {
-      assert.equal(error instanceof ledger.ReportingConfigurationCommitUnknownError, false);
-      assert.match(error.message, /rolled back/);
-      return true;
-    });
+      { acknowledgeIsolatedDatabase: true }
+    );
+    await assert.rejects(
+      aborted.withConfigurationScope(
+        request(account, [input.delivery_config_id]),
+        scope => scope.putConfiguration(input),
+        async () => undefined
+      ),
+      error => {
+        assert.equal(error instanceof ledger.ReportingConfigurationCommitUnknownError, false);
+        assert.match(error.message, /rolled back/);
+        return true;
+      }
+    );
     assert.deepEqual(await store.listConfigurations(account), []);
   });
 });
