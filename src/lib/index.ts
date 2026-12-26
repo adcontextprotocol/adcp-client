@@ -2737,6 +2737,13 @@ export type { AssetVariant, DaypartTarget, TargetingOverlaySupport } from './typ
 
 export { TargetingOverlayKeys, TargetingOverlaySupportKeys } from './types/targeting-keys.generated';
 
+export { parseMCPWebhookPayload } from './webhooks/mcp-webhook-payload';
+export type {
+  MCPWebhookPayloadParseErrorCode,
+  MCPWebhookPayloadParseResult,
+  MCPWebhookResultValidation,
+  ParseMCPWebhookPayloadOptions,
+} from './webhooks/mcp-webhook-payload';
 export { parseMediaBuyDeliveryWebhook } from './webhooks/media-buy-delivery';
 export type {
   ParseMediaBuyDeliveryWebhookOptions,

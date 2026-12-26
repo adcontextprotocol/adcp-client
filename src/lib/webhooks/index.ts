@@ -265,6 +265,13 @@ function isHeaders(headers: WebhookHeadersLike): headers is Headers {
   return typeof (headers as Headers).get === 'function';
 }
 
+export { parseMCPWebhookPayload } from './mcp-webhook-payload';
+export type {
+  MCPWebhookPayloadParseErrorCode,
+  MCPWebhookPayloadParseResult,
+  MCPWebhookResultValidation,
+  ParseMCPWebhookPayloadOptions,
+} from './mcp-webhook-payload';
 export { parseMediaBuyDeliveryWebhook } from './media-buy-delivery';
 export type {
   ParseMediaBuyDeliveryWebhookOptions,
