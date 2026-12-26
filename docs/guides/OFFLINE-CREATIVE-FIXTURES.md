@@ -64,3 +64,41 @@ canonical purchases when a later legacy fixture gap must prevent all buys. A
 context-gated future phase is not eligible until its gate is evaluated. A missing
 legacy representation closes its gate, so canonical-only catalogs need no legacy
 preparation. A seller refusing a valid prepared manifest remains a test failure.
+
+## Inline VAST fixtures
+
+For a required video `vast` slot, add an ordered `assets.vast` list to the operator
+test kit. Replace the example URLs with your own sandbox resources.
+
+```yaml
+assets:
+  vast:
+    - vast_version: "4.2"
+      content: |
+        <VAST version="4.2">
+          <Ad id="trail"><InLine>
+            <AdSystem>Acme</AdSystem><AdTitle>Trail</AdTitle>
+            <Impression>https://ads.example/impression</Impression>
+            <Creatives><Creative><Linear>
+              <Duration>00:00:15</Duration>
+              <MediaFiles>
+                <MediaFile delivery="progressive" type="video/mp4" width="1280" height="720">https://ads.example/trail.mp4</MediaFile>
+              </MediaFiles>
+            </Linear></Creative></Creatives>
+          </InLine></Ad>
+        </VAST>
+```
+
+`$build_assets_from_format` selects the first fixture whose declared version
+matches the XML root and satisfies both the format and slot `vast_versions`
+(or the legacy `vast_version`). It checks for well-formed XML with a nonempty
+inline linear `MediaFile` with a video MIME type. The operator remains responsible for a conforming
+creative and working media URLs. The runner never fetches the tag or media.
+
+When the creative declares `format_kind: video_vast` and the format params
+omit `slots`, the runner uses the default slots from the bundled video schema.
+Explicit slots take precedence. Audio creatives cannot use video fixtures.
+
+If no fixture qualifies, or the seller declares a
+constraint the builder cannot verify such as `media_file_requirements`, the
+step is skipped with `fixture_unavailable` before dispatch.

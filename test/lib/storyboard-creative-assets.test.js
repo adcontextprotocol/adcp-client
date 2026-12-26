@@ -1480,3 +1480,136 @@ describe('nested $context substitution', () => {
     });
   });
 });
+
+describe('inline VAST storyboard fixtures', () => {
+  const xml = version =>
+    `<VAST version="${version}"><Ad><InLine><AdSystem>Acme</AdSystem><AdTitle>Trail</AdTitle>` +
+    '<Impression>https://ads.example/impression</Impression><Creatives><Creative><Linear>' +
+    '<Duration>00:00:15</Duration><MediaFiles>' +
+    '<MediaFile delivery="progressive" type="video/mp4" width="1280" height="720">' +
+    '<![CDATA[https://ads.example/trail.mp4]]></MediaFile></MediaFiles>' +
+    '</Linear></Creative></Creatives></InLine></Ad></VAST>';
+  const fixture = version => ({ vast_version: version, content: xml(version) });
+  const format = requirements => ({
+    slots: [{ asset_group_id: 'vast_tag', asset_type: 'vast', required: true, requirements }],
+  });
+  const expand = (params, vast) =>
+    expandCreativeAssetDirectivesWithDiagnostics(
+      { assets: { [BUILD_ASSETS_FROM_FORMAT_DIRECTIVE]: params } },
+      {},
+      { assets: { vast } }
+    );
+
+  test('dispatches only the first compatible inline document with its original version', async () => {
+    const calls = [];
+    const storyboard = buildCreativeSyncStoryboard({
+      context: { params: { ...format({ vast_versions: ['4.1', '4.2'] }), vast_versions: ['4.2', '4.3'] } },
+      directive: '$context.params',
+      formatKind: 'video_vast',
+    });
+    delete storyboard.phases[0].steps[0].expect_error;
+    const vast = [fixture('4.1'), fixture('4.3'), { ...fixture('4.2'), id: 'private-fixture-id' }];
+    const snapshot = structuredClone(vast);
+    await runStoryboard('https://seller.example/mcp', storyboard, {
+      ...runnerOptions(calls),
+      test_kit: { assets: { vast } },
+    });
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].name, 'sync_creatives');
+    assert.deepStrictEqual(calls[0].params.creatives[0].assets, {
+      vast_tag: { asset_type: 'vast', delivery_type: 'inline', ...fixture('4.2') },
+    });
+    assert.deepStrictEqual(vast, snapshot);
+  });
+
+  test('honors legacy slot versions and does not infer a version from the seller', () => {
+    const result = expand(
+      { assets: [{ asset_id: 'preroll', asset_type: 'vast', required: true, requirements: { vast_version: '4.2' } }] },
+      [fixture('3.0'), fixture('4.2')]
+    );
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.value.assets.preroll.content, xml('4.2'));
+    assert.strictEqual(expand(format({}), [fixture('4.3')]).ok, true);
+    assert.strictEqual(expand(format({ vast_version: '4.2' }), [{ content: xml('4.2') }]).ok, false);
+  });
+
+  test('skips malformed, incompatible and unverifiable inputs without sending a creative', async () => {
+    for (const [params, vast] of [
+      [format({}), undefined],
+      [format({}), [{ vast_version: '4.2', url: 'https://ads.example/tag' }]],
+      [format({}), [fixture('9.0')]],
+      [format({}), [{ ...fixture('4.2'), delivery_type: 'url' }]],
+      [format({}), [{ ...fixture('4.2'), content: '<!DOCTYPE VAST>' + xml('4.2') }]],
+      [format({}), [{ ...fixture('4.2'), content: xml('3.0') }]],
+      [format({}), [{ ...fixture('4.2'), content: xml('4.2').slice(0, -1) }]],
+      [format({}), [{ ...fixture('4.2'), content: '<VAST version="4.2"/>' }]],
+      [format({}), [{ ...fixture('4.2'), content: xml('4.2').replaceAll('MediaFile', 'Other') }]],
+      [format({ vast_versions: ['3.0'] }), [fixture('4.2')]],
+      [format({ vast_version: '4.2', vast_versions: ['4.2'] }), [fixture('4.2')]],
+      [format({ media_file_requirements: { min_width: 1920 } }), [fixture('4.2')]],
+      [{ ...format({}), duration_ms_exact: 30000 }, [fixture('4.2')]],
+    ]) {
+      const calls = [];
+      const storyboard = buildCreativeSyncStoryboard({ context: {}, directive: params, formatKind: 'video_vast' });
+      const result = await runStoryboard('https://seller.example/mcp', storyboard, {
+        ...runnerOptions(calls),
+        test_kit: { assets: { vast } },
+      });
+      assert.deepStrictEqual(calls, []);
+      const step = result.phases[0].steps[0];
+      assert.strictEqual(step.skip_reason, 'fixture_unavailable');
+      assert.match(step.skip.detail, /vast_tag/);
+    }
+  });
+
+  test('uses the canonical video slots when the seller omits slots, without changing its params', async () => {
+    const calls = [];
+    const params = { vast_versions: ['4.2'] };
+    const storyboard = buildCreativeSyncStoryboard({
+      context: { params },
+      directive: '$context.params',
+      formatKind: 'video_vast',
+    });
+    delete storyboard.phases[0].steps[0].expect_error;
+    const result = await runStoryboard('https://seller.example/mcp', storyboard, {
+      ...runnerOptions(calls),
+      test_kit: { assets: { vast: [fixture('4.2')] } },
+    });
+    assert.strictEqual(result.skipped_count, 0);
+    assert.strictEqual(calls.length, 1);
+    assert.deepStrictEqual(calls[0].params.creatives[0].assets, {
+      vast_tag: { asset_type: 'vast', delivery_type: 'inline', ...fixture('4.2') },
+    });
+    assert.deepStrictEqual(params, { vast_versions: ['4.2'] });
+  });
+
+  test('never applies video defaults to format references or overrides explicit slots', () => {
+    const build = params =>
+      expandCreativeAssetDirectivesWithDiagnostics(
+        { format_kind: 'video_vast', assets: { [BUILD_ASSETS_FROM_FORMAT_DIRECTIVE]: params } },
+        {},
+        { assets: { vast: [fixture('4.2')] } }
+      );
+    assert.deepStrictEqual(build({ slots: [] }).value.assets, {});
+    assert.strictEqual(build({ id: 'missing' }).failure.reason, 'format_not_found');
+    assert.strictEqual(build({ slots: null }).ok, false);
+    assert.strictEqual(build(format('invalid')).ok, false);
+    assert.strictEqual(build({ vast_versions: ['3.0'] }).failure.reason, 'fixture_unavailable');
+  });
+
+  test('does not send video fixtures for explicit audio slots or audio media for video', async () => {
+    for (const [formatKind, asset] of [
+      ['audio_vast', fixture('4.2')],
+      ['video_vast', { ...fixture('4.2'), content: xml('4.2').replace('video/mp4', 'audio/mpeg') }],
+    ]) {
+      const calls = [];
+      const storyboard = buildCreativeSyncStoryboard({ context: {}, directive: format({}), formatKind });
+      const result = await runStoryboard('https://seller.example/mcp', storyboard, {
+        ...runnerOptions(calls),
+        test_kit: { assets: { vast: [asset] } },
+      });
+      assert.deepStrictEqual(calls, []);
+      assert.strictEqual(result.phases[0].steps[0].skip_reason, 'fixture_unavailable');
+    }
+  });
+});
