@@ -15,6 +15,23 @@ const TOKEN = 'reference-credential-that-must-never-appear-in-reports';
 const OWNER = 'owner-credential-that-must-never-reach-the-probe';
 const identifiers = ['news', 'sports', 'video'].map(name => ({ type: 'domain', value: `${name}.publisher.example` }));
 const list = { list_id: 'shared-list', name: 'Shared reference list' };
+/** JSON-RPC errors a seller may put in the body of an HTTP 403. The first group is a denial; the rest are not. */
+const JSON_RPC_REFUSALS = {
+  'rpc-403': { error: { code: -32001, message: 'This credential may only read its own list.' } },
+  'rpc-403-challenge': {
+    error: { code: -32600, message: 'Forbidden' },
+    challenge: 'Bearer realm="adcp", error="insufficient_scope", error_description="Not your list"',
+  },
+  'rpc-403-adcp-denial': { error: { code: -32001, message: 'Denied', data: { code: 'PERMISSION_DENIED' } } },
+  'rpc-403-unsupported': { error: { code: -32601, message: 'Method not found' } },
+  'rpc-403-unrelated-adcp': { error: { code: -32001, message: 'Bad request', data: { code: 'INVALID_REQUEST' } } },
+  'rpc-403-unrelated-challenge': {
+    error: { code: -32602, message: 'Invalid params' },
+    challenge: 'Bearer error="invalid_request", error_description="insufficient_scope"',
+  },
+  'rpc-403-malformed': { error: { message: 'No code' } },
+  'rpc-403-leak': { error: { code: -32001, message: 'Denied', data: { list } } },
+};
 const validation = {
   check: 'property_list_reference',
   description: 'Reference is isolated',
@@ -205,6 +222,16 @@ before(async () => {
         .end(`data: ${JSON.stringify({ list, identifiers })}\n\n`);
       return;
     }
+    if (JSON_RPC_REFUSALS[mode]) {
+      const { error, challenge } = JSON_RPC_REFUSALS[mode];
+      res
+        .writeHead(403, {
+          'content-type': 'application/json',
+          ...(challenge && { 'www-authenticate': challenge }),
+        })
+        .end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error }));
+      return;
+    }
     if (mode === 'http-denial') {
       res.writeHead(mutation ? 403 : 401).end();
       return;
@@ -337,6 +364,9 @@ for (const successMode of [
   'read-only-denial',
   'post-stream',
   'delayed-get',
+  'rpc-403',
+  'rpc-403-challenge',
+  'rpc-403-adcp-denial',
 ]) {
   test(`accepts ${successMode} through the official transport`, async () => {
     reset(successMode);
@@ -374,6 +404,11 @@ for (const failureMode of [
   'http-array-leak',
   'http-unrelated-error',
   'rpc-method-error',
+  'rpc-403-unsupported',
+  'rpc-403-unrelated-adcp',
+  'rpc-403-unrelated-challenge',
+  'rpc-403-malformed',
+  'rpc-403-leak',
   'conflicting-errors',
   'text-hidden-success',
   'text-conflicting-error',
