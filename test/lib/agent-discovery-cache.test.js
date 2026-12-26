@@ -69,8 +69,28 @@ before(async () => {
       result = {
         protocolVersion: '2025-03-26',
         serverInfo: { name: 'discovery-fixture', version: '1.0.0' },
-        capabilities: { tools: {} },
+        capabilities: {
+          tools: {},
+          ...(path.startsWith('/task-catalog') && { tasks: { requests: { tools: { call: {} } } } }),
+        },
       };
+    } else if (message.method === 'tools/list' && path.startsWith('/task-catalog')) {
+      result =
+        message.params?.cursor === 'second'
+          ? {
+              tools: [
+                {
+                  name: 'get_products',
+                  inputSchema: { type: 'object' },
+                  outputSchema: { type: 'object', required: ['products'] },
+                },
+                {
+                  name: 'get_task_status',
+                  inputSchema: { type: 'object', properties: { task_id: { type: 'string' } } },
+                },
+              ],
+            }
+          : { tools: [{ name: 'get_adcp_capabilities', inputSchema: { type: 'object' } }], nextCursor: 'second' };
     } else if (message.method === 'tools/list') {
       result = {
         tools: [
@@ -110,6 +130,9 @@ before(async () => {
         structuredContent: CAPABILITIES_PAYLOAD,
         isError: false,
       };
+    } else if (message.method === 'tools/call' && message.params?.name === 'get_task_status') {
+      const task = { task_id: message.params.arguments.task_id, task_type: 'create_media_buy', status: 'working' };
+      result = { content: [{ type: 'text', text: JSON.stringify(task) }], structuredContent: task };
     } else if (message.method === 'tools/call' && message.params?.name === 'get_products') {
       const data = { status: 'completed', products: [], cache_scope: 'account' };
       result = { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: false };
@@ -181,6 +204,48 @@ test('short-lived clients share discovery and dispatch setup within a call (#344
   assert.equal(state.initialize, 5, 'a known legacy credential needs only the shared discovery/call session');
   assert.equal(state.lists, 3);
   assert.equal(state.capabilityCalls, 6);
+});
+
+test('fresh MCP task sessions reuse only a complete catalog for the same caller', async () => {
+  const uri = freshAgentUri('/task-catalog');
+  const state = tally(pathOf(uri));
+  const entries = new Map();
+  const cache = {
+    get: key => entries.get(key),
+    set: (key, entry) => entries.set(key, entry),
+    delete: key => entries.delete(key),
+  };
+  const client = identity => makeClient(uri, sharing(cache, identity), { auth_token: identity });
+  const run = async identity => {
+    const result = await client(identity).executeTask('get_products', { brief: 'test' });
+    assert.equal(result.success, true, JSON.stringify(result.error));
+  };
+  await run('buyer-a');
+  assert.equal(state.lists, 2);
+  const sessions = state.initialize;
+  await run('buyer-a');
+  assert.ok(state.initialize > sessions);
+  assert.equal(state.lists, 2);
+  for (let poll = 0; poll < 2; poll++) {
+    const observed = await client('buyer-a').getTaskStatus('task-abc');
+    assert.equal(observed.taskId, 'task-abc');
+  }
+  assert.equal(state.lists, 2, 'polling from fresh clients reuses the complete listing');
+  await run('buyer-b');
+  assert.equal(state.lists, 4);
+  await client('buyer-a').invalidateDiscoveryCache();
+  await run('buyer-a');
+  assert.equal(state.lists, 6);
+
+  for (const entry of entries.values()) delete entry.mcpToolCatalog;
+  await run('buyer-a');
+  assert.equal(state.lists, 8, 'older entries fall back to live pagination');
+
+  for (const entry of entries.values()) entry.expiresAt = Date.now() - 1;
+  await run('buyer-a');
+  assert.equal(state.lists, 10, 'expired entries refresh both pages');
+  await run('buyer-a');
+  assert.equal(state.lists, 10, 'the refreshed entry serves the next session');
 });
 
 test('getCapabilities shares discovery setup without an explicit connection scope', async () => {
