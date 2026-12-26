@@ -8,7 +8,12 @@
 import type { z } from 'zod';
 import { isTaskStatusResponse } from '../core/task-status';
 import { getBestUnionErrors } from './union-errors';
-import { renameListingVocabulary, type ListingRenameReport } from '../adapters/version/listing-renames-4-0';
+import {
+  listingVocabularyForRelease,
+  renameListingVocabulary,
+  type ListingRenameReport,
+  type ListingVocabulary,
+} from '../adapters/version/listing-renames-4-0';
 
 /**
  * Standard error codes for response unwrapping
@@ -302,6 +307,18 @@ export function unwrapProtocolResponse(
      * @internal
      */
     listingRenameReport?: ListingRenameReport;
+    /**
+     * The listing names of the client's own release. Default: the AdCP 3.x
+     * names. A payload is renamed only into the 3.x names, and only when the
+     * release it was served at uses the 4.0 ones: a client on a 4.0-named
+     * release sees what the seller sent.
+     * @internal
+     */
+    listingVocabulary?: ListingVocabulary;
+    /** The release the call went out at, for a payload that echoes none. @internal */
+    listingRelease?: string;
+    /** Set to the payload as sent when it was renamed. @internal */
+    listingSource?: { payload?: object };
   }
 ): AdCPResponse & { _message?: string } {
   if (!protocolResponse) {
@@ -331,11 +348,20 @@ export function unwrapProtocolResponse(
       throw new Error('Unable to extract AdCP response from protocol wrapper');
     }
   }
-  // An AdCP 4 peer answers in the 4.0 listing names (`listing_version`,
-  // `'listed'`). Read them as the 3.x names this SDK speaks, once, on the
-  // extracted payload (wherever it came from, JSON text included) and before
-  // the schema validation below, which knows only the 3.x names.
-  unwrapped = renameListingVocabulary(unwrapped, 'legacy', options?.listingRenameReport);
+  // An AdCP 4 peer may answer in the 4.0 listing names (`listing_version`,
+  // `'listed'`). For a client on the 3.x names, read them as those, once, on
+  // the extracted payload (wherever it came from, JSON text included). A
+  // payload from a release that uses the 3.x names is left as sent, so a wrong
+  // name stays visible to whoever validates it.
+  const payloadRelease = typeof unwrapped?.adcp_version === 'string' ? unwrapped.adcp_version : options?.listingRelease;
+  if (
+    (options?.listingVocabulary ?? 'legacy') === 'legacy' &&
+    (payloadRelease === undefined || listingVocabularyForRelease(payloadRelease) === 'listed')
+  ) {
+    const renamed = renameListingVocabulary(unwrapped, 'legacy', options?.listingRenameReport);
+    if (renamed !== unwrapped && options?.listingSource) options.listingSource.payload = unwrapped;
+    unwrapped = renamed;
+  }
 
   // Preserve the extraction path across Zod's `safeParse` (which returns a
   // fresh object). `retag` re-attaches the provenance to whichever object we

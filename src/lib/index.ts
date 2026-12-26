@@ -1194,6 +1194,7 @@ export type {
 } from './types/listing-bridge';
 export {
   LISTED_BUYING_MODE,
+  LISTED_VOCABULARY_SINCE,
   LEGACY_LISTED_BUYING_MODE,
   LISTING_RENAMES_4_0,
   isListedMode,
@@ -1205,6 +1206,7 @@ export type {
   ListingRenameEntry,
   ListingRenameReport,
   ListingVocabulary,
+  ListingVocabularyOptions,
 } from './adapters/version/listing-renames-4-0';
 
 // Retain migration aliases for wire-level content, artifact, feature, and rights

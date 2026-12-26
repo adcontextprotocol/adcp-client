@@ -54,6 +54,7 @@ export { projectToolPayload, releaseDefinesTool } from './schema-projection';
 export { applyReleaseRenames, registerReleaseRenameMap, unregisterReleaseRenameMap } from './renames';
 export {
   LISTED_BUYING_MODE,
+  LISTED_VOCABULARY_SINCE,
   LEGACY_LISTED_BUYING_MODE,
   LISTING_FIELD_STEM,
   LISTING_RENAMES_4_0,
@@ -78,6 +79,7 @@ export type {
   ListingRenameReport,
   ListingValueRename,
   ListingVocabulary,
+  ListingVocabularyOptions,
 } from './listing-renames-4-0';
 export type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
 export type { ProjectionDrop, ProjectionResult } from './schema-projection';

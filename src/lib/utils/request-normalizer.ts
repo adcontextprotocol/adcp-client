@@ -10,7 +10,7 @@ import { ValidationError } from '../errors';
 import { brandManifestToBrandReference, promotedProductsToCatalog } from '../types/compat';
 import { warnOnce } from './deprecation';
 import { generateIdempotencyKey, requestUsesIdempotency } from './idempotency';
-import { renameListingVocabulary } from '../adapters/version/listing-renames-4-0';
+import { renameListingVocabulary, type ListingVocabulary } from '../adapters/version/listing-renames-4-0';
 
 /**
  * Normalize a single package's params for backward compatibility.
@@ -88,7 +88,12 @@ export function normalizePackageParams(pkg: any): any {
 export function normalizeRequestParams(
   taskType: string,
   params: any,
-  opts: { skipIdempotencyAutoInject?: boolean; skipAccountValidation?: boolean } = {}
+  opts: {
+    skipIdempotencyAutoInject?: boolean;
+    skipAccountValidation?: boolean;
+    /** The listing names of the release the request is built in. Default: the AdCP 3.x names. */
+    listingVocabulary?: ListingVocabulary;
+  } = {}
 ): any {
   if (!params) {
     return params;
@@ -97,7 +102,7 @@ export function normalizeRequestParams(
   // Callers may write the AdCP 4.0 listing names (`buying_mode: 'listed'`,
   // `if_listing_version`). The SDK builds requests in its own release; the
   // protocol layer emits the names of the release the request declares.
-  const normalized = { ...renameListingVocabulary(params, 'legacy') };
+  const normalized = { ...renameListingVocabulary(params, opts.listingVocabulary ?? 'legacy') };
 
   // ── idempotency_key auto-generation ──
   // Tasks that mutate state require a caller-supplied idempotency_key per

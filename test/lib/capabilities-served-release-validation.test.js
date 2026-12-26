@@ -125,6 +125,19 @@ describe('resolveServedValidationVersion', () => {
     assert.equal(resolveServedValidationVersion(echo('3.2'), '3.2'), '3.2');
   });
 
+  test('uses a listed echo from an older major than the pin', () => {
+    // A 4.x runner asking a dual-major seller for 3.1 gets a 3.1 answer.
+    assert.equal(resolveServedValidationVersion(echo('3.1', ['3.1', '4.0-beta.1']), '4.0.0-beta.1'), '3.1');
+    assert.equal(
+      resolveServedValidationVersion(
+        { adcp_version: '3.1', adcp: { supported_versions: ['4.0-beta.1'] } },
+        '4.0-beta.1'
+      ),
+      '4.0-beta.1',
+      'not listed'
+    );
+  });
+
   test('falls back to the pin when there is no usable echo', () => {
     assert.equal(resolveServedValidationVersion({}, '3.0'), '3.0', 'no echo');
     assert.equal(resolveServedValidationVersion(undefined, '3.0'), '3.0', 'no payload');

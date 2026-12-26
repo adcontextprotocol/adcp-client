@@ -19,6 +19,12 @@
 
 import { ADCP_FINAL_MINOR_BY_MAJOR } from '../../version';
 import { adcpMinorLine, parseAdcpRelease } from './negotiate';
+import {
+  createListingRenameReport,
+  listingRenameDrift,
+  listingVocabularyForRelease,
+  renameListingVocabulary,
+} from './listing-renames-4-0';
 import { applyReleaseRenames } from './renames';
 import { projectSchemaPayload, projectToolPayload, type ProjectionDrop } from './schema-projection';
 import type { VersionAdapter, VersionDrift } from './types';
@@ -194,9 +200,19 @@ function renameStep(
   mode: 'down' | 'up',
   drifts: VersionDrift[]
 ): unknown {
-  const renamed = applyReleaseRenames(toolName, direction, current, step, mode);
-  if (renamed.moved.length === 0) return current;
   const [fromVersion, toVersion] = mode === 'down' ? [step.upper, step.lower] : [step.lower, step.upper];
+  const renamed = applyReleaseRenames(toolName, direction, current, step, mode);
+  // The listing names change with the release's schemas, not only its minor
+  // line, and rename values too, so they are applied here rather than from the
+  // registered map (adcontextprotocol/adcp#9543).
+  const vocabulary = listingVocabularyForRelease(toVersion);
+  if (vocabulary !== listingVocabularyForRelease(fromVersion)) {
+    const report = createListingRenameReport();
+    renamed.value = renameListingVocabulary(renamed.value, vocabulary, report);
+    const drift = listingRenameDrift(report, vocabulary);
+    if (drift) drifts.push({ ...drift, message: `${toolName}: ${drift.message}`, fromVersion, toVersion });
+  }
+  if (renamed.moved.length === 0) return renamed.value;
   drifts.push({
     type: 'version_fields_renamed',
     message:

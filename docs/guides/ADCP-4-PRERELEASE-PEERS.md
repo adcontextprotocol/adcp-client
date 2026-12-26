@@ -1,9 +1,9 @@
 # Talking to AdCP 4.0 prerelease agents
 
 `@adcp/sdk` 18.x is generated from AdCP 3.3.0 and stays pinned to it: SDK
-releases are generated only from signed AdCP bundles, and no signed 4.0 bundle
-exists yet. AdCP 4.0 renames part of the 3.x vocabulary, so 18.0.0-beta.5 ships
-a hand-written bridge for the renames a 4.0 prerelease agent already speaks.
+releases are generated only from signed AdCP bundles. AdCP 4.0 renames part of
+the 3.x vocabulary and changes some wire shapes, so 18.0.0-beta.5 and later ship
+a hand-written bridge for what a 4.0 prerelease agent speaks.
 
 ## What a 3.x user sees
 
@@ -13,7 +13,9 @@ are still 3.3.
 
 ## The renames the bridge covers
 
-AdCP 4.0 (adcontextprotocol/adcp#9543) renames the "wholesale" vocabulary:
+AdCP 4.0 (adcontextprotocol/adcp#9543) renames the "wholesale" vocabulary. The
+rename is expected in 4.0.0-beta.2: 4.0.0-beta.1 was published and signed
+without it, so a 4.0.0-beta.1 peer still speaks the 3.x names.
 
 | AdCP 3.x | AdCP 4.0 |
 | --- | --- |
@@ -29,7 +31,31 @@ The table is data: `LISTING_RENAMES_4_0`, exported from `@adcp/sdk`. The new
 mode name is pending a spec ruling and lives in one constant,
 `LISTED_BUYING_MODE`.
 
-Two other 4.0 wire changes are bridged for 4.x peers:
+Which names a 4.x release uses is decided in this order:
+
+1. **The schemas the SDK has for the release**, packaged or registered with
+   `registerExternalSchemaRoot` / `ADCP_SCHEMA_ROOT`: if its `get_signals` and
+   `get_products` responses define `listing_version`, the 4.0 names; if they
+   define `wholesale_feed_version`, the 3.x names. An unreleased build of the
+   spec keeps the last release's version while its names change, so the version
+   alone cannot tell.
+2. **The version**, for a release the SDK has no schemas for: the 4.0 names from
+   `LISTED_VOCABULARY_SINCE` (`4.0.0-beta.2`) on. That constant moves if the
+   rename lands in a later release.
+
+This holds for requests a client sends, for what `createAdcpServer` serves and
+for the storyboard runner. A 3.x release always uses the 3.x names.
+
+An external root wins over a packaged bundle of the same release, and a process
+that registers none uses the packaged one. Code that has not registered a root
+can name one directly:
+
+```ts
+listingVocabularyForRelease('4.0-beta.1', { schemaRoot: '/repo/dist/schemas/latest' });
+```
+
+Two other 4.0 wire changes are bridged for every 4.x peer, 4.0.0-beta.1
+included:
 
 - creative manifest asset slots are sent as arrays (`assets.image: [{ ... }]`),
   which 3.x already accepts;
@@ -46,31 +72,43 @@ is the same as `if_wholesale_feed_version`. The widened types are
 `GetSignalsRequest` from the root). Use `isListedMode(mode)` to test for the
 listed mode under either name.
 
-Responses are always read in the SDK's own release: a 4.x seller's
-`listing_version` arrives as `result.data.wholesale_feed_version`, and its
+A client whose own release uses the 3.x names (3.3, unless it pins
+`adcpVersion`) reads an answer from a release that uses the 4.0 names in the 3.x
+ones: `listing_version` arrives as `result.data.wholesale_feed_version`, and
 `buying_modes: ['listed']` as `capabilities.buyingModes` containing `'wholesale'`.
+Schema validation runs on the payload the seller sent, not on that reading.
+
+A client on a 4.0-named release likewise reads a seller's 3.3 answer in the 4.0
+names, through the normal conversion between the two releases. No other answer
+is renamed. A seller that writes `listing_version` in a 3.3
+answer, or `wholesale_feed_version` in an answer at a release that defines
+`listing_version`, is reported as it wrote it, so validation and storyboard
+checks see the mistake.
 
 ## What goes on the wire
 
 The names on the wire follow the AdCP release the request declares
 (`adcp_version`):
 
-- a 3.x release gets the 3.x names, whatever the caller wrote;
-- a 4.x release gets the 4.0 names, array asset slots and no `adcp_major_version`.
+| Declared release | Listing names, without schemas for it | Asset slots | `adcp_major_version` |
+| --- | --- | --- | --- |
+| 3.x | 3.x names, whatever the caller wrote | as the caller wrote them | sent |
+| `4.0-beta.1` | 3.x names, whatever the caller wrote | arrays | not sent |
+| `4.0-beta.2` and later, `4.0` (GA) and later | 4.0 names | arrays | not sent |
 
 The declared release comes from the existing negotiation:
 
 1. An explicit `wireAdcpVersion` (client config or per call) wins. Pin it to
-   the exact 4.x release a seller lists to reach that seller in 4.0 names.
+   the exact 4.x release a seller lists to reach that seller in that release.
 2. A seller that lists a release on or below the client's major in
-   `supported_versions` (`['3.3', '4.0-beta.1']`, say) negotiates that release,
+   `supported_versions` (`['3.3', '4.0-beta.2']`, say) negotiates that release,
    so it gets 3.x names. A seller that supports both is spoken to in 3.3.
-3. A seller that lists only releases on a newer major (`['4.0-beta.1']`) is
+3. A seller that lists only releases on a newer major (`['4.0-beta.2']`) is
    refused with `VersionUnsupportedError`, as before, unless the client pins
    `wireAdcpVersion` to a release that seller lists:
 
    ```ts
-   const client = new AdCPClient([agent], { wireAdcpVersion: '4.0-beta.1' });
+   const client = new AdCPClient([agent], { wireAdcpVersion: '4.0-beta.2' });
    ```
 
 4. A seller whose release is unknown (no discovery, synthetic capabilities)
@@ -89,17 +127,35 @@ name per field), `media_buy.buying_modes` and `signals.discovery_modes` may
 contain `'listed'`, and a `DecisioningPlatform` may declare
 `capabilities.buyingModes: ['brief', 'listed']`.
 
-Requests are read in the release they claim, so a 3.x request that says
-`buying_mode: 'listed'` reaches the handler as `'wholesale'`, the server's own
-release. Handlers may answer in either vocabulary (`listing_version` or
-`wholesale_feed_version`); a 3.x caller receives the 3.x names. Compare modes
-with `isListedMode()` rather than a literal, so a handler keeps working when
-the server moves to a 4.0 pin and its handlers start seeing `'listed'`.
+A handler always sees a request in the names of the SDK's own types, 3.3 today,
+so `buying_mode: 'listed'` and `if_listing_version` reach it as `'wholesale'` and
+`if_wholesale_feed_version` whatever release the caller speaks. Handlers may answer in either vocabulary (`listing_version` or `wholesale_feed_version`);
+each caller receives the names of its release, and `tools/list` advertises the
+conditional-read token under that name. Compare modes with
+`isListedMode()` rather than a literal, so a handler keeps working when the SDK
+is generated from a release that defines the new names and handlers start seeing
+`'listed'`.
+
+## Grading a 4.x agent with the storyboard runner
+
+Pass the release and its schema directory; every check then reads the agent's
+answers in that release's own names:
+
+```ts
+await runStoryboard(url, storyboard, {
+  adcpVersion: '4.0.0-beta.1',
+  schemaRoot: '/repo/dist/schemas/latest',
+});
+```
+
+A `get_adcp_capabilities` answer is checked against the release the agent says it
+served, when the answer lists that release in `supported_versions` and it is of
+the graded release's major or an older one. A 4.x agent asked for 3.1 is checked
+against 3.1.
 
 ## When the SDK moves to AdCP 4.0
 
-Once the pin moves to a signed 4.0 prerelease, `listingReleaseRenameMap()`
-registers the field moves of the same table as the `4.0` to `3.3` rename map
-(`registerReleaseRenameMap`), and the bridge's direction flips: the SDK's own
-release speaks the 4.0 names and 3.x peers get the 3.x names through the
-translation chain.
+The direction flips by itself once the SDK's pin defines the new names: the
+SDK's own release then speaks them, and 3.x peers get the 3.x names. The
+translation chain between two releases applies the renames wherever their
+schemas disagree, so nothing has to be registered.

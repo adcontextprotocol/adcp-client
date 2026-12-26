@@ -82,7 +82,12 @@ import {
   type AccountIdentityDowngrade,
   type NegotiatedAdcpRelease,
 } from '../adapters/version';
-import { isListedMode, renameListingVocabulary } from '../adapters/version/listing-renames-4-0';
+import {
+  isListedMode,
+  listingVocabularyForRelease,
+  renameListingVocabulary,
+  type ListingVocabulary,
+} from '../adapters/version/listing-renames-4-0';
 import type { GetProductsRequestWithListing, GetSignalsRequestWithListing } from '../types/listing-bridge';
 import {
   getSchemaValidatorByRef,
@@ -6146,6 +6151,7 @@ export class SingleAgentClient {
       : normalizeRequestParams(taskType, params, {
           skipIdempotencyAutoInject: options?.skipIdempotencyAutoInject,
           skipAccountValidation: options?.skipAccountValidation,
+          listingVocabulary: this.listingVocabulary,
         });
     if (!options?.skipRequestValidation) assertNoPrincipalIdentityInput(taskType, normalizedParams);
     this.assertRequestSupportedByConfiguredVersion(taskType, normalizedParams, options, canonicalCreativeInvocation);
@@ -7676,6 +7682,11 @@ export class SingleAgentClient {
     };
   }
 
+  /** The listing names of this client's own release, which requests are built and results read in. */
+  private get listingVocabulary(): ListingVocabulary {
+    return listingVocabularyForRelease(this.resolvedAdcpVersion);
+  }
+
   private get accountIdentityDowngrade(): AccountIdentityDowngrade {
     return this.config.accountIdentityDowngrade ?? 'refuse';
   }
@@ -7738,8 +7749,9 @@ export class SingleAgentClient {
    * a newer major than the client's own, which the seller advertises: the
    * opt-in for reaching an AdCP 4 prerelease agent that lists no 3.x release.
    * The payload stays in the client's shape; the protocol layer bridges what
-   * it can to that release (AdCP 4.0 listing names, array asset slots, no
-   * `adcp_major_version`). Without the pin such a seller is refused as before.
+   * it can to that release (array asset slots, no `adcp_major_version`, and the
+   * AdCP 4.0 listing names from the first release that defines them). Without
+   * the pin such a seller is refused as before.
    */
   private pinsAdvertisedForwardMajor(capabilities: AdcpCapabilities, options?: TaskOptions): boolean {
     const wire = options?.wireAdcpVersion ?? this.config.wireAdcpVersion;
@@ -9321,7 +9333,7 @@ export class SingleAgentClient {
   /** Validate malformed creative payloads before capability discovery can perform I/O. */
   private validateBeforeCreativeCapabilityProbe(taskType: string, params: unknown, options: TaskOptions): void {
     if (options.skipIdempotencyAutoInject || options.skipAccountValidation || options.skipRequestValidation) return;
-    let normalizedParams = normalizeRequestParams(taskType, params);
+    let normalizedParams = normalizeRequestParams(taskType, params, { listingVocabulary: this.listingVocabulary });
     if (
       requestUsesIdempotency(taskType, normalizedParams) &&
       normalizedParams &&
@@ -11327,6 +11339,7 @@ export class SingleAgentClient {
         : normalizeRequestParams(taskName, params, {
             skipIdempotencyAutoInject: options?.skipIdempotencyAutoInject,
             skipAccountValidation: options?.skipAccountValidation,
+            listingVocabulary: this.listingVocabulary,
           });
       if (!options?.skipRequestValidation) assertNoPrincipalIdentityInput(taskName, normalizedParams);
       this.assertRequestSupportedByConfiguredVersion(taskName, normalizedParams, options);

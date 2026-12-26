@@ -66,8 +66,10 @@ import { unwrapProtocolResponse, isAdcpOperationSuccess } from '../utils/respons
 import {
   createListingRenameReport,
   listingRenameDrift,
+  listingVocabularyForRelease,
   renameListingVocabulary,
   type ListingRenameReport,
+  type ListingVocabulary,
 } from '../adapters/version/listing-renames-4-0';
 import { extractAdcpErrorInfo, extractCorrelationId } from '../utils/error-extraction';
 import { generateIdempotencyKey, requestUsesIdempotency, redactIdempotencyKeyInArgs } from '../utils/idempotency';
@@ -2542,22 +2544,41 @@ export class TaskExecutor {
     serverVersion?: 'v2' | 'v3',
     negotiatedAdcpVersion?: string
   ): any {
-    // An AdCP 4 peer answers with the 4.0 listing names (`listing_version`,
-    // `buying_modes: ['listed']`). The SDK reads its own release, so the
-    // extracted payload is read in the 3.x names: once, by the unwrapper,
-    // after it has parsed the payload (structuredContent, A2A data part or
-    // JSON text) and before it validates it. Every rename is reported in
-    // `debug_logs` as a `listing_vocabulary_renamed` drift (DR-0032); a
-    // payload already in the 3.x names adds nothing.
+    // An AdCP 4 peer may answer with the 4.0 listing names (`listing_version`,
+    // `buying_modes: ['listed']`). A client on the 3.x names reads them as
+    // those: once, by the unwrapper, after it has parsed the payload
+    // (structuredContent, A2A data part or JSON text). The payload as sent is
+    // kept for schema validation, which judges what the seller wrote. Every
+    // rename is reported in `debug_logs` as a `listing_vocabulary_renamed`
+    // drift (DR-0032).
     const report = createListingRenameReport();
+    const source: { payload?: object } = {};
     const data = this.extractResponseDataInVocabulary(
       response,
       debugLogs,
       toolName,
       serverVersion,
       negotiatedAdcpVersion,
-      report
+      report,
+      source
     );
+    if (source.payload !== undefined && data !== null && typeof data === 'object') {
+      // Products `filterInvalidProducts` removed stay removed for the validator; the kept ones stay as sent.
+      const { products: kept } = data as { products?: unknown };
+      const { products: sent } = source.payload as { products?: unknown };
+      if (
+        this.config.filterInvalidProducts &&
+        toolName === 'get_products' &&
+        Array.isArray(kept) &&
+        Array.isArray(sent)
+      ) {
+        const keptIds = new Set(kept.map(product => product?.product_id));
+        const products = sent.filter(product => keptIds.has(product?.product_id));
+        this.payloadsAsSent.set(data, { ...source.payload, products });
+      } else {
+        this.payloadsAsSent.set(data, source.payload);
+      }
+    }
     const drift = listingRenameDrift(report, 'legacy');
     if (drift && Array.isArray(debugLogs)) {
       debugLogs.push({ ...drift, ...(toolName && { taskName: toolName }), timestamp: new Date().toISOString() });
@@ -2571,8 +2592,22 @@ export class TaskExecutor {
     toolName: string | undefined,
     serverVersion: 'v2' | 'v3' | undefined,
     negotiatedAdcpVersion: string | undefined,
-    report: ListingRenameReport
+    report: ListingRenameReport,
+    source: { payload?: object }
   ): any {
+    const listingOptions = {
+      listingRenameReport: report,
+      listingVocabulary: this.listingVocabulary(),
+      listingRelease: negotiatedAdcpVersion ?? this.config.wireAdcpVersion ?? this.config.adcpVersion ?? ADCP_VERSION,
+      listingSource: source,
+    };
+    const read = (payload: unknown): unknown => {
+      if (listingOptions.listingVocabulary !== 'legacy') return payload;
+      const renamed = renameListingVocabulary(payload, 'legacy', report);
+      if (renamed !== payload) source.payload = payload as object;
+      return renamed;
+    };
+
     // MCP error responses (isError: true) flow through here — the response unwrapper
     // extracts structured data (adcp_error, context, ext) from structuredContent or text
 
@@ -2595,7 +2630,7 @@ export class TaskExecutor {
       );
       if (statusDataPart) {
         this.logDebug(debugLogs, 'info', 'Extracted A2A pause data from Task.status.message', { state: a2aState });
-        return renameListingVocabulary(statusDataPart.data, 'legacy', report);
+        return read(statusDataPart.data);
       }
     }
 
@@ -2640,7 +2675,7 @@ export class TaskExecutor {
       const unwrapped = unwrapProtocolResponse(response, toolName, undefined, {
         filterInvalidProducts: this.config.filterInvalidProducts,
         responseAdcpVersion: this.effectiveResponseAdcpVersion(serverVersion, negotiatedAdcpVersion),
-        listingRenameReport: report,
+        ...listingOptions,
       });
 
       // Log successful extraction with result details
@@ -2667,17 +2702,19 @@ export class TaskExecutor {
       // Each attempt reports only its own renames.
       report.moved.length = 0;
       report.dropped.length = 0;
+      source.payload = undefined;
       if (toolName) {
         try {
-          return unwrapProtocolResponse(response, undefined, undefined, { listingRenameReport: report });
+          return unwrapProtocolResponse(response, undefined, undefined, listingOptions);
         } catch {
           // Unwrapping itself failed — fall through to raw response
           report.moved.length = 0;
           report.dropped.length = 0;
+          source.payload = undefined;
         }
       }
 
-      return renameListingVocabulary(response, 'legacy', report);
+      return read(response);
     }
   }
 
@@ -6767,8 +6804,9 @@ export class TaskExecutor {
       // Capabilities are negotiated before any pin applies: a 3.0 pin (or a
       // major-only envelope) is served the seller's highest release in the
       // major, echoed in `adcp_version`. Validate against that release, as the
-      // versioning spec requires ("Server echoes"), when it is same-major,
-      // listed in the response's `supported_versions` and has a schema root;
+      // versioning spec requires ("Server echoes"), when it is of the pin's
+      // major or an older one, listed in the response's `supported_versions`
+      // and has a schema root;
       // otherwise against the pin. This holds even when an external schema
       // root is active for the pin. Only the validator's version changes; the
       // unwrapper keeps `effectiveResponseAdcpVersion()`.
@@ -6845,7 +6883,9 @@ export class TaskExecutor {
     logViolations: boolean,
     validationVersion: string
   ): { valid: boolean; errors: string[] } {
-    const normalizedResponse = this.normalizeResponseForValidation(response, taskName);
+    // Judge the payload the seller sent, not the client's reading of it.
+    const asSent = response !== null && typeof response === 'object' ? this.payloadsAsSent.get(response) : undefined;
+    const normalizedResponse = this.normalizeResponseForValidation(asSent ?? response, taskName);
     // TaskExecutor owns the user-facing log entry below. Passing debugLogs
     // into the lower-level hook would emit a second, unversioned duplicate.
     const outcome =
@@ -6896,6 +6936,14 @@ export class TaskExecutor {
     if (this.config.versionEnvelope === 'major-only') return '3.0';
     return undefined;
   }
+
+  /** The listing names of the client's own release, which its requests and results use. */
+  private listingVocabulary(): ListingVocabulary {
+    return listingVocabularyForRelease(this.config.adcpVersion ?? ADCP_VERSION);
+  }
+
+  /** Payloads whose listing names were read as the client's, by the object returned: what the seller sent. */
+  private readonly payloadsAsSent = new WeakMap<object, unknown>();
 
   private effectiveResponseAdcpVersion(serverVersion?: 'v2' | 'v3', negotiatedAdcpVersion?: string): string {
     return this.responseAdcpVersionForValidation() ?? negotiatedAdcpVersion ?? this.config.adcpVersion ?? ADCP_VERSION;

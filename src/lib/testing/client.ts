@@ -1010,8 +1010,8 @@ export async function discoverAgentProfile(
         // Validate against the release the seller served (its echoed
         // `adcp_version`), not the pin. A 3.0 pin negotiates major-only, so
         // the seller serves its highest 3.x release (versioning spec,
-        // "Server echoes"). The echo is used when it is same-major, listed in
-        // the response's `supported_versions` and has a schema root, even
+        // "Server echoes"). The echo is used when it is of the pin's major or
+        // an older one, listed in `supported_versions` and has a schema root, even
         // with an external root active for the pin; otherwise the pin.
         const validation = withServedValidationVersion(
           caps.data,

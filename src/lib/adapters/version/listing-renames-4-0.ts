@@ -9,8 +9,9 @@
  *
  * - every SDK entry point accepts both names;
  * - the SDK speaks its own release internally (3.3, the legacy names);
- * - the wire carries the names of the release the payload declares: legacy
- *   names to a 3.x peer, 4.0 names to a 4.x peer.
+ * - the wire carries the names of the release the payload declares: the names
+ *   that release's schemas define when the SDK has them, else the 4.0 names
+ *   from {@link LISTED_VOCABULARY_SINCE} on and the legacy names before it.
  *
  * {@link LISTING_RENAMES_4_0} is the single data table. The bridge functions
  * below read it, and {@link listingReleaseRenameMap} derives the per-tool
@@ -18,6 +19,8 @@
  * table into the `4.0` -> `3.3` rename map without rewriting it.
  */
 
+import { isAdcpVersionAtLeast } from '../../utils/adcp-version-config';
+import { firstDeclaredProperty } from '../../validation/schema-loader';
 import { parseAdcpMajorVersion } from '../../version';
 import type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
 
@@ -28,6 +31,14 @@ import type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
  * in the SDK reads this one constant.
  */
 export const LISTED_BUYING_MODE = 'listed' as const;
+
+/**
+ * The first AdCP release that defines the listing names, for releases the SDK
+ * has no schemas for. 4.0.0-beta.1 was signed without them;
+ * adcontextprotocol/adcp#9543 is expected in 4.0.0-beta.2, and this moves with
+ * it if it lands in a later release.
+ */
+export const LISTED_VOCABULARY_SINCE = '4.0.0-beta.2' as const;
 
 /** The AdCP 3.x name of {@link LISTED_BUYING_MODE}. */
 export const LEGACY_LISTED_BUYING_MODE = 'wholesale' as const;
@@ -131,7 +142,9 @@ export const LISTING_RENAMES_4_0 = {
 /**
  * The per-tool field moves of {@link LISTING_RENAMES_4_0}, in the form
  * `registerReleaseRenameMap` takes. Value renames have no path form there and
- * stay with {@link renameListingVocabulary}.
+ * stay with {@link renameListingVocabulary}. The map is keyed by minor line, so
+ * register it only when the SDK's own 4.0 release is
+ * {@link LISTED_VOCABULARY_SINCE} or later.
  */
 export function listingReleaseRenameMap(): ReleaseRenameMap {
   const renames: ReleaseFieldRename[] = LISTING_RENAMES_4_0.fields.flatMap((field: ListingFieldRename) =>
@@ -150,20 +163,56 @@ export function toLegacyListedMode<T>(mode: T): T | LegacyListedBuyingMode {
   return mode === LISTED_BUYING_MODE ? LEGACY_LISTED_BUYING_MODE : mode;
 }
 
-/**
- * The vocabulary a release speaks: the 4.0 names from AdCP 4 on, the legacy
- * names before. An unknown or unparseable release gets the legacy names, the
- * 3.x-compatible choice.
- */
-export function listingVocabularyForRelease(release: string | undefined): ListingVocabulary {
-  if (typeof release !== 'string') return 'legacy';
-  const major = parseAdcpMajorVersion(release);
-  return Number.isFinite(major) && major >= 4 ? 'listed' : 'legacy';
+/** Responses that carry the feed version, and its two names, the newer first. */
+const VERSIONED_LISTING_RESPONSES = ['signals/get-signals-response.json', 'media-buy/get-products-response.json'];
+const LISTING_VERSION_NAMES = [LISTING_RENAMES_4_0.fields[0].listed, LISTING_RENAMES_4_0.fields[0].legacy];
+
+/** Options for {@link listingVocabularyForRelease}. */
+export interface ListingVocabularyOptions {
+  /**
+   * Schema directory that holds `release`, for a caller that has not registered
+   * one with the SDK. Read once per path. Ignored for a 3.x release.
+   */
+  schemaRoot?: string;
 }
 
-/** Whether a release is on AdCP 4 or later. */
-export function isAdcp4OrLater(release: string | undefined): boolean {
-  return listingVocabularyForRelease(release) === 'listed';
+/**
+ * The vocabulary a release speaks. Every 3.x release speaks the legacy names.
+ * From AdCP 4 on:
+ *
+ * 1. When the SDK has the release's schemas, the names those schemas define:
+ *    `options.schemaRoot` when given, else the external root scoped or
+ *    registered for the release (`registerExternalSchemaRoot`), else the
+ *    packaged bundle. The version alone cannot tell: an unreleased build of the
+ *    spec keeps the last release's version while its names change.
+ * 2. Otherwise the 4.0 names from {@link LISTED_VOCABULARY_SINCE} on, the
+ *    legacy names before it.
+ *
+ * Accepts full semver and the release-precision wire form (`4.0-beta.1`); a
+ * bare `4.0` is the GA release. An unknown or unparseable release gets the
+ * legacy names, the 3.x-compatible choice.
+ *
+ * This decides names only. Wire shapes every AdCP 4 release shares (array asset
+ * slots, no `adcp_major_version`) follow {@link isAdcp4OrLater}.
+ */
+export function listingVocabularyForRelease(
+  release: string | undefined,
+  options?: ListingVocabularyOptions
+): ListingVocabulary {
+  if (!isAdcp4OrLater(release)) return 'legacy';
+  const declared = firstDeclaredProperty(
+    release,
+    VERSIONED_LISTING_RESPONSES,
+    LISTING_VERSION_NAMES,
+    options?.schemaRoot
+  );
+  if (declared !== undefined) return declared === LISTING_VERSION_NAMES[0] ? 'listed' : 'legacy';
+  return isAdcpVersionAtLeast(release, LISTED_VOCABULARY_SINCE) ? 'listed' : 'legacy';
+}
+
+/** Whether a release is on AdCP 4 or later, prereleases included. */
+export function isAdcp4OrLater(release: string | undefined): release is string {
+  return typeof release === 'string' && parseAdcpMajorVersion(release) >= 4;
 }
 
 interface CompiledValueRename {
@@ -439,7 +488,8 @@ export function renameListingVocabularyForRelease<T>(payload: T, release: string
  * Wrap each single-object asset slot of a creative manifest in an array.
  *
  * AdCP 4.0 carries every manifest slot as an array of assets; AdCP 3.x accepts
- * either form. Applied to requests for AdCP 4 peers. An `assets` value is
+ * either form. Applied to requests for every AdCP 4 peer, whichever listing
+ * names it speaks (see {@link isAdcp4OrLater}). An `assets` value is
  * treated as a manifest when it is an object whose slots are asset objects
  * (they carry `asset_type`); format definitions, whose `assets` is already an
  * array, are left alone. Copy-on-write, like {@link renameListingVocabulary}.
