@@ -995,7 +995,7 @@ describe('createAdcpServer', () => {
       for (const request of invalidEnvelopes) {
         const response = await callToolRaw(server, 'sync_reporting_status', request);
         assert.equal(response.isError, true);
-        assert.equal(response.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+        assert.equal(response.structuredContent.adcp_error.code, 'INVALID_REQUEST');
       }
       assert.equal(calls, 0);
     });
@@ -3849,26 +3849,26 @@ describe('createAdcpServer', () => {
         include_result: 'yes',
       });
       assert.strictEqual(status.isError, true);
-      assert.strictEqual(status.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.strictEqual(status.structuredContent.adcp_error.code, 'INVALID_REQUEST');
 
       const listed = await callToolRaw(server, 'list_tasks', {
         filters: { has_webhook: 'true' },
       });
       assert.strictEqual(listed.isError, true);
-      assert.strictEqual(listed.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.strictEqual(listed.structuredContent.adcp_error.code, 'INVALID_REQUEST');
 
       const badAccount = await callToolRaw(server, 'get_task_status', {
         task_id: 'task_1',
         account: { account_id: 123 },
       });
       assert.strictEqual(badAccount.isError, true);
-      assert.strictEqual(badAccount.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.strictEqual(badAccount.structuredContent.adcp_error.code, 'INVALID_REQUEST');
 
       const badListAccount = await callToolRaw(server, 'list_tasks', {
         account: { foo: 'bar' },
       });
       assert.strictEqual(badListAccount.isError, true);
-      assert.strictEqual(badListAccount.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.strictEqual(badListAccount.structuredContent.adcp_error.code, 'INVALID_REQUEST');
     });
 
     it('validates the task-query account extension even when request validation is off', async () => {
@@ -3898,14 +3898,14 @@ describe('createAdcpServer', () => {
         account: { nope: 'x' },
       });
       assert.strictEqual(status.isError, true);
-      assert.strictEqual(status.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.strictEqual(status.structuredContent.adcp_error.code, 'INVALID_REQUEST');
 
       const listed = await callToolRaw(server, 'list_tasks', {
         account: { account_id: 123 },
         filters: { task_ids: [owned.taskId] },
       });
       assert.strictEqual(listed.isError, true);
-      assert.strictEqual(listed.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.strictEqual(listed.structuredContent.adcp_error.code, 'INVALID_REQUEST');
     });
 
     it('rejects include_history on protocol task polling aliases because history is not stored', async () => {

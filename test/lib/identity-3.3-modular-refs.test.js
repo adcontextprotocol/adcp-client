@@ -74,7 +74,7 @@ test('an identity33 server validates a real 3.3.0 list_accounts call against the
     method: 'tools/call',
     params: { name: 'list_accounts', arguments: { adcp_version: '3.3', pagination: { max_results: 'ten' } } },
   });
-  assert.equal(invalid.structuredContent.adcp_error.code, 'VALIDATION_ERROR', JSON.stringify(invalid));
+  assert.equal(invalid.structuredContent.adcp_error.code, 'INVALID_REQUEST', JSON.stringify(invalid));
   assert.equal(invalid.structuredContent.adcp_error.field, 'pagination.max_results');
 });
 

@@ -106,7 +106,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@adcp/sdk": "^17.5.29"
+    "@adcp/sdk": "^17.6.0"
   },
   "keywords": [
     "adcp",

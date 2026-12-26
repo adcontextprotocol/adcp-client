@@ -1,5 +1,6 @@
 /**
- * Curated `hint` table for `VALIDATION_ERROR` envelopes (issue #1283 → #1309).
+ * Curated `hint` table for schema-validation envelopes (`INVALID_REQUEST`
+ * on requests, `VALIDATION_ERROR` on responses; issue #1283 → #1309).
  *
  * Each entry maps a recognizable failure pattern to one short sentence
  * naming the most common mistake when the matching shape appears. Hints
