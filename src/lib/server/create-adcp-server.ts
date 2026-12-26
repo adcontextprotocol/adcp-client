@@ -3499,11 +3499,26 @@ function releaseProjectedInputHints(
   if (!isPlainObject(inputSchema) || !isPlainObject(inputSchema.properties)) return undefined;
   const fields = getToolRequestTopLevelFields(toolName, release);
   if (fields === undefined) return undefined;
+  // The hints use the SDK's listing names; advertise the listed release's, or
+  // the filter below would drop `if_wholesale_feed_version` where the release
+  // calls it `if_listing_version`.
+  const nameAt = (field: string): string => {
+    if (fields.has(field)) return field;
+    const rename = LISTING_RENAMES_4_0.fields.find(({ legacy, listed }) => field === legacy || field === listed);
+    return rename === undefined ? field : field === rename.legacy ? rename.listed : rename.legacy;
+  };
   const listed = Object.keys(inputSchema.properties);
   if (listed.every(field => fields.has(field))) return undefined;
-  const properties = Object.fromEntries(Object.entries(inputSchema.properties).filter(([field]) => fields.has(field)));
+  const properties = Object.fromEntries(
+    Object.entries(inputSchema.properties)
+      .map(([field, schema]): [string, unknown] => [nameAt(field), schema])
+      .filter(([field]) => fields.has(field))
+  );
   const required = Array.isArray(inputSchema.required)
-    ? inputSchema.required.filter(field => typeof field === 'string' && fields.has(field))
+    ? inputSchema.required
+        .filter((field): field is string => typeof field === 'string')
+        .map(nameAt)
+        .filter(field => fields.has(field))
     : undefined;
   return { ...inputSchema, properties, ...(required !== undefined && { required }) };
 }

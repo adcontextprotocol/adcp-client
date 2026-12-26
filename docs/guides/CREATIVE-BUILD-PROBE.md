@@ -71,7 +71,7 @@ validators yield a zero-credit harness gap; they never authorize a dispatch.
 ## Selected-version routing
 
 The runner uses the existing guarded capabilities-echo authority for catalog
-interpretation. A same-major release-precision echo must be listed in the
+interpretation. A release-precision echo from the pin's major or an older one must be listed in the
 response's supported_versions and have an available bundled or supplied schema
 root. Invalid, missing, unlisted or unavailable echoes retain the pin. Supplied
 servedReleaseSchemaRoots apply to the catalog only. The runner captures build

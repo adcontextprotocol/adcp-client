@@ -79,6 +79,7 @@ export type {
   ListingRenameReport,
   ListingValueRename,
   ListingVocabulary,
+  ListingVocabularyOptions,
 } from './listing-renames-4-0';
 export type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
 export type { ProjectionDrop, ProjectionResult } from './schema-projection';

@@ -1206,6 +1206,7 @@ export type {
   ListingRenameEntry,
   ListingRenameReport,
   ListingVocabulary,
+  ListingVocabularyOptions,
 } from './adapters/version/listing-renames-4-0';
 
 // Retain migration aliases for wire-level content, artifact, feature, and rights

@@ -3087,6 +3087,8 @@ export function getSchemaDependencyDocuments(version: string = ADCP_VERSION): {
 const schemaDependencyDocuments = new WeakMap<LoaderState, readonly LoadedSchema[]>();
 
 const declaredPropertyChoices = new WeakMap<LoaderState, Map<string, string | undefined>>();
+/** The same answers for schema roots the caller named, by absolute path. */
+const rootPropertyChoices = new Map<string, Map<string, string | undefined>>();
 
 /** Whether `schema` declares `name` itself or through a branch it composes in place. */
 function declaresTopLevelProperty(schema: unknown, name: string): boolean {
@@ -3106,28 +3108,45 @@ function declaresTopLevelProperty(schema: unknown, name: string): boolean {
  *
  * Reads whichever bundle validation uses for the release (packaged, or an
  * external root). The answer is kept with that bundle's loader state, so it is
- * worked out once per release and schema root.
+ * worked out once per release and schema root. Pass `schemaRoot` to read that
+ * directory instead; it need not be registered, and a missing one throws.
  */
 export function firstDeclaredProperty(
   version: string,
   schemaRefs: readonly string[],
-  names: readonly string[]
+  names: readonly string[],
+  schemaRoot?: string
 ): string | undefined {
-  let state: LoaderState;
-  try {
-    state = ensureInit(version);
-  } catch {
-    return undefined;
+  let root: string;
+  let read: (file: string) => unknown;
+  let choices: Map<string, string | undefined> | undefined;
+  if (schemaRoot !== undefined) {
+    root = path.resolve(schemaRoot);
+    choices = rootPropertyChoices.get(root);
+    if (!choices) {
+      if (!existsSync(root)) throw new Error(`AdCP schema root not found at ${root}`);
+      rootPropertyChoices.set(root, (choices = new Map()));
+    }
+    read = file => JSON.parse(readFileSync(file, 'utf8'));
+  } else {
+    let state: LoaderState;
+    try {
+      state = ensureInit(version);
+    } catch {
+      return undefined;
+    }
+    root = state.root;
+    choices = declaredPropertyChoices.get(state);
+    if (!choices) declaredPropertyChoices.set(state, (choices = new Map()));
+    read = file => readStoredDocument(state.documents, file);
   }
-  let choices = declaredPropertyChoices.get(state);
-  if (!choices) declaredPropertyChoices.set(state, (choices = new Map()));
   const key = `${schemaRefs.join('|')}#${names.join('|')}`;
   if (choices.has(key)) return choices.get(key);
   let choice: string | undefined;
   for (const ref of schemaRefs) {
-    const file = path.join(state.root, ref);
+    const file = path.join(root, ref);
     if (!existsSync(file)) continue;
-    const schema = readStoredDocument(state.documents, file);
+    const schema = read(file);
     choice = names.find(name => declaresTopLevelProperty(schema, name));
     if (choice !== undefined) break;
   }
@@ -3921,7 +3940,9 @@ function selectServedValidationVersion(response: unknown, pinnedVersion: string)
   const echoed = (response as { adcp_version?: unknown }).adcp_version;
   if (typeof echoed !== 'string') return pin;
   const echoMajor = SERVED_RELEASE_MAJOR.exec(echoed)?.[1];
-  if (echoMajor === undefined || echoMajor !== pinMajor) return pin;
+  // A seller may serve an older major it still supports (pin 4.0, served 3.1);
+  // an answer from a newer major than the pin is not one the caller asked for.
+  if (echoMajor === undefined || Number(echoMajor) > Number(pinMajor)) return pin;
 
   let pinnedRelease: string;
   try {
@@ -3956,7 +3977,7 @@ function selectServedValidationVersion(response: unknown, pinnedVersion: string)
  *
  * Returns the echoed `adcp_version` when all of these hold, otherwise
  * `pinnedVersion`:
- * - it is a release-precision string in the same major as the pin;
+ * - it is a release-precision string in the pin's major or an older one;
  * - the response's own `adcp.supported_versions` lists it;
  * - a schema root for it is available: one supplied through
  *   {@link withServedReleaseSchemaRoots} (`servedReleaseSchemaRoots` on
@@ -3968,7 +3989,7 @@ function selectServedValidationVersion(response: unknown, pinnedVersion: string)
  * negotiated before any pin applies, so the pin's root must not override the
  * release the agent actually served.
  *
- * Validation stays strict either way: an echo from another major, a malformed
+ * Validation stays strict either way: an echo from a newer major, a malformed
  * or unlisted echo, or one with no schema available falls back to the pin
  * rather than skipping validation. When the echo names the pinned release
  * itself, the exact pin is returned so a patch-precise pin (and any external

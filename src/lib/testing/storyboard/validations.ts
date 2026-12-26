@@ -565,8 +565,8 @@ function validateResponseSchema(
   // Capabilities are negotiated before any pin applies: a 3.0 pin is served
   // the agent's highest release in the major, echoed in `adcp_version`.
   // Validate against that release (versioning spec, "Server echoes") when it
-  // is same-major, listed in the response's `supported_versions` and has a
-  // schema root, even when an external root is active for the pin. Otherwise
+  // is of the pin's major or an older one, listed in the response's
+  // `supported_versions` and has a schema root, even when an external root is active for the pin. Otherwise
   // keep the pin. Every other task stays on the pin.
   const pinnedVersion = ctx.adcpVersion;
   if (ctx.taskName === 'get_adcp_capabilities' && pinnedVersion !== undefined) {

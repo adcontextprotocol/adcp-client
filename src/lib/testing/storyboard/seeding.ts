@@ -29,6 +29,7 @@ import { ADCP_VERSION } from '../../version';
 import { resolveCreativeFormatWireMode } from '../../v2/projection/creative-delivery';
 import { injectLegacyEnvelopeStatus } from '../../utils/envelope-status-compat';
 import { readExtractionPath, unwrapProtocolResponse } from '../../utils/response-unwrapper';
+import { listingVocabularyForRelease } from '../../adapters/version/listing-renames-4-0';
 import { callControllerRaw } from '../test-controller';
 import { transportHttpStatusOf } from '../../errors';
 import { executeStoryboardTask } from './task-map';
@@ -1976,7 +1977,12 @@ export async function collectWholesaleProductPages(
     let schemaData = result.success ? result.data : undefined;
     if (!result.success && wireResponse !== undefined && result._extraction_path !== 'error') {
       try {
-        schemaData = unwrapProtocolResponse(wireResponse, undefined, options.protocol === 'a2a' ? 'a2a' : 'mcp');
+        // The page as sent: it is judged in the names of the release graded.
+        const release = options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION;
+        schemaData = unwrapProtocolResponse(wireResponse, undefined, options.protocol === 'a2a' ? 'a2a' : 'mcp', {
+          listingVocabulary: listingVocabularyForRelease(release),
+          listingRelease: release,
+        });
         extraction.path = readExtractionPath(schemaData) ?? extraction.path;
       } catch {
         // Protocol decoding errors retain their original classification.

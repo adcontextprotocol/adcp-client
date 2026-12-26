@@ -167,14 +167,24 @@ export function toLegacyListedMode<T>(mode: T): T | LegacyListedBuyingMode {
 const VERSIONED_LISTING_RESPONSES = ['signals/get-signals-response.json', 'media-buy/get-products-response.json'];
 const LISTING_VERSION_NAMES = [LISTING_RENAMES_4_0.fields[0].listed, LISTING_RENAMES_4_0.fields[0].legacy];
 
+/** Options for {@link listingVocabularyForRelease}. */
+export interface ListingVocabularyOptions {
+  /**
+   * Schema directory that holds `release`, for a caller that has not registered
+   * one with the SDK. Read once per path. Ignored for a 3.x release.
+   */
+  schemaRoot?: string;
+}
+
 /**
  * The vocabulary a release speaks. Every 3.x release speaks the legacy names.
  * From AdCP 4 on:
  *
- * 1. When the SDK has the release's schemas (packaged, or an external schema
- *    root registered for it), the names those schemas define. The version alone
- *    cannot tell: an unreleased build of the spec keeps the last release's
- *    version while its names change.
+ * 1. When the SDK has the release's schemas, the names those schemas define:
+ *    `options.schemaRoot` when given, else the external root scoped or
+ *    registered for the release (`registerExternalSchemaRoot`), else the
+ *    packaged bundle. The version alone cannot tell: an unreleased build of the
+ *    spec keeps the last release's version while its names change.
  * 2. Otherwise the 4.0 names from {@link LISTED_VOCABULARY_SINCE} on, the
  *    legacy names before it.
  *
@@ -185,9 +195,17 @@ const LISTING_VERSION_NAMES = [LISTING_RENAMES_4_0.fields[0].listed, LISTING_REN
  * This decides names only. Wire shapes every AdCP 4 release shares (array asset
  * slots, no `adcp_major_version`) follow {@link isAdcp4OrLater}.
  */
-export function listingVocabularyForRelease(release: string | undefined): ListingVocabulary {
+export function listingVocabularyForRelease(
+  release: string | undefined,
+  options?: ListingVocabularyOptions
+): ListingVocabulary {
   if (!isAdcp4OrLater(release)) return 'legacy';
-  const declared = firstDeclaredProperty(release, VERSIONED_LISTING_RESPONSES, LISTING_VERSION_NAMES);
+  const declared = firstDeclaredProperty(
+    release,
+    VERSIONED_LISTING_RESPONSES,
+    LISTING_VERSION_NAMES,
+    options?.schemaRoot
+  );
   if (declared !== undefined) return declared === LISTING_VERSION_NAMES[0] ? 'listed' : 'legacy';
   return isAdcpVersionAtLeast(release, LISTED_VOCABULARY_SINCE) ? 'listed' : 'legacy';
 }
