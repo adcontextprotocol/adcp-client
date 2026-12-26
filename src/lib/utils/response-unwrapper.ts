@@ -8,7 +8,11 @@
 import type { z } from 'zod';
 import { isTaskStatusResponse } from '../core/task-status';
 import { getBestUnionErrors } from './union-errors';
-import { renameListingVocabulary, type ListingRenameReport } from '../adapters/version/listing-renames-4-0';
+import {
+  renameListingVocabulary,
+  type ListingRenameReport,
+  type ListingVocabulary,
+} from '../adapters/version/listing-renames-4-0';
 
 /**
  * Standard error codes for response unwrapping
@@ -302,6 +306,12 @@ export function unwrapProtocolResponse(
      * @internal
      */
     listingRenameReport?: ListingRenameReport;
+    /**
+     * The listing names to read the payload in: those of the client's own
+     * release. Default: the AdCP 3.x names.
+     * @internal
+     */
+    listingVocabulary?: ListingVocabulary;
   }
 ): AdCPResponse & { _message?: string } {
   if (!protocolResponse) {
@@ -332,10 +342,9 @@ export function unwrapProtocolResponse(
     }
   }
   // An AdCP 4 peer answers in the 4.0 listing names (`listing_version`,
-  // `'listed'`). Read them as the 3.x names this SDK speaks, once, on the
-  // extracted payload (wherever it came from, JSON text included) and before
-  // the schema validation below, which knows only the 3.x names.
-  unwrapped = renameListingVocabulary(unwrapped, 'legacy', options?.listingRenameReport);
+  // `'listed'`). Read them in the names of the client's own release, once, on
+  // the extracted payload (wherever it came from, JSON text included).
+  unwrapped = renameListingVocabulary(unwrapped, options?.listingVocabulary ?? 'legacy', options?.listingRenameReport);
 
   // Preserve the extraction path across Zod's `safeParse` (which returns a
   // fresh object). `retag` re-attaches the provenance to whichever object we

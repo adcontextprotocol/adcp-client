@@ -9,9 +9,9 @@
  *
  * - every SDK entry point accepts both names;
  * - the SDK speaks its own release internally (3.3, the legacy names);
- * - the wire carries the names of the release the payload declares: the 4.0
- *   names from {@link LISTED_VOCABULARY_SINCE} on, legacy names before it (every
- *   3.x release, and 4.0.0-beta.1, which was signed without the rename).
+ * - the wire carries the names of the release the payload declares: the names
+ *   that release's schemas define when the SDK has them, else the 4.0 names
+ *   from {@link LISTED_VOCABULARY_SINCE} on and the legacy names before it.
  *
  * {@link LISTING_RENAMES_4_0} is the single data table. The bridge functions
  * below read it, and {@link listingReleaseRenameMap} derives the per-tool
@@ -20,6 +20,7 @@
  */
 
 import { isAdcpVersionAtLeast } from '../../utils/adcp-version-config';
+import { firstDeclaredProperty } from '../../validation/schema-loader';
 import { parseAdcpMajorVersion } from '../../version';
 import type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
 
@@ -32,9 +33,10 @@ import type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
 export const LISTED_BUYING_MODE = 'listed' as const;
 
 /**
- * The first AdCP release that defines the listing names. 4.0.0-beta.1 was
- * signed without them; adcontextprotocol/adcp#9543 is expected in
- * 4.0.0-beta.2, and this moves with it if it lands in a later release.
+ * The first AdCP release that defines the listing names, for releases the SDK
+ * has no schemas for. 4.0.0-beta.1 was signed without them;
+ * adcontextprotocol/adcp#9543 is expected in 4.0.0-beta.2, and this moves with
+ * it if it lands in a later release.
  */
 export const LISTED_VOCABULARY_SINCE = '4.0.0-beta.2' as const;
 
@@ -161,22 +163,37 @@ export function toLegacyListedMode<T>(mode: T): T | LegacyListedBuyingMode {
   return mode === LISTED_BUYING_MODE ? LEGACY_LISTED_BUYING_MODE : mode;
 }
 
+/** Responses that carry the feed version, and its two names, the newer first. */
+const VERSIONED_LISTING_RESPONSES = ['signals/get-signals-response.json', 'media-buy/get-products-response.json'];
+const LISTING_VERSION_NAMES = [LISTING_RENAMES_4_0.fields[0].listed, LISTING_RENAMES_4_0.fields[0].legacy];
+
 /**
- * The vocabulary a release speaks: the 4.0 names from
- * {@link LISTED_VOCABULARY_SINCE} on, the legacy names before it. Accepts full
- * semver and the release-precision wire form (`4.0-beta.1`); a bare `4.0` is
- * the GA release. An unknown or unparseable release gets the legacy names, the
- * 3.x-compatible choice.
+ * The vocabulary a release speaks. Every 3.x release speaks the legacy names.
+ * From AdCP 4 on:
+ *
+ * 1. When the SDK has the release's schemas (packaged, or an external schema
+ *    root registered for it), the names those schemas define. The version alone
+ *    cannot tell: an unreleased build of the spec keeps the last release's
+ *    version while its names change.
+ * 2. Otherwise the 4.0 names from {@link LISTED_VOCABULARY_SINCE} on, the
+ *    legacy names before it.
+ *
+ * Accepts full semver and the release-precision wire form (`4.0-beta.1`); a
+ * bare `4.0` is the GA release. An unknown or unparseable release gets the
+ * legacy names, the 3.x-compatible choice.
  *
  * This decides names only. Wire shapes every AdCP 4 release shares (array asset
  * slots, no `adcp_major_version`) follow {@link isAdcp4OrLater}.
  */
 export function listingVocabularyForRelease(release: string | undefined): ListingVocabulary {
-  return typeof release === 'string' && isAdcpVersionAtLeast(release, LISTED_VOCABULARY_SINCE) ? 'listed' : 'legacy';
+  if (!isAdcp4OrLater(release)) return 'legacy';
+  const declared = firstDeclaredProperty(release, VERSIONED_LISTING_RESPONSES, LISTING_VERSION_NAMES);
+  if (declared !== undefined) return declared === LISTING_VERSION_NAMES[0] ? 'listed' : 'legacy';
+  return isAdcpVersionAtLeast(release, LISTED_VOCABULARY_SINCE) ? 'listed' : 'legacy';
 }
 
 /** Whether a release is on AdCP 4 or later, prereleases included. */
-export function isAdcp4OrLater(release: string | undefined): boolean {
+export function isAdcp4OrLater(release: string | undefined): release is string {
   return typeof release === 'string' && parseAdcpMajorVersion(release) >= 4;
 }
 

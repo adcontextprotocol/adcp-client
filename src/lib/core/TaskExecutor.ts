@@ -66,8 +66,10 @@ import { unwrapProtocolResponse, isAdcpOperationSuccess } from '../utils/respons
 import {
   createListingRenameReport,
   listingRenameDrift,
+  listingVocabularyForRelease,
   renameListingVocabulary,
   type ListingRenameReport,
+  type ListingVocabulary,
 } from '../adapters/version/listing-renames-4-0';
 import { extractAdcpErrorInfo, extractCorrelationId } from '../utils/error-extraction';
 import { generateIdempotencyKey, requestUsesIdempotency, redactIdempotencyKeyInArgs } from '../utils/idempotency';
@@ -2543,22 +2545,24 @@ export class TaskExecutor {
     negotiatedAdcpVersion?: string
   ): any {
     // An AdCP 4 peer answers with the 4.0 listing names (`listing_version`,
-    // `buying_modes: ['listed']`). The SDK reads its own release, so the
-    // extracted payload is read in the 3.x names: once, by the unwrapper,
+    // `buying_modes: ['listed']`). The client reads its own release, so the
+    // extracted payload is read in that release's names: once, by the unwrapper,
     // after it has parsed the payload (structuredContent, A2A data part or
     // JSON text) and before it validates it. Every rename is reported in
     // `debug_logs` as a `listing_vocabulary_renamed` drift (DR-0032); a
-    // payload already in the 3.x names adds nothing.
+    // payload already in those names adds nothing.
     const report = createListingRenameReport();
+    const vocabulary = this.listingVocabulary();
     const data = this.extractResponseDataInVocabulary(
       response,
       debugLogs,
       toolName,
       serverVersion,
       negotiatedAdcpVersion,
-      report
+      report,
+      vocabulary
     );
-    const drift = listingRenameDrift(report, 'legacy');
+    const drift = listingRenameDrift(report, vocabulary);
     if (drift && Array.isArray(debugLogs)) {
       debugLogs.push({ ...drift, ...(toolName && { taskName: toolName }), timestamp: new Date().toISOString() });
     }
@@ -2571,7 +2575,8 @@ export class TaskExecutor {
     toolName: string | undefined,
     serverVersion: 'v2' | 'v3' | undefined,
     negotiatedAdcpVersion: string | undefined,
-    report: ListingRenameReport
+    report: ListingRenameReport,
+    vocabulary: ListingVocabulary
   ): any {
     // MCP error responses (isError: true) flow through here — the response unwrapper
     // extracts structured data (adcp_error, context, ext) from structuredContent or text
@@ -2595,7 +2600,7 @@ export class TaskExecutor {
       );
       if (statusDataPart) {
         this.logDebug(debugLogs, 'info', 'Extracted A2A pause data from Task.status.message', { state: a2aState });
-        return renameListingVocabulary(statusDataPart.data, 'legacy', report);
+        return renameListingVocabulary(statusDataPart.data, vocabulary, report);
       }
     }
 
@@ -2641,6 +2646,7 @@ export class TaskExecutor {
         filterInvalidProducts: this.config.filterInvalidProducts,
         responseAdcpVersion: this.effectiveResponseAdcpVersion(serverVersion, negotiatedAdcpVersion),
         listingRenameReport: report,
+        listingVocabulary: vocabulary,
       });
 
       // Log successful extraction with result details
@@ -2669,7 +2675,10 @@ export class TaskExecutor {
       report.dropped.length = 0;
       if (toolName) {
         try {
-          return unwrapProtocolResponse(response, undefined, undefined, { listingRenameReport: report });
+          return unwrapProtocolResponse(response, undefined, undefined, {
+            listingRenameReport: report,
+            listingVocabulary: vocabulary,
+          });
         } catch {
           // Unwrapping itself failed — fall through to raw response
           report.moved.length = 0;
@@ -2677,7 +2686,7 @@ export class TaskExecutor {
         }
       }
 
-      return renameListingVocabulary(response, 'legacy', report);
+      return renameListingVocabulary(response, vocabulary, report);
     }
   }
 
@@ -6845,7 +6854,10 @@ export class TaskExecutor {
     logViolations: boolean,
     validationVersion: string
   ): { valid: boolean; errors: string[] } {
-    const normalizedResponse = this.normalizeResponseForValidation(response, taskName);
+    const normalizedResponse = this.inListingNamesOf(
+      validationVersion,
+      this.normalizeResponseForValidation(response, taskName)
+    );
     // TaskExecutor owns the user-facing log entry below. Passing debugLogs
     // into the lower-level hook would emit a second, unversioned duplicate.
     const outcome =
@@ -6895,6 +6907,17 @@ export class TaskExecutor {
   private responseAdcpVersionForValidation(): string | undefined {
     if (this.config.versionEnvelope === 'major-only') return '3.0';
     return undefined;
+  }
+
+  /** The listing names of the client's own release, which its requests and results use. */
+  private listingVocabulary(): ListingVocabulary {
+    return listingVocabularyForRelease(this.config.adcpVersion ?? ADCP_VERSION);
+  }
+
+  /** `payload`, held in the client's listing names, in the names of the release it is validated against. */
+  private inListingNamesOf(release: string, payload: unknown): unknown {
+    const vocabulary = listingVocabularyForRelease(release);
+    return vocabulary === this.listingVocabulary() ? payload : renameListingVocabulary(payload, vocabulary);
   }
 
   private effectiveResponseAdcpVersion(serverVersion?: 'v2' | 'v3', negotiatedAdcpVersion?: string): string {

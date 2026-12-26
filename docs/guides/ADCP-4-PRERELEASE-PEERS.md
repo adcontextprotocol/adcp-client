@@ -29,9 +29,22 @@ without it, so a 4.0.0-beta.1 peer still speaks the 3.x names.
 
 The table is data: `LISTING_RENAMES_4_0`, exported from `@adcp/sdk`. The new
 mode name is pending a spec ruling and lives in one constant,
-`LISTED_BUYING_MODE`. The first release that uses the new names is a constant
-too, `LISTED_VOCABULARY_SINCE` (`4.0.0-beta.2`), and moves if the rename lands in
-a later release.
+`LISTED_BUYING_MODE`.
+
+Which names a 4.x release uses is decided in this order:
+
+1. **The schemas the SDK has for the release**, packaged or registered with
+   `registerExternalSchemaRoot` / `ADCP_SCHEMA_ROOT`: if its `get_signals` and
+   `get_products` responses define `listing_version`, the 4.0 names; if they
+   define `wholesale_feed_version`, the 3.x names. An unreleased build of the
+   spec keeps the last release's version while its names change, so the version
+   alone cannot tell.
+2. **The version**, for a release the SDK has no schemas for: the 4.0 names from
+   `LISTED_VOCABULARY_SINCE` (`4.0.0-beta.2`) on. That constant moves if the
+   rename lands in a later release.
+
+This holds for requests a client sends, for what `createAdcpServer` serves and
+for the storyboard runner. A 3.x release always uses the 3.x names.
 
 Two other 4.0 wire changes are bridged for every 4.x peer, 4.0.0-beta.1
 included:
@@ -51,7 +64,8 @@ is the same as `if_wholesale_feed_version`. The widened types are
 `GetSignalsRequest` from the root). Use `isListedMode(mode)` to test for the
 listed mode under either name.
 
-Responses are always read in the SDK's own release: a 4.x seller's
+Responses are read in the client's own release, 3.3 unless it pins
+`adcpVersion`: a 4.x seller's
 `listing_version` arrives as `result.data.wholesale_feed_version`, and its
 `buying_modes: ['listed']` as `capabilities.buyingModes` containing `'wholesale'`.
 
@@ -60,7 +74,7 @@ Responses are always read in the SDK's own release: a 4.x seller's
 The names on the wire follow the AdCP release the request declares
 (`adcp_version`):
 
-| Declared release | Listing names | Asset slots | `adcp_major_version` |
+| Declared release | Listing names, without schemas for it | Asset slots | `adcp_major_version` |
 | --- | --- | --- | --- |
 | 3.x | 3.x names, whatever the caller wrote | as the caller wrote them | sent |
 | `4.0-beta.1` | 3.x names, whatever the caller wrote | arrays | not sent |
@@ -97,19 +111,17 @@ name per field), `media_buy.buying_modes` and `signals.discovery_modes` may
 contain `'listed'`, and a `DecisioningPlatform` may declare
 `capabilities.buyingModes: ['brief', 'listed']`.
 
-Requests are read in the release they claim, so a 3.x request that says
-`buying_mode: 'listed'` reaches the handler as `'wholesale'`, the server's own
-release. Handlers may answer in either vocabulary (`listing_version` or
-`wholesale_feed_version`); a 3.x caller receives the 3.x names. Compare modes
-with `isListedMode()` rather than a literal, so a handler keeps working when
-the server moves to a 4.0 pin that defines the new names and its handlers start
-seeing `'listed'`.
+A handler always sees a request in the names of the SDK's own types, 3.3 today,
+so `buying_mode: 'listed'` and `if_listing_version` reach it as `'wholesale'` and
+`if_wholesale_feed_version` whatever release the caller speaks. Handlers may answer in either vocabulary (`listing_version` or `wholesale_feed_version`);
+each caller receives the names of its release. Compare modes with
+`isListedMode()` rather than a literal, so a handler keeps working when the SDK
+is generated from a release that defines the new names and handlers start seeing
+`'listed'`.
 
 ## When the SDK moves to AdCP 4.0
 
-Once the pin moves to a signed 4.0 prerelease that contains the rename
-(`LISTED_VOCABULARY_SINCE` or later), `listingReleaseRenameMap()`
-registers the field moves of the same table as the `4.0` to `3.3` rename map
-(`registerReleaseRenameMap`), and the bridge's direction flips: the SDK's own
-release speaks the 4.0 names and 3.x peers get the 3.x names through the
-translation chain.
+The direction flips by itself once the SDK's pin defines the new names: the
+SDK's own release then speaks them, and 3.x peers get the 3.x names. The
+translation chain between two releases applies the renames wherever their
+schemas disagree, so nothing has to be registered.

@@ -14,7 +14,9 @@ process.env.NODE_ENV = process.env.NODE_ENV || 'test';
 
 const { describe, test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
+const path = require('node:path');
 
 const {
   SingleAgentClient,
@@ -45,6 +47,20 @@ const { parseStoryboard } = require('../../dist/lib/testing/storyboard/loader');
 const { projectCreativeForDelivery } = require('../../dist/lib/v2/projection/index.js');
 const { parseWholesaleFeedWebhookNotification } = require('../../dist/lib/wholesale-feed-sync/webhook-notification');
 const { registerSyntheticPreviewRoot } = require('../helpers/synthetic-preview-root.js');
+
+/** Rewrite a synthetic schema root to the 4.0 listing names, as adcontextprotocol/adcp#9543 does. */
+function useListingNames(root) {
+  for (const relative of fs.readdirSync(root, { recursive: true })) {
+    if (!relative.endsWith('.json')) continue;
+    const filename = path.join(root, relative);
+    const text = fs.readFileSync(filename, 'utf8');
+    const next = text
+      .replaceAll('wholesale_feed', 'listing')
+      .replaceAll('wholesale_resync', 'listing_resync')
+      .replaceAll('"wholesale"', '"listed"');
+    if (next !== text) fs.writeFileSync(filename, next);
+  }
+}
 
 const AGENT = { id: 'seller', name: 'Seller', agent_uri: 'https://seller.example/mcp', protocol: 'mcp' };
 
@@ -152,6 +168,26 @@ describe('listing vocabulary table and walker', () => {
     ]) {
       assert.equal(listingVocabularyForRelease(release), 'listed', release);
     }
+  });
+
+  test('schemas the SDK has for a release decide over its version', () => {
+    for (const [mutate, expected] of [
+      [undefined, 'legacy'],
+      [useListingNames, 'listed'],
+    ]) {
+      for (const pin of ['4.0.0-beta.1', '4.0.0-beta.2']) {
+        const cleanup = registerSyntheticPreviewRoot(pin, { mutate });
+        try {
+          assert.equal(listingVocabularyForRelease(pin), expected, pin);
+          assert.equal(listingVocabularyForRelease(pin.replace('.0-', '-')), expected, `${pin} on the wire`);
+        } finally {
+          cleanup();
+        }
+      }
+    }
+    // Without schemas the version decides again.
+    assert.equal(listingVocabularyForRelease('4.0.0-beta.1'), 'legacy');
+    assert.equal(listingVocabularyForRelease('4.0.0-beta.2'), 'listed');
   });
 
   test('the AdCP 4 wire shapes do not wait for the listing names', () => {
@@ -278,13 +314,12 @@ describe('capabilities: both names accepted', () => {
 
 /**
  * In-process MCP seller that records every tool call. `versions` is the
- * `supported_versions` it advertises. A 4.x seller answers in the 4.0 names,
- * except 4.0.0-beta.1, which was signed with the 3.x ones.
+ * `supported_versions` it advertises, `listed` whether it answers in the 4.0
+ * names (4.0.0-beta.1 was signed with the 3.x ones).
  */
-async function startSeller(versions) {
+async function startSeller(versions, listed = versions.every(version => /^4\.0-beta\.[2-9]/.test(version))) {
   const calls = [];
   const fourX = versions.every(version => version.startsWith('4'));
-  const listed = fourX && !versions.includes('4.0-beta.1');
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -345,6 +380,42 @@ function clientFor(url, config = {}) {
     { allowPrivateIp: true, transport: { allowPrivateIp: true }, validation: { responses: 'off' }, ...config }
   );
 }
+
+describe('a client pinned to a release whose schemas define the 4.0 names', () => {
+  for (const [names, mutate, mode, version] of [
+    ['3.x', undefined, 'wholesale', 'wholesale_feed_version'],
+    ['4.0', useListingNames, 'listed', 'listing_version'],
+  ]) {
+    test(`4.0.0-beta.1 with the ${names} names sends, validates and reads ${mode}`, async t => {
+      t.after(registerSyntheticPreviewRoot('4.0.0-beta.1', { mutate }));
+      const seller = await startSeller(['3.3', '4.0-beta.1'], mode === 'listed');
+      const older = await startSeller(['3.3']);
+      t.after(async () => {
+        await protocols.closeConnections('mcp');
+        await seller.close();
+        await older.close();
+      });
+      const config = { adcpVersion: '4.0.0-beta.1', validation: { requests: 'strict', responses: 'strict' } };
+      for (const [peer, wireMode] of [
+        [seller, mode],
+        [older, 'wholesale'],
+      ]) {
+        for (const written of ['wholesale', 'listed']) {
+          peer.calls.splice(0);
+          const result = await clientFor(peer.url, config).getProductsLegacy({
+            buying_mode: written,
+            [written === 'listed' ? 'if_listing_version' : 'if_wholesale_feed_version']: 'feed-v0',
+          });
+          assert.equal(result.success, true, result.error);
+          const { args } = peer.calls.find(entry => entry.tool === 'get_products');
+          assert.equal(args.buying_mode, wireMode);
+          assert.equal(args[wireMode === 'listed' ? 'if_listing_version' : 'if_wholesale_feed_version'], 'feed-v0');
+          assert.equal(result.data[version], 'feed-v1', JSON.stringify(result.data));
+        }
+      }
+    });
+  }
+});
 
 describe('client emission by peer version', () => {
   let threeX, beta1, fourX, dual;
@@ -590,22 +661,27 @@ describe('createAdcpServer accepts both names', () => {
     );
   });
 
-  // Relabelled 3.3 schemas, so the server can be constructed on a 4.x pin. They
-  // do not define the 4.0 names, hence no response validation.
-  for (const { pin, wire, mode, version } of [
-    { pin: '4.0.0-beta.1', wire: '4.0-beta.1', mode: 'wholesale', version: 'wholesale_feed_version' },
-    { pin: '4.0.0-beta.2', wire: '4.0-beta.2', mode: 'listed', version: 'listing_version' },
+  for (const [names, mutate, mode, version, versioning] of [
+    ['3.x', undefined, 'wholesale', 'wholesale_feed_version', 'wholesale_feed_versioning'],
+    ['4.0', useListingNames, 'listed', 'listing_version', 'listing_versioning'],
   ]) {
-    test(`a server pinned to ${pin} reads and answers in ${mode}`, async t => {
-      t.after(registerSyntheticPreviewRoot(pin));
+    test(`a 4.0.0-beta.1 server whose schemas define the ${names} names reads and answers in them`, async t => {
+      t.after(registerSyntheticPreviewRoot('4.0.0-beta.1', { mutate }));
       const seen = [];
       const server = createAdcpServer({
         name: 'listing-pin',
         version: '1.0.0',
-        adcpVersion: pin,
+        adcpVersion: '4.0.0-beta.1',
         resolveAccount: () => ({ account_id: 'acct', mode: 'sandbox' }),
         resolveAccountFromAuth: () => ({ account_id: 'acct', mode: 'sandbox' }),
-        validation: { requests: 'off', responses: 'off' },
+        validation: { requests: 'strict', responses: 'strict' },
+        capabilities: {
+          supported_versions: ['3.3', '4.0-beta.1'],
+          overrides: {
+            media_buy: { buying_modes: ['brief', 'wholesale'] },
+            wholesale_feed_versioning: { supported: true },
+          },
+        },
         mediaBuy: {
           getProducts: async params => {
             seen.push(params.buying_mode);
@@ -614,19 +690,34 @@ describe('createAdcpServer accepts both names', () => {
           },
         },
       });
+      const feedVersions = structured =>
+        Object.keys(structured).filter(key => /^(listing|wholesale_feed)_version$/.test(key));
       for (const written of ['wholesale', 'listed']) {
         const { structuredContent } = await dispatch(server, 'get_products', {
-          adcp_version: wire,
+          adcp_version: '4.0-beta.1',
           buying_mode: written,
           account: { account_id: 'acct' },
         });
-        assert.equal(structuredContent.adcp_version, wire, JSON.stringify(structuredContent));
-        assert.deepEqual(
-          Object.keys(structuredContent).filter(key => /^(listing|wholesale_feed)_version$/.test(key)),
-          [version]
-        );
+        assert.equal(structuredContent.adcp_version, '4.0-beta.1', JSON.stringify(structuredContent));
+        assert.deepEqual(feedVersions(structuredContent), [version]);
       }
-      assert.deepEqual(seen, [mode, mode]);
+      // A 3.3 caller keeps the 3.x names.
+      const older = await dispatch(server, 'get_products', {
+        adcp_version: '3.3',
+        buying_mode: 'wholesale',
+        account: { account_id: 'acct' },
+      });
+      assert.equal(older.structuredContent.adcp_version, '3.3', JSON.stringify(older.structuredContent));
+      assert.deepEqual(feedVersions(older.structuredContent), ['wholesale_feed_version']);
+      // Handlers are typed by the SDK's own release (3.3), so they always see its names.
+      assert.deepEqual(seen, ['wholesale', 'wholesale', 'wholesale']);
+
+      const own = (await dispatch(server, 'get_adcp_capabilities', { adcp_version: '4.0-beta.1' })).structuredContent;
+      assert.deepEqual(own[versioning], { supported: true }, JSON.stringify(own));
+      assert.ok(own.media_buy.buying_modes.includes(mode));
+      const caps33 = (await dispatch(server, 'get_adcp_capabilities', { adcp_version: '3.3' })).structuredContent;
+      assert.deepEqual(caps33.wholesale_feed_versioning, { supported: true }, JSON.stringify(caps33));
+      assert.ok(caps33.media_buy.buying_modes.includes('wholesale'));
     });
   }
 

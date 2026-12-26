@@ -6048,8 +6048,6 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   // Explicitly versioned dispatches replace it with their selected release;
   // `undefined` means the default bundle predates the wire field.
   const protocolBundleKey = resolveBundleKey(adcpVersion);
-  /** The listing names handlers answer in (adcontextprotocol/adcp#9543): the server release's. */
-  const serverListingVocabulary = listingVocabularyForRelease(adcpVersion);
   const frameworkToolMeta = { adcp_version: adcpVersion } as const;
   const servedAdcpVersion = (() => {
     const bundleKey = resolveBundleKey(defaultAdcpVersion);
@@ -8557,10 +8555,18 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
               drifts: upgraded.drifts,
             });
           }
+          // Handlers are written against the SDK's types, so they see the
+          // listing names of the release those are generated from, whatever
+          // the pinned release's schemas call them.
+          const handlerVocabulary = listingVocabularyForRelease(ADCP_VERSION);
+          const inHandlerNames = <T>(value: T): T =>
+            listingVocabularyForRelease(adcpVersion) === handlerVocabulary
+              ? value
+              : renameListingVocabulary(value, handlerVocabulary);
           const result =
             notificationFailureRows.size > 0 && handlerParams.accounts.length === 0
               ? { accounts: [], ...(params.dry_run === true && { dry_run: true }) }
-              : await handler(upgraded ? upgraded.params : handlerParams, ctx);
+              : await handler(inHandlerNames(upgraded ? upgraded.params : handlerParams), ctx);
           mutationHandlerCompleted = true;
           // Narrow Error / Submitted arms of the *Response union before
           // reaching the success-arm builder: wrap() on an Error payload
@@ -9347,6 +9353,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // A handler may answer in either listing vocabulary (`listing_version`
           // or `wholesale_feed_version`, `'listed'` or `'wholesale'`). Read it
           // in the server's release before the conversion below.
+          const serverListingVocabulary = listingVocabularyForRelease(adcpVersion);
           if (formatted.structuredContent) {
             const renames = createListingRenameReport();
             const bridged = renameListingVocabulary(formatted.structuredContent, serverListingVocabulary, renames);
@@ -10758,6 +10765,21 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       const ctx = requestParams.context;
       if (ctx !== null && typeof ctx === 'object' && !Array.isArray(ctx)) {
         (data as any).context = ctx;
+      }
+      // Capabilities are assembled in the 3.x listing names; answer in the
+      // served release's.
+      const servedVocabulary = listingVocabularyForRelease(release.validationVersion);
+      const capabilityRenames = createListingRenameReport();
+      const renamedData = renameListingVocabulary(data, servedVocabulary, capabilityRenames);
+      if (renamedData !== data) {
+        data = renamedData;
+        reportListingRename(
+          'get_adcp_capabilities',
+          'response',
+          release.validationVersion,
+          capabilityRenames,
+          servedVocabulary
+        );
       }
       const response = capabilitiesResponse(data);
       injectVersionIntoResponse(response, release.wireVersion);

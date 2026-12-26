@@ -3086,6 +3086,55 @@ export function getSchemaDependencyDocuments(version: string = ADCP_VERSION): {
 }
 const schemaDependencyDocuments = new WeakMap<LoaderState, readonly LoadedSchema[]>();
 
+const declaredPropertyChoices = new WeakMap<LoaderState, Map<string, string | undefined>>();
+
+/** Whether `schema` declares `name` itself or through a branch it composes in place. */
+function declaresTopLevelProperty(schema: unknown, name: string): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  const node = schema as Record<string, unknown>;
+  if (node.properties && typeof node.properties === 'object' && Object.hasOwn(node.properties, name)) return true;
+  return ['allOf', 'oneOf', 'anyOf'].some(keyword => {
+    const branches = node[keyword];
+    return Array.isArray(branches) && branches.some(branch => declaresTopLevelProperty(branch, name));
+  });
+}
+
+/**
+ * The first of `names` that a schema document of `version` declares as a
+ * top-level property, looking through `schemaRefs` in order. `undefined` when
+ * the SDK has no schemas for the release, or they declare none of the names.
+ *
+ * Reads whichever bundle validation uses for the release (packaged, or an
+ * external root). The answer is kept with that bundle's loader state, so it is
+ * worked out once per release and schema root.
+ */
+export function firstDeclaredProperty(
+  version: string,
+  schemaRefs: readonly string[],
+  names: readonly string[]
+): string | undefined {
+  let state: LoaderState;
+  try {
+    state = ensureInit(version);
+  } catch {
+    return undefined;
+  }
+  let choices = declaredPropertyChoices.get(state);
+  if (!choices) declaredPropertyChoices.set(state, (choices = new Map()));
+  const key = `${schemaRefs.join('|')}#${names.join('|')}`;
+  if (choices.has(key)) return choices.get(key);
+  let choice: string | undefined;
+  for (const ref of schemaRefs) {
+    const file = path.join(state.root, ref);
+    if (!existsSync(file)) continue;
+    const schema = readStoredDocument(state.documents, file);
+    choice = names.find(name => declaresTopLevelProperty(schema, name));
+    if (choice !== undefined) break;
+  }
+  choices.set(key, choice);
+  return choice;
+}
+
 /**
  * Return an unmodified JSON Schema fragment from the selected AdCP bundle.
  *
