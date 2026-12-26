@@ -2563,10 +2563,21 @@ export class TaskExecutor {
       source
     );
     if (source.payload !== undefined && data !== null && typeof data === 'object') {
-      // Products `filterInvalidProducts` removed stay removed for the validator.
-      const { products } = data as { products?: unknown };
-      const filtered = this.config.filterInvalidProducts && toolName === 'get_products' && Array.isArray(products);
-      this.payloadsAsSent.set(data, filtered ? { ...source.payload, products } : source.payload);
+      // Products `filterInvalidProducts` removed stay removed for the validator; the kept ones stay as sent.
+      const { products: kept } = data as { products?: unknown };
+      const { products: sent } = source.payload as { products?: unknown };
+      if (
+        this.config.filterInvalidProducts &&
+        toolName === 'get_products' &&
+        Array.isArray(kept) &&
+        Array.isArray(sent)
+      ) {
+        const keptIds = new Set(kept.map(product => product?.product_id));
+        const products = sent.filter(product => keptIds.has(product?.product_id));
+        this.payloadsAsSent.set(data, { ...source.payload, products });
+      } else {
+        this.payloadsAsSent.set(data, source.payload);
+      }
     }
     const drift = listingRenameDrift(report, 'legacy');
     if (drift && Array.isArray(debugLogs)) {

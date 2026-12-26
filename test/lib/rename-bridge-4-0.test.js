@@ -485,7 +485,13 @@ describe('the payload the seller sent is what gets judged', () => {
   });
 
   test('products the client filtered out are not judged again', t => {
-    t.after(registerSyntheticPreviewRoot('4.0.0-beta.1', { mutate: useListingNames }));
+    const mutate = (root, editSchema) => {
+      useListingNames(root);
+      editSchema('core/product.json', schema => {
+        schema.properties.buying_modes = { type: 'array', items: { enum: ['brief', 'listed'] } };
+      });
+    };
+    t.after(registerSyntheticPreviewRoot('4.0.0-beta.1', { mutate }));
     const { executor } = new SingleAgentClient(AGENT, {
       validation: { responses: 'strict', filterInvalidProducts: true },
       logSchemaViolations: false,
@@ -497,13 +503,15 @@ describe('the payload the seller sent is what gets judged', () => {
       cache_scope: 'public',
       listing_version: 'feed-v1',
       pricing_version: 'price-v1',
-      products: [createTestProduct({ product_id: 'kept' }), { product_id: 'broken' }],
+      products: [{ ...createTestProduct({ product_id: 'kept' }), buying_modes: ['listed'] }, { product_id: 'broken' }],
     };
     const data = executor.extractResponseData({ structuredContent }, [], 'get_products', undefined, '4.0-beta.1');
     assert.deepEqual(
       data.products.map(product => product.product_id),
       ['kept']
     );
+    // The kept product keeps its 4.0 names for the validator, whose schema knows no others.
+    assert.deepEqual(data.products[0].buying_modes, ['wholesale']);
     assert.deepEqual(
       executor.validateResponseSchema(data, 'get_products', [], undefined, {}, undefined, '4.0-beta.1'),
       { valid: true, errors: [] }
