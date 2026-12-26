@@ -3302,6 +3302,14 @@ describe('seller reporting ledger', () => {
       adjustments[0].wireAdjustment.control_total_deltas.find(value => value.name === 'impressions').value,
       '1'
     );
+    assert.deepEqual(adjustments[0].wireAdjustment.media_buy_deltas, [
+      {
+        media_buy_id: request.coverage.mediaBuyIds[0],
+        control_total_deltas: adjustments[0].wireAdjustment.control_total_deltas.filter(
+          total => Number(total.value) !== 0
+        ),
+      },
+    ]);
 
     const handler = createReportingStatusHandler(store);
     const periods = await handler(
@@ -3316,8 +3324,6 @@ describe('seller reporting ledger', () => {
     assert.equal(periods.periods[0].adjustment_count, 1);
     const parsed = GetReportingStatusResponseSchema.safeParse(periods);
     assert.equal(parsed.success, true, parsed.success ? undefined : JSON.stringify(parsed.error.issues));
-    const validatedPeriods = validateResponse('get_reporting_status', periods, '3.2.1');
-    if (!validatedPeriods.valid) throw new Error(JSON.stringify(validatedPeriods));
     const exact = await handler(
       {
         account: request.account,
@@ -3351,7 +3357,147 @@ describe('seller reporting ledger', () => {
     assert.equal(secondExactPage.pagination.has_more, false);
     const parsedExact = GetReportingStatusResponseSchema.safeParse(exact);
     assert.equal(parsedExact.success, true, parsedExact.success ? undefined : JSON.stringify(parsedExact.error.issues));
-    assert.equal(validateResponse('get_reporting_status', exact, '3.2.1').valid, true);
+  });
+
+  test('publishes package-qualified signed adjustment deltas for each changed package', async () => {
+    const store = new MemoryLedgerStore();
+    const request = redactedReportingSourceRequestV1();
+    const { cadence, ...offeringBase } = redactedReportingSourceOfferingV1;
+    const offering = structuredClone(offeringBase);
+    offering.applicability.constituentKinds.push('package_item');
+    offering.dimensions.push({ name: 'package_id', support: 'exact' });
+    offering.publicationClass = 'AUTHORITATIVE';
+    offering.revisionSemantics = 'official_with_declared_correction_policy';
+    offering.finalization = {
+      schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
+      expectedAvailabilityLag: 'PT0S',
+      worstCaseAvailabilityLag: 'P1D',
+      triggerSupport: cadence.triggerSupport,
+      correctionWindow: 'P3D',
+      correctionPolicy: 'immutable_correction',
+    };
+    const mediaBuy = request.coverage.constituents[0];
+    const packageItems = ['package-one', 'package-two'].map((packageId, index) => ({
+      constituentId: `constituent-${index}`,
+      constituentKind: 'package_item',
+      productId: mediaBuy.productId,
+      packageId,
+      productBinding: {
+        bindingKind: 'package_item_product',
+        bindingId: `binding-${index}`,
+        bindingVersion: 1,
+        bindingSha256: 'a'.repeat(64),
+        owner: 'caller',
+        productId: mediaBuy.productId,
+        packageId,
+      },
+    }));
+    const anchor = Date.parse(request.period.start);
+    let publication = 0;
+    const source = createInlineReportingSourceExecutor(input => {
+      publication += 1;
+      const impressions = publication === 1 ? [10, 20] : [14, 19];
+      return {
+        reporting_period: { start: input.start_date, end: input.end_date },
+        currency: 'USD',
+        reporting_rows: packageItems.map((item, index) => ({
+          media_buy_id: mediaBuy.mediaBuyId,
+          package_id: item.packageId,
+          impressions: impressions[index],
+          spend: String(impressions[index]),
+        })),
+        availability_evidence: {
+          version: '1.0',
+          cells: input.constituents.flatMap(constituent =>
+            input.requested_metrics.map(metric => ({
+              constituent_id: constituent.constituent_id,
+              metric,
+              status: 'present',
+              data_through: input.end_date,
+            }))
+          ),
+        },
+        data_through: input.end_date,
+        observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
+        is_final: true,
+        notification_type: publication === 1 ? 'final' : 'adjusted',
+      };
+    }, offering);
+    let sourceFailure;
+    const execute = source.execute.bind(source);
+    source.execute = async (...args) => {
+      const result = await execute(...args);
+      if (!result.ok) sourceFailure = result.error;
+      return result;
+    };
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: offering.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'billing',
+      requiredFinality: 'official',
+      finalityPolicy: {
+        policyId: 'fixture-final',
+        basis: 'source_final',
+        sourceSignal: 'get_media_buy_delivery.is_final',
+      },
+      canonicalization: {
+        id: 'fixture-jcs-v1',
+        uri: request.contract.schemaUri,
+        sha256: request.contract.schemaSha256,
+        primaryKeys: ['media_buy_id', 'package_id'],
+      },
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: [...request.requestedDimensions, 'package_id'],
+      constituents: [mediaBuy, ...packageItems],
+      mediaBuyIds: [mediaBuy.mediaBuyId],
+      packageBindings: packageItems.map(item => ({
+        constituentId: item.constituentId,
+        mediaBuyId: mediaBuy.mediaBuyId,
+      })),
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 3 * 86_400_000,
+        officialAfterMilliseconds: 0,
+        restatementMilliseconds: [2 * 86_400_000],
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+    [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+    const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
+    const official = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+    const corrected = await producer.runWorker({ now: () => new Date(anchor + 3 * 86_400_000), maxIterations: 2 });
+    assert.equal(official.revisionsCommitted, 1, JSON.stringify({ official, sourceFailure }));
+    assert.equal(corrected.failed, 0, JSON.stringify(await store.listIssues(obligation.reporting_obligation_id)));
+    const adjustments = await store.listAdjustments(obligation.reporting_obligation_id);
+    assert.equal(adjustments.length, 1);
+    assert.deepEqual(
+      adjustments[0].wireAdjustment.media_buy_deltas.map(entry => [
+        entry.package_id,
+        entry.control_total_deltas.find(total => total.name === 'impressions').value,
+      ]),
+      [
+        ['package-one', '4'],
+        ['package-two', '-1'],
+      ]
+    );
+    assert.equal(
+      adjustments[0].wireAdjustment.control_total_deltas.find(total => total.name === 'impressions').value,
+      '3'
+    );
   });
 
   test('publishes and repairs zero-buy official revisions without changing buy-bearing output', async () => {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import type { ReportingAdjustment, ReportingControlTotal, ReportingRevision } from '../../types';
 import { ReportingAdjustmentSchema, ReportingRevisionSchema } from '../../schemas';
+import { validReportingMediaBuyDeltas, type ReportingMediaBuyDelta } from '../adjustment-breakdown';
 import { canonicalize } from '../../utils/jcs';
 import { AdcpError } from '../../server/decisioning/async-outcome';
 import { listedReportingSourceProductIdsV1 } from '../source/applicability';
@@ -1022,6 +1023,11 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           if (!replaysCommittedPublication && !unchangedProvisionalSnapshot) {
             if (previous.some(value => value.finality === 'official')) {
               const official = previous.find(value => value.finality === 'official')!;
+              const priorRows = adjustments.length
+                ? (await options.store.listAdjustments(obligation.reporting_obligation_id)).at(-1)?.rows
+                : (await options.store.listRevisions(obligation.reporting_obligation_id)).find(
+                    revision => revision.reporting_revision_id === official.reporting_revision_id
+                  )?.rows;
               const adjustment = buildAdjustment(
                 obligation,
                 offering,
@@ -1029,7 +1035,8 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
                 result.response.manifest,
                 manifest,
                 rows,
-                adjustments
+                adjustments,
+                priorRows
               );
               const committed = await options.store.commitAdjustment(adjustment, lease);
               if (committed.inserted) counts.revisionsCommitted += 1;
@@ -2111,6 +2118,76 @@ export function reportingCanonicalAdjustmentSha256V1(wireAdjustmentWithoutDigest
   return createHash('sha256').update(canonicalize(wireAdjustmentWithoutDigest), 'utf8').digest('hex');
 }
 
+function buildMediaBuyDeltas(
+  obligation: ReportingLedgerObligationV1,
+  official: ReportingLedgerRevisionMetadataV1,
+  priorRows: readonly Record<string, unknown>[],
+  correctedRows: readonly Record<string, unknown>[],
+  aggregateDeltas: readonly ReportingControlTotal[]
+): ReportingMediaBuyDelta[] {
+  const packageQualified = obligation.requestedDimensions.includes('package_id');
+  const allowedBuys = new Set(official.wireRevision.media_buy_ids);
+  const groups = (rows: readonly Record<string, unknown>[]) => {
+    const grouped = new Map<string, { mediaBuyId: string; packageId?: string; rows: Record<string, unknown>[] }>();
+    for (const row of rows) {
+      const mediaBuyId = row.media_buy_id;
+      const packageId = packageQualified ? row.package_id : undefined;
+      if (
+        typeof mediaBuyId !== 'string' ||
+        !allowedBuys.has(mediaBuyId) ||
+        (packageQualified && typeof packageId !== 'string')
+      ) {
+        throw new Error('Reporting correction row is outside the official media-buy scope');
+      }
+      const key = JSON.stringify([mediaBuyId, packageId ?? null]);
+      const group = grouped.get(key) ?? {
+        mediaBuyId,
+        ...(typeof packageId === 'string' ? { packageId } : {}),
+        rows: [],
+      };
+      group.rows.push(row);
+      grouped.set(key, group);
+    }
+    return grouped;
+  };
+  const before = groups(priorRows);
+  const after = groups(correctedRows);
+  const deltas: ReportingMediaBuyDelta[] = [];
+  for (const key of new Set([...before.keys(), ...after.keys()])) {
+    const earlier = before.get(key);
+    const later = after.get(key);
+    const earlierRows = earlier?.rows ?? [];
+    const laterRows = later?.rows ?? [];
+    const earlierTotals = new Map(
+      reportingControlTotals(earlierRows, obligation.requestedMetrics).map(total => [total.name, total])
+    );
+    const laterTotals = new Map(
+      reportingControlTotals(laterRows, obligation.requestedMetrics).map(total => [total.name, total])
+    );
+    const controlTotalDeltas = aggregateDeltas
+      .map(total => {
+        const prior =
+          total.name === 'row_count' ? String(earlierRows.length) : (earlierTotals.get(total.name)?.value ?? '0');
+        const current =
+          total.name === 'row_count' ? String(laterRows.length) : (laterTotals.get(total.name)?.value ?? '0');
+        return { ...total, value: subtractDecimal(current, prior) };
+      })
+      .filter(total => parseDecimal(total.value).coefficient !== 0n);
+    if (controlTotalDeltas.length === 0) continue;
+    const group = later ?? earlier!;
+    deltas.push({
+      media_buy_id: group.mediaBuyId,
+      ...(group.packageId === undefined ? {} : { package_id: group.packageId }),
+      control_total_deltas: controlTotalDeltas,
+    });
+  }
+  return deltas.sort(
+    (left, right) =>
+      left.media_buy_id.localeCompare(right.media_buy_id) ||
+      (left.package_id ?? '').localeCompare(right.package_id ?? '')
+  );
+}
+
 function canonicalRowsSha256(rows: readonly Record<string, unknown>[], primaryKeys: readonly string[]): string {
   const encoded = rows.map(row => {
     const keyValues = primaryKeys.map(key => {
@@ -2143,7 +2220,8 @@ function buildAdjustment(
   manifestReference: ReportingLedgerAdjustmentV1['manifest'],
   manifest: ReportingSourceManifestV1,
   rows: Record<string, unknown>[],
-  previous: readonly ReportingLedgerAdjustmentMetadataV1[]
+  previous: readonly ReportingLedgerAdjustmentMetadataV1[],
+  priorRows: readonly Record<string, unknown>[] | undefined
 ): ReportingLedgerAdjustmentV1 {
   if (obligation.feedPurpose === 'billing') {
     canonicalRowsSha256(rows, obligation.canonicalization!.primaryKeys);
@@ -2173,7 +2251,7 @@ function buildAdjustment(
     obligation.sourceSettings.currency
   );
   const effectiveTotals = effectiveControlTotals(official, previous);
-  const controlTotalDeltas = correctedTotals.flatMap(total => {
+  const controlTotalDeltas: ReportingControlTotal[] = correctedTotals.flatMap((total): ReportingControlTotal[] => {
     if (total.name === 'row_count') return [];
     const prior = effectiveTotals.get(total.name);
     return prior
@@ -2187,22 +2265,30 @@ function buildAdjustment(
         ]
       : [];
   });
+  const aggregateDeltas: ReportingControlTotal[] = [
+    {
+      name: 'row_count',
+      value: String(rows.length - effectiveRowCount(official.binding.rowCount, previous)),
+      value_type: 'integer',
+    },
+    ...controlTotalDeltas,
+  ];
+  const mediaBuyDeltas = priorRows
+    ? buildMediaBuyDeltas(obligation, official, priorRows, rows, aggregateDeltas)
+    : undefined;
   const wireAdjustmentWithoutDigest = {
     reporting_adjustment_id: adjustmentId,
     adjusts_reporting_revision_id: official.reporting_revision_id,
     reason_code: 'source_correction' as const,
     accounting_period: { start: obligation.period.start, end: obligation.period.end },
-    control_total_deltas: [
-      {
-        name: 'row_count',
-        value: String(rows.length - effectiveRowCount(official.binding.rowCount, previous)),
-        value_type: 'integer' as const,
-      },
-      ...controlTotalDeltas,
-    ],
+    control_total_deltas: aggregateDeltas,
+    ...(mediaBuyDeltas?.length ? { media_buy_deltas: mediaBuyDeltas } : {}),
     correction_observed_at: manifest.period.observedAt,
     created_at: createdAt,
   };
+  if (!validReportingMediaBuyDeltas(wireAdjustmentWithoutDigest as ReportingAdjustment, official.wireRevision)) {
+    throw new Error('Reporting correction media-buy deltas do not match the aggregate');
+  }
   return {
     reporting_adjustment_id: adjustmentId,
     reporting_obligation_id: obligation.reporting_obligation_id,
