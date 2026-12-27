@@ -16,8 +16,8 @@ pin using `ADCP_VERSION` inside that tarball.
 
 | Fact | Value |
 | --- | --- |
-| Checkout `package.json` version | `@adcp/sdk@18.0.0-beta.7` |
-| npm integrity | registry-derived after publication; run `npm view @adcp/sdk@18.0.0-beta.7 dist.integrity` |
+| Checkout `package.json` version | `@adcp/sdk@18.0.0-beta.8` |
+| npm integrity | registry-derived after publication; run `npm view @adcp/sdk@18.0.0-beta.8 dist.integrity` |
 | Node.js runtime | `^20.19.0 || >=22.12.0` |
 | Default AdCP wire release | `3.3.7` |
 | AdCP release the types are generated from | `4.0.0-beta.1` |
@@ -27,8 +27,8 @@ pin using `ADCP_VERSION` inside that tarball.
 For a checkout at the published release commit, install the exact package version:
 
 ```bash
-npm install --save-exact '@adcp/sdk@18.0.0-beta.7'
-npm view '@adcp/sdk@18.0.0-beta.7' dist.integrity
+npm install --save-exact '@adcp/sdk@18.0.0-beta.8'
+npm view '@adcp/sdk@18.0.0-beta.8' dist.integrity
 ```
 
 ### Required and optional peers
