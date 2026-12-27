@@ -31,6 +31,8 @@ const TOOLS = [
   'create_media_buy',
   'update_media_buy',
   'get_signals',
+  'update_property_list',
+  'update_collection_list',
 ];
 
 const json = (res, body) => {
@@ -167,6 +169,14 @@ const CREATIVE_QUERY = { account: { account_id: 'a' }, sort: { field: 'created_a
 const CALIBRATE = {
   standards_id: 'std',
   artifact: { artifact_id: 'a1', property_rid: '01916f3a-9c4e-7000-8000-000000000010', assets: [] },
+};
+
+const PLAN = {
+  plan_id: 'new',
+  brand: { domain: 'a.example' },
+  objectives: 'Reach',
+  budget: { total: 1000, currency: 'USD', reallocation_threshold: 100 },
+  flight: { start: '2027-01-01T00:00:00Z', end: '2027-02-01T00:00:00Z' },
 };
 
 function assertCreativesInTypes(result) {
@@ -322,6 +332,39 @@ describe('a client that sets no adcpVersion', () => {
         filters: { created_after: 'yesterday' },
       });
       await assert.rejects(bad, /created_after|date-time/);
+    }
+  });
+
+  test('does not send webhook_url: null to a 3.x seller, and says what to do', async t => {
+    for (const tool of ['update_property_list', 'update_collection_list']) {
+      for (const [release, config] of [
+        ['3.0', {}],
+        ['3.3', {}],
+        ['3.3', { wireAdcpVersion: '3.3' }],
+      ]) {
+        const seller = await startSeller(t, {
+          supported: [release],
+          answers: { [tool]: () => ({ status: 'completed', list: {} }) },
+        });
+        const update = webhook_url =>
+          clientFor(seller, { validation: { requests: 'warn', responses: 'off' }, ...config }).executeTask(tool, {
+            list_id: 'l',
+            idempotency_key: 'update-list-0001',
+            webhook_url,
+          });
+        await assert.rejects(update(null), error => {
+          assert.equal(error.name, 'ProtocolFeatureUnsupportedError');
+          assert.match(
+            error.message,
+            new RegExp(`^${tool} webhook_url: null requires AdCP 4\\.0; .*No request was sent`)
+          );
+          assert.match(error.message, /send webhook_url: ''/);
+          return true;
+        });
+        assert.deepEqual(seller.calls, [], 'nothing reaches the seller');
+        await update('');
+        assert.equal(seller.calls[0].args.webhook_url, '', 'the advice works');
+      }
     }
   });
 
@@ -570,6 +613,12 @@ describe('a server that names no release', () => {
     },
     governance: {
       calibrateContent: async () => ({ verdict: 'passed' }),
+      syncPlans: async () => ({
+        plans: [
+          { plan_id: 'kept', status: 'active', version: 3 },
+          { plan_id: 'new', status: 'error', errors: [{ code: 'INVALID_REQUEST', message: 'No budget' }] },
+        ],
+      }),
     },
   });
   const call = async (release, name, args) => {
@@ -628,6 +677,23 @@ describe('a server that names no release', () => {
       const calibrated = await call(release, 'calibrate_content', CALIBRATE);
       assert.equal(calibrated.verdict, release === '3.3' ? 'passed' : 'pass', JSON.stringify(calibrated));
       assert.equal(validateResponse('calibrate_content', calibrated, release).valid, true);
+    });
+
+    test(`tells an AdCP ${release} buyer of a plan that never existed`, async () => {
+      const reason = { code: 'INVALID_REQUEST', message: 'No budget' };
+      const answer = await call(release, 'sync_plans', { idempotency_key: 'sync-plans-0001-abcdef', plans: [PLAN] });
+      assert.deepEqual(
+        answer.plans,
+        [
+          { plan_id: 'kept', status: 'active', version: 3 },
+          { plan_id: 'new', status: 'error', version: 0, ...(release === '3.3' && { errors: [reason] }) },
+        ],
+        JSON.stringify(answer)
+      );
+      assert.deepEqual(answer.errors, release === '3.3' ? undefined : [{ ...reason, field: 'plans[1]' }]);
+      assert.equal(validateResponse('sync_plans', answer, release).valid, true);
+      const added = events.flatMap(event => event.drifts).find(drift => drift.type === 'version_required_fields_added');
+      assert.deepEqual(added?.addedFields, ['plans[1].version'], 'the seller is told');
     });
 
     test(`answers an AdCP ${release} buyer's failed call in its names`, async () => {

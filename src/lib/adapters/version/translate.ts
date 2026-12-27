@@ -29,7 +29,7 @@ import {
   toSingleAssetSlots,
 } from './listing-renames-4-0';
 import { applyReleaseRenames } from './renames';
-import { isGovernedRequest, sealDigested, type SealedPayload } from './digests';
+import { isGovernedRequest, sealDigested, type PayloadDirection, type SealedPayload } from './digests';
 import {
   AUDIENCE_LIST_MOVE,
   expandShorthands,
@@ -46,7 +46,7 @@ import {
   type ProjectionDrop,
   type ProjectionResult,
 } from './schema-projection';
-import type { VersionAdapter, VersionDrift } from './types';
+import type { RequestRefusal, VersionAdapter, VersionDrift } from './types';
 
 /**
  * How to convert a request whose account key uses fields the target release
@@ -88,9 +88,10 @@ export interface RequestTranslation<T = unknown> {
   /**
    * Fields of a mutating request the target release cannot express and whose
    * loss would change what the seller does. The caller must not send the
-   * request when this is non-empty.
+   * request when this is non-empty. An adapter that knows the field says what
+   * the caller can do instead.
    */
-  refusedFields: Array<{ path: string; introducedIn: string }>;
+  refusedFields: Array<{ path: string; introducedIn: string } & Partial<Omit<RequestRefusal, 'path'>>>;
 }
 
 /** A response in an older release, or the reason it has none. */
@@ -276,6 +277,7 @@ function crossesIntoAdcp4(step: TranslationStep): boolean {
  */
 function sealForStep(
   toolName: string,
+  direction: PayloadDirection,
   payload: unknown,
   step: TranslationStep,
   mode: 'down' | 'up',
@@ -283,9 +285,9 @@ function sealForStep(
   options: { forValidation?: boolean } = {}
 ): SealedPayload {
   if (options.forValidation || !crossesIntoAdcp4(step)) return { payload, restore: converted => converted };
-  if (mode === 'down') return sealDigested(toolName, payload);
+  if (mode === 'down') return sealDigested(toolName, direction, payload);
   let widened = false;
-  const sealed = sealDigested(toolName, payload, covered => {
+  const sealed = sealDigested(toolName, direction, payload, covered => {
     const record = withAudienceList(covered);
     if (record !== covered) widened = true;
     return record;
@@ -429,6 +431,8 @@ export function convertRequestToRelease<T>(
     if (adapter?.adaptRequest) {
       const adapted = adapter.adaptRequest(current);
       current = adapted.params;
+      const introducedIn = adcpMinorLine(step.upper) ?? step.upper;
+      refusedFields.push(...(adapted.refused ?? []).map(refusal => ({ ...refusal, introducedIn })));
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
     current = renameStep(toolName, 'request', current, step, 'down', drifts, { singleAssetSlots });
@@ -519,7 +523,7 @@ export function convertRequestToRelease<T>(
       drifts.push(...converted.drifts);
       continue;
     }
-    const sealed = sealForStep(toolName, current, step, 'down', drifts);
+    const sealed = sealForStep(toolName, 'request', current, step, 'down', drifts);
     current = sealed.restore(convertStep(step, sealed.payload, sealed.restore));
   }
   return { params: current as T, drifts, identityFields, refusedFields };
@@ -537,7 +541,7 @@ export function convertResponseFromRelease<T>(
   const drifts: VersionDrift[] = [];
   let current: unknown = data;
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
-    const sealed = sealForStep(toolName, current, step, 'up', drifts, options);
+    const sealed = sealForStep(toolName, 'response', current, step, 'up', drifts, options);
     current = renameStep(toolName, 'response', sealed.payload, step, 'up', drifts);
     const adapted = options.adapters(step.key, toolName)?.adaptResponse?.(current);
     if (adapted) current = adapted.data;
@@ -561,7 +565,7 @@ export function convertRequestFromRelease<T>(
   let current: unknown = params;
   const governed = !options.forValidation && isGovernedRequest(params);
   const convertStep = (step: TranslationStep, payload: unknown, report: VersionDrift[]): unknown => {
-    const sealed = sealForStep(toolName, payload, step, 'up', report, options);
+    const sealed = sealForStep(toolName, 'request', payload, step, 'up', report, options);
     const renamed = renameStep(toolName, 'request', sealed.payload, step, 'up', report);
     const adapted = options.adapters(step.key, toolName)?.upgradeRequest?.(renamed);
     if (adapted?.drift) report.push({ ...adapted.drift, fromVersion: step.lower, toVersion: step.upper });
@@ -578,6 +582,21 @@ export function convertRequestFromRelease<T>(
     current = convertStep(step, current, drifts);
   }
   return { params: current as T, drifts };
+}
+
+/**
+ * Put back the removed fields whose path matches `kept`. The projection copied
+ * every object it removed a field from, so `source` is not changed.
+ */
+function keepFields(projected: { value: unknown; dropped: ProjectionDrop[] }, source: unknown, kept: RegExp): void {
+  projected.dropped = projected.dropped.filter(drop => {
+    if (drop.kind !== 'field' || !kept.test(drop.path)) return true;
+    const keys = drop.path.split(/[.[\]]+/).filter(Boolean);
+    const field = keys.pop()!;
+    const holder = (root: unknown) => keys.reduce((node, key) => (node as Record<string, unknown>)[key], root);
+    (holder(projected.value) as Record<string, unknown>)[field] = (holder(source) as Record<string, unknown>)[field];
+    return false;
+  });
 }
 
 /**
@@ -620,7 +639,7 @@ export function convertResponseToRelease<T>(
           })
         : undefined;
     if (plan) current = plan.payload;
-    const sealed = sealForStep(toolName, current, step, 'down', drifts);
+    const sealed = sealForStep(toolName, 'response', current, step, 'down', drifts);
     current = sealed.payload;
     const adapter = options.adapters(step.key, toolName);
     if (adapter?.downgradeResponse) {
@@ -630,6 +649,7 @@ export function convertResponseToRelease<T>(
     }
     current = renameStep(toolName, 'response', current, step, 'down', drifts, { singleAssetSlots });
     const projected = projectAnswer(toolName, 'sync', current, step.upper, step.lower);
+    if (adapter?.keepUndeclared) keepFields(projected, current, adapter.keepUndeclared);
     current = sealed.restore(projected.value);
     if (plan) {
       const finished = plan.finish(current);

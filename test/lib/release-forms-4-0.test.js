@@ -18,7 +18,7 @@ const {
 } = require('../../dist/lib/adapters/version/index.js');
 const { convertErrorToRelease } = require('../../dist/lib/adapters/version/translate.js');
 const { canonicalJsonSha256 } = require('../../dist/lib/utils/jcs.js');
-const { validateResponse } = require('../../dist/lib/validation/schema-validator.js');
+const { validateRequest, validateResponse } = require('../../dist/lib/validation/schema-validator.js');
 const { ADCP_VERSION } = require('../../dist/lib/version.js');
 
 const V4 = ADCP_VERSION;
@@ -244,6 +244,83 @@ describe('fields that moved', () => {
       assert.equal(data.currency, 'EUR');
     }
   });
+});
+
+describe('sync_plans', () => {
+  const reason = { code: 'INVALID_REQUEST', message: 'No budget' };
+  const row = { plan_id: 'new', status: 'error' };
+  const kept = { plan_id: 'kept', status: 'active', version: 3 };
+  const answer = (plans, errors) => ({ status: 'completed', plans, ...(errors && { errors }) });
+  /** What a caller of `release` receives for a plan that failed: only 3.3 takes the reasons on the plan. */
+  const received = (release, version, field = 'plans[1]') =>
+    release === '3.3'
+      ? answer([kept, { ...row, version, errors: [reason] }])
+      : answer([kept, { ...row, version }], [{ ...reason, field }]);
+
+  for (const release of ['3.0', '3.1', '3.2', '3.3']) {
+    test(`a plan that never existed reaches ${release} with version 0 and why it failed`, () => {
+      const input = answer([kept, { ...row, errors: [reason] }]);
+      const expected = received(release, 0);
+      const { drifts } = convert(down('sync_plans', release), input, expected);
+      assert.deepEqual(drifts.find(drift => drift.type === 'version_required_fields_added')?.addedFields, [
+        'plans[1].version',
+      ]);
+      assert.deepEqual(
+        drifts.find(drift => drift.type === 'plan_errors_moved')?.movedFields,
+        release === '3.3' ? undefined : [{ from: 'plans[1].errors[0]', to: 'errors[0]' }]
+      );
+      assert.equal(validateResponse('sync_plans', input, V4).valid, true);
+      assert.equal(validateResponse('sync_plans', expected, release).valid, true);
+      assert.equal(validateResponse('sync_plans', input, release).valid, false, 'what was sent before');
+    });
+
+    test(`${release}: the version a handler gives is kept, and an active plan never gets one`, () => {
+      const run = down('sync_plans', release);
+      assert.deepEqual(run(answer([kept, { ...row, version: 7, errors: [reason] }])).data, received(release, 7));
+      const incomplete = answer([{ plan_id: 'p', status: 'active' }]);
+      convert(run, incomplete, incomplete, { reported: false });
+      assert.equal(validateResponse('sync_plans', incomplete, release).valid, false);
+    });
+
+    test(`${release}: a seller's version 0 is left as it is`, () => {
+      const sent = answer([{ ...row, version: 0 }]);
+      convert(up('sync_plans', release), sent, sent, { reported: false });
+    });
+  }
+
+  test('reasons moved off a plan follow the errors the answer has, and name the field within the plan', () => {
+    const own = { code: 'STALE', message: 'Old' };
+    const reasons = [reason, { ...reason, field: 'budget.total' }, { ...reason, field: 'plans[4].budget' }];
+    const { data, drifts } = down('sync_plans', '3.2')(answer([kept, { ...row, errors: reasons }], [own]));
+    assert.deepEqual(
+      data.errors.map(({ field }) => field),
+      [undefined, 'plans[1]', 'plans[1].budget.total', 'plans[4].budget']
+    );
+    assert.equal(drifts.find(drift => drift.type === 'plan_errors_moved').movedFields[2].to, 'errors[3]');
+    assert.equal(validateResponse('sync_plans', data, '3.2').valid, true);
+  });
+});
+
+describe('webhook_url: null on a list update', () => {
+  for (const tool of ['update_property_list', 'update_collection_list']) {
+    for (const release of ['3.0', '3.1', '3.2', '3.3']) {
+      test(`${tool} is not sent to ${release}, which has no value for it`, () => {
+        const request = { list_id: 'l', idempotency_key: 'update-list-0001', webhook_url: null };
+        for (const webhook_url of [null, '']) {
+          assert.equal(validateRequest(tool, { ...request, webhook_url }, release).valid, false);
+        }
+        assert.equal(validateRequest(tool, request, V4).valid, true);
+        const { refusedFields } = requestDown(tool, release)(request);
+        assert.deepEqual(
+          refusedFields.map(({ path, value, introducedIn }) => ({ path, value, introducedIn })),
+          [{ path: 'webhook_url', value: 'webhook_url: null', introducedIn: '4.0' }]
+        );
+        for (const webhook_url of ['', 'https://buyer.example/hook', undefined]) {
+          assert.deepEqual(requestDown(tool, release)({ ...request, webhook_url }).refusedFields, []);
+        }
+      });
+    }
+  }
 });
 
 describe('errors', () => {

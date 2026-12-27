@@ -100,7 +100,9 @@ const IDENTIFIERS = [
 export function planHashedStep(step: HashedStep): HashedPlan | undefined {
   const { toolName, direction, payload, lower } = step;
   const declared = propertyNamesOf(toolName, direction, lower);
-  const parts = coveredParts(toolName, payload, field => declared.has(field));
+  const parts = coveredParts(toolName, direction === 'request' ? 'request' : 'response', payload, field =>
+    declared.has(field)
+  );
   if (parts.length === 0) return undefined;
   const unsendable = unsendableParts(step, parts);
   const removals = new Removals(step);
