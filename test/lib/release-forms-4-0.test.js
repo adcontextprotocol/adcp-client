@@ -177,10 +177,7 @@ describe('forms 4.0 narrowed', () => {
     convert(down('build_creative', '3.0'), manifest([asset]), manifest(asset));
     convert(requestDown('preview_creative', '3.1'), manifest([asset]), manifest([asset]), { reported: false });
     // Two assets, and an asset 3.0 doesn't define, have no 3.0 form.
-    for (const slot of [
-      [asset, asset],
-      [{ asset_type: 'card', title: 'x' }],
-    ]) {
+    for (const slot of [[asset, asset], [{ asset_type: 'card', title: 'x' }]]) {
       const sent = manifest(slot);
       convert(requestDown('preview_creative', '3.0'), sent, sent, { reported: false });
     }
