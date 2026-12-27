@@ -40,7 +40,6 @@ const EXTERNAL = nothing('it covers bytes fetched from outside the payload');
 const COPY = nothing('it repeats a digest classified where that digest is defined');
 const SCALAR = nothing('it hashes a string that conversion never touches');
 const OPAQUE = nothing('only its author can recompute it');
-const DECLARATION = nothing('it describes digests or signatures and holds none');
 
 export const DIGEST_FIELDS: Readonly<Record<string, DigestCoverage>> = {
   // An object that holds a digest or signature of itself.
