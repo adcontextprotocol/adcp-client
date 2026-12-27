@@ -6,7 +6,9 @@
  * hashed, or the digest no longer verifies: a billing adjustment is rejected,
  * a proposal's terms look tampered with. So the step between AdCP 4.0 and 3.3
  * takes those parts out of the payload first and puts them back unchanged
- * afterwards. The steps between 3.x releases convert them, as they always have.
+ * afterwards. The step into an earlier 3.x release sends them as written where
+ * that release accepts them, and withholds them where it does not
+ * (`as-hashed.ts`).
  *
  * `DIGEST_FIELDS` classifies every digest, hash and signature field AdCP
  * defines by what it covers. `test/lib/digest-fields.test.js` reads the schemas
@@ -234,6 +236,72 @@ export function sealDigested(
   return { payload: open, restore: converted => (converted === open && !adjusted ? payload : restore(converted)) };
 }
 
+/** An object or list in a payload that a digest in the same payload covers. */
+export interface CoveredPart {
+  path: ReadonlyArray<string | number>;
+  value: object;
+}
+
+/**
+ * The outermost parts of `payload` that a digest covers, for the digests the
+ * payload carries and `sent` accepts (the ones the receiving release has).
+ */
+export function coveredParts(
+  toolName: string,
+  payload: unknown,
+  sent: (digestField: string) => boolean
+): CoveredPart[] {
+  const present = new Set<string>();
+  const collect = (value: unknown, seen: WeakSet<object>): void => {
+    if (value === null || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    mapData(value, (key, entry) => {
+      if (Object.hasOwn(DIGEST_FIELDS, key) && entry !== undefined && entry !== null && sent(key)) present.add(key);
+      collect(entry, seen);
+      return entry;
+    });
+  };
+  collect(payload, new WeakSet());
+  if (present.size === 0) return [];
+  const holders: string[] = [];
+  const parents: Array<{ member: string; field: string }> = [];
+  const names = new Set<string>();
+  for (const field of present) {
+    const coverage = DIGEST_FIELDS[field]!;
+    if (coverage.covers === 'holder') holders.push(field);
+    if (coverage.covers === 'parent' && !coverage.exceptTools?.includes(toolName)) {
+      parents.push({ member: coverage.member, field });
+    }
+    if (coverage.covers === 'members' && (!coverage.tools || coverage.tools.includes(toolName))) {
+      for (const name of coverage.members) names.add(name);
+    }
+  }
+  const parts: CoveredPart[] = [];
+  const visit = (value: object, path: ReadonlyArray<string | number>, ancestors: WeakSet<object>): void => {
+    if (ancestors.has(value)) return;
+    const covered =
+      !Array.isArray(value) &&
+      (isDigestHolder(value, holders) ||
+        parents.some(({ member, field }) => {
+          const held: unknown = Object.getOwnPropertyDescriptor(value, member)?.value;
+          return held !== null && typeof held === 'object' && isDigestHolder(held, [field]);
+        }));
+    if (covered) return void parts.push({ path, value });
+    ancestors.add(value);
+    mapData(value, (key, entry) => {
+      if (entry !== null && typeof entry === 'object') {
+        const at = [...path, Array.isArray(value) ? Number(key) : key];
+        if (!Array.isArray(value) && names.has(key)) parts.push({ path: at, value: entry });
+        else visit(entry, at, ancestors);
+      }
+      return entry;
+    });
+    ancestors.delete(value);
+  };
+  if (payload !== null && typeof payload === 'object') visit(payload, [], new WeakSet());
+  return parts;
+}
+
 function isDigestHolder(value: object, holders: readonly string[]): boolean {
   return holders.some(field => {
     const held: unknown = Object.getOwnPropertyDescriptor(value, field)?.value;
@@ -242,7 +310,7 @@ function isDigestHolder(value: object, holders: readonly string[]): boolean {
 }
 
 /** Copy-on-write map over own data members or items, read without running a getter or an iterator. */
-function mapData(value: object, map: (key: string, entry: unknown) => unknown): unknown {
+export function mapData(value: object, map: (key: string, entry: unknown) => unknown): unknown {
   let copy: object | undefined;
   for (const key of Object.keys(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);

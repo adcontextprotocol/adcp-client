@@ -75,7 +75,7 @@ These have no equivalent, so a 3.x peer's value is passed through under its own 
 - `tmpx`: the token doesn't name its provider.
 - `signature` and `credentials`: they are secrets or proofs, not data.
 
-**What a digest or signature covers is passed on as written between AdCP 4.0 and 3.3.** The step between those two releases does not change it, so the digest still verifies on the other side. The steps to 3.2 and older are the ones 18.0.0-beta.6 has: they still remove fields the older release lacks, also from an object with a digest. Your code reads these parts in the peer's 3.x form, such as a timestamp with an offset:
+**What a digest or signature covers is passed on as written between AdCP 4.0 and 3.3.** The step between those two releases does not change it, so the digest still verifies on the other side. A 3.2 peer gets the same parts as they were hashed too, or is told that one was left out: see the entry on digest-covered terms. Your code reads these parts in the peer's 3.x form, such as a timestamp with an offset:
 
 - an object that holds its own digest or signature: a reporting adjustment, a rights constraint, an audience evidence record, an attestation, a delivery statement, a policy profile, a package format snapshot, a creative representation set and a signed brand answer
 - an object whose digest is held elsewhere: `commercial_terms`, `reporting_rows` and `control_totals`, a manifest with a `representation_selection`, the evaluations and findings a governance agent binds, the plans in `sync_plans`, policies in content standards, and `payload` in `check_governance`
