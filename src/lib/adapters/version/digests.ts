@@ -1,0 +1,215 @@
+/**
+ * What a digest or signature covers is passed on as written, or not at all.
+ *
+ * Converting a payload to an older release removes what that release does not
+ * define. An object someone has hashed or signed has to keep the bytes that
+ * were hashed, or the digest no longer verifies: a proposal's terms look
+ * tampered with. `as-hashed.ts` sends those objects as written where the older
+ * release accepts them, and withholds them where it does not.
+ *
+ * `DIGEST_FIELDS` classifies every digest, hash and signature field AdCP
+ * defines by what it covers. `test/lib/digest-fields.test.js` reads the schemas
+ * of every packaged release and fails on one that is not classified here.
+ */
+
+/** What one digest field covers, and so what a conversion must leave alone. */
+export type DigestCoverage =
+  /** The object that holds the field, wherever that object is. */
+  | { covers: 'holder' }
+  /** The object whose member of this name holds the field, except in the named tools. */
+  | { covers: 'parent'; member: string; exceptTools?: readonly string[] }
+  /** Members of these names, wherever they are; for the named tools only, when given. */
+  | { covers: 'members'; members: readonly string[]; tools?: readonly string[] }
+  /** Nothing in an AdCP payload. */
+  | { covers: 'nothing'; because: string };
+
+const HOLDER: DigestCoverage = { covers: 'holder' };
+const members = (...names: string[]): DigestCoverage => ({ covers: 'members', members: names });
+const nothing = (because: string): DigestCoverage => ({ covers: 'nothing', because });
+
+const TERMS = members('commercial_terms');
+const ATTESTATION_REFERENCES = members('attestation_refs', 'runtime_attestations', 'reference', 'embedded_credential');
+const RUNTIME_EVALUATIONS: DigestCoverage = {
+  covers: 'members',
+  members: ['runtime_attestation_evaluations', 'runtime_attestations', 'findings'],
+  tools: ['check_governance', 'get_plan_audit_logs'],
+};
+const REVISION_ROWS = members('reporting_rows', 'control_totals');
+
+const EXTERNAL = nothing('it covers bytes fetched from outside the payload');
+const COPY = nothing('it repeats a digest classified where that digest is defined');
+const SCALAR = nothing('it hashes a string that conversion never touches');
+const OPAQUE = nothing('only its author can recompute it');
+const DECLARATION = nothing('it describes digests or signatures and holds none');
+
+export const DIGEST_FIELDS: Readonly<Record<string, DigestCoverage>> = {
+  // An object that holds a digest or signature of itself.
+  canonical_adjustment_sha256: HOLDER,
+  content_digest: HOLDER,
+  statement_digest: HOLDER,
+  seller_statement_digest: HOLDER,
+  revision_content_digest: HOLDER,
+  product_snapshot_digest: HOLDER,
+  reference_digest: HOLDER,
+  credential_digest: HOLDER,
+  payload_digest_sha256: HOLDER,
+  signature: HOLDER,
+  // The manifest that carries the selection, or the creative it is synced as. A
+  // listed creative only repeats the selection: it adds its own members, such
+  // as `created_at`, and cannot be hashed.
+  selected_output_digest: { covers: 'parent', member: 'representation_selection', exceptTools: ['list_creatives'] },
+
+  // An object beside, above or below the digest.
+  terms_digest: TERMS,
+  proposal_terms_digest: TERMS,
+  accepted_proposal_terms_digest: TERMS,
+  revision_content_sha256: REVISION_ROWS,
+  content_sha256: REVISION_ROWS,
+  tracker_execution_contract_digest: members('tracker_execution_contract'),
+  attestation_reference_digest: ATTESTATION_REFERENCES,
+  attestation_digests: ATTESTATION_REFERENCES,
+  verified_attestation_digests: ATTESTATION_REFERENCES,
+  runtime_attestation_binding_digest: RUNTIME_EVALUATIONS,
+  // The plan is hashed by the governance agent that receives it.
+  plan_hash: { covers: 'members', members: ['plans'], tools: ['sync_plans'] },
+  // A profile's `policy_refs[].content_digest` covers the policy that holds the profile.
+  policy_digest: {
+    covers: 'members',
+    members: ['policies', 'custom_policies'],
+    tools: ['create_content_standards', 'update_content_standards', 'get_content_standards', 'sync_plans'],
+  },
+
+  // Digests that cover nothing a conversion could change.
+  action_digest: COPY,
+  profile_digest: COPY,
+  observed_adjustment_sha256: COPY,
+  observed_revision_content_sha256: COPY,
+  observed_canonical_content_digest: COPY,
+  observed_manifest_sha256: COPY,
+  attestation_sha256: EXTERNAL,
+  canonical_content_digest: EXTERNAL,
+  canonicalization_sha256: EXTERNAL,
+  catalog_digest: EXTERNAL,
+  digest: EXTERNAL,
+  integrity: EXTERNAL,
+  manifest_sha256: EXTERNAL,
+  physical_checksums: EXTERNAL,
+  report_definition_sha256: EXTERNAL,
+  schema_sha256: EXTERNAL,
+  sha256: EXTERNAL,
+  credential_fingerprint: SCALAR,
+  hashed_email: SCALAR,
+  hashed_phone: SCALAR,
+  identifier_value_digests: SCALAR,
+  identifier_value_sha256: SCALAR,
+  identifier_match_proofs: SCALAR,
+  catalog_etag: OPAQUE,
+  etag: OPAQUE,
+  effective_targeting_digest: OPAQUE,
+  recipe_hash: OPAQUE,
+  proof: OPAQUE,
+  signal_binding: OPAQUE,
+  request_hash: nothing('it is inside the signed payload, which `signature` protects'),
+};
+
+/** An object or list in a payload that a digest in the same payload covers. */
+export interface CoveredPart {
+  path: ReadonlyArray<string | number>;
+  value: object;
+}
+
+/**
+ * The outermost parts of `payload` that a digest covers, for the digests the
+ * payload carries and `sent` accepts (the ones the receiving release has).
+ */
+export function coveredParts(
+  toolName: string,
+  payload: unknown,
+  sent: (digestField: string) => boolean
+): CoveredPart[] {
+  const present = new Set<string>();
+  const collect = (value: unknown, seen: WeakSet<object>): void => {
+    if (value === null || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    mapData(value, (key, entry) => {
+      if (Object.hasOwn(DIGEST_FIELDS, key) && entry !== undefined && entry !== null && sent(key)) present.add(key);
+      collect(entry, seen);
+      return entry;
+    });
+  };
+  collect(payload, new WeakSet());
+  if (present.size === 0) return [];
+  const holders: string[] = [];
+  const parents: Array<{ member: string; field: string }> = [];
+  const names = new Set<string>();
+  for (const field of present) {
+    const coverage = DIGEST_FIELDS[field]!;
+    if (coverage.covers === 'holder') holders.push(field);
+    if (coverage.covers === 'parent' && !coverage.exceptTools?.includes(toolName)) {
+      parents.push({ member: coverage.member, field });
+    }
+    if (coverage.covers === 'members' && (!coverage.tools || coverage.tools.includes(toolName))) {
+      for (const name of coverage.members) names.add(name);
+    }
+  }
+  const parts: CoveredPart[] = [];
+  const visit = (value: object, path: ReadonlyArray<string | number>, ancestors: WeakSet<object>): void => {
+    if (ancestors.has(value)) return;
+    const covered =
+      !Array.isArray(value) &&
+      (isDigestHolder(value, holders) ||
+        parents.some(({ member, field }) => {
+          const held: unknown = Object.getOwnPropertyDescriptor(value, member)?.value;
+          return held !== null && typeof held === 'object' && isDigestHolder(held, [field]);
+        }));
+    if (covered) return void parts.push({ path, value });
+    ancestors.add(value);
+    mapData(value, (key, entry) => {
+      if (entry !== null && typeof entry === 'object') {
+        const at = [...path, Array.isArray(value) ? Number(key) : key];
+        if (!Array.isArray(value) && names.has(key)) parts.push({ path: at, value: entry });
+        else visit(entry, at, ancestors);
+      }
+      return entry;
+    });
+    ancestors.delete(value);
+  };
+  if (payload !== null && typeof payload === 'object') visit(payload, [], new WeakSet());
+  return parts;
+}
+
+function isDigestHolder(value: object, holders: readonly string[]): boolean {
+  return holders.some(field => {
+    const held: unknown = Object.getOwnPropertyDescriptor(value, field)?.value;
+    return held !== undefined && held !== null;
+  });
+}
+
+/** Copy-on-write map over own data members or items, read without running a getter or an iterator. */
+export function mapData(value: object, map: (key: string, entry: unknown) => unknown): unknown {
+  let copy: object | undefined;
+  for (const key of Object.keys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !('value' in descriptor)) continue;
+    const next = map(key, descriptor.value);
+    if (next === descriptor.value) continue;
+    copy ??= copyData(value);
+    Object.defineProperty(copy, key, { value: next, writable: true, enumerable: true, configurable: true });
+  }
+  return copy ?? value;
+}
+
+/** A shallow copy that keeps getters as getters, and can be written to even when `value` is frozen. */
+function copyData(value: object): object {
+  const copy: object = Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value));
+  for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+    if (key === 'length' && Array.isArray(value)) continue;
+    Object.defineProperty(copy, key, {
+      ...descriptor,
+      configurable: true,
+      ...('value' in descriptor && { writable: true }),
+    });
+  }
+  if (Array.isArray(value)) (copy as unknown[]).length = value.length;
+  return copy;
+}

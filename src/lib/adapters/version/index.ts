@@ -35,6 +35,7 @@ import {
   type AccountIdentityDowngrade,
   type RequestTranslation,
   type ResponseTranslation,
+  type ServedResponse,
 } from './translate';
 
 export type { VersionAdapter, VersionDrift } from './types';
@@ -149,8 +150,12 @@ export function downgradeResponse<T>(
   toolName: string,
   data: T,
   options: { fromVersion: string; toVersion: string }
-): { data: T; drifts: import('./types').VersionDrift[] } {
-  return convertResponseToRelease(toolName, data, { ...options, adapters: getVersionAdapter });
+): ServedResponse<T> {
+  return convertResponseToRelease(toolName, data, {
+    ...options,
+    adapters: getVersionAdapter,
+    mutating: isMutatingTask(toolName),
+  });
 }
 
 /**

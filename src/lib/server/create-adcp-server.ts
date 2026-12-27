@@ -2074,7 +2074,9 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * Called each time the framework converts a request up from, or a
    * handler's response down to, a buyer's older release. `drifts` lists every
    * field the conversion removed or moved, with JSON paths, so a seller can
-   * record what an older buyer did not receive. The same events are logged
+   * record what an older buyer did not receive. Terms a digest covers are never
+   * among the removed fields: they are sent as they were hashed, or withheld
+   * and reported as `version_hashed_terms_withheld`. The same events are logged
    * at `debug` (requests) and `info` (responses). A throwing callback is
    * logged and ignored.
    */
@@ -9268,6 +9270,22 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
                 toVersion: requestRelease.validationVersion,
                 drifts: downgraded.drifts,
               });
+            }
+            // A read of one thing that the served release cannot carry as it was hashed.
+            if (downgraded.refused) {
+              const [first] = downgraded.refused;
+              return rejectHandlerResponse(
+                finalize(
+                  adcpError('VERSION_UNSUPPORTED', {
+                    message: first!.message,
+                    field: first!.field,
+                    details: {
+                      ...first!.details,
+                      supported_versions: supportedVersionsForTool(toolName, toolVersionRanges, capConfig, adcpVersion),
+                    },
+                  })
+                )
+              );
             }
           }
           // The status above was stamped at the server's release. Restamp it at
