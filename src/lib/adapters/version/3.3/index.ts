@@ -106,6 +106,38 @@ function copyPaginationCount(data: unknown, from: string, to: string): { data: u
   };
 }
 
+/** A plan's version counts its accepted syncs, so 0 says that there is none yet. */
+const NO_PLAN_VERSION = 0;
+
+/**
+ * 3.x requires `version` on every plan of a `sync_plans` answer. 4.0 leaves it
+ * out of an `error` row when the plan never existed. An `active` row without
+ * one is the handler's mistake and stays invalid.
+ */
+const syncPlansAdapter: VersionAdapter = {
+  toolName: 'sync_plans',
+  downgradeResponse(data) {
+    if (!isRecord(data) || !Array.isArray(data.plans)) return { data };
+    const added: string[] = [];
+    const plans = data.plans.map((plan: unknown, index) => {
+      if (!isRecord(plan) || plan.status !== 'error' || plan.version !== undefined) return plan;
+      added.push(`plans[${index}].version`);
+      return { ...plan, version: NO_PLAN_VERSION };
+    });
+    if (added.length === 0) return { data };
+    return {
+      data: { ...data, plans },
+      drift: {
+        type: 'version_required_fields_added',
+        message:
+          `sync_plans: AdCP 3.x requires a version on every plan; ${added.join(', ')} was set to ` +
+          `${NO_PLAN_VERSION}, because the plan has none yet.`,
+        addedFields: added,
+      },
+    };
+  },
+};
+
 /**
  * The response-wide `currency`, optional since 3.2, belongs to each buy in 4.0.
  * On the way down 3.2 and 3.3 don't need it, and the 3.1 adapter restores it
@@ -122,6 +154,7 @@ export const v33Adapters: ReadonlyArray<VersionAdapter> = [
   brandIdentityAdapter,
   getSignalsAdapter,
   getCreativeDeliveryAdapter,
+  syncPlansAdapter,
 ];
 
 type Move = { from: string; to: string };

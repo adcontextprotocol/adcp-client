@@ -21,8 +21,8 @@ export type DigestCoverage =
   | { covers: 'holder' }
   /** The object whose member of this name holds the field, except in the named tools. */
   | { covers: 'parent'; member: string; exceptTools?: readonly string[] }
-  /** Members of these names, wherever they are; for the named tools only, when given. */
-  | { covers: 'members'; members: readonly string[]; tools?: readonly string[] }
+  /** Members of these names, wherever they are; for the named tools and in requests only, when given. */
+  | { covers: 'members'; members: readonly string[]; tools?: readonly string[]; requestsOnly?: true }
   /** Nothing in an AdCP payload. */
   | { covers: 'nothing'; because: string };
 
@@ -73,8 +73,9 @@ export const DIGEST_FIELDS: Readonly<Record<string, DigestCoverage>> = {
   attestation_digests: ATTESTATION_REFERENCES,
   verified_attestation_digests: ATTESTATION_REFERENCES,
   runtime_attestation_binding_digest: RUNTIME_EVALUATIONS,
-  // The plan is hashed by the governance agent that receives it.
-  plan_hash: { covers: 'members', members: ['plans'], tools: ['sync_plans'] },
+  // The plan is hashed by the governance agent that receives it. The answer's
+  // `plans` are results, which nobody hashes.
+  plan_hash: { covers: 'members', members: ['plans'], tools: ['sync_plans'], requestsOnly: true },
   // A profile's `policy_refs[].content_digest` covers the policy that holds the profile.
   policy_digest: {
     covers: 'members',
@@ -146,6 +147,8 @@ export function isGovernedRequest(params: unknown): boolean {
 /** Root members that no ledger record fingerprint covers. */
 const LEDGER_ENVELOPE: ReadonlySet<string> = new Set(['errors', 'adcp_error', 'context', 'ext', 'status']);
 
+export type PayloadDirection = 'request' | 'response';
+
 interface Protection {
   /** Members that mark the object they are in as covered. */
   holders: readonly string[];
@@ -156,8 +159,9 @@ interface Protection {
 
 const protections = new Map<string, Protection>();
 
-function protectionFor(toolName: string): Protection {
-  const cached = protections.get(toolName);
+function protectionFor(toolName: string, direction: PayloadDirection): Protection {
+  const cacheKey = `${direction}:${toolName}`;
+  const cached = protections.get(cacheKey);
   if (cached) return cached;
   const names = new Set<string>();
   const holders: string[] = [];
@@ -166,6 +170,7 @@ function protectionFor(toolName: string): Protection {
     if (coverage.covers === 'holder') holders.push(field);
     if (coverage.covers === 'parent' && !coverage.exceptTools?.includes(toolName)) holders.push(coverage.member);
     if (coverage.covers !== 'members' || (coverage.tools && !coverage.tools.includes(toolName))) continue;
+    if (coverage.requestsOnly && direction !== 'request') continue;
     for (const name of coverage.members) names.add(name);
   }
   for (const { coverage } of DETACHED_DIGESTS) {
@@ -174,7 +179,7 @@ function protectionFor(toolName: string): Protection {
     else for (const name of coverage.members) names.add(name);
   }
   const protection = { holders, members: names, root };
-  if (protections.size < 256) protections.set(toolName, protection);
+  if (protections.size < 256) protections.set(cacheKey, protection);
   return protection;
 }
 
@@ -191,10 +196,11 @@ export interface SealedPayload {
  */
 export function sealDigested(
   toolName: string,
+  direction: PayloadDirection,
   payload: unknown,
   adjust?: (covered: Record<string, unknown>) => unknown
 ): SealedPayload {
-  const protection = protectionFor(toolName);
+  const protection = protectionFor(toolName, direction);
   const covered = new Map<symbol, unknown>();
   let adjusted = false;
   const seal = (value: unknown): symbol => {

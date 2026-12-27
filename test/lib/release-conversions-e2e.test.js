@@ -169,6 +169,14 @@ const CALIBRATE = {
   artifact: { artifact_id: 'a1', property_rid: '01916f3a-9c4e-7000-8000-000000000010', assets: [] },
 };
 
+const PLAN = {
+  plan_id: 'new',
+  brand: { domain: 'a.example' },
+  objectives: 'Reach',
+  budget: { total: 1000, currency: 'USD', reallocation_threshold: 100 },
+  flight: { start: '2027-01-01T00:00:00Z', end: '2027-02-01T00:00:00Z' },
+};
+
 function assertCreativesInTypes(result) {
   assert.equal(result.success, true, result.error);
   const [creative] = result.data.creatives;
@@ -570,6 +578,12 @@ describe('a server that names no release', () => {
     },
     governance: {
       calibrateContent: async () => ({ verdict: 'passed' }),
+      syncPlans: async () => ({
+        plans: [
+          { plan_id: 'kept', status: 'active', version: 3 },
+          { plan_id: 'new', status: 'error', errors: [{ code: 'INVALID_REQUEST', message: 'No budget' }] },
+        ],
+      }),
     },
   });
   const call = async (release, name, args) => {
@@ -628,6 +642,21 @@ describe('a server that names no release', () => {
       const calibrated = await call(release, 'calibrate_content', CALIBRATE);
       assert.equal(calibrated.verdict, release === '3.3' ? 'passed' : 'pass', JSON.stringify(calibrated));
       assert.equal(validateResponse('calibrate_content', calibrated, release).valid, true);
+    });
+
+    test(`tells an AdCP ${release} buyer of a plan that never existed`, async () => {
+      const answer = await call(release, 'sync_plans', { idempotency_key: 'sync-plans-0001-abcdef', plans: [PLAN] });
+      assert.deepEqual(
+        answer.plans,
+        [
+          { plan_id: 'kept', status: 'active', version: 3 },
+          { plan_id: 'new', status: 'error', version: 0 },
+        ],
+        JSON.stringify(answer)
+      );
+      assert.equal(validateResponse('sync_plans', answer, release).valid, true);
+      const added = events.flatMap(event => event.drifts).find(drift => drift.type === 'version_required_fields_added');
+      assert.deepEqual(added?.addedFields, ['plans[1].version'], 'the seller is told');
     });
 
     test(`answers an AdCP ${release} buyer's failed call in its names`, async () => {

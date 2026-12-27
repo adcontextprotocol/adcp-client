@@ -246,6 +246,42 @@ describe('fields that moved', () => {
   });
 });
 
+describe('sync_plans', () => {
+  const row = { plan_id: 'new', status: 'error' };
+  const failed = { ...row, errors: [{ code: 'INVALID_REQUEST', message: 'No budget' }] };
+  const answer = plans => ({ status: 'completed', plans });
+
+  for (const release of ['3.0', '3.1', '3.2', '3.3']) {
+    test(`a plan that never existed reaches ${release} with version 0, as its schema requires`, () => {
+      const input = answer([failed, { plan_id: 'kept', status: 'active', version: 3 }]);
+      const expected = answer([
+        { ...row, version: 0 },
+        { plan_id: 'kept', status: 'active', version: 3 },
+      ]);
+      const { drifts } = convert(down('sync_plans', release), input, expected);
+      assert.deepEqual(drifts.find(drift => drift.type === 'version_required_fields_added')?.addedFields, [
+        'plans[0].version',
+      ]);
+      assert.equal(validateResponse('sync_plans', expected, release).valid, true);
+      assert.equal(validateResponse('sync_plans', input, V4).valid, true);
+    });
+
+    test(`${release}: the version a handler gives is kept, and an active plan never gets one`, () => {
+      const run = down('sync_plans', release);
+      const given = answer([{ ...failed, version: 7 }]);
+      assert.deepEqual(run(given).data, answer([{ ...row, version: 7 }]));
+      const incomplete = answer([{ plan_id: 'p', status: 'active' }]);
+      convert(run, incomplete, incomplete, { reported: false });
+      assert.equal(validateResponse('sync_plans', incomplete, release).valid, false);
+    });
+
+    test(`${release}: a seller's version 0 is left as it is`, () => {
+      const sent = answer([{ plan_id: 'new', status: 'error', version: 0 }]);
+      convert(up('sync_plans', release), sent, sent, { reported: false });
+    });
+  }
+});
+
 describe('errors', () => {
   const requote = envelope_field => ({ code: 'REQUOTE_REQUIRED', message: 'm', details: { envelope_field } });
   const limited = scope => ({ code: 'RATE_LIMITED', message: 'm', details: { scope } });

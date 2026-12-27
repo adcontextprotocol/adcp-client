@@ -334,7 +334,13 @@ const WRITTEN_FOR_4_0 = {
   },
   get_creative_delivery: { creatives: [], pagination: { limit: 1, offset: 0, has_more: false, total_count: 7 } },
   get_signals: { signals: [{ name: 's', onboarder: { match_keys: ['email', 'full_name'] } }] },
-  sync_plans: { errors: [{ code: 'RATE_LIMITED', message: 'm', details: { scope: 'all', limit: 1 } }] },
+  sync_plans: {
+    errors: [{ code: 'RATE_LIMITED', message: 'm', details: { scope: 'all', limit: 1 } }],
+    plans: [
+      { plan_id: 'kept', status: 'active', version: 3 },
+      { plan_id: 'new', status: 'error', errors: [{ code: 'INVALID_REQUEST', message: 'm' }] },
+    ],
+  },
 };
 
 /**

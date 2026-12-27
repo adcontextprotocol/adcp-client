@@ -29,7 +29,7 @@ import {
   toSingleAssetSlots,
 } from './listing-renames-4-0';
 import { applyReleaseRenames } from './renames';
-import { isGovernedRequest, sealDigested, type SealedPayload } from './digests';
+import { isGovernedRequest, sealDigested, type PayloadDirection, type SealedPayload } from './digests';
 import {
   AUDIENCE_LIST_MOVE,
   expandShorthands,
@@ -247,6 +247,7 @@ function crossesIntoAdcp4(step: TranslationStep): boolean {
  */
 function sealForStep(
   toolName: string,
+  direction: PayloadDirection,
   payload: unknown,
   step: TranslationStep,
   mode: 'down' | 'up',
@@ -254,9 +255,9 @@ function sealForStep(
   options: { forValidation?: boolean } = {}
 ): SealedPayload {
   if (options.forValidation || !crossesIntoAdcp4(step)) return { payload, restore: converted => converted };
-  if (mode === 'down') return sealDigested(toolName, payload);
+  if (mode === 'down') return sealDigested(toolName, direction, payload);
   let widened = false;
-  const sealed = sealDigested(toolName, payload, covered => {
+  const sealed = sealDigested(toolName, direction, payload, covered => {
     const record = withAudienceList(covered);
     if (record !== covered) widened = true;
     return record;
@@ -463,7 +464,7 @@ export function convertRequestToRelease<T>(
   };
   let current: unknown = params;
   for (const step of translationSteps(options.fromVersion, options.toVersion)) {
-    const sealed = sealForStep(toolName, current, step, 'down', drifts);
+    const sealed = sealForStep(toolName, 'request', current, step, 'down', drifts);
     current = sealed.restore(convertStep(step, sealed.payload, sealed.restore));
   }
   return { params: current as T, drifts, identityFields, refusedFields };
@@ -481,7 +482,7 @@ export function convertResponseFromRelease<T>(
   const drifts: VersionDrift[] = [];
   let current: unknown = data;
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
-    const sealed = sealForStep(toolName, current, step, 'up', drifts, options);
+    const sealed = sealForStep(toolName, 'response', current, step, 'up', drifts, options);
     current = renameStep(toolName, 'response', sealed.payload, step, 'up', drifts);
     const adapted = options.adapters(step.key, toolName)?.adaptResponse?.(current);
     if (adapted) current = adapted.data;
@@ -505,7 +506,7 @@ export function convertRequestFromRelease<T>(
   let current: unknown = params;
   const governed = !options.forValidation && isGovernedRequest(params);
   const convertStep = (step: TranslationStep, payload: unknown, report: VersionDrift[]): unknown => {
-    const sealed = sealForStep(toolName, payload, step, 'up', report, options);
+    const sealed = sealForStep(toolName, 'request', payload, step, 'up', report, options);
     const renamed = renameStep(toolName, 'request', sealed.payload, step, 'up', report);
     const adapted = options.adapters(step.key, toolName)?.upgradeRequest?.(renamed);
     if (adapted?.drift) report.push({ ...adapted.drift, fromVersion: step.lower, toVersion: step.upper });
@@ -539,7 +540,7 @@ export function convertResponseToRelease<T>(
   let current: unknown = data;
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   for (const step of translationSteps(options.fromVersion, options.toVersion)) {
-    const sealed = sealForStep(toolName, current, step, 'down', drifts);
+    const sealed = sealForStep(toolName, 'response', current, step, 'down', drifts);
     current = sealed.payload;
     const adapter = options.adapters(step.key, toolName);
     if (adapter?.downgradeResponse) {

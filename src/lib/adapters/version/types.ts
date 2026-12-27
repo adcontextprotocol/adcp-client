@@ -26,6 +26,8 @@ export interface VersionDrift {
   strippedFields?: string[];
   /** Paths of fields that were sent although the target release does not define them. */
   undeclaredFields?: string[];
+  /** Paths of fields the target release requires, added with the only value that is true. */
+  addedFields?: string[];
   /** Fields whose values were moved or rewritten rather than removed. */
   movedFields?: Array<{ from: string; to: string }>;
   /** Individual drift types when one adaptation aggregates multiple changes. */
