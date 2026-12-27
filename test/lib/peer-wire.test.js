@@ -4,6 +4,21 @@
  * run through this checkout and compared with what a published release sent
  * (`test/fixtures/peer-wire`): for every tool the 3.3 bundle defines, to peers
  * on 3.0, 3.1, 3.2 and 3.3, through the conversion alone and end to end.
+ *
+ * Most inputs are in the 3.3 form, because the baseline has to understand them
+ * too. The fields and values AdCP 4.0 renamed (`release-renames-4-0.ts`) are
+ * also given in their 4.0 names, for one tool each where a rename covers many.
+ * What this file doesn't cover:
+ *
+ * - The other direction: a 3.x peer's answer or request, read in the 4.0 form.
+ *   See `release-forms-4-0.test.js` and `release-conversions-e2e.test.js`.
+ * - Most of the other forms AdCP 4.0 narrowed (UTC timestamps, the delivery
+ *   currency, brand colors, audience values, re-quote details). See
+ *   `release-forms-4-0.test.js`.
+ * - Peers on AdCP 4.0, pinned clients and servers, webhooks and resumed tasks.
+ *   See `release-conversions-e2e.test.js`.
+ * - Whether digests still match what they cover: payloads here are not signed.
+ *   See `digest-conversions.test.js`.
  */
 
 process.env.NODE_ENV = 'test';
@@ -56,6 +71,20 @@ const INTENDED = [
     reason: 'The 4.0 types make every slot a list, and a 3.0 slot holds one asset.',
     matches: ({ place, release, now }) =>
       /\/(?:component_)?assets\/[^/]+$/.test(place) && release === '3.0' && typeof now?.asset_type === 'string',
+  },
+  {
+    name: 'reporting coverage exemptions are removed before 3.3',
+    // On 3.0 and 3.1 only the conversion alone shows it. Callers there receive
+    // what they did: `get_reporting_status` is not defined for them, and the
+    // whole `reporting_revision` of a delivery answer is removed.
+    reason:
+      '3.3 gained the fields after 3.3.0, which the baseline was generated from, so it sent them on as unknown ' +
+      'fields. 3.2 forbids unknown fields in `coverage`.',
+    matches: ({ place, release, baseline: before, now }) =>
+      /\/coverage\/not_owed_(?:media_buy|package)_ids$/.test(place) &&
+      BEFORE_3_3.includes(release) &&
+      before === 'as written' &&
+      now === 'removed',
   },
 ];
 

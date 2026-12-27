@@ -19,6 +19,13 @@ a field that one release defines and another doesn't is always present. Most
 are not valid. Each result is stored as changes to the input: `[path, value]`,
 or `[path]` for something removed.
 
+A few cases are written by hand in `test/helpers/peer-wire.js`, for what those
+payloads can't show: requests converted only when one field stands alone (a
+lone `bid_amount`), fields newer than the baseline's schemas, and payloads in
+AdCP 4.0 names. The baseline release doesn't know the 4.0 names, so it is given
+the 3.3 form of the same payload, and `[path, value]` is relative to the 4.0
+form.
+
 ## When the test fails
 
 A 3.x peer now receives something else. Fix the code. If the difference is

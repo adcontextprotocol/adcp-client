@@ -67,7 +67,7 @@ export const SLOW_NODE_TESTS = new Set([
   // heavy file, while remaining stable in the single-concurrency slow lane.
   'test/lib/handler-controlled-flow.test.js',
   'test/lib/media-buy-lifecycle-release-gate.test.js',
-  // Runs 1,868 payloads through the SDK for each of four releases. ~25s
+  // Runs 1,904 payloads through the SDK for each of four releases. ~25s
   // standing alone.
   'test/lib/peer-wire.test.js',
   // Full-day PT5M seller coverage and 300-period pagination exceed the fast

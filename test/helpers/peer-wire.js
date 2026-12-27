@@ -337,6 +337,132 @@ const WRITTEN_FOR_4_0 = {
   sync_plans: { errors: [{ code: 'RATE_LIMITED', message: 'm', details: { scope: 'all', limit: 1 } }] },
 };
 
+/**
+ * Answers with the two fields 3.3 gained after 3.3.0, the release the baseline
+ * was generated from. The full payloads are built from its schemas, so they
+ * don't have them.
+ */
+const COVERAGE_WITH_EXEMPTIONS = {
+  status: 'partial',
+  evaluated_at: '2027-01-01T00:00:00Z',
+  media_buy_ids: ['b1', 'b2'],
+  fully_covered_media_buy_ids: ['b1'],
+  partially_covered_media_buy_ids: [],
+  unsupported_media_buy_ids: [],
+  unknown_media_buy_ids: [],
+  not_owed_media_buy_ids: ['b2'],
+  package_ids: ['p1', 'p2'],
+  covered_package_ids: ['p1'],
+  unsupported_package_ids: [],
+  unknown_package_ids: [],
+  not_owed_package_ids: ['p2'],
+  limitations: [],
+};
+const NEW_IN_3_3_7 = {
+  get_reporting_status: { coverage: COVERAGE_WITH_EXEMPTIONS, revisions: [{ coverage: COVERAGE_WITH_EXEMPTIONS }] },
+  get_media_buy_delivery: { media_buy_deliveries: [], reporting_revision: { coverage: COVERAGE_WITH_EXEMPTIONS } },
+};
+
+/**
+ * Requests that are converted only when a field is there without the others of
+ * its object, which a payload with every field never shows.
+ */
+const PACKAGE = { product_id: 'p1', pricing_option_id: 'o1', budget: 1000 };
+const MEDIA_BUY = {
+  account: { account_id: 'account-1' },
+  brand: { domain: 'peer.example' },
+  start_time: '2099-01-01T00:00:00Z',
+  end_time: '2099-02-01T00:00:00Z',
+};
+const VALUE_DEPENDENT = {
+  create_media_buy: {
+    'a bid_amount on the package': { ...MEDIA_BUY, packages: [{ ...PACKAGE, bidding: { bid_amount: 5.25 } }] },
+    'a bid_amount inherited from the media buy': {
+      ...MEDIA_BUY,
+      bidding: { bid_amount: 5.25 },
+      packages: [PACKAGE, { ...PACKAGE, product_id: 'p2' }],
+    },
+    'a bid_amount inherited by one package of two': {
+      ...MEDIA_BUY,
+      bidding: { bid_amount: 5.25 },
+      packages: [PACKAGE, { ...PACKAGE, product_id: 'p2', bidding: { bid_amount: 7.5 } }],
+    },
+    'a max_bid on the package': { ...MEDIA_BUY, packages: [{ ...PACKAGE, bidding: { max_bid: 5.25 } }] },
+  },
+  update_media_buy: {
+    'a bid_amount on the package': {
+      account: MEDIA_BUY.account,
+      media_buy_id: 'b1',
+      packages: [{ package_id: 'p1', bidding: { bid_amount: 5.25 } }],
+    },
+    'a bid_amount on the media buy': {
+      account: MEDIA_BUY.account,
+      media_buy_id: 'b1',
+      bidding: { bid_amount: 5.25 },
+      packages: [{ package_id: 'p1', budget: 1000 }],
+    },
+  },
+  sync_creatives: {
+    'assignment operations that only assign': {
+      account: MEDIA_BUY.account,
+      assignment_operations: [{ operation: 'assign', creative_id: 'c1', package_id: 'p1' }],
+    },
+  },
+};
+
+/**
+ * Payloads in the names AdCP 4.0 gave the 3.3 fields and values in
+ * `release-renames-4-0.ts`, each with the 3.3 form of the same payload. The
+ * baseline doesn't know the 4.0 names, so it is given the 3.3 form, and this
+ * checkout the 4.0 form: the peer has to receive the same.
+ */
+const AT = '2027-01-01T00:00:00Z';
+const productConnecting = connection_type => ({
+  cache_scope: 'public',
+  products: [{ product_id: 'p1', execution_requirements: [{ connection: { connection_type } }] }],
+});
+const formatConnecting = connection_type => ({
+  representation_destination: {
+    product_id: 'p1',
+    format_option: { format_kind: 'image', params: { required_connections: [{ connection_type }] } },
+  },
+});
+const RENAMED_IN_4_0 = {
+  answer: {
+    control_media_buy: [{ effective_at: AT }, { implementation_date: AT }],
+    update_media_buy: [{ effective_at: AT }, { implementation_date: AT }],
+    update_rights: [{ effective_at: AT }, { implementation_date: AT }],
+    list_creatives: [
+      {
+        creatives: [{ created_at: AT, updated_at: AT, assignments: { assigned_packages: [{ assigned_at: AT }] } }],
+        query_summary: { sort_applied: { field: 'updated_at' } },
+      },
+      {
+        creatives: [
+          { created_date: AT, updated_date: AT, assignments: { assigned_packages: [{ assigned_date: AT }] } },
+        ],
+        query_summary: { sort_applied: { field: 'updated_date' } },
+      },
+    ],
+    get_media_buy_delivery: [
+      { media_buy_deliveries: [{ totals: { ooh_metrics: { postings: [{ occurred_date: '2027-01-01' }] } } }] },
+      { media_buy_deliveries: [{ totals: { ooh_metrics: { postings: [{ occurred_at: '2027-01-01' }] } } }] },
+    ],
+    get_creative_delivery: [
+      { creatives: [{ totals: { ooh_metrics: { postings: [{ occurred_date: '2027-01-01' }] } } }] },
+      { creatives: [{ totals: { ooh_metrics: { postings: [{ occurred_at: '2027-01-01' }] } } }] },
+    ],
+    get_products: [productConnecting('advertiser_identity'), productConnecting('publisher_identity')],
+  },
+  request: {
+    build_creative: [formatConnecting('advertiser_identity'), formatConnecting('publisher_identity')],
+    list_creatives: [
+      { fields: ['creative_id', 'created_at', 'updated_at'], sort: { field: 'updated_at', direction: 'desc' } },
+      { fields: ['creative_id', 'created_date', 'updated_date'], sort: { field: 'updated_date', direction: 'desc' } },
+    ],
+  },
+};
+
 // ---------------------------------------------------------------- recording
 
 /**
@@ -346,17 +472,26 @@ const WRITTEN_FOR_4_0 = {
  */
 const KINDS = ['answer', 'request', 'answer end to end', 'request end to end'];
 
-/** Every case with its input, in a stable order. `samples` are more requests, by tool. */
+/**
+ * Every case with its input, in a stable order. `samples` are more requests, by
+ * tool. `recordedFrom` is what the baseline is given in place of the input.
+ */
 function inputs(sdk, samples) {
   const cases = [];
+  const both = (kind, tool, name, input, more) => {
+    cases.push({ kind, tool, name, input, ...more });
+    cases.push({ kind: `${kind} end to end`, tool, name, input, ...more });
+  };
   for (const [tool, directions] of toolDirections(sdk)) {
     for (const [name, input] of directions.includes('sync') ? payloads(sdk, tool, 'sync') : []) {
       cases.push({ kind: 'answer', tool, name, input });
       if (SERVED_TOOLS.includes(tool)) cases.push({ kind: 'answer end to end', tool, name, input });
     }
-    if (WRITTEN_FOR_4_0[tool]) {
-      cases.push({ kind: 'answer', tool, name: 'written for 4.0', input: WRITTEN_FOR_4_0[tool] });
-      cases.push({ kind: 'answer end to end', tool, name: 'written for 4.0', input: WRITTEN_FOR_4_0[tool] });
+    if (WRITTEN_FOR_4_0[tool]) both('answer', tool, 'written for 4.0', WRITTEN_FOR_4_0[tool]);
+    if (NEW_IN_3_3_7[tool]) both('answer', tool, 'new in 3.3.7', NEW_IN_3_3_7[tool]);
+    for (const kind of ['answer', 'request']) {
+      const [input, recordedFrom] = RENAMED_IN_4_0[kind][tool] ?? [];
+      if (input) both(kind, tool, 'in 4.0 names', input, { recordedFrom });
     }
     if (!directions.includes('request') || tool === 'get_adcp_capabilities') continue;
     for (const [index, input] of (samples.get(tool) ?? []).entries()) {
@@ -366,10 +501,10 @@ function inputs(sdk, samples) {
     // release's own requests are sent as well.
     for (const written of RELEASES) {
       for (const [name, input] of payloads(sdk, tool, 'request', written)) {
-        cases.push({ kind: 'request', tool, name: `${written} ${name}`, input });
-        cases.push({ kind: 'request end to end', tool, name: `${written} ${name}`, input });
+        both('request', tool, `${written} ${name}`, input);
       }
     }
+    for (const [name, input] of Object.entries(VALUE_DEPENDENT[tool] ?? {})) both('request', tool, name, input);
   }
   return cases;
 }
@@ -417,8 +552,13 @@ function withoutSecrets(value) {
 /** Every case with what each peer received, as changes to the input. */
 async function record(sdk, options) {
   const cases = inputs(sdk, options.samples ?? new Map());
-  const results = receive(sdk, cases, options);
+  const results = receive(
+    sdk,
+    cases.map(({ recordedFrom, ...entry }) => (recordedFrom ? { ...entry, input: recordedFrom } : entry)),
+    options
+  );
   for (const entry of cases) {
+    delete entry.recordedFrom;
     const { value } = await results.next();
     entry.received = Object.fromEntries(
       Object.entries(value).map(([release, payload]) => [release, changes(entry.input, plain(payload))])
