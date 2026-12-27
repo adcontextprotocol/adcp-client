@@ -8,6 +8,7 @@ process.env.NODE_ENV = 'test';
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
 
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
@@ -21,6 +22,8 @@ const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decision
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5');
 const { verifyRefineProposalsResponse } = require('../../dist/lib/negotiation/verification.js');
 const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/index.js');
+const { createA2AAdapter } = require('../../dist/lib/server/a2a-adapter.js');
+const { AgentClient } = require('../../dist/lib/index.js');
 const { validateRequest, validateResponse } = require('../../dist/lib/validation/schema-validator.js');
 const { additions } = require('../helpers/schema-additions.js');
 const objects = require('../helpers/hashed-objects.js');
@@ -1219,6 +1222,66 @@ describe('calls that changed something, over MCP, from a seller that validates i
     assert.equal(replayed, true);
     assert.deepEqual(again, structuredContent);
     assert.equal(runs.count, 1);
+  });
+
+  test('a buyer on this SDK gets the same answers over A2A', async t => {
+    const express = require('express');
+    const buyerOf = async (tool, answer) => {
+      const app = express();
+      const listener = http.createServer(app);
+      await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+      t.after(() => listener.close());
+      const url = `http://127.0.0.1:${listener.address().port}/a2a`;
+      createA2AAdapter({
+        server: createAdcpServer({
+          name: 'seller',
+          version: '1.0.0',
+          idempotency: createIdempotencyStore({ backend: memoryBackend(), ttlSeconds: 86400 }),
+          resolveIdempotencyPrincipal: () => 'buyer',
+          capabilities: { supported_versions: ['3.2', '3.3'] },
+          validation: { requests: 'off', responses: 'strict' },
+          logger: { debug() {}, info() {}, warn() {}, error() {} },
+          ...handlers(tool, once({}, answer)),
+        }),
+        authenticate: async () => ({ token: 'token', clientId: 'buyer', scopes: [] }),
+        agentCard: {
+          name: 'seller',
+          description: 'seller',
+          url,
+          version: '1.0.0',
+          provider: { organization: 'seller', url: 'https://seller.example' },
+          securitySchemes: {},
+        },
+      }).mount(app);
+      const client = new AgentClient(
+        { id: tool, name: tool, agent_uri: url, protocol: 'a2a' },
+        {
+          adcpVersion: '3.2',
+          transport: { allowPrivateIp: true },
+          validateFeatures: false,
+          validation: { requests: 'off' },
+        }
+      );
+      return client.executeTask(tool, args());
+    };
+    const { answer, holds, ids } = COMMITMENTS.accept_proposal;
+    const accepted = await buyerOf('accept_proposal', answer);
+    assert.equal(accepted.success, true, accepted.error);
+    assert.ok(holds(accepted.data));
+    for (const [name, value] of Object.entries(ids)) assert.deepEqual(accepted.data[name], value);
+
+    const drafts = (...proposals) => ({ outcome: 'proposed', proposals, products: [product] });
+    const some = await buyerOf('request_proposals', drafts(draft('a', exclusion), draft('b', daypart)));
+    assert.equal(some.success, true, some.error);
+    assert.deepEqual(
+      some.data.proposals.map(proposal => proposal.proposal_id),
+      ['a']
+    );
+    assert.deepEqual(some.data.errors[0].details, { proposal_id: 'b', readable_in: '3.3' });
+
+    const none = await buyerOf('request_proposals', drafts(draft('b', daypart)));
+    assert.equal(none.success, false);
+    assert.match(JSON.stringify(none), /Retry at AdCP 3\.3 with a new idempotency_key/);
   });
 
   for (const [tool, answer, proposal_ids] of [
