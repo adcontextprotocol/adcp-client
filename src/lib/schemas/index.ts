@@ -65,6 +65,9 @@ export type {
   PlacementPresentationReference,
 } from '../types/core.generated';
 
+// Fields AdCP 3.x writes differently, which the generated 4.0 schemas refuse.
+export * from '../types/adcp-3x-schemas';
+export type * from '../types/adcp-3x-fields';
 export { GetProductsRequestSchema, LegacyGetProductsRequestSchema } from '../validation/get-products-request';
 export type { LooseObjectSchemaFor } from '../validation/get-products-request';
 // Exported so adopter declaration emit can name these types through this

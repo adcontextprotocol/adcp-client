@@ -56,9 +56,65 @@ handlers receive requests the same way. Errors and webhook results are converted
 too. Each conversion is reported: in `result.debug_logs`, through
 `onVersionTranslation`, or in a webhook's `metadata.versionTranslations`. What a
 digest or signature covers is passed on as the peer wrote it, so the digest still
-verifies. Set `adcpVersion: '3.3'` to work with the 3.3 shapes instead. For a
-field 4.0 removed that a 3.x peer still uses, intersect the type with the
-exported helper, such as `Product & Adcp3FormatIds`.
+verifies. Set `adcpVersion: '3.3'` to work with the 3.3 shapes instead.
+
+## Types and Zod schemas for 3.x data
+
+The generated types and Zod schemas are AdCP 4.0's, whatever `adcpVersion` a
+client or server sets. With `adcpVersion: '3.3'` the data is AdCP 3.3: a listed
+creative has `created_date`, while `ListCreativesResponse` says `created_at` and
+`ListCreativesResponseSchema` refuses the creative.
+
+`Adcp3<T>` is a generated type as 3.3 has it, at every depth:
+
+```ts
+import type { Adcp3, ListCreativesResponse } from '@adcp/sdk';
+
+function newest(answer: Adcp3<ListCreativesResponse>): string | undefined {
+  return answer.creatives.map(creative => creative.created_date).sort().at(-1);
+}
+```
+
+It works for every request and response type. Use the wire types for products
+and media buys: `LegacyProduct`, `LegacyGetProductsResponse` and
+`LegacyCreateMediaBuyRequest`. The plain names are the SDK's canonical types,
+which never have `format_ids`.
+
+Each field that differs also has a type of its own and a Zod schema, named
+`Adcp3X` and `Adcp3XSchema`. The schemas are in `@adcp/sdk/schemas` and in
+`@adcp/sdk/schemas/browser`, and accept what the AdCP 3.3 JSON Schema accepts
+for that field:
+
+```ts
+import { Adcp3CreativeAssetsSchema, Adcp3CreativeDatesSchema } from '@adcp/sdk/schemas';
+
+const { created_date } = Adcp3CreativeDatesSchema.parse(creative);
+const assets = Adcp3CreativeAssetsSchema.parse(creative.assets); // one asset or a list, per slot
+```
+
+| In 3.x | Type and schema |
+| --- | --- |
+| `created_date`, `updated_date` on a listed creative | `Adcp3CreativeDates` |
+| `assigned_date` on its package assignments | `Adcp3AssignedDate` |
+| `created_date`, `updated_date` in `list_creatives` `fields` and `sort.field` | `Adcp3CreativeField`, `Adcp3CreativeSortField` |
+| `implementation_date` | `Adcp3ImplementationDate` |
+| `occurred_at` on an out-of-home posting | `Adcp3PostingDate` |
+| A creative slot with one asset | `Adcp3CreativeAssets`, `Adcp3LocalizedAssets` |
+| `demographics: true` in overlay support and requirements | `Adcp3OverlayDemographics` |
+| One `status_filter`, audience value, brand color or `envelope_field` | `Adcp3StatusFilter`, `Adcp3AudienceValue`, `Adcp3BrandColors`, `Adcp3EnvelopeField` |
+| Verdict `pass`, match key `name`, `publisher_identity`, rate-limit scope `global` | `Adcp3BinaryVerdict`, `Adcp3OnboarderMatchKey`, `Adcp3ConnectionType`, `Adcp3RateLimitScope` |
+| `format_ids` | `Adcp3FormatIds`; `Adcp3RestrictedFormatIds` in an acceptance policy |
+| The `Format` fields 4.0 moved, and `include_pricing` | `Adcp3FormatFields`, `Adcp3IncludePricing` |
+| `valid_actions`, `terms_ref`, `plan_id` | `Adcp3ValidActions`, `Adcp3TermsRef`, `Adcp3PlanId` |
+| `currency`, `aggregated_totals` on a delivery answer | `Adcp3DeliveryTotals`, `Adcp3AggregatedTotals` |
+| `products_available`, `purchase_continuation` | `Adcp3ProposalOutcome`, `Adcp3PurchaseContinuation` |
+| `major_versions`, `supported_majors` | `Adcp3MajorVersions`, `Adcp3SupportedMajors` |
+| `max_results`, `pagination.total` | `Adcp3MaxResults`, `Adcp3PaginationTotal` |
+| `version` on every `sync_plans` plan | `Adcp3SyncedPlan` |
+| `credentials` of a service account, `tmpx`, the property-list webhook's `signature` | `Adcp3ServiceAccountCredentials`, `Adcp3Tmpx`, `Adcp3WebhookSignature` |
+
+To add a removed field to a generated type yourself, intersect the two:
+`LegacyProduct & Adcp3FormatIds`.
 
 ## The renames the bridge covers
 

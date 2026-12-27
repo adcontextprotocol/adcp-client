@@ -496,3 +496,6 @@ export { TargetingOverlayKeys, TargetingOverlaySupportKeys } from './targeting-k
 
 export type { MediaBuyDeliveryReport } from './media-buy-delivery-report';
 export type { MediaBuyDeliveryWebhookResult } from './core.generated';
+
+// Fields AdCP 3.x writes differently from 4.0, and `Adcp3<T>` for a whole type.
+export type * from './adcp-3x-fields';

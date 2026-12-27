@@ -24,3 +24,7 @@ export type { SyncCreativesItem, SyncCreativesSuccessStrict } from '../validatio
 
 export { MediaBuyDeliveryReportSchema } from '../validation/media-buy-delivery-report';
 export type { MediaBuyDeliveryReport } from '../types/media-buy-delivery-report';
+
+// Fields AdCP 3.x writes differently, which the generated 4.0 schemas refuse.
+export * from '../types/adcp-3x-schemas';
+export type * from '../types/adcp-3x-fields';

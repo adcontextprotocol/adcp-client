@@ -93,7 +93,7 @@ for (const specifier of ['@adcp/sdk/schemas/browser', '@adcp/sdk/media-buy/actio
       const outside = files.filter(file => {
         const path = sdkPath(file);
         if (!path.startsWith('..')) {
-          return !/^(types\/[^/]+\.generated|types\/media-buy-delivery-report|validation\/[^/]+|schemas\/browser|v2\/projection\/types|media-buy\/[^/]+)\.d\.[cm]?ts$/.test(
+          return !/^(types\/[^/]+\.generated|types\/media-buy-delivery-report|types\/adcp-3x-(?:fields|schemas)|validation\/[^/]+|schemas\/browser|v2\/projection\/types|media-buy\/[^/]+)\.d\.[cm]?ts$/.test(
             path
           );
         }
