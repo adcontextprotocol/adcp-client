@@ -225,6 +225,23 @@ for (const from of SERVERS) {
       assert.equal(data.errors[0].field, 'creatives[0].variants[1].manifest');
     });
 
+    test('a preview of a manifest 3.2 cannot carry fails', () => {
+      const answer = {
+        status: 'completed',
+        response_type: 'variant',
+        variant_id: 'variant-1',
+        previews: [],
+        manifest: manifest({
+          main: [{ asset_type: 'video_brief', segments: [{ order: 1, duration_ms: 5, prompt: 'x' }] }],
+        }),
+      };
+      const { refused } = answerTo('preview_creative', answer, '3.2', from);
+      assert.deepEqual(
+        refused.map(({ code, field }) => [code, field]),
+        [['VERSION_UNSUPPORTED', 'manifest']]
+      );
+    });
+
     test('a buyer on 3.3 gets every part as it was hashed', () => {
       const { data } = answerTo('get_media_buys', buys(daypart, exclusion), '3.3', from);
       assert.deepEqual(data.media_buys, buys(daypart, exclusion).media_buys);
@@ -583,6 +600,17 @@ describe('requests to an older seller', () => {
         .issues ?? [],
       []
     );
+  });
+
+  test('a call pinned to the older release sends everything as written', () => {
+    for (const [tool, params] of [
+      ['preview_creative', { request_type: 'single', creative_manifest: creative }],
+      ['check_governance', { proposal: objects.proposal(daypart) }],
+    ]) {
+      const pinned = convertRequest(tool, params, { fromVersion: '3.3', toVersion: '3.2', keepUndeclared: true });
+      assert.deepEqual(pinned.params, params);
+      assert.deepEqual(pinned.refusedFields, []);
+    }
   });
 
   test('a call that changes something is refused, as before', () => {

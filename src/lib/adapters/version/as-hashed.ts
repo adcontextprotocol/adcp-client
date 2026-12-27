@@ -50,6 +50,8 @@ export interface HashedStep {
   authoredIn: string;
   upper: string;
   lower: string;
+  /** Whether the call changed something, so that its answer must not become an error. */
+  mutating: boolean;
 }
 
 export interface HashedPlan {
@@ -58,13 +60,20 @@ export interface HashedPlan {
   /** Covered parts the older release does not accept as written. */
   unsendable: CoveredPart[];
   /** Put the parts back after the conversion, and leave out the withheld ones. */
-  finish(converted: unknown): { data: unknown; withheld: WithheldNotice[]; drifts: VersionDrift[] };
+  finish(converted: unknown): {
+    data: unknown;
+    withheld: WithheldNotice[];
+    /** Whether a read's answer cannot do without what is withheld. */
+    incomplete: boolean;
+    drifts: VersionDrift[];
+  };
 }
 
 /**
  * State-changing calls whose older answer shapes require the part that cannot
  * be sent. How each is answered is pending on adcontextprotocol/adcp-client#4111;
- * until then these two groups are converted as before.
+ * until then these two groups, and any other state-changing answer that cannot
+ * do without the part (`build_creative` and its manifest), are converted as before.
  */
 export const COMMITMENT_TOOLS: ReadonlySet<string> = new Set([
   'accept_proposal',
@@ -95,9 +104,10 @@ export function planHashedStep(step: HashedStep): HashedPlan | undefined {
   if (parts.length === 0) return undefined;
   const unsendable = unsendableParts(step, parts);
   const removals = new Removals(step);
-  // An answer whose shape requires the part keeps today's conversion for now.
   const pending = COMMITMENT_TOOLS.has(toolName) || DRAFT_TOOLS.has(toolName);
-  const withheld = pending ? [] : unsendable.filter(part => removals.add(part.path));
+  const removable = pending ? [] : unsendable.filter(part => removals.add(part.path));
+  const incomplete = !step.mutating && removable.length < unsendable.length;
+  const withheld = step.mutating ? removable : unsendable;
   const marks = removals.marks;
   const kept = new Map<symbol, unknown>();
   for (const part of parts) {
@@ -115,9 +125,11 @@ export function planHashedStep(step: HashedStep): HashedPlan | undefined {
       return {
         data,
         withheld: withheld.flatMap(part => {
-          const field = fields.get(removals.placeholderFor(part.path)!);
+          const placeholder = removals.placeholderFor(part.path);
+          const field = placeholder ? fields.get(placeholder) : jsonPath(part.path);
           return field === undefined ? [] : [notice(step, part, field, removals.isListEntry(part.path))];
         }),
+        incomplete,
         drifts: hashedDrifts(step, parts, unsendable, withheld),
       };
     },

@@ -506,6 +506,7 @@ export function convertRequestToRelease<T>(
         ? planHashedStep({
             toolName,
             direction: 'request',
+            mutating: false,
             payload: current,
             authored: params,
             authoredIn: options.fromVersion,
@@ -603,6 +604,7 @@ export function convertResponseToRelease<T>(
   const drifts: VersionDrift[] = [];
   let current: unknown = data;
   let withheld: WithheldNotice[] = [];
+  let incomplete = false;
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   for (const [index, step, steps] of indexed(translationSteps(options.fromVersion, options.toVersion))) {
     // Only the last step reaches the caller, so its release decides what can be sent as it was hashed.
@@ -611,6 +613,7 @@ export function convertResponseToRelease<T>(
         ? planHashedStep({
             toolName,
             direction: 'sync',
+            mutating: options.mutating,
             payload: current,
             authored: data,
             authoredIn: options.fromVersion,
@@ -634,6 +637,7 @@ export function convertResponseToRelease<T>(
       const finished = plan.finish(current);
       current = finished.data;
       withheld = finished.withheld;
+      incomplete = finished.incomplete;
       drifts.push(...finished.drifts);
     }
     if (projected.kept.length > 0) drifts.push(keptDrift(toolName, projected.kept, step));
@@ -648,7 +652,7 @@ export function convertResponseToRelease<T>(
   }
   if (withheld.length === 0) return { data: current as T, drifts };
   return {
-    ...tellCaller(toolName, current as Record<string, unknown>, withheld, options),
+    ...tellCaller(toolName, current as Record<string, unknown>, withheld, { ...options, incomplete }),
     drifts,
   } as ServedResponse<T>;
 }
@@ -677,9 +681,10 @@ function tellCaller(
   toolName: string,
   body: Record<string, unknown>,
   withheld: WithheldNotice[],
-  options: { toVersion: string; mutating: boolean }
+  options: { toVersion: string; mutating: boolean; incomplete: boolean }
 ): { data: unknown; refused?: WithheldNotice[] } {
-  if (!options.mutating && !LISTS.has(toolName)) return { data: { errors: withheld }, refused: withheld };
+  if (!options.mutating && (options.incomplete || !LISTS.has(toolName)))
+    return { data: { errors: withheld }, refused: withheld };
   if (!options.mutating && !forbidsBeside(toolName, 'sync', options.toVersion, body, 'errors')) {
     return { data: { ...body, errors: [...(Array.isArray(body.errors) ? body.errors : []), ...withheld] } };
   }
