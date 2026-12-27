@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { hasEarlierRevisionInSlice } from '../revision-slice';
 
 import type {
   NotificationDeliveryAttemptCheckpointInput,
@@ -1218,10 +1219,20 @@ export function createPostgresReportingNotificationActivityRuntime(
       };
       // Claim one row at a time. Pre-claiming a batch would let later leases
       // expire while an earlier subscriber fanout is still running.
+      const attemptedTransitionIds = new Set<string>();
       let emptyTenantClaims = 0;
       while (metrics.claimed < limit && emptyTenantClaims < 8) {
         recoveryOptions.signal?.throwIfAborted();
-        const [claim] = await claimPending(options.db, table, cursorTable, namespace, ownerToken, leaseMs, 1);
+        const [claim] = await claimPending(
+          options.db,
+          table,
+          cursorTable,
+          namespace,
+          ownerToken,
+          leaseMs,
+          1,
+          attemptedTransitionIds
+        );
         if (!claim) {
           // The cursor tenant may be wholly peer-locked. Advancing the cursor
           // and trying a bounded number of peers preserves cross-process
@@ -1230,6 +1241,7 @@ export function createPostgresReportingNotificationActivityRuntime(
           continue;
         }
         emptyTenantClaims = 0;
+        attemptedTransitionIds.add(claim.transitionId);
         metrics.claimed += 1;
         let leaseLost = false;
         let renewing = false;
@@ -1439,8 +1451,8 @@ async function isEmptyFirstSnapshotCompletion(
   ) {
     return false;
   }
-  const revisions = await transaction.query<{ finality: string; row_count: string }>(
-    `SELECT data->>'finality' AS finality, data#>>'{binding,rowCount}' AS row_count
+  const revisions = await transaction.query<{ revision_id: string; finality: string; row_count: string }>(
+    `SELECT revision_id, data->>'finality' AS finality, data#>>'{binding,rowCount}' AS row_count
        FROM adcp_reporting_revisions WHERE obligation_id = $1
        ORDER BY revision_number DESC LIMIT 2`,
     [obligation.reporting_obligation_id]
@@ -1452,46 +1464,7 @@ async function isEmptyFirstSnapshotCompletion(
   ) {
     return false;
   }
-  const history = await transaction.query<{ revision_count: string | null; ambiguous_history: boolean }>(
-    `WITH media_buy_ids AS (
-       SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
-         FROM unnest($4::text[]) member(value)
-     ), identity AS (
-       SELECT jsonb_build_object(
-                'account_id', $1::text,
-                'report_definition_id', $2::text,
-                'reporting_profile', $3::text,
-                'media_buy_ids', to_jsonb(media_buy_ids.value),
-                'period', jsonb_build_object(
-                  'start', to_char($5::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                  'end', to_char($6::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                  'source_timezone', $7::text
-                )
-              ) AS value FROM media_buy_ids
-     )
-     SELECT committed.revision_count::text,
-            EXISTS (
-              SELECT 1 FROM adcp_reporting_revision_slice_history prior
-               WHERE prior.slice_key =
-                 md5(jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text) ||
-                 md5('adcp.reporting.slice:' || jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text)
-                 AND prior.slice_identity = jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)
-            ) AS ambiguous_history
-       FROM identity
-       LEFT JOIN adcp_reporting_revision_slice_history committed
-         ON committed.slice_key = md5(identity.value::text) || md5('adcp.reporting.slice:' || identity.value::text)
-        AND committed.slice_identity = identity.value`,
-    [
-      obligation.account.account_id,
-      obligation.report_definition_id,
-      obligation.contract.reportingProfile,
-      obligation.mediaBuyIds,
-      obligation.period.start,
-      obligation.period.end,
-      obligation.period.sourceTimezone,
-    ]
-  );
-  return history.rows[0]?.revision_count === '1' && history.rows[0].ambiguous_history === false;
+  return !(await hasEarlierRevisionInSlice(transaction, obligation, revisions.rows[0].revision_id));
 }
 
 function buildActivity(
@@ -1704,7 +1677,8 @@ async function claimPending(
   namespace: string,
   ownerToken: string,
   leaseMs: number,
-  limit: number
+  limit: number,
+  attemptedTransitionIds: ReadonlySet<string>
 ): Promise<ClaimedActivity[]> {
   const result = await reportingActivityDatabaseOperation('Reporting notification recovery claim failed', () =>
     db.query<
@@ -1723,7 +1697,8 @@ async function claimPending(
          $1,
          (SELECT MIN(tenant_scope) FROM ${table}
            WHERE namespace = $1 AND state = 'pending' AND next_attempt_at <= clock_timestamp()
-             AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp()))
+             AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp())
+             AND NOT (transition_id = ANY($5::text[])))
        )
        ON CONFLICT (namespace) DO UPDATE SET
          tenant_scope = COALESCE(
@@ -1731,11 +1706,13 @@ async function claimPending(
              WHERE candidate.namespace = $1 AND candidate.state = 'pending'
                AND candidate.next_attempt_at <= clock_timestamp()
                AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at < clock_timestamp())
+               AND NOT (candidate.transition_id = ANY($5::text[]))
                AND candidate.tenant_scope > ${cursorTable}.tenant_scope),
            (SELECT MIN(candidate.tenant_scope) FROM ${table} candidate
              WHERE candidate.namespace = $1 AND candidate.state = 'pending'
                AND candidate.next_attempt_at <= clock_timestamp()
-               AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at < clock_timestamp()))
+               AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at < clock_timestamp())
+               AND NOT (candidate.transition_id = ANY($5::text[])))
          ),
          changed_at = clock_timestamp()
        RETURNING tenant_scope
@@ -1746,6 +1723,7 @@ async function claimPending(
           AND activity.tenant_scope = selected.tenant_scope
           AND activity.next_attempt_at <= clock_timestamp()
           AND (activity.lease_expires_at IS NULL OR activity.lease_expires_at < clock_timestamp())
+          AND NOT (activity.transition_id = ANY($5::text[]))
         ORDER BY activity.next_attempt_at, activity.activity_sequence
         FOR UPDATE OF activity SKIP LOCKED LIMIT $4
      )
@@ -1758,7 +1736,7 @@ async function claimPending(
      WHERE target.namespace = candidates.namespace AND target.transition_id = candidates.transition_id
      RETURNING target.transition_id, target.tenant_scope, target.account_id,
                target.activity, target.lease_version::text, target.attempt_count`,
-      [namespace, ownerToken, leaseMs, limit]
+      [namespace, ownerToken, leaseMs, limit, [...attemptedTransitionIds]]
     )
   );
   return result.rows.map(row => ({

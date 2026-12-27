@@ -17,6 +17,7 @@ export {
   isReportingRevisionContentRejectedError,
   isReportingRevisionReadDeferredError,
   loadReportingLedger,
+  loadReportingLedgerVerificationScope,
   reconcileReporting,
 } from './reconciliation';
 export {
@@ -61,6 +62,7 @@ export type {
   DrainReportingChangesResultV1,
   ReliableReportingConsumerAccountV1,
   ReliableReportingConsumerErrorContextV1,
+  ReliableReportingConsumerLogContextV1,
   ReliableReportingConsumerPersistenceV1,
   ReliableReportingConsumerRunReasonV1,
   ReliableReportingConsumerRunResultV1,
@@ -107,6 +109,8 @@ export type {
   ReportingCoverageLimitation,
   ReportingInspectionContext,
   ReportingLedger,
+  ReportingLedgerWalkCheckpointV1,
+  ReportingLedgerWalkPersistenceV1,
   ReportingLedgerLimits,
   ReportingObservation,
   ReportingConsumerStatusPlanV1,
@@ -115,6 +119,8 @@ export type {
   ReportingRevisionReadObligation,
   ReportingReconciliationResult,
   ReportingRevisionContentRejectionCodeV1,
+  ReportingRevisionReadPositionV1,
+  ReportingRevisionReadRotationV1,
   ReportingRevisionReadTiming,
 } from './reconciliation';
 export type {

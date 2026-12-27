@@ -428,6 +428,120 @@ describe('account change feed ordering', { skip }, () => {
     }
   }
 
+  const emptyResult = async () => ({ rows: [] });
+  const emptyFeed = { query: emptyResult, connect: async () => ({ query: emptyResult, release: () => undefined }) };
+  const changeRow = {
+    seq: '1',
+    xid: '1',
+    account_id: account,
+    record_kind: 'revision',
+    record_id: 'rrev_snapshot_full_page',
+    obligation_id: 'robl_hol_feed',
+    recorded_at: '2026-01-01T00:00:00.000000Z',
+  };
+  const oneChangeResult = async sql => ({
+    rows: sql.includes('ORDER BY adcp_reporting_changes.xid') ? [changeRow] : [],
+  });
+  const oneChangeFeed = {
+    query: oneChangeResult,
+    connect: async () => ({ query: oneChangeResult, release: () => undefined }),
+  };
+  const checkOutcomes = [
+    { outcome: 'succeed', diagnostic: () => undefined },
+    {
+      outcome: 'fail',
+      diagnostic: sql =>
+        sql.includes('WITH snapshot AS') ? Promise.reject(new Error('snapshot unavailable')) : undefined,
+    },
+    {
+      outcome: 'reach the statement timeout',
+      diagnostic: sql =>
+        sql.includes('WITH snapshot AS')
+          ? Promise.reject(Object.assign(new Error('statement timeout'), { code: '57014' }))
+          : undefined,
+    },
+    {
+      outcome: 'are aborted',
+      diagnostic: sql =>
+        sql.includes('WITH snapshot AS')
+          ? Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          : undefined,
+    },
+  ];
+  const deadlineOutcome = {
+    outcome: 'miss the deadline',
+    diagnostic: sql => (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' ? new Promise(() => {}) : undefined),
+  };
+  function countingReader(diagnostic = () => undefined, backend = pool, options = {}) {
+    const counts = { begins: 0 };
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => backend.query(sql, values),
+        connect: async () => {
+          const client = await backend.connect();
+          return {
+            query: (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') counts.begins += 1;
+              return diagnostic(sql) ?? client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true, ...options }
+    );
+    const checked = async accountIds => {
+      const found = [];
+      for (const accountId of accountIds) {
+        const before = counts.begins;
+        await reader.changesAfter({ account_id: accountId });
+        if (counts.begins > before) found.push(accountId);
+      }
+      return found;
+    };
+    return { reader, counts, checked };
+  }
+  const scopes = (prefix, count) => Array.from({ length: count }, (_, index) => `${prefix}_${index}`);
+  async function checkTimes(t, groups, until, diagnostic) {
+    const advance = monotonicClock(t);
+    const { checked } = countingReader(diagnostic, emptyFeed);
+    const polls = [];
+    for (const { accounts, start = 0, period, stop = until } of groups) {
+      for (let second = start; second <= stop; second += period) {
+        for (const accountId of accounts) polls.push({ second, accountId });
+      }
+    }
+    polls.sort((left, right) => left.second - right.second);
+    const times = new Map();
+    let elapsed = 0;
+    for (const { second, accountId } of polls) {
+      advance((second - elapsed) * 1_000);
+      elapsed = second;
+      if ((await checked([accountId])).length) times.set(accountId, [...(times.get(accountId) ?? []), second]);
+    }
+    const all = [...times.values()].flat().sort((left, right) => left - right);
+    assert.ok(
+      all.every((second, index) => index < 64 || second - all[index - 64] >= 60),
+      'more than 64 checks ran within one cooldown'
+    );
+    return accountId => times.get(accountId) ?? [];
+  }
+  function assertCheckedRepeatedly(checkedAt, accounts, until, longestWait) {
+    for (const accountId of accounts) {
+      const times = [0, ...checkedAt(accountId), until];
+      const waited = Math.max(...times.slice(1).map((second, index) => second - times[index]));
+      assert.ok(waited <= longestWait, `${accountId} waited ${waited} s, more than ${longestWait} s`);
+    }
+  }
+  const longestWait = (tracked, period) => Math.ceil(tracked / 64) * (60.5 + period);
+  function monotonicClock(t) {
+    let now = Math.ceil(performance.now());
+    t.mock.method(performance, 'now', () => now);
+    return milliseconds => {
+      now += milliseconds;
+    };
+  }
+
   before(async () => {
     const { Pool } = require('pg');
     ledger = require('./helpers/ledger.js');
@@ -467,6 +581,1073 @@ describe('account change feed ordering', { skip }, () => {
       ['rrev_low', 'rrev_high']
     );
     assert.deepEqual(ids(after), ['rrev_low', 'rrev_high']);
+  });
+
+  test('an unrelated open transaction surfaces a snapshot stall for every affected feed', async () => {
+    const accounts = ['acct_snapshot_stall_a', 'acct_snapshot_stall_b'];
+    const observedMetrics = [];
+    const warnings = [];
+    const reader = new ledger.PostgresReportingLedgerStore(pool, {
+      acknowledgeIsolatedDatabase: true,
+      changeFeed: true,
+      snapshotStallThresholdMilliseconds: 0,
+      onSnapshotStallMetric: event => observedMetrics.push(event),
+    });
+    const cursors = await Promise.all(
+      accounts.map(async accountId => (await store.changesAfter({ account_id: accountId })).cursor)
+    );
+    const deploymentCursor = (await store.changesAfter()).cursor;
+    const blocker = await bootstrapPool.connect();
+    const originalWarn = console.warn;
+    try {
+      await blocker.query('BEGIN');
+      const held = await blocker.query('SELECT pg_current_xact_id()::text AS xid');
+      for (const [index, accountId] of accounts.entries()) {
+        await insert(pool, `rrev_snapshot_stall_${index}`, accountId);
+      }
+      console.warn = value => warnings.push(JSON.parse(value));
+      for (const [index, accountId] of accounts.entries()) {
+        const page = await reader.changesAfter({ account_id: accountId, cursor: cursors[index] });
+        assert.deepEqual(ids(page), []);
+        assert.equal(page.cursor, cursors[index]);
+        assert.equal(page.stalled_by_snapshot?.xmin, held.rows[0].xid);
+        assert.equal(page.stalled_by_snapshot?.withheld_count, 1);
+        assert.ok(page.stalled_by_snapshot.xmin_age >= 1);
+        assert.ok(page.stalled_by_snapshot.oldest_withheld_age_seconds >= 0);
+        assert.ok(page.stalled_by_snapshot.holding_transaction_age_seconds >= 0);
+        assert.equal(page.stalled_by_snapshot.backend_xid, held.rows[0].xid);
+        assert.match(page.stalled_by_snapshot.xact_start, /^\d{4}-\d{2}-\d{2}T/);
+      }
+      const deployment = await reader.changesAfter({ cursor: deploymentCursor });
+      assert.deepEqual(ids(deployment), []);
+      assert.equal(deployment.stalled_by_snapshot?.withheld_count, 2);
+      const limitedActivityReader = new ledger.PostgresReportingLedgerStore(
+        {
+          query: (sql, values) => pool.query(sql, values),
+          connect: async () => {
+            const client = await pool.connect();
+            return {
+              query: (sql, values) =>
+                sql.includes('FROM pg_stat_activity')
+                  ? Promise.reject(new Error('pg_stat_activity unavailable'))
+                  : client.query(sql, values),
+              release: () => client.release(),
+            };
+          },
+        },
+        { acknowledgeIsolatedDatabase: true, changeFeed: true }
+      );
+      const fallback = await limitedActivityReader.changesAfter({
+        account_id: accounts[0],
+        cursor: cursors[0],
+      });
+      assert.equal(fallback.stalled_by_snapshot?.xmin, held.rows[0].xid);
+      assert.equal(fallback.stalled_by_snapshot?.holding_transaction_age_seconds, undefined);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].event, 'reporting_change_feed_snapshot_stalled');
+      assert.equal(warnings[0].withheld_count, 1);
+      assert.ok(warnings[0].holding_transaction_age_seconds >= 0);
+      assert.deepEqual(observedMetrics, [{ name: 'reporting_change_feed_snapshot_stalled' }]);
+      await blocker.query('COMMIT');
+      for (const [index, accountId] of accounts.entries()) {
+        const page = await until(
+          () => reader.changesAfter({ account_id: accountId, cursor: cursors[index] }),
+          [`rrev_snapshot_stall_${index}`]
+        );
+        assert.deepEqual(ids(page), [`rrev_snapshot_stall_${index}`]);
+        assert.equal(page.stalled_by_snapshot, undefined);
+      }
+      const drained = await until(
+        () => reader.changesAfter({ cursor: deploymentCursor }),
+        ['rrev_snapshot_stall_0', 'rrev_snapshot_stall_1']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_stall_0', 'rrev_snapshot_stall_1']);
+    } finally {
+      console.warn = originalWarn;
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('a bounded snapshot sample reports a lower bound and drains after the hold', async () => {
+    const accountId = 'acct_snapshot_sample';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    let sampleQueries = 0;
+    let beginCalls = 0;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') beginCalls += 1;
+              if (sql.includes('SELECT COUNT(*)::int AS count')) sampleQueries += 1;
+              return client.query(sql, values);
+            },
+            release: () => client.release(),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await pool.query(
+        `INSERT INTO adcp_reporting_changes (account_id, record_kind, record_id, obligation_id)
+         SELECT $1, 'revision', 'rrev_snapshot_sample_' || number, 'robl_hol_feed'
+           FROM generate_series(1, 129) number`,
+        [accountId]
+      );
+      const stalled = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.deepEqual(ids(stalled), []);
+      assert.equal(stalled.stalled_by_snapshot?.withheld_count, 128);
+      assert.equal(stalled.stalled_by_snapshot?.withheld_count_at_least, true);
+      await insert(pool, 'rrev_snapshot_sample_unrelated', 'acct_snapshot_sample_unrelated');
+      for (let index = 0; index < 5; index += 1) {
+        const repeated = await reader.changesAfter({ account_id: accountId, cursor });
+        assert.deepEqual(ids(repeated), []);
+        assert.equal(repeated.cursor, cursor);
+        assert.equal(repeated.stalled_by_snapshot, undefined);
+      }
+      assert.equal(sampleQueries, 1);
+      assert.equal(beginCalls, 1);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor }),
+        Array.from({ length: 129 }, (_, index) => `rrev_snapshot_sample_${index + 1}`)
+      );
+      assert.equal(drained.records.length, 129);
+      assert.equal(drained.stalled_by_snapshot, undefined);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('concurrent short polls run one snapshot probe per scope', async () => {
+    const accountId = 'acct_snapshot_concurrent_probe';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    let beginCalls = 0;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: async (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') {
+                beginCalls += 1;
+                await new Promise(resolve => setTimeout(resolve, 100));
+              }
+              return client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_concurrent_probe', accountId);
+      const pages = await Promise.all([
+        reader.changesAfter({ account_id: accountId, cursor }),
+        reader.changesAfter({ account_id: accountId, cursor }),
+      ]);
+      assert.equal(beginCalls, 1);
+      assert.deepEqual(
+        pages.map(page => ids(page)),
+        [[], []]
+      );
+      assert.deepEqual(
+        pages.map(page => page.cursor),
+        [cursor, cursor]
+      );
+      assert.equal(pages.filter(page => page.stalled_by_snapshot?.withheld_count === 1).length, 1);
+      assert.equal(pages.filter(page => page.stalled_by_snapshot === undefined).length, 1);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('different account scopes each get a probe', async () => {
+    const accounts = ['acct_snapshot_scope_a', 'acct_snapshot_scope_b'];
+    const cursors = await Promise.all(
+      accounts.map(async accountId => (await store.changesAfter({ account_id: accountId })).cursor)
+    );
+    let beginCalls = 0;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') beginCalls += 1;
+              return client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      for (const [index, accountId] of accounts.entries()) {
+        await insert(pool, `rrev_snapshot_scope_${index}`, accountId);
+      }
+      for (const [index, accountId] of accounts.entries()) {
+        const page = await reader.changesAfter({ account_id: accountId, cursor: cursors[index] });
+        assert.equal(page.stalled_by_snapshot?.withheld_count, 1);
+      }
+      assert.equal(beginCalls, 2);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('a healthy account poll does not starve a stalled account', async () => {
+    const accountId = 'acct_snapshot_after_healthy';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    let beginCalls = 0;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') beginCalls += 1;
+              return client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_after_healthy', accountId);
+      for (let index = 0; index < 3; index += 1) {
+        const healthy = await reader.changesAfter({ account_id: 'acct_snapshot_healthy' });
+        assert.equal(healthy.stalled_by_snapshot, undefined);
+        const stalled = await reader.changesAfter({ account_id: accountId, cursor });
+        if (index === 0) assert.equal(stalled.stalled_by_snapshot?.withheld_count, 1);
+      }
+      assert.equal(beginCalls, 2);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('kind scopes on one account receive independent probes', async () => {
+    const accountId = 'acct_snapshot_kind_scopes';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    let beginCalls = 0;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') beginCalls += 1;
+              return client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_kind_scopes', accountId);
+      const absent = await reader.changesAfter({ account_id: accountId, cursor, kinds: ['adjustment'] });
+      assert.equal(absent.stalled_by_snapshot, undefined);
+      const stalled = await reader.changesAfter({ account_id: accountId, cursor, kinds: ['revision'] });
+      assert.equal(stalled.stalled_by_snapshot?.withheld_count, 1);
+      const repeated = await reader.changesAfter({ account_id: accountId, cursor, kinds: ['revision'] });
+      assert.equal(repeated.stalled_by_snapshot, undefined);
+      assert.equal(beginCalls, 2);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('a persistent snapshot stall is probed again after each minute', async t => {
+    const accountId = 'acct_snapshot_persistent';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    const originalNow = Date.now;
+    const originalWarn = console.warn;
+    let now = originalNow();
+    let beginCalls = 0;
+    const warnings = [];
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => {
+              if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') beginCalls += 1;
+              return client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true, snapshotStallThresholdMilliseconds: 0 }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_persistent', accountId);
+      Date.now = () => now;
+      t.mock.method(performance, 'now', () => now);
+      console.warn = value => warnings.push(JSON.parse(value));
+      for (let minute = 0; minute < 3; minute += 1) {
+        const page = await reader.changesAfter({ account_id: accountId, cursor });
+        assert.deepEqual(ids(page), []);
+        assert.equal(page.stalled_by_snapshot?.withheld_count, 1);
+        now += 61_000;
+      }
+      assert.equal(beginCalls, 3);
+      assert.deepEqual(
+        warnings.map(warning => warning.event),
+        Array(3).fill('reporting_change_feed_snapshot_stalled')
+      );
+    } finally {
+      Date.now = originalNow;
+      console.warn = originalWarn;
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  for (const { outcome, diagnostic } of [...checkOutcomes, deadlineOutcome]) {
+    test(`65 scopes run 64 snapshot checks, then the refused one goes first, when checks ${outcome}`, async t => {
+      const advance = monotonicClock(t);
+      t.mock.method(console, 'warn', () => undefined);
+      const { reader, counts } = countingReader(diagnostic, emptyFeed);
+      const accountIds = scopes(`acct_snapshot_rounds_${outcome}`, 65);
+      const round = async () => {
+        const before = counts.begins;
+        await Promise.all(accountIds.map(accountId => reader.changesAfter({ account_id: accountId })));
+        return counts.begins - before;
+      };
+      assert.equal(await round(), 64);
+      advance(30_000);
+      assert.equal(await round(), 0);
+      advance(31_000);
+      assert.equal(await round(), 64);
+      assert.equal(reader.snapshotStallScopes.keys().next().value, JSON.stringify([accountIds[63], null]));
+    });
+  }
+
+  test('129 scopes polling every 70 s reach the single late scope at 271 s', async t => {
+    const first = scopes('acct_snapshot_first', 64);
+    const second = scopes('acct_snapshot_second', 64);
+    const late = 'acct_snapshot_late';
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: first, period: 70 },
+        { accounts: second, start: 10, period: 70 },
+        { accounts: [late], start: 61, period: 70 },
+      ],
+      3_600
+    );
+    assert.equal(checkedAt(late)[0], 271);
+    assertCheckedRepeatedly(checkedAt, [...first, ...second, late], 3_600, longestWait(129, 70));
+  });
+
+  test('a second batch of 64 scopes is checked at 130 s', async t => {
+    const first = scopes('acct_snapshot_first', 64);
+    const second = scopes('acct_snapshot_second', 64);
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: first, period: 60 },
+        { accounts: second, start: 10, period: 60 },
+      ],
+      3_600
+    );
+    for (const accountId of second) assert.equal(checkedAt(accountId)[0], 130);
+    assertCheckedRepeatedly(checkedAt, [...first, ...second], 3_600, longestWait(128, 60));
+  });
+
+  for (const size of [129, 300, 1_000]) {
+    for (const { outcome, diagnostic } of checkOutcomes) {
+      test(`${size} scopes are each checked repeatedly when checks ${outcome}`, async t => {
+        t.mock.method(console, 'warn', () => undefined);
+        const accounts = scopes(`acct_snapshot_fair_${size}`, size);
+        const groups = [];
+        for (let index = 0; index < size; index += 64) {
+          groups.push({ accounts: accounts.slice(index, index + 64), start: (index / 64) * 13, period: 70 });
+        }
+        const until = 3 * longestWait(size, 70);
+        const checkedAt = await checkTimes(t, groups, until, diagnostic);
+        assertCheckedRepeatedly(checkedAt, accounts, until, longestWait(size, 70));
+      });
+    }
+  }
+
+  test('scopes polling at the same instant are each checked repeatedly', async t => {
+    const accounts = scopes('acct_snapshot_instant', 500);
+    const checkedAt = await checkTimes(t, [{ accounts, period: 60 }], 4_000);
+    assertCheckedRepeatedly(checkedAt, accounts, 4_000, longestWait(500, 60));
+  });
+
+  test('a scope that polls less often than the others is still checked repeatedly', async t => {
+    const busy = scopes('acct_snapshot_busy', 64);
+    const slow = 'acct_snapshot_slow';
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: busy, period: 61 },
+        { accounts: [slow], period: 549 },
+      ],
+      5_490
+    );
+    assertCheckedRepeatedly(checkedAt, [...busy, slow], 5_490, longestWait(65, 549));
+  });
+
+  test('scopes that stop polling hold others back for no more than 10 minutes', async t => {
+    const steady = scopes('acct_snapshot_steady', 64);
+    const departed = scopes('acct_snapshot_departed', 64);
+    const behind = scopes('acct_snapshot_behind', 64);
+    const checkedAt = await checkTimes(
+      t,
+      [
+        { accounts: steady, period: 60 },
+        { accounts: departed, start: 10, stop: 10, period: 60 },
+        { accounts: behind, start: 20, period: 60 },
+      ],
+      1_800
+    );
+    for (const accountId of departed) assert.deepEqual(checkedAt(accountId), []);
+    for (const accountId of behind) assert.equal(checkedAt(accountId)[0], 620);
+    assertCheckedRepeatedly(checkedAt, [...steady, ...behind], 1_800, 600 + longestWait(128, 60));
+  });
+
+  test('persistent scopes are still checked while new scopes keep arriving', async t => {
+    const persistent = scopes('acct_snapshot_persistent_scope', 128);
+    const churn = Array.from({ length: 360 }, (_, wave) => ({
+      accounts: scopes(`acct_snapshot_churn_${wave}`, 4),
+      start: wave * 10,
+      stop: wave * 10,
+      period: 10,
+    }));
+    const checkedAt = await checkTimes(t, [{ accounts: persistent, period: 60 }, ...churn], 3_600);
+    assertCheckedRepeatedly(checkedAt, persistent, 3_600, longestWait(128 + 244, 60));
+  });
+
+  async function checkedPerPass(t, accounts, apart) {
+    const advance = monotonicClock(t);
+    const { checked } = countingReader(undefined, emptyFeed);
+    const passes = [];
+    for (let pass = 0; pass < 3; pass += 1) {
+      passes.push(await checked(accounts));
+      advance(apart);
+    }
+    return passes;
+  }
+
+  test('65 scopes swept in one order more than 10 minutes apart never reach the last one', async t => {
+    const accounts = scopes('acct_snapshot_swept', 65);
+    const first64 = accounts.slice(0, 64);
+    assert.deepEqual(await checkedPerPass(t, accounts, 600_001), [first64, first64, first64]);
+  });
+
+  test('65 scopes swept in one order exactly 10 minutes apart reach the last one', async t => {
+    const accounts = scopes('acct_snapshot_kept', 65);
+    const first64 = accounts.slice(0, 64);
+    const lastTakesATurn = [...accounts.slice(0, 63), accounts[64]];
+    assert.deepEqual(await checkedPerPass(t, accounts, 600_000), [first64, first64, lastTakesATurn]);
+  });
+
+  test('a full page takes no slot and does not keep a scope tracked', async t => {
+    const advance = monotonicClock(t);
+    const { reader, counts, checked } = countingReader(undefined, oneChangeFeed);
+    const fullPage = accountId => reader.changesAfter({ account_id: accountId, limit: 1 });
+    for (const accountId of scopes('acct_snapshot_full', 64)) await fullPage(accountId);
+    assert.equal(counts.begins, 0);
+    assert.equal(reader.snapshotStallScopes.size, 0);
+    assert.equal((await checked(scopes('acct_snapshot_short', 64))).length, 64);
+    assert.deepEqual(await checked(['acct_snapshot_waiting']), []);
+    for (let minute = 0; minute < 11; minute += 1) {
+      advance(60_000);
+      await fullPage('acct_snapshot_waiting');
+    }
+    assert.equal((await checked(scopes('acct_snapshot_next', 64))).length, 64);
+  });
+
+  test('a reader tracks 1,024 scopes and counts a new one it cannot track', async t => {
+    const advance = monotonicClock(t);
+    const metrics = [];
+    const { reader, counts, checked } = countingReader(undefined, emptyFeed, {
+      onSnapshotStallMetric: event => {
+        metrics.push(event.name);
+        throw new Error('metrics unavailable');
+      },
+    });
+    const poll = accountId => reader.changesAfter({ account_id: accountId });
+    await Promise.all(scopes('acct_snapshot_tracked', 1_024).map(poll));
+    assert.equal(counts.begins, 64);
+    assert.deepEqual(metrics, []);
+    advance(61_000);
+    assert.deepEqual((await poll('acct_snapshot_untracked')).records, []);
+    assert.deepEqual(metrics, ['reporting_change_feed_snapshot_scope_untracked']);
+    assert.equal(counts.begins, 64);
+    assert.equal(reader.snapshotStallScopes.size, 1_024);
+    advance(539_000);
+    assert.deepEqual(await checked(['acct_snapshot_untracked']), []);
+    advance(1);
+    assert.deepEqual(await checked(['acct_snapshot_untracked']), ['acct_snapshot_untracked']);
+  });
+
+  test('an overflow scope gets its stall once it has waited longest', async t => {
+    const advance = monotonicClock(t);
+    const { reader, checked } = countingReader();
+    const accountIds = scopes('acct_snapshot_next_turn', 65);
+    const first = accountIds.slice(0, -1);
+    const last = accountIds.at(-1);
+    const cursor = (await store.changesAfter({ account_id: last })).cursor;
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_next_turn', last);
+      const stalls = [];
+      for (let round = 0; round < 3; round += 1) {
+        await checked(first);
+        const page = await reader.changesAfter({ account_id: last, cursor });
+        assert.deepEqual(ids(page), []);
+        assert.equal(page.cursor, cursor);
+        stalls.push(page.stalled_by_snapshot?.withheld_count);
+        advance(61_000);
+      }
+      assert.deepEqual(stalls, [undefined, undefined, 1]);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('a wall clock jump does not reopen a snapshot check', async t => {
+    const { counts, checked } = countingReader();
+    await checked(['acct_snapshot_wall_clock']);
+    const jumped = Date.now() + 3_600_000;
+    t.mock.method(Date, 'now', () => jumped);
+    await checked(['acct_snapshot_wall_clock']);
+    assert.equal(counts.begins, 1);
+  });
+
+  test('a commit between snapshot and count cannot create a false stall', async () => {
+    const accountId = 'acct_snapshot_commit_between_queries';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    const writer = await pool.connect();
+    const originalWarn = console.warn;
+    const warnings = [];
+    const metrics = [];
+    let committed = false;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: async (sql, values) => {
+              if (sql.includes('SELECT COUNT(*)::int AS count') && !committed) {
+                committed = true;
+                await writer.query('COMMIT');
+              }
+              return client.query(sql, values);
+            },
+            release: error => client.release(error),
+          };
+        },
+      },
+      {
+        acknowledgeIsolatedDatabase: true,
+        changeFeed: true,
+        snapshotStallThresholdMilliseconds: 0,
+        onSnapshotStallMetric: event => metrics.push(event),
+      }
+    );
+    try {
+      await writer.query('BEGIN');
+      await insert(writer, 'rrev_snapshot_commit_between_queries', accountId);
+      console.warn = value => warnings.push(JSON.parse(value));
+      const page = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.equal(committed, true);
+      assert.deepEqual(ids(page), []);
+      assert.equal(page.cursor, cursor);
+      assert.equal(page.stalled_by_snapshot, undefined);
+      assert.deepEqual(warnings, []);
+      assert.deepEqual(metrics, []);
+      const delivered = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.deepEqual(ids(delivered), ['rrev_snapshot_commit_between_queries']);
+    } finally {
+      console.warn = originalWarn;
+      await writer.query('ROLLBACK').catch(() => undefined);
+      writer.release();
+    }
+  });
+
+  test('a timed out oldest-row lookup retains xmin age and the page cursor', async () => {
+    const accountId = 'acct_snapshot_timeout';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) =>
+              sql.includes('ORDER BY seq LIMIT 1')
+                ? Promise.reject(Object.assign(new Error('statement timeout'), { code: '57014' }))
+                : client.query(sql, values),
+            release: () => client.release(),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const blocker = await bootstrapPool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_timeout', accountId);
+      const page = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.deepEqual(ids(page), []);
+      assert.equal(page.cursor, cursor);
+      assert.ok(page.stalled_by_snapshot.xmin_age >= 1);
+      assert.equal(page.stalled_by_snapshot.withheld_count, 1);
+      assert.equal(page.stalled_by_snapshot.oldest_withheld_age_seconds, undefined);
+      assert.equal(page.stalled_by_snapshot.snapshot_check_timed_out, true);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor }),
+        ['rrev_snapshot_timeout']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_timeout']);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('the complete snapshot probe deadline preserves a fetched page', async t => {
+    const { Pool } = require('pg');
+    const accountId = 'acct_snapshot_probe_deadline';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    await insert(pool, 'rrev_snapshot_probe_deadline', accountId);
+    for (const mode of ['every_step', 'begin', 'setup', 'rollback']) {
+      const constrainedPool = new Pool({
+        connectionString: DATABASE_URL,
+        options: `-c search_path="${schema}"`,
+        max: 1,
+      });
+      const releaseErrors = [];
+      let beginCalls = 0;
+      const reader = new ledger.PostgresReportingLedgerStore(
+        {
+          query: (sql, values) => constrainedPool.query(sql, values),
+          connect: async () => {
+            const client = await constrainedPool.connect();
+            return {
+              query: async (sql, values) => {
+                if (sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') beginCalls += 1;
+                const diagnostic =
+                  sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' ||
+                  sql === 'ROLLBACK' ||
+                  sql.includes("set_config('statement_timeout'") ||
+                  sql.includes('WITH snapshot AS') ||
+                  sql.includes('SELECT COUNT(*)::int AS count') ||
+                  sql.includes('ORDER BY seq LIMIT 1') ||
+                  sql.includes('FROM pg_stat_activity');
+                if (
+                  (mode === 'every_step' && diagnostic) ||
+                  (mode === 'begin' && sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY') ||
+                  (mode === 'setup' && sql.includes("set_config('statement_timeout'")) ||
+                  (mode === 'rollback' && sql === 'ROLLBACK')
+                ) {
+                  await new Promise(resolve => setTimeout(resolve, mode === 'every_step' ? 180 : 1_000));
+                }
+                return client.query(sql, values);
+              },
+              release: error => {
+                releaseErrors.push(error);
+                client.release(error);
+              },
+            };
+          },
+        },
+        { acknowledgeIsolatedDatabase: true, changeFeed: true }
+      );
+      try {
+        const startedAt = Date.now();
+        const page = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+        const elapsedMilliseconds = Date.now() - startedAt;
+        assert.ok(elapsedMilliseconds < 900, `${mode} took ${elapsedMilliseconds} ms`);
+        assert.deepEqual(ids(page), ['rrev_snapshot_probe_deadline']);
+        assert.notEqual(page.cursor, cursor);
+        assert.equal(page.stalled_by_snapshot, undefined);
+        assert.equal(releaseErrors.length, 1);
+        assert.ok(releaseErrors[0] instanceof Error);
+        if (mode === 'begin') {
+          for (let index = 0; index < 3; index += 1) {
+            const repeated = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+            assert.deepEqual(ids(repeated), ['rrev_snapshot_probe_deadline']);
+            assert.equal(repeated.stalled_by_snapshot, undefined);
+          }
+          assert.equal(beginCalls, 1);
+        }
+        t.diagnostic(`${mode} returned in ${elapsedMilliseconds} ms`);
+      } finally {
+        await constrainedPool.end();
+      }
+    }
+  });
+
+  test('a failed snapshot rollback evicts its client without losing the page', async () => {
+    const { Pool } = require('pg');
+    const accountId = 'acct_snapshot_rollback_failure';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    await insert(pool, 'rrev_snapshot_rollback_failure', accountId);
+    const constrainedPool = new Pool({
+      connectionString: DATABASE_URL,
+      options: `-c search_path="${schema}"`,
+      max: 1,
+    });
+    let probePid;
+    let releaseError;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => constrainedPool.query(sql, values),
+        connect: async () => {
+          const client = await constrainedPool.connect();
+          probePid = client.processID;
+          return {
+            query: (sql, values) =>
+              sql === 'ROLLBACK' ? Promise.reject(new Error('rollback unavailable')) : client.query(sql, values),
+            release: error => {
+              releaseError = error;
+              client.release(error);
+            },
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    try {
+      const page = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+      assert.deepEqual(ids(page), ['rrev_snapshot_rollback_failure']);
+      assert.notEqual(page.cursor, cursor);
+      assert.equal(page.stalled_by_snapshot, undefined);
+      assert.ok(releaseError instanceof Error);
+      const next = await constrainedPool.connect();
+      try {
+        assert.notEqual(next.processID, probePid);
+      } finally {
+        next.release();
+      }
+    } finally {
+      await constrainedPool.end();
+    }
+  });
+
+  test('a count timeout reports a failed check without claiming a stall', async () => {
+    const accountId = 'acct_snapshot_count_timeout';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    await insert(pool, 'rrev_snapshot_count_visible', accountId);
+    const blocker = await bootstrapPool.connect();
+    const originalWarn = console.warn;
+    const warnings = [];
+    const metrics = [];
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) =>
+              sql.includes('SELECT COUNT(*)::int AS count')
+                ? Promise.reject(Object.assign(new Error('statement timeout'), { code: '57014' }))
+                : client.query(sql, values),
+            release: error => client.release(error),
+          };
+        },
+      },
+      {
+        acknowledgeIsolatedDatabase: true,
+        changeFeed: true,
+        snapshotStallThresholdMilliseconds: 0,
+        onSnapshotStallMetric: event => metrics.push(event),
+      }
+    );
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_count_withheld', accountId);
+      console.warn = value => warnings.push(JSON.parse(value));
+      const page = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+      assert.deepEqual(ids(page), ['rrev_snapshot_count_visible']);
+      assert.notEqual(page.cursor, cursor);
+      assert.equal(page.stalled_by_snapshot, undefined);
+      assert.deepEqual(
+        warnings.map(warning => warning.event),
+        ['reporting_change_feed_snapshot_check_failed']
+      );
+      assert.deepEqual(metrics, []);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => store.changesAfter({ account_id: accountId, cursor: page.cursor }),
+        ['rrev_snapshot_count_withheld']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_count_withheld']);
+    } finally {
+      console.warn = originalWarn;
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('telemetry exceptions preserve a partial page and its cursor', async () => {
+    const accountId = 'acct_snapshot_telemetry';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    await insert(pool, 'rrev_snapshot_telemetry_visible', accountId);
+    const blocker = await bootstrapPool.connect();
+    const originalWarn = console.warn;
+    let released = false;
+    let warningAfterRelease = false;
+    let metricAfterRelease = false;
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) => client.query(sql, values),
+            release: error => {
+              released = true;
+              client.release(error);
+            },
+          };
+        },
+      },
+      {
+        acknowledgeIsolatedDatabase: true,
+        changeFeed: true,
+        snapshotStallThresholdMilliseconds: 0,
+        onSnapshotStallMetric: async () => {
+          metricAfterRelease = released;
+          throw new Error('metric sink unavailable');
+        },
+      }
+    );
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_current_xact_id()');
+      await insert(pool, 'rrev_snapshot_telemetry_withheld', accountId);
+      console.warn = () => {
+        warningAfterRelease = released;
+        throw new Error('warning sink unavailable');
+      };
+      const page = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+      assert.deepEqual(ids(page), ['rrev_snapshot_telemetry_visible']);
+      assert.notEqual(page.cursor, cursor);
+      assert.equal(page.stalled_by_snapshot?.withheld_count, 1);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(warningAfterRelease, true);
+      assert.equal(metricAfterRelease, true);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor: page.cursor }),
+        ['rrev_snapshot_telemetry_withheld']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_telemetry_withheld']);
+    } finally {
+      console.warn = originalWarn;
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
+  });
+
+  test('a saturated pool cannot delay a fetched short page behind diagnostic checkout', async t => {
+    const { Pool } = require('pg');
+    const accountId = 'acct_snapshot_saturated_pool';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    await insert(pool, 'rrev_snapshot_saturated_pool', accountId);
+    const constrainedPool = new Pool({
+      connectionString: DATABASE_URL,
+      options: `-c search_path="${schema}"`,
+      max: 1,
+      connectionTimeoutMillis: 5_000,
+    });
+    let horizonReads = 0;
+    let competitor;
+    let queued = false;
+    const query = async (client, sql, values) => {
+      const result = await client.query(sql, values);
+      if (sql.includes('SELECT pruned_through') && ++horizonReads === 2) {
+        competitor = constrainedPool.connect().then(async contender => {
+          try {
+            await new Promise(resolve => setTimeout(resolve, 2_500));
+          } finally {
+            contender.release();
+          }
+        });
+        queued = constrainedPool.waitingCount > 0;
+      }
+      return result;
+    };
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: async (sql, values) => {
+          const client = await constrainedPool.connect();
+          try {
+            return await query(client, sql, values);
+          } finally {
+            client.release();
+          }
+        },
+        connect: async () => {
+          const client = await constrainedPool.connect();
+          return {
+            query: (sql, values) => query(client, sql, values),
+            release: () => client.release(),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    try {
+      const startedAt = Date.now();
+      const page = await reader.changesAfter({ account_id: accountId, cursor, limit: 2 });
+      const elapsedMilliseconds = Date.now() - startedAt;
+      assert.equal(queued, true);
+      assert.ok(elapsedMilliseconds < 1_500, `page took ${elapsedMilliseconds} ms`);
+      t.diagnostic(`short page returned in ${elapsedMilliseconds} ms with a competing checkout queued for 2500 ms`);
+      assert.deepEqual(ids(page), ['rrev_snapshot_saturated_pool']);
+      assert.notEqual(page.cursor, cursor);
+    } finally {
+      if (competitor) await competitor;
+      await constrainedPool.end();
+    }
+  });
+
+  test('a restricted role receives xmin age without hidden activity details', async t => {
+    const privilege = await bootstrapPool.query(
+      'SELECT rolcreaterole OR rolsuper AS can_create FROM pg_roles WHERE rolname = current_user'
+    );
+    if (!privilege.rows[0].can_create) {
+      t.skip('database role cannot create restricted readers');
+      return;
+    }
+    const { Pool } = require('pg');
+    const role = `adcp_snapshot_reader_${process.pid}`;
+    const accountId = 'acct_snapshot_restricted';
+    const cursor = (await store.changesAfter({ account_id: accountId })).cursor;
+    const blocker = await bootstrapPool.connect();
+    let restrictedPool;
+    await bootstrapPool.query(`CREATE ROLE "${role}"`);
+    try {
+      await bootstrapPool.query(`GRANT USAGE ON SCHEMA "${schema}" TO "${role}"`);
+      await bootstrapPool.query(
+        `GRANT SELECT ON "${schema}".adcp_reporting_changes,
+          "${schema}".adcp_reporting_change_horizon,
+          "${schema}".adcp_reporting_change_account_horizon TO "${role}"`
+      );
+      restrictedPool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"`, max: 1 });
+      await restrictedPool.query(`SET ROLE "${role}"`);
+      await blocker.query('BEGIN');
+      const held = await blocker.query('SELECT pg_current_xact_id()::text AS xid');
+      await insert(pool, 'rrev_snapshot_restricted', accountId);
+      const activity = await restrictedPool.query(
+        'SELECT xact_start FROM pg_stat_activity WHERE backend_xid::text = $1',
+        [held.rows[0].xid]
+      );
+      assert.equal(activity.rows[0].xact_start, null);
+      const reader = new ledger.PostgresReportingLedgerStore(restrictedPool, {
+        acknowledgeIsolatedDatabase: true,
+        changeFeed: true,
+      });
+      const page = await reader.changesAfter({ account_id: accountId, cursor });
+      assert.deepEqual(ids(page), []);
+      assert.equal(page.stalled_by_snapshot?.xmin, held.rows[0].xid);
+      assert.ok(page.stalled_by_snapshot.xmin_age >= 1);
+      assert.equal(page.stalled_by_snapshot.holding_transaction_age_seconds, undefined);
+      assert.equal(page.stalled_by_snapshot.backend_xid, undefined);
+      assert.equal(page.stalled_by_snapshot.xact_start, undefined);
+      await blocker.query('COMMIT');
+      const drained = await until(
+        () => reader.changesAfter({ account_id: accountId, cursor }),
+        ['rrev_snapshot_restricted']
+      );
+      assert.deepEqual(ids(drained), ['rrev_snapshot_restricted']);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+      if (restrictedPool) await restrictedPool.end();
+      await bootstrapPool.query(`DROP OWNED BY "${role}"`);
+      await bootstrapPool.query(`DROP ROLE "${role}"`);
+    }
+  });
+
+  test('a failed snapshot check preserves committed page records and warns once', async () => {
+    const accountId = 'acct_snapshot_check_failure';
+    await insert(pool, 'rrev_snapshot_check_failure', accountId);
+    const reader = new ledger.PostgresReportingLedgerStore(
+      {
+        query: (sql, values) => pool.query(sql, values),
+        connect: async () => {
+          const client = await pool.connect();
+          return {
+            query: (sql, values) =>
+              sql.includes('WITH snapshot AS')
+                ? Promise.reject(new Error('snapshot check unavailable'))
+                : client.query(sql, values),
+            release: () => client.release(),
+          };
+        },
+      },
+      { acknowledgeIsolatedDatabase: true, changeFeed: true }
+    );
+    const warnings = [];
+    const originalWarn = console.warn;
+    try {
+      console.warn = value => warnings.push(JSON.parse(value));
+      const page = await reader.changesAfter({ account_id: accountId, limit: 2 });
+      assert.deepEqual(ids(page), ['rrev_snapshot_check_failure']);
+      assert.equal(page.stalled_by_snapshot, undefined);
+      const caughtUp = await reader.changesAfter({ account_id: accountId, cursor: page.cursor });
+      assert.deepEqual(ids(caughtUp), []);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0].event, 'reporting_change_feed_snapshot_check_failed');
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 
   test('a change with a lower xid and a higher seq is returned first, and the held-back one after it', async () => {
@@ -568,6 +1749,10 @@ describe('account change feed ordering', { skip }, () => {
 
   test('a committed prefix is returned and the cursor stops before the first in-flight change', async () => {
     const start = await store.changesAfter({ account_id: account });
+    const reader = new ledger.PostgresReportingLedgerStore(pool, {
+      acknowledgeIsolatedDatabase: true,
+      changeFeed: true,
+    });
     await insert(pool, 'rrev_prefix_a');
     const open = await pool.connect();
     try {
@@ -575,10 +1760,11 @@ describe('account change feed ordering', { skip }, () => {
       await insert(open, 'rrev_prefix_b'); // in flight
       await insert(pool, 'rrev_prefix_c'); // committed after it
       const during = await until(
-        () => store.changesAfter({ account_id: account, cursor: start.cursor }),
+        () => reader.changesAfter({ account_id: account, cursor: start.cursor }),
         ['rrev_prefix_a']
       );
       assert.deepEqual(ids(during), ['rrev_prefix_a'], 'c is not handed out past b');
+      assert.equal(during.stalled_by_snapshot?.withheld_count, 1);
       await open.query('COMMIT');
       const rest = await until(
         () => store.changesAfter({ account_id: account, cursor: during.cursor }),
@@ -1006,7 +2192,16 @@ describe('account change feed ordering', { skip }, () => {
     await pool.query('ANALYZE adcp_reporting_changes');
     const executed = [];
     const spy = {
-      connect: pool.connect.bind(pool),
+      connect: async () => {
+        const client = await pool.connect();
+        return {
+          query: (sql, values) => {
+            executed.push({ sql, values });
+            return client.query(sql, values);
+          },
+          release: () => client.release(),
+        };
+      },
       query: (sql, values) => {
         executed.push({ sql, values });
         return pool.query(sql, values);

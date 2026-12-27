@@ -1,4 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { performance } from 'node:perf_hooks';
+import { isDeepStrictEqual } from 'node:util';
 
 import { canonicalize, DEFAULT_UNKNOWN_ERROR_RECOVERY, getErrorRecovery, type ErrorRecovery } from '@adcp/sdk';
 import type { ReportingAdjustmentReceipt, ReportingMaterialization, ReportingReceipt } from '@adcp/sdk/types';
@@ -26,6 +29,8 @@ import {
   REPORTING_CONSUMER_STATUS_MAX_BYTES,
   REPORTING_LEDGER_AUTHORITY,
   ReportingLedgerSnapshotUnavailableError,
+  ReportingLedgerCapacityError,
+  isReportingLedgerCapacityError,
   ReportingConsumerStatusConflictError,
   ReportingLedgerContinuityError,
   ReportingLedgerLeaseLostError,
@@ -84,6 +89,7 @@ import {
   isLegacyAccountChangeCursor,
   type ReportingChangeKindV1,
   type ReportingChangesPageV1,
+  type ReportingSnapshotStallV1,
 } from './change-feed';
 import {
   claimOn,
@@ -98,6 +104,7 @@ import {
   settleIssueObligationOn,
 } from './issue-events';
 import type { ReportingRowObjectListEntryV1 } from './row-storage-object';
+import { hasEarlierRevisionInSlice } from './revision-slice';
 import {
   ReportingRowStorageV1,
   reportingRowWriteIntentIdV1,
@@ -112,6 +119,10 @@ import {
   type OrphanFenceRow,
   type ReportingOrphanFenceRefusalV1,
 } from './orphan-fence';
+import { countJsonValueMarkers, decodeStoredDocument, encodeGzipDocument } from './snapshot-codec';
+import { snapshotPageKey, snapshotPages, type HeldSnapshot } from './snapshot-page-cache';
+import { snapshotWork } from './snapshot-work-budget';
+import { mutableView, SharedJsonValues } from './snapshot-values';
 
 type QueryResultRow = Record<string, unknown>;
 interface ReportingPgResult<Row extends QueryResultRow> {
@@ -130,13 +141,74 @@ export interface ReportingPgPool {
   connect(): Promise<ReportingPgClient>;
 }
 
-const REPORTING_REVISION_SLICE_HISTORY_TABLE = `
-CREATE TABLE IF NOT EXISTS adcp_reporting_revision_slice_history (
-  slice_key TEXT PRIMARY KEY CHECK (slice_key ~ '^[a-f0-9]{64}$'),
-  slice_identity JSONB NOT NULL,
-  revision_count BIGINT NOT NULL CHECK (revision_count > 0)
-);
-`;
+export type ConfigurationInsertV1 = Omit<
+  ReportingLedgerConfigurationV1,
+  'historyStart' | 'historyStartOrdinal' | 'subscription' | 'owedSet'
+> & {
+  historyStart?: never;
+  historyStartOrdinal?: never;
+  subscription?: never;
+  owedSet?: never;
+};
+
+export interface ConfigurationScopeRequestV1 {
+  accountId: string;
+  deliveryConfigIds: readonly string[];
+  deadline: Date;
+  signal?: AbortSignal;
+}
+
+export interface ConfigurationRecordV1 {
+  configuration_id: string;
+  account_id: string;
+  delivery_config_id: string;
+  delivery_config_version: number;
+  subscription_key: string;
+  semantic_fingerprint: string;
+  history_start: string | null;
+  created_at: string;
+  data: ReportingLedgerConfigurationV1;
+}
+
+export interface ConfigurationReaderV1 {
+  listConfigurations(): Promise<readonly ConfigurationRecordV1[]>;
+}
+
+export interface ConfigurationWorkV1 extends ConfigurationReaderV1 {
+  putConfiguration(input: ConfigurationInsertV1): Promise<{ inserted: boolean; record: ConfigurationRecordV1 }>;
+}
+
+export interface ConfigurationEffectsV1 {
+  accountId: string;
+  deliveryConfigIds: readonly string[];
+  records: readonly ConfigurationRecordV1[];
+}
+
+export interface ConfigurationCommitV1<Value> {
+  outcome: 'committed';
+  value: Value;
+  effects: ConfigurationEffectsV1;
+  cleanup: { outcome: 'released' } | { outcome: 'failed'; cause: unknown; connectionDiscardRequested: true };
+}
+
+export interface ConfigurationScopeStoreV1 {
+  withConfigurationScope<Value>(
+    request: ConfigurationScopeRequestV1,
+    work: (scope: ConfigurationWorkV1) => Promise<Value>,
+    validate: (reader: ConfigurationReaderV1, effects: ConfigurationEffectsV1) => Promise<void>
+  ): Promise<ConfigurationCommitV1<Value>>;
+}
+
+export class ReportingConfigurationCommitUnknownError extends Error {
+  readonly name = 'ReportingConfigurationCommitUnknownError';
+  readonly outcome = 'unknown';
+  readonly effects: ConfigurationEffectsV1;
+
+  constructor(effects: ConfigurationEffectsV1, options: { cause: unknown }) {
+    super('Reporting configuration commit outcome is unknown', options);
+    this.effects = freezeConfigurationEvidence(effects);
+  }
+}
 
 /**
  * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
@@ -236,7 +308,7 @@ CREATE INDEX IF NOT EXISTS adcp_reporting_obligations_account_due
   ON adcp_reporting_obligations (account_id, next_attempt_at, obligation_id)
   WHERE state = 'pending';
 
--- Match live-first claims without sorting the entire pending history backlog.
+-- Index live/history and due filters for reporting claims.
 CREATE INDEX IF NOT EXISTS adcp_reporting_obligations_priority_due
   ON adcp_reporting_obligations ((COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id)
   WHERE state = 'pending';
@@ -269,7 +341,6 @@ CREATE INDEX IF NOT EXISTS adcp_reporting_revisions_obligation
 CREATE INDEX IF NOT EXISTS adcp_reporting_revisions_created
   ON adcp_reporting_revisions (obligation_id, recorded_at);
 
-${REPORTING_REVISION_SLICE_HISTORY_TABLE}
 
 CREATE TABLE IF NOT EXISTS adcp_reporting_adjustments (
   adjustment_id TEXT PRIMARY KEY,
@@ -489,89 +560,83 @@ END
 $tombstone_retry$;
 `.trim();
 
-/**
- * Durable logical-slice commit history used by notification policy.
- *
- * Existing live revisions are exact because obligations retain their frozen
- * scope. A retired configuration with no media-buy set cannot reconstruct its
- * obligation's frozen denominator, so its backfill is deliberately ambiguous
- * and forces later notifications for the otherwise-matching slice. Every
- * commit after this migration records the exact obligation scope before
- * retention can remove it.
- *
- * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
- * @deprecated Applied by the versioned migrations: run `npx adcp-reporting-storage migrate` (or `migrate(pool)`), which records each version and lets `postgresStorage().checkSchema()` refuse a schema that is behind. Kept for one beta.
- */
-export const REPORTING_REVISION_SLICE_HISTORY_MIGRATION = `
-${REPORTING_REVISION_SLICE_HISTORY_TABLE}
+export const REPORTING_REVISION_SLICE_HISTORY_MIGRATION = 'SELECT 1';
 
-WITH slice_commits AS (
-  SELECT jsonb_build_object(
-           'account_id', obligation.account_id,
-           'report_definition_id', obligation.data->>'report_definition_id',
-           'reporting_profile', obligation.data#>>'{contract,reportingProfile}',
-           'media_buy_ids', to_jsonb(media_buy_ids.value),
-           'period', jsonb_build_object(
-             'start', to_char(obligation.period_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-             'end', to_char(obligation.period_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-             'source_timezone', obligation.data#>>'{period,sourceTimezone}'
-           )
-         ) AS slice_identity,
-         count(*)::bigint AS revision_count
-    FROM adcp_reporting_revisions revision
-    JOIN adcp_reporting_obligations obligation ON obligation.obligation_id = revision.obligation_id
-    CROSS JOIN LATERAL (
-      SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
-        FROM jsonb_array_elements_text(obligation.data->'mediaBuyIds') member(value)
-    ) media_buy_ids
-   WHERE obligation.data->>'report_definition_id' IS NOT NULL
-     AND obligation.data#>>'{contract,reportingProfile}' IS NOT NULL
-     AND obligation.data#>>'{period,sourceTimezone}' IS NOT NULL
-   GROUP BY obligation.account_id, obligation.data->>'report_definition_id',
-            obligation.data#>>'{contract,reportingProfile}', media_buy_ids.value,
-            obligation.period_start, obligation.period_end, obligation.data#>>'{period,sourceTimezone}'
-  UNION ALL
-  SELECT jsonb_build_object(
-           'account_id', tombstone.account_id,
-           'report_definition_id', configuration.data->>'report_definition_id',
-           'reporting_profile', configuration.data#>>'{contract,reportingProfile}',
-           'media_buy_ids', CASE
-             WHEN cardinality(media_buy_ids.value) = 0 THEN 'null'::jsonb
-             ELSE to_jsonb(media_buy_ids.value)
-           END,
-           'period', jsonb_build_object(
-             'start', to_char(tombstone.period_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-             'end', to_char(tombstone.period_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-             'source_timezone', configuration.data->>'sourceTimezone'
-           )
-         ) AS slice_identity,
-         tombstone.revision_count::bigint
-    FROM adcp_reporting_obligation_tombstones tombstone
-    JOIN adcp_reporting_configurations configuration
-      ON configuration.configuration_id = tombstone.configuration_id
-    CROSS JOIN LATERAL (
-      SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
-        FROM jsonb_array_elements_text(configuration.data->'mediaBuyIds') member(value)
-    ) media_buy_ids
-   WHERE tombstone.revision_count > 0
-     AND configuration.data->>'report_definition_id' IS NOT NULL
-     AND configuration.data#>>'{contract,reportingProfile}' IS NOT NULL
-     AND configuration.data->>'sourceTimezone' IS NOT NULL
-), retained_history AS (
-  SELECT slice_identity, sum(revision_count)::bigint AS revision_count
-    FROM slice_commits
-   GROUP BY slice_identity
-)
-INSERT INTO adcp_reporting_revision_slice_history (slice_key, slice_identity, revision_count)
-SELECT md5(slice_identity::text) || md5('adcp.reporting.slice:' || slice_identity::text),
-       slice_identity, revision_count
-  FROM retained_history
-ON CONFLICT (slice_key) DO UPDATE
-  SET revision_count = GREATEST(
-    adcp_reporting_revision_slice_history.revision_count,
-    EXCLUDED.revision_count
-  )
-WHERE adcp_reporting_revision_slice_history.slice_identity = EXCLUDED.slice_identity;
+export const REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION = `
+DO $slice_history_trigger$
+DECLARE
+  attempts INTEGER := 0;
+  previous_lock_timeout TEXT := current_setting('lock_timeout');
+BEGIN
+  IF to_regclass('adcp_reporting_revision_slice_history') IS NULL THEN
+    RETURN;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_trigger
+     WHERE tgrelid = to_regclass('adcp_reporting_revisions') AND tgname = 'adcp_reporting_revisions_slice_history'
+  ) THEN
+    RETURN;
+  END IF;
+  PERFORM set_config('lock_timeout', '200ms', true);
+  LOOP
+    BEGIN
+      LOCK TABLE adcp_reporting_revisions IN SHARE ROW EXCLUSIVE MODE;
+      EXIT;
+    EXCEPTION WHEN lock_not_available THEN
+      attempts := attempts + 1;
+      IF attempts >= 150 THEN
+        RAISE;
+      END IF;
+      PERFORM pg_sleep(0.2 + random() * 0.2);
+    END;
+  END LOOP;
+  PERFORM set_config('lock_timeout', previous_lock_timeout, true);
+  IF EXISTS (
+    SELECT 1 FROM pg_trigger
+     WHERE tgrelid = to_regclass('adcp_reporting_revisions') AND tgname = 'adcp_reporting_revisions_slice_history'
+  ) THEN
+    RETURN;
+  END IF;
+  CREATE OR REPLACE FUNCTION adcp_reporting_record_revision_slice() RETURNS trigger
+  LANGUAGE plpgsql SET search_path FROM CURRENT AS $record_slice$
+  BEGIN
+    INSERT INTO adcp_reporting_revision_slice_history AS history (slice_key, slice_identity, revision_count)
+    SELECT md5(slice.identity::text) || md5('adcp.reporting.slice:' || slice.identity::text), slice.identity, 2
+      FROM (
+        SELECT jsonb_build_object(
+                 'account_id', obligation.account_id,
+                 'report_definition_id', obligation.data->>'report_definition_id',
+                 'reporting_profile', obligation.data#>>'{contract,reportingProfile}',
+                 'media_buy_ids', to_jsonb(ARRAY(
+                   SELECT member.value
+                     FROM jsonb_array_elements_text(obligation.data->'mediaBuyIds') member(value)
+                    ORDER BY member.value COLLATE "C"
+                 )),
+                 'period', jsonb_build_object(
+                   'start', to_char(obligation.period_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                   'end', to_char(obligation.period_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                   'source_timezone', obligation.data#>>'{period,sourceTimezone}'
+                 )
+               ) AS identity
+          FROM adcp_reporting_obligations obligation
+         WHERE obligation.obligation_id = NEW.obligation_id
+      ) slice
+    ON CONFLICT (slice_key) DO UPDATE
+      SET revision_count = GREATEST(history.revision_count, 2)
+      WHERE history.slice_identity = EXCLUDED.slice_identity;
+    RETURN NULL;
+  END
+  $record_slice$;
+  CREATE TRIGGER adcp_reporting_revisions_slice_history
+    AFTER INSERT ON adcp_reporting_revisions
+    FOR EACH ROW EXECUTE FUNCTION adcp_reporting_record_revision_slice();
+END
+$slice_history_trigger$;
+`.trim();
+
+export const REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION = `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS adcp_reporting_obligation_tombstones_account_period
+  ON adcp_reporting_obligation_tombstones (account_id, period_start, period_end, obligation_id)
 `.trim();
 
 /**
@@ -633,6 +698,12 @@ const MAX_SNAPSHOT_ITEMS = 10_000;
 // never be a hard error.
 const MAX_LIFECYCLE_RECEIPT_LEAVES = 100_000;
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_EXPANDED_SNAPSHOT_BYTES = 256 * 1024 * 1024;
+const MAX_SINGLE_ROW_EXPANDED_BYTES = 128 * 1024 * 1024;
+const MAX_STORED_ROW_TEXT_BYTES = 2 * MAX_SNAPSHOT_BYTES;
+const MAX_SNAPSHOT_JSON_VALUES = 16 * 1024 * 1024;
+const SNAPSHOT_FETCH_TARGET_BYTES = 4 * 1024 * 1024;
+const SNAPSHOT_FETCH_MAX_ROWS = 128;
 const MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT = 32;
 const MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT = 128 * 1024 * 1024;
 const MAX_CONSUMER_STATUS_BATCHES = 10_000;
@@ -640,9 +711,74 @@ const MAX_CONSUMER_STATUS_STATEMENTS = 100_000;
 const SNAPSHOT_RETENTION_MS = 15 * 60 * 1000;
 const CHECKPOINT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const TERMINAL_REPAIR_SCAN_COOLDOWN_MS = 30_000;
+const INTRADAY_CLAIM_INTERVAL = 5;
+const INTRADAY_FRESHNESS_TURN_INTERVAL = 2;
+/** The producer's default pass length; longer passes repeat the same claim quota. */
+const CLAIM_POSITION_CYCLE = 25;
+const CLAIM_POSITION_TTL_MS = 2 * 60 * 60 * 1_000;
+const CLAIM_POSITION_PRUNE_INTERVAL_MS = 60_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const COMPACT_SNAPSHOT_FORMAT = 'reporting-ledger-obligation-templates-v1';
+const SHARDED_SNAPSHOT_FORMAT = 'reporting-ledger-shards-v1';
+export const REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION = `
+CREATE TABLE IF NOT EXISTS adcp_reporting_snapshot_shards (
+  snapshot_id UUID NOT NULL REFERENCES adcp_reporting_snapshots(snapshot_id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  data JSONB NOT NULL,
+  byte_count BIGINT NOT NULL,
+  PRIMARY KEY (snapshot_id, ordinal)
+)`.trim();
+export const REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION = `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS adcp_reporting_consumer_statuses_snapshot_scope
+  ON adcp_reporting_consumer_statuses (account_id, consumer_id, recorded_at, consumer_status_id)
+`.trim();
+const SNAPSHOT_SHARD_TARGET_BYTES = 4 * 1024 * 1024;
+const SHARDED_SNAPSHOT_FIELDS = [
+  'configurations',
+  'coverageOrdinals',
+  'obligations',
+  'revisions',
+  'adjustments',
+  'managedBindings',
+  'materializations',
+  'materializationHistoryProjection',
+  'materializationProjection',
+  'receipts',
+  'receiptProjection',
+  'adjustmentReceipts',
+  'adjustmentReceiptProjection',
+  'tombstonedAcceptedSubjects',
+  'tombstonedDeliveredRevisionIds',
+  'consumerStatuses',
+  'consumerStatusProjection',
+  'issues',
+] as const;
 
 type JsonRow<T> = QueryResultRow & { data: T };
+type SnapshotReadBudget = { bytes: number; values: SharedJsonValues };
+type SnapshotRowKey = { byte_count: number | string };
+type CompactReportingLedgerSnapshotV1 = {
+  storageFormat: typeof COMPACT_SNAPSHOT_FORMAT;
+  snapshot: Omit<ReportingLedgerSnapshotV1, 'obligations'>;
+  obligationTemplates: Array<Record<string, unknown>>;
+  obligations: Array<{ templateIndex: number; fields: Record<string, unknown> }>;
+};
+type StoredReportingLedgerSnapshotV1 = ReportingLedgerSnapshotV1 | CompactReportingLedgerSnapshotV1;
+type ShardedReportingLedgerSnapshotV1 = {
+  storageFormat: typeof SHARDED_SNAPSHOT_FORMAT;
+  snapshot: Record<string, unknown>;
+  shardCount: number;
+  fields: string[];
+};
+type ReportingLedgerSnapshotShardV1 = {
+  field: (typeof SHARDED_SNAPSHOT_FIELDS)[number];
+  values: unknown[];
+};
+type ReportingLedgerSnapshotDocumentV1 = {
+  root: string;
+  shards: Array<{ data: string; bytes: number }>;
+  bytes: number;
+};
 type StoredConsumerStatusBatchResult = {
   kind: 'recorded' | 'unchanged' | 'failed';
   id: string;
@@ -716,6 +852,10 @@ export interface PostgresReportingLedgerStoreOptions {
    * the same transaction as each record. Required for `changesAfter`.
    */
   changeFeed?: boolean;
+  snapshotStallThresholdMilliseconds?: number;
+  onSnapshotStallMetric?: (event: {
+    name: 'reporting_change_feed_snapshot_stalled' | 'reporting_change_feed_snapshot_scope_untracked';
+  }) => void | Promise<void>;
 }
 
 /** Account publication could not enter its transaction within the configured producer wait. */
@@ -725,6 +865,13 @@ export class ReportingProducerLockContentionError extends Error {
 
 /** Attempts after which a still-failing retirement or sweep is reported as persistent. */
 const REPORTING_PERSISTENT_FAILURE_ATTEMPTS = 5;
+const SNAPSHOT_STALL_SAMPLE_LIMIT = 128;
+const SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS = 60_000;
+const SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS = 250;
+const SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS = 500;
+const SNAPSHOT_STALL_SLOT_LIMIT = 64;
+const SNAPSHOT_STALL_SCOPE_LIMIT = 1_024;
+const SNAPSHOT_STALL_SCOPE_EXPIRY_MILLISECONDS = 600_000;
 
 /**
  * SQL interval for retrying after `attemptsExpr` consecutive failures: one minute, doubling
@@ -777,7 +924,9 @@ export async function sweepExpiredReportingLedgerState(
 /**
  * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
  */
-export class PostgresReportingLedgerStore implements ReportingLedgerStore, ReportingIssueEventStoreV1 {
+export class PostgresReportingLedgerStore
+  implements ReportingLedgerStore, ReportingIssueEventStoreV1, ConfigurationScopeStoreV1
+{
   /**
    * The ledger migrations, which `createReliableReportingService` surfaces as `service.setup.migrations`.
    * The row-storage and change-feed migrations are separate exports, applied when those options are on.
@@ -785,6 +934,8 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   readonly migrations: readonly string[] = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+    REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
+    REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   ]);
   /**
    * This store records issue-lifecycle events and serves them to the issue observer (adcp-client#3648).
@@ -809,8 +960,15 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
   private readonly rowStorage: ReportingRowStorageV1;
   private readonly rowStorageWrites: boolean;
   private readonly changeFeed: boolean;
+  private readonly snapshotStallThresholdMilliseconds: number;
+  private readonly onSnapshotStallMetric?: PostgresReportingLedgerStoreOptions['onSnapshotStallMetric'];
+  private lastSnapshotStallWarningAt = 0;
+  private lastSnapshotStallCheckWarningAt = 0;
+  private readonly snapshotStallScopes = new Map<string, { polledAt: number; slotFreeAt: number }>();
   private readonly producerLockTimeoutMilliseconds: number;
   private readonly terminalRepairScanNotBefore = new Map<string, number>();
+  private readonly claimPositionByOwner = new Map<string, { next: number; updatedAt: number }>();
+  private nextClaimPositionPruneAt = 0;
 
   constructor(
     private readonly pool: ReportingPgPool,
@@ -840,6 +998,12 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
     this.rowStorage = new ReportingRowStorageV1(pool, typeof options.rowStorage === 'object' ? options.rowStorage : {});
     this.rowStorageWrites = options.rowStorage !== undefined && options.rowStorage !== false;
     this.changeFeed = options.changeFeed === true;
+    const snapshotStallThresholdMilliseconds = options.snapshotStallThresholdMilliseconds ?? 60_000;
+    if (!Number.isSafeInteger(snapshotStallThresholdMilliseconds) || snapshotStallThresholdMilliseconds < 0) {
+      throw new RangeError('snapshotStallThresholdMilliseconds must be a non-negative integer');
+    }
+    this.snapshotStallThresholdMilliseconds = snapshotStallThresholdMilliseconds;
+    this.onSnapshotStallMetric = options.onSnapshotStallMetric;
   }
 
   /** Whether this store writes the host change feed (`changeFeed: true`). */
@@ -999,20 +1163,22 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
     };
   }
 
-  async putConfiguration(configuration: ReportingLedgerConfigurationV1) {
-    if (configuration.historyStart !== undefined) {
-      const historyStart = new Date(ReportingInstantV1Schema.parse(configuration.historyStart)).toISOString();
-      const schedule = reportingPeriodSchedule(configuration);
-      if (
-        !Number.isSafeInteger(configuration.historyStartOrdinal) ||
-        schedule.boundary(configuration.historyStartOrdinal!) !== Date.parse(historyStart)
-      ) {
-        throw new TypeError('Reporting historyStart must match its schedule ordinal');
-      }
-      configuration = { ...configuration, historyStart };
-    } else if (configuration.historyStartOrdinal !== undefined) {
-      throw new TypeError('Reporting historyStartOrdinal requires historyStart');
+  withConfigurationScope<Value>(
+    request: ConfigurationScopeRequestV1,
+    work: (scope: ConfigurationWorkV1) => Promise<Value>,
+    validate: (reader: ConfigurationReaderV1, effects: ConfigurationEffectsV1) => Promise<void>
+  ): Promise<ConfigurationCommitV1<Value>> {
+    const enclosing = configurationScopeContext.getStore();
+    if (enclosing) return enclosing.refuse(new Error('Nested reporting configuration scopes are not supported'));
+    try {
+      return new ConfigurationScopeSession(this.pool, request).run(work, validate);
+    } catch (error) {
+      return rejectedConfigurationOperation(error);
     }
+  }
+
+  async putConfiguration(configuration: ReportingLedgerConfigurationV1) {
+    configuration = normalizeConfiguration(configuration);
     return this.transaction(
       async client => {
         await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
@@ -1044,36 +1210,20 @@ export class PostgresReportingLedgerStore implements ReportingLedgerStore, Repor
             generations.rows.map(row => row.data)
           );
         }
-        const inserted = await client.query<JsonRow<ReportingLedgerConfigurationV1>>(
-          `INSERT INTO adcp_reporting_configurations
-           (configuration_id, account_id, delivery_config_id, delivery_config_version,
-            semantic_fingerprint, data, created_at, history_start, subscription_key)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), $7, $8)
-         ON CONFLICT DO NOTHING RETURNING data`,
-          [
-            configuration.configurationId,
-            configuration.account.account_id,
-            configuration.delivery_config_id,
-            configuration.delivery_config_version,
-            configuration.semanticFingerprint,
-            JSON.stringify(configuration),
-            configuration.historyStart ?? null,
-            subscriptionKey,
-          ]
+        const inserted = await insertConfiguration<JsonRow<ReportingLedgerConfigurationV1>>(
+          client,
+          configuration,
+          subscriptionKey,
+          'data'
         );
         const value =
           inserted.rows[0]?.data ??
           (
-            await client.query<JsonRow<ReportingLedgerConfigurationV1>>(
-              `SELECT data FROM adcp_reporting_configurations
-              WHERE account_id = $1 AND delivery_config_id = $2 AND delivery_config_version = $3
-                AND subscription_key = $4`,
-              [
-                configuration.account.account_id,
-                configuration.delivery_config_id,
-                configuration.delivery_config_version,
-                subscriptionKey,
-              ]
+            await findConfigurationGeneration<JsonRow<ReportingLedgerConfigurationV1>>(
+              client,
+              configuration,
+              subscriptionKey,
+              'data'
             )
           ).rows[0]?.data;
         if (!value || value.semanticFingerprint !== configuration.semanticFingerprint) {
@@ -1416,6 +1566,7 @@ ${managedDueArm}       )
     reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
     excludeHistoryOfferingIds?: string[];
+    preferHistory?: boolean;
   }): Promise<ReportingLedgerLeaseV1 | null> {
     positiveInteger(input.leaseMilliseconds, 'leaseMilliseconds');
     if (!Number.isFinite(Date.parse(input.now))) throw new TypeError('now must be an RFC 3339 instant');
@@ -1429,6 +1580,34 @@ ${managedDueArm}       )
       input.excludeConfigurationIds ?? [],
       input.reporting_obligation_id ?? null,
     ];
+    const claimTime = Date.now();
+    if (claimTime >= this.nextClaimPositionPruneAt) {
+      for (const [owner, position] of this.claimPositionByOwner) {
+        if (position.updatedAt + CLAIM_POSITION_TTL_MS <= claimTime) this.claimPositionByOwner.delete(owner);
+      }
+      this.nextClaimPositionPruneAt = claimTime + CLAIM_POSITION_PRUNE_INTERVAL_MS;
+    }
+    let preferIntraday = false;
+    let preferNewestDueIntraday = false;
+    if (!input.preferHistory && !input.configurationId && !input.reporting_obligation_id) {
+      const position = this.claimPositionByOwner.get(input.owner)?.next ?? 0;
+      preferIntraday = position % INTRADAY_CLAIM_INTERVAL === INTRADAY_CLAIM_INTERVAL - 1;
+      preferNewestDueIntraday =
+        preferIntraday && Math.floor(position / INTRADAY_CLAIM_INTERVAL) % INTRADAY_FRESHNESS_TURN_INTERVAL === 0;
+      // The producer uses a fresh owner per pass. Expire short passes and release complete ones.
+      if (position === CLAIM_POSITION_CYCLE - 1) this.claimPositionByOwner.delete(input.owner);
+      else this.claimPositionByOwner.set(input.owner, { next: position + 1, updatedAt: claimTime });
+    }
+    const reportPriority = `CASE WHEN data->'schedule'->>'periodMilliseconds' = '86400000'
+      OR data->>'requiredFinality' = 'official' THEN ${preferIntraday ? 1 : 0} ELSE ${preferIntraday ? 0 : 1} END`;
+    const livePt5m = `data->'schedule'->>'periodMilliseconds' = '300000'
+      AND data->>'requiredFinality' <> 'official'`;
+    const intradayFreshnessOrder = preferNewestDueIntraday
+      ? `CASE WHEN ${livePt5m} THEN 0 ELSE 1 END,
+         CASE WHEN ${livePt5m} THEN period_end END DESC NULLS LAST, `
+      : '';
+    const historyPriority = `(COALESCE(data->>'history', 'false') = 'true')${input.preferHistory ? ' DESC' : ''}`;
+    const claimOrder = `${historyPriority}, ${reportPriority}, ${intradayFreshnessOrder}next_attempt_at, obligation_id`;
     const result = await this.query<
       QueryResultRow & { data: ReportingLedgerObligationV1; lease_generation: string; lease_expires_at: Date }
     >(
@@ -1442,7 +1621,7 @@ ${managedDueArm}       )
             AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
             AND (COALESCE(data->>'history', 'false') <> 'true'
               OR NOT (data->>'offeringId' = ANY($5::text[])))
-          ORDER BY (COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id
+          ORDER BY ${claimOrder}
           FOR UPDATE SKIP LOCKED LIMIT 1
        )
        UPDATE adcp_reporting_obligations obligation
@@ -1489,7 +1668,7 @@ ${managedDueArm}       )
               AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
               AND (COALESCE(data->>'history', 'false') <> 'true'
                 OR NOT (data->>'offeringId' = ANY($5::text[])))
-            ORDER BY (COALESCE(data->>'history', 'false') = 'true'), next_attempt_at, obligation_id
+            ORDER BY ${claimOrder}
             FOR UPDATE SKIP LOCKED LIMIT 1
          )
          UPDATE adcp_reporting_obligations obligation
@@ -1598,7 +1777,10 @@ ${managedDueArm}       )
       revisionLegacyCanonicalDigestReplay,
       async (client, committed) => {
         if (prepared) await this.writePreparedRowSet(client, prepared, upload);
-        const hasEarlierRevisionInSlice = await this.recordRevisionSliceCommit(client, lease.obligation);
+        const earlierRevisionInSlice =
+          !port || revision.finality !== 'snapshot' || revision.binding.rowCount !== 0
+            ? true
+            : await hasEarlierRevisionInSlice(client, lease.obligation, revision.reporting_revision_id);
         await this.appendChange(
           client,
           'revision',
@@ -1610,7 +1792,7 @@ ${managedDueArm}       )
           {
             obligation: lease.obligation,
             revision: withRows(committed, revision.rows),
-            hasEarlierRevisionInSlice,
+            hasEarlierRevisionInSlice: earlierRevisionInSlice,
           },
           client
         );
@@ -1623,66 +1805,6 @@ ${managedDueArm}       )
       true
     );
     return { inserted: result.inserted, value: withRows(result.value, revision.rows) };
-  }
-
-  private async recordRevisionSliceCommit(
-    client: ReportingLedgerTransactionV1,
-    obligation: Readonly<ReportingLedgerObligationV1>
-  ): Promise<boolean> {
-    const history = await client.query<{ revision_count: string; ambiguous_history: boolean }>(
-      `WITH media_buy_ids AS (
-         SELECT COALESCE(array_agg(member.value ORDER BY member.value COLLATE "C"), ARRAY[]::text[]) AS value
-           FROM unnest($4::text[]) member(value)
-       ), identity AS (
-         SELECT jsonb_build_object(
-                  'account_id', $1::text,
-                  'report_definition_id', $2::text,
-                  'reporting_profile', $3::text,
-                  'media_buy_ids', to_jsonb(media_buy_ids.value),
-                  'period', jsonb_build_object(
-                    'start', to_char($5::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                    'end', to_char($6::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-                    'source_timezone', $7::text
-                  )
-                ) AS value
-           FROM media_buy_ids
-       ), committed AS (
-         INSERT INTO adcp_reporting_revision_slice_history (slice_key, slice_identity, revision_count)
-         SELECT md5(value::text) || md5('adcp.reporting.slice:' || value::text), value, 1
-           FROM identity
-         ON CONFLICT (slice_key) DO UPDATE
-           SET revision_count = adcp_reporting_revision_slice_history.revision_count + 1
-         WHERE adcp_reporting_revision_slice_history.slice_identity = EXCLUDED.slice_identity
-         RETURNING revision_count::text
-       )
-       SELECT committed.revision_count,
-              EXISTS (
-                SELECT 1
-                  FROM adcp_reporting_revision_slice_history prior, identity
-                 WHERE prior.slice_key =
-                         md5(jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text) ||
-                         md5(
-                           'adcp.reporting.slice:' ||
-                           jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)::text
-                         )
-                   AND prior.slice_identity = jsonb_set(identity.value, '{media_buy_ids}', 'null'::jsonb)
-              ) AS ambiguous_history
-         FROM committed`,
-      [
-        obligation.account.account_id,
-        obligation.report_definition_id,
-        obligation.contract.reportingProfile,
-        obligation.mediaBuyIds,
-        obligation.period.start,
-        obligation.period.end,
-        obligation.period.sourceTimezone,
-      ]
-    );
-    const revisionCount = history.rows[0]?.revision_count;
-    if (revisionCount === undefined) {
-      throw new Error('Reporting revision slice identity conflicts with committed history');
-    }
-    return BigInt(revisionCount) > 1n || history.rows[0]!.ambiguous_history;
   }
 
   async getRevision(id: string, accountId: string): Promise<ReportingLedgerRevisionV1 | null> {
@@ -2019,7 +2141,7 @@ ${managedDueArm}       )
     // without a cursor begins at it, which is the oldest retained change.
     // `maxSeq` is the highest `seq` pruned for the account, whatever its `xid`:
     // the exact check for a legacy cursor, which has no `xid` to compare.
-    const readHorizon = async (): Promise<Horizon> => {
+    const readHorizon = async (queryable: ReportingPgPool | ReportingPgClient = this.pool): Promise<Horizon> => {
       const row = (
         await this.query<{ xid: string; seq: string; max_seq: string }>(
           account !== null
@@ -2029,7 +2151,8 @@ ${managedDueArm}       )
             : `SELECT pruned_through_xid::text AS xid, pruned_through_seq::text AS seq,
                       pruned_through_seq::text AS max_seq
                  FROM adcp_reporting_change_horizon WHERE singleton`,
-          account !== null ? [account] : []
+          account !== null ? [account] : [],
+          queryable
         )
       ).rows[0];
       return { xid: row?.xid ?? '0', seq: row?.seq ?? '0', maxSeq: row?.max_seq ?? '0' };
@@ -2075,46 +2198,286 @@ ${managedDueArm}       )
     // so the cursor never passes a change that commits late, with no assumption about the lock
     // a writer took or the order it drew `seq` in. The account scan is served by the
     // (account_id, xid, seq) index.
-    const result =
-      account !== null
-        ? await this.query<ChangeRow>(
-            `SELECT ${columns}
+    const client = await this.pool.connect();
+    let page: ReportingChangesPageV1;
+    let stalledBySnapshot: ReportingSnapshotStallV1 | undefined;
+    let snapshotCheckError: unknown;
+    let releaseError: Error | undefined;
+    let scopeUntracked = false;
+    try {
+      const result =
+        account !== null
+          ? await this.query<ChangeRow>(
+              `SELECT ${columns}
                FROM adcp_reporting_changes
               WHERE account_id = $1 AND (xid, seq) > ($2::text::xid8, $3::bigint)
                 AND xid < pg_snapshot_xmin(pg_current_snapshot())
                 AND ($4::text[] IS NULL OR record_kind = ANY($4))
               ORDER BY adcp_reporting_changes.xid, adcp_reporting_changes.seq LIMIT $5`,
-            [account, position.xid, position.seq, kinds, limit]
-          )
-        : await this.query<ChangeRow>(
-            `SELECT ${columns} FROM adcp_reporting_changes
+              [account, position.xid, position.seq, kinds, limit],
+              client
+            )
+          : await this.query<ChangeRow>(
+              `SELECT ${columns} FROM adcp_reporting_changes
               WHERE (xid, seq) > ($1::text::xid8, $2::bigint)
                 AND xid < pg_snapshot_xmin(pg_current_snapshot())
                 AND ($3::text[] IS NULL OR record_kind = ANY($3))
               ORDER BY adcp_reporting_changes.xid, adcp_reporting_changes.seq LIMIT $4`,
-            [position.xid, position.seq, kinds, limit]
-          );
-    // Pruning can commit between the horizon and page queries. Check the
-    // original position again so a missing change cannot become a new cursor.
-    assertRetained(cursor ?? position, await readHorizon());
-    const last = result.rows.at(-1);
-    // A legacy cursor is replaced by its mapped position even on an empty page, so the consumer
-    // saves a cursor in the new format.
-    const next = last
-      ? encodeReportingChangeCursorV1({ v: 1, account, seq: last.seq, xid: last.xid })
-      : cursor && !legacy
-        ? input.cursor!
-        : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
-    return {
-      records: result.rows.map(row => ({
-        kind: row.record_kind,
-        record_id: row.record_id,
-        reporting_obligation_id: row.obligation_id,
-        account_id: row.account_id,
-        recorded_at: row.recorded_at,
-      })),
-      cursor: next,
+              [position.xid, position.seq, kinds, limit],
+              client
+            );
+      // Pruning can commit between the horizon and page queries. Check the
+      // original position again so a missing change cannot become a new cursor.
+      assertRetained(cursor ?? position, await readHorizon(client));
+      const last = result.rows.at(-1);
+      // A legacy cursor is replaced by its mapped position even on an empty page, so the consumer
+      // saves a cursor in the new format.
+      const next = last
+        ? encodeReportingChangeCursorV1({ v: 1, account, seq: last.seq, xid: last.xid })
+        : cursor && !legacy
+          ? input.cursor!
+          : encodeReportingChangeCursorV1({ v: 1, account, seq: position.seq, xid: position.xid });
+      page = {
+        records: result.rows.map(row => ({
+          kind: row.record_kind,
+          record_id: row.record_id,
+          reporting_obligation_id: row.obligation_id,
+          account_id: row.account_id,
+          recorded_at: row.recorded_at,
+        })),
+        cursor: next,
+      };
+      if (result.rows.length < limit) {
+        const scopeKey = JSON.stringify([account, kinds ? [...new Set(kinds)].sort() : null]);
+        const admission = this.reserveSnapshotStallProbe(scopeKey);
+        scopeUntracked = admission === 'untracked';
+        if (admission === 'reserved') {
+          try {
+            const probe = await this.readSnapshotStall(client, account, position, kinds);
+            stalledBySnapshot = probe.stall;
+            snapshotCheckError = probe.error;
+            if (probe.discardClient) releaseError = new Error('Snapshot stall probe did not clean up');
+          } catch (error) {
+            snapshotCheckError = error;
+            releaseError = new Error('Snapshot stall probe did not clean up');
+          } finally {
+            this.finishSnapshotStallProbe(scopeKey);
+          }
+        }
+      }
+      if (stalledBySnapshot) page.stalled_by_snapshot = stalledBySnapshot;
+    } finally {
+      client.release(releaseError);
+    }
+    if (snapshotCheckError !== undefined) {
+      const now = Date.now();
+      if (now - this.lastSnapshotStallCheckWarningAt >= 60_000) {
+        this.lastSnapshotStallCheckWarningAt = now;
+        this.emitSnapshotWarning({
+          event: 'reporting_change_feed_snapshot_check_failed',
+          error: snapshotCheckError instanceof Error ? snapshotCheckError.message : String(snapshotCheckError),
+        });
+      }
+    }
+    if (scopeUntracked) this.emitSnapshotStallMetric('reporting_change_feed_snapshot_scope_untracked');
+    if (stalledBySnapshot) this.warnSnapshotStall(stalledBySnapshot);
+    return page;
+  }
+
+  private reserveSnapshotStallProbe(scopeKey: string): 'reserved' | 'refused' | 'untracked' {
+    const now = performance.now();
+    let scope: { polledAt: number; slotFreeAt: number } | undefined;
+    let occupied = 0;
+    let ahead = 0;
+    for (const [key, entry] of this.snapshotStallScopes) {
+      const holdsSlot = entry.slotFreeAt > now;
+      if (!holdsSlot && now - entry.polledAt > SNAPSHOT_STALL_SCOPE_EXPIRY_MILLISECONDS) {
+        this.snapshotStallScopes.delete(key);
+        continue;
+      }
+      if (holdsSlot) occupied += 1;
+      if (key === scopeKey) scope = entry;
+      else if (!scope && !holdsSlot) ahead += 1;
+    }
+    if (!scope) {
+      if (this.snapshotStallScopes.size >= SNAPSHOT_STALL_SCOPE_LIMIT) return 'untracked';
+      scope = { polledAt: now, slotFreeAt: 0 };
+      this.snapshotStallScopes.set(scopeKey, scope);
+    }
+    scope.polledAt = now;
+    if (scope.slotFreeAt > now || ahead >= SNAPSHOT_STALL_SLOT_LIMIT - occupied) return 'refused';
+    scope.slotFreeAt = Number.POSITIVE_INFINITY;
+    return 'reserved';
+  }
+
+  private finishSnapshotStallProbe(scopeKey: string): void {
+    const scope = this.snapshotStallScopes.get(scopeKey)!;
+    scope.slotFreeAt = performance.now() + SNAPSHOT_STALL_PROBE_INTERVAL_MILLISECONDS;
+    this.snapshotStallScopes.delete(scopeKey);
+    this.snapshotStallScopes.set(scopeKey, scope);
+  }
+
+  private async readSnapshotStall(
+    client: ReportingPgClient,
+    account: string | null,
+    position: { seq: string; xid: string },
+    kinds: ReportingChangeKindV1[] | null
+  ): Promise<{ stall?: ReportingSnapshotStallV1; error?: unknown; discardClient: boolean }> {
+    let timedOut = false;
+    let cleanupFailed = false;
+    const deadlineError = new Error('Snapshot stall probe deadline exceeded');
+    const query = async <Row extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]) => {
+      if (timedOut) throw deadlineError;
+      const result = await client.query<Row>(text, values);
+      if (timedOut) throw deadlineError;
+      return result;
     };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(deadlineError);
+      }, SNAPSHOT_STALL_PROBE_DEADLINE_MILLISECONDS);
+    });
+    const probe = (async (): Promise<ReportingSnapshotStallV1 | undefined> => {
+      try {
+        await query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        await query("SELECT set_config('statement_timeout', $1, true)", [
+          `${SNAPSHOT_STALL_STATEMENT_TIMEOUT_MILLISECONDS}ms`,
+        ]);
+        const snapshot = await query<{ xmin: string; xmin_age: number }>(
+          `WITH snapshot AS (
+         SELECT value, pg_snapshot_xmin(value) AS xmin, pg_snapshot_xmax(value) AS xmax
+           FROM (SELECT pg_current_snapshot() AS value) current_snapshot
+       )
+       SELECT snapshot.xmin::text AS xmin,
+              GREATEST(0, snapshot.xmax::text::numeric - snapshot.xmin::text::numeric)::float8 AS xmin_age
+         FROM snapshot`
+        );
+        const row = snapshot.rows[0];
+        if (!row) return undefined;
+        const stall: ReportingSnapshotStallV1 = {
+          xmin: row.xmin,
+          xmin_age: row.xmin_age,
+        };
+        const params: unknown[] = [position.xid, position.seq, row.xmin];
+        let predicate = `(xid, seq) > ($1::text::xid8, $2::bigint) AND xid >= $3::text::xid8`;
+        if (account !== null) {
+          params.push(account);
+          predicate += ` AND account_id = $${params.length}`;
+        }
+        if (kinds !== null) {
+          params.push(kinds);
+          predicate += ` AND record_kind = ANY($${params.length}::text[])`;
+        }
+        let hasWithheld = false;
+        try {
+          const count = await query<{ count: number }>(
+            `SELECT COUNT(*)::int AS count FROM (
+             SELECT 1 FROM adcp_reporting_changes
+              WHERE ${predicate}
+              ORDER BY xid, seq LIMIT ${SNAPSHOT_STALL_SAMPLE_LIMIT + 1}
+           ) bounded`,
+            params
+          );
+          const observed = count.rows[0]?.count ?? 0;
+          if (observed > 0) {
+            hasWithheld = true;
+            stall.withheld_count = Math.min(observed, SNAPSHOT_STALL_SAMPLE_LIMIT);
+            if (observed > SNAPSHOT_STALL_SAMPLE_LIMIT) stall.withheld_count_at_least = true;
+            const oldest = await query<{ age_seconds: number }>(
+              `SELECT EXTRACT(EPOCH FROM clock_timestamp() - recorded_at)::float8 AS age_seconds
+               FROM adcp_reporting_changes
+              WHERE ${predicate}
+              ORDER BY seq LIMIT 1`,
+              params
+            );
+            if (oldest.rows[0]) stall.oldest_withheld_age_seconds = Math.max(0, oldest.rows[0].age_seconds);
+          }
+        } catch (error) {
+          if (!hasWithheld || (error as { code?: string }).code !== '57014') throw error;
+          stall.snapshot_check_timed_out = true;
+        }
+        if (hasWithheld && !stall.snapshot_check_timed_out) {
+          try {
+            const activity = await query<{
+              backend_xid: string | null;
+              backend_xmin: string | null;
+              xact_start: Date | null;
+              age_seconds: number | null;
+            }>(
+              `SELECT backend_xid::text AS backend_xid, backend_xmin::text AS backend_xmin,
+                  xact_start, EXTRACT(EPOCH FROM clock_timestamp() - xact_start)::float8 AS age_seconds
+             FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (backend_xid::text = (($1::numeric % 4294967296)::bigint)::text
+                OR backend_xmin::text = (($1::numeric % 4294967296)::bigint)::text)
+            ORDER BY xact_start NULLS LAST LIMIT 1`,
+              [row.xmin]
+            );
+            const holder = activity.rows[0];
+            if (holder?.xact_start && holder.age_seconds !== null) {
+              if (holder.backend_xid) stall.backend_xid = holder.backend_xid;
+              if (holder.backend_xmin) stall.backend_xmin = holder.backend_xmin;
+              stall.xact_start = holder.xact_start.toISOString();
+              stall.holding_transaction_age_seconds = Math.max(0, holder.age_seconds);
+            }
+          } catch {
+            stall.holding_transaction_age_seconds = undefined;
+          }
+        }
+        if (timedOut) throw deadlineError;
+        return hasWithheld ? stall : undefined;
+      } finally {
+        if (!timedOut) {
+          try {
+            await client.query('ROLLBACK');
+          } catch (error) {
+            cleanupFailed = true;
+            throw error;
+          }
+        }
+      }
+    })();
+    try {
+      return { stall: await Promise.race([probe, deadline]), discardClient: false };
+    } catch (error) {
+      return { error, discardClient: timedOut || cleanupFailed };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private warnSnapshotStall(stall: ReportingSnapshotStallV1): void {
+    const ageMilliseconds = (stall.holding_transaction_age_seconds ?? stall.oldest_withheld_age_seconds ?? 0) * 1_000;
+    const now = Date.now();
+    if (
+      ageMilliseconds < this.snapshotStallThresholdMilliseconds ||
+      now - this.lastSnapshotStallWarningAt < Math.max(this.snapshotStallThresholdMilliseconds, 60_000)
+    )
+      return;
+    this.lastSnapshotStallWarningAt = now;
+    this.emitSnapshotWarning({ event: 'reporting_change_feed_snapshot_stalled', ...stall });
+    this.emitSnapshotStallMetric('reporting_change_feed_snapshot_stalled');
+  }
+
+  private emitSnapshotStallMetric(
+    name: 'reporting_change_feed_snapshot_stalled' | 'reporting_change_feed_snapshot_scope_untracked'
+  ): void {
+    try {
+      const metric = this.onSnapshotStallMetric?.({ name });
+      if (metric) void Promise.resolve(metric).catch(() => undefined);
+    } catch {
+      return;
+    }
+  }
+
+  private emitSnapshotWarning(event: Record<string, unknown>): void {
+    try {
+      console.warn(JSON.stringify(event));
+    } catch {
+      return;
+    }
   }
 
   /**
@@ -4813,7 +5176,14 @@ ${managedDueArm}       )
     return result.rows.map(row => clone(row.data));
   }
 
-  async createSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1> {
+  async createSnapshot(
+    query: ReportingLedgerSnapshotQueryV1,
+    options?: { signal?: AbortSignal }
+  ): Promise<ReportingLedgerSnapshotV1> {
+    return snapshotWork.run(() => this.buildSnapshot(query), options?.signal);
+  }
+
+  private async buildSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1> {
     // Period checkpoints must start after every writer that could have recorded
     // evidence at or before their cutoff. The short barrier establishes that
     // cutoff; projection then runs without holding the publication lock.
@@ -4821,36 +5191,41 @@ ${managedDueArm}       )
       query.view === 'periods'
         ? await this.transaction(
             async client => {
-              const clock = await client.query<QueryResultRow & { ledger_as_of: Date }>(
-                'SELECT statement_timestamp() AS ledger_as_of'
+              const clock = await client.query<QueryResultRow & { ledger_as_of: string }>(
+                `SELECT ${rfc3339Microseconds('statement_timestamp()')} AS ledger_as_of`
               );
-              return clock.rows[0]!.ledger_as_of.toISOString();
+              return clock.rows[0]!.ledger_as_of;
             },
             { preBeginAdvisoryLock: accountLock(query.account_id) }
           )
         : undefined;
-    const snapshot = await this.transaction(
+    const { snapshot, values, retainedBytes } = await this.transaction(
       async client => {
         const clock = checkpointCutoff
           ? undefined
-          : await client.query<QueryResultRow & { ledger_as_of: Date }>('SELECT statement_timestamp() AS ledger_as_of');
-        const ledgerAsOf = checkpointCutoff ?? clock!.rows[0]!.ledger_as_of.toISOString();
+          : await client.query<QueryResultRow & { ledger_as_of: string }>(
+              `SELECT ${rfc3339Microseconds('statement_timestamp()')} AS ledger_as_of`
+            );
+        const ledgerAsOf = checkpointCutoff ?? clock!.rows[0]!.ledger_as_of;
         const changesAfter = query.changes_after
           ? await this.resolveChangesCheckpoint(client, query, query.changes_after)
           : undefined;
         const managedInstalled = this.managedDelivery && (await this.managedTablesInstalled(client));
+        const values = new SharedJsonValues();
+        const readBudget: SnapshotReadBudget = { bytes: 0, values };
         const configurations = await this.listSnapshotConfigurations(client, query, ledgerAsOf);
         if (configurations.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the configuration limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the configuration limit');
         }
-        let obligations = await this.listSnapshotObligations(client, query, ledgerAsOf, changesAfter);
+        let obligations = await this.listSnapshotObligations(client, query, ledgerAsOf, readBudget, changesAfter);
         if (managedInstalled && changesAfter) {
           const managedChangedIds = await this.listManagedChangedObligationIds(client, query, ledgerAsOf, changesAfter);
           if (managedChangedIds.size) {
             const fullScope = await this.listSnapshotObligations(
               client,
               { ...query, changes_after: undefined, health: undefined },
-              ledgerAsOf
+              ledgerAsOf,
+              { bytes: 0, values: new SharedJsonValues() }
             );
             const byId = new Map(obligations.map(value => [value.reporting_obligation_id, value]));
             for (const obligation of fullScope) {
@@ -4864,9 +5239,6 @@ ${managedDueArm}       )
                 left.reporting_obligation_id.localeCompare(right.reporting_obligation_id)
             );
           }
-        }
-        if (obligations.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
         }
         const frozenCalendarProofRequired = configurations.some(configuration => {
           // Owed-set generations never resolve a period grid.
@@ -4903,12 +5275,10 @@ ${managedDueArm}       )
                       }
                     : {}),
                 },
-                ledgerAsOf
+                ledgerAsOf,
+                { bytes: 0, values: new SharedJsonValues() }
               )
             : obligations;
-        if (coverageObligations.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the coverage item limit');
-        }
         const ledgerCoverage = evaluateReportingLedgerCoverageV1(
           query,
           configurations,
@@ -4920,17 +5290,12 @@ ${managedDueArm}       )
           ledgerAsOf
         );
         let consumerStatuses = query.consumer_id
-          ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, changesAfter, MAX_SNAPSHOT_ITEMS + 1)
+          ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, changesAfter, readBudget)
           : [];
-        if (consumerStatuses.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the consumer status limit');
-        }
-        const consumerStatusProjection = query.consumer_id
-          ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, undefined, MAX_SNAPSHOT_ITEMS + 1)
-          : [];
-        if (consumerStatusProjection.length > MAX_SNAPSHOT_ITEMS) {
-          throw new Error('Reporting ledger snapshot exceeds the consumer status projection limit');
-        }
+        const consumerStatusProjection =
+          query.consumer_id && changesAfter
+            ? await this.listSnapshotConsumerStatuses(client, query, ledgerAsOf, undefined, readBudget)
+            : consumerStatuses;
         const supersededConsumerStatusIds = new Set(
           consumerStatusProjection
             .map(value => value.supersedes_reporting_status_id)
@@ -4947,19 +5312,9 @@ ${managedDueArm}       )
           throw new ReportingLedgerContinuityError('Reporting ledger is missing an elapsed obligation');
         }
         const obligationIds = obligations.map(value => value.reporting_obligation_id);
-        const remaining = MAX_SNAPSHOT_ITEMS - obligations.length;
-        let revisions = await this.listSnapshotRevisions(client, obligationIds, query, ledgerAsOf, remaining + 1);
-        if (revisions.length > remaining) throw new Error('Reporting ledger snapshot exceeds the item limit');
-        const adjustmentCapacity = remaining - revisions.length;
-        let adjustments = await this.listSnapshotAdjustments(client, obligationIds, ledgerAsOf, adjustmentCapacity + 1);
-        if (adjustments.length > adjustmentCapacity) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
-        }
-        const consumerStatusCapacity = adjustmentCapacity - adjustments.length;
-        if (consumerStatuses.length > consumerStatusCapacity) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
-        }
-        let issues = await this.listSnapshotIssues(client, obligationIds, MAX_SNAPSHOT_ITEMS + 1);
+        let revisions = await this.listSnapshotRevisions(client, obligationIds, query, ledgerAsOf, readBudget);
+        let adjustments = await this.listSnapshotAdjustments(client, obligationIds, ledgerAsOf, readBudget);
+        let issues = await this.listSnapshotIssues(client, obligationIds, readBudget);
         const managedBindings = managedInstalled
           ? await this.listSnapshotManagedBindings(
               client,
@@ -4979,9 +5334,13 @@ ${managedDueArm}       )
             : [];
         // Terminal acceptances whose bodies have aged out. The projection
         // needs them or a settled subject reopens the moment retention bites.
-        const tombstonedAcceptedSubjects = managedInstalled
-          ? (await this.listTombstonedAcceptedSubjects(client, query, obligationIds, false, ledgerAsOf)).subjects
-          : [];
+        const acceptedTombstones = managedInstalled
+          ? await this.listTombstonedAcceptedSubjects(client, query, obligationIds, false, ledgerAsOf)
+          : { subjects: [], complete: true };
+        if (!acceptedTombstones.complete) {
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the accepted subject limit');
+        }
+        const tombstonedAcceptedSubjects = acceptedTombstones.subjects;
         // Conclusions survive their evidence: a pruned successful
         // materialization must still read as delivered, or the filtered
         // health path recomputes a settled revision as never delivered.
@@ -5016,21 +5375,17 @@ ${managedDueArm}       )
           receiptProjection.length > MAX_SNAPSHOT_ITEMS ||
           adjustmentReceiptProjection.length > MAX_SNAPSHOT_ITEMS
         ) {
-          throw new Error('Reporting ledger snapshot exceeds the managed projection limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the managed projection limit');
         }
         if (
-          obligations.length +
-            revisions.length +
-            adjustments.length +
-            consumerStatuses.length +
-            materializations.length +
-            receipts.length +
-            adjustmentReceipts.length >
-          MAX_SNAPSHOT_ITEMS
+          managedBindings.length > MAX_SNAPSHOT_ITEMS ||
+          tombstonedDeliveredRevisionIds.length > MAX_SNAPSHOT_ITEMS ||
+          materializations.length > MAX_SNAPSHOT_ITEMS ||
+          receipts.length > MAX_SNAPSHOT_ITEMS ||
+          adjustmentReceipts.length > MAX_SNAPSHOT_ITEMS
         ) {
-          throw new Error('Reporting ledger snapshot exceeds the item limit');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the managed item limit');
         }
-        if (issues.length > MAX_SNAPSHOT_ITEMS) throw new Error('Reporting ledger snapshot exceeds the issue limit');
         // Filter the same composite health that the handler emits so cursor
         // counts and pages remain truthful for both Core and Managed stores.
         if (query.view === 'periods' && query.health) {
@@ -5129,12 +5484,12 @@ ${managedDueArm}       )
           issues = issues.filter(value => accepted.has(value.reporting_obligation_id));
         }
         const changesCheckpoint = randomUUID();
-        const snapshot: ReportingLedgerSnapshotV1 = {
+        const assembled: ReportingLedgerSnapshotV1 = {
           snapshotId: randomUUID(),
           ledgerAsOf,
           changesCheckpoint,
           queryFingerprint: digest(query),
-          query: clone(query),
+          query,
           configurations,
           coverageOrdinals: coverageObligations.map(value => ({
             configurationId: value.configurationId,
@@ -5162,19 +5517,22 @@ ${managedDueArm}       )
           consumerStatusProjection,
           issues,
         };
-        const snapshotJson = JSON.stringify(snapshot);
-        const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
-        if (snapshotBytes > MAX_SNAPSHOT_BYTES) {
-          throw new Error('Reporting ledger snapshot exceeds the byte limit');
+        const snapshot = values.share(assembled);
+        if (values.jsonBytes(snapshot) > MAX_EXPANDED_SNAPSHOT_BYTES) {
+          throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
         }
-        return clone(snapshot);
+        const retainedBytes = values.retainedBytes;
+        values.releaseLookups();
+        return { snapshot, values, retainedBytes };
       },
       { isolation: 'REPEATABLE READ', readOnly: true }
     );
-    if (query.view === 'summary') return snapshot;
-    const snapshotJson = JSON.stringify(snapshot);
-    const snapshotBytes = Buffer.byteLength(snapshotJson, 'utf8');
-    return this.transaction(
+    if (query.view === 'summary') return mutableView(snapshot);
+    const document = await encodeReportingLedgerSnapshot(snapshot, values);
+    if (document.bytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
+      throw snapshotTooLarge('Reporting ledger snapshot exceeds the stored byte limit');
+    }
+    await this.transaction(
       async client => {
         await client.query(
           'DELETE FROM adcp_reporting_snapshots WHERE account_id = $1 AND expires_at <= clock_timestamp()',
@@ -5192,11 +5550,11 @@ ${managedDueArm}       )
           [query.account_id]
         );
         if (Number(active.rows[0]?.count ?? 0) >= MAX_ACTIVE_SNAPSHOTS_PER_ACCOUNT) {
-          throw new Error('Reporting ledger snapshot capacity is exhausted');
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot capacity is exhausted');
         }
         const activeSnapshotBytes = Number(active.rows[0]?.bytes ?? 0);
-        if (activeSnapshotBytes + snapshotBytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
-          throw new Error('Reporting ledger snapshot byte capacity is exhausted');
+        if (activeSnapshotBytes + document.bytes > MAX_ACTIVE_SNAPSHOT_BYTES_PER_ACCOUNT) {
+          throw new ReportingLedgerCapacityError('Reporting ledger snapshot byte capacity is exhausted');
         }
         await client.query(
           `INSERT INTO adcp_reporting_snapshots
@@ -5207,12 +5565,19 @@ ${managedDueArm}       )
             snapshot.snapshotId,
             query.account_id,
             snapshot.queryFingerprint,
-            snapshotJson,
-            snapshotBytes,
+            document.root,
+            document.bytes,
             snapshot.ledgerAsOf,
             SNAPSHOT_RETENTION_MS,
           ]
         );
+        for (const [ordinal, shard] of document.shards.entries()) {
+          await client.query(
+            `INSERT INTO adcp_reporting_snapshot_shards (snapshot_id, ordinal, data, byte_count)
+             VALUES ($1, $2, $3::jsonb, $4)`,
+            [snapshot.snapshotId, ordinal, shard.data, shard.bytes]
+          );
+        }
         if (query.view === 'periods') {
           await client.query(
             `INSERT INTO adcp_reporting_checkpoints
@@ -5228,27 +5593,38 @@ ${managedDueArm}       )
             ]
           );
         }
-        return clone(snapshot);
       },
       { preBeginAdvisoryLock: `adcp-reporting-snapshot:${query.account_id}` }
     );
+    snapshotPages.hold(snapshotPageKey(this.pool, query.account_id, snapshot.snapshotId), { snapshot, retainedBytes });
+    return mutableView(snapshot);
   }
 
   async readSnapshotPage(
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1> {
     positiveInteger(limit, 'limit');
     if (limit > 500) throw new RangeError('limit must not exceed 500');
     if (!UUID_PATTERN.test(snapshotId)) throw new ReportingLedgerSnapshotUnavailableError();
-    const snapshot = await this.one<ReportingLedgerSnapshotV1>(
-      `SELECT data FROM adcp_reporting_snapshots
+    const key = snapshotPageKey(this.pool, account_id, snapshotId);
+    const retained = await this.query(
+      `SELECT 1 FROM adcp_reporting_snapshots
         WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
       [snapshotId, account_id]
     );
-    if (!snapshot) throw new ReportingLedgerSnapshotUnavailableError();
+    if (!retained.rows.length) {
+      snapshotPages.drop(key);
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    const snapshot = await snapshotPages.load(
+      key,
+      abandoned => snapshotWork.run(() => this.loadSnapshot(snapshotId, account_id), abandoned),
+      options?.signal
+    );
     const offset = cursor ? decodeCursor(cursor, snapshot) : 0;
     const items = snapshotItems(snapshot);
     const selected = items.slice(offset, offset + limit);
@@ -5285,7 +5661,7 @@ ${managedDueArm}       )
     const nextOffset = offset + selected.length;
     const hasMore = nextOffset < items.length;
     return {
-      snapshot,
+      snapshot: mutableView(snapshot),
       obligations,
       revisions,
       adjustments,
@@ -5301,19 +5677,90 @@ ${managedDueArm}       )
     };
   }
 
+  private async loadSnapshot(snapshotId: string, account_id: string): Promise<HeldSnapshot> {
+    const values = new SharedJsonValues();
+    const snapshot = await this.transaction(
+      async client => {
+        const root = await client.query<JsonRow<unknown>>(
+          `SELECT CASE WHEN octet_length(data::text) <= $3 THEN data END AS data FROM adcp_reporting_snapshots
+            WHERE snapshot_id = $1 AND account_id = $2 AND expires_at > clock_timestamp()`,
+          [snapshotId, account_id, MAX_STORED_ROW_TEXT_BYTES]
+        );
+        const stored = root.rows[0]?.data;
+        if (isRecord(stored) && stored.storageFormat === SHARDED_SNAPSHOT_FORMAT) {
+          return this.loadShardedSnapshot(
+            client,
+            snapshotId,
+            stored as unknown as ShardedReportingLedgerSnapshotV1,
+            values
+          );
+        }
+        const row = await decodeStoredDocument(stored, {
+          rowBytes: MAX_SNAPSHOT_BYTES,
+          expandedBytes: MAX_SINGLE_ROW_EXPANDED_BYTES,
+          values: MAX_SNAPSHOT_JSON_VALUES,
+        });
+        return expandReportingLedgerSnapshot(
+          row.content as StoredReportingLedgerSnapshotV1,
+          MAX_SNAPSHOT_JSON_VALUES - row.values
+        );
+      },
+      { isolation: 'REPEATABLE READ', readOnly: true }
+    );
+    if (!isReadableSnapshot(snapshot, snapshotId)) throw new ReportingLedgerSnapshotUnavailableError();
+    return { snapshot: values.share(snapshot), retainedBytes: values.retainedBytes };
+  }
+
+  private async loadShardedSnapshot(
+    client: ReportingPgClient,
+    snapshotId: string,
+    root: ShardedReportingLedgerSnapshotV1,
+    values: SharedJsonValues
+  ): Promise<ReportingLedgerSnapshotV1> {
+    const rootJson = Buffer.from(JSON.stringify(root), 'utf8');
+    if (rootJson.byteLength > MAX_SNAPSHOT_BYTES) throw new ReportingLedgerSnapshotUnavailableError();
+    const assembly = shardedSnapshotAssembly(root);
+    let remainingBytes = MAX_EXPANDED_SNAPSHOT_BYTES - rootJson.byteLength;
+    let remainingValues = MAX_SNAPSHOT_JSON_VALUES - 1 - countJsonValueMarkers(rootJson);
+    let ordinal = 0;
+    while (true) {
+      const next = await client.query<JsonRow<unknown> & { ordinal: number }>(
+        `SELECT ordinal, CASE WHEN octet_length(data::text) <= $3 THEN data END AS data
+           FROM adcp_reporting_snapshot_shards
+          WHERE snapshot_id = $1 AND ordinal >= $2 ORDER BY ordinal LIMIT 1`,
+        [snapshotId, ordinal, MAX_STORED_ROW_TEXT_BYTES]
+      );
+      const row = next.rows[0];
+      if (!row) break;
+      if (row.ordinal !== ordinal || ordinal >= root.shardCount) {
+        throw new ReportingLedgerSnapshotUnavailableError();
+      }
+      const shard = await decodeStoredDocument(row.data, {
+        rowBytes: MAX_SNAPSHOT_BYTES,
+        expandedBytes: Math.min(MAX_SNAPSHOT_BYTES, remainingBytes),
+        values: remainingValues,
+      });
+      remainingBytes -= shard.expandedBytes;
+      remainingValues -= shard.values;
+      assembly.add(values.share(shard.content as ReportingLedgerSnapshotShardV1));
+      ordinal++;
+    }
+    if (ordinal !== root.shardCount) throw new ReportingLedgerSnapshotUnavailableError();
+    return assembly.snapshot;
+  }
+
   private async listSnapshotConsumerStatuses(
     client: ReportingPgClient,
     query: ReportingLedgerSnapshotQueryV1,
     ledgerAsOf: string,
     changesAfter: string | undefined,
-    limit: number,
+    budget: SnapshotReadBudget,
     currentOnly = false
   ): Promise<ReportingLedgerConsumerStatementV1[]> {
     const period = reportingLedgerEffectivePeriod(query, ledgerAsOf);
-    const result = await client.query<JsonRow<ReportingLedgerConsumerStatementV1>>(
-      // EXISTS rather than a join: one subscription version owns one generation per resolved
-      // offering, so several visible generations can share a status's (id, version).
-      `SELECT status.data FROM adcp_reporting_consumer_statuses status
+    // EXISTS rather than a join: one subscription version owns one generation per resolved
+    // offering, so several visible generations can share a status's (id, version).
+    const scopeSql = `FROM adcp_reporting_consumer_statuses status
        WHERE status.account_id = $1 AND status.consumer_id = $2
          AND status.recorded_at <= $3
          AND ($4::timestamptz IS NULL OR status.recorded_at > $4)
@@ -5334,33 +5781,65 @@ ${managedDueArm}       )
                 ELSE COALESCE(configuration.data->'owedSet'->'mediaBuyIds', '[]'::jsonb) END) ?| $9::text[])
          )
          AND ($10::text IS NULL OR status.data->>'reporting_revision_id' = $10)
-         AND (NOT $11::boolean OR status.is_current)
-       ORDER BY status.recorded_at, status.consumer_status_id
-       LIMIT $12`,
-      [
-        query.account_id,
-        query.consumer_id,
-        ledgerAsOf,
-        changesAfter ?? null,
-        query.delivery_config_ids ?? null,
-        period.start,
-        period.end,
-        query.feed_purposes ?? null,
-        query.media_buy_ids ?? null,
-        query.reporting_revision_id ?? null,
-        currentOnly,
-        limit,
-        query.subscription_principal?.tenantId ?? null,
-        query.subscription_principal?.principalId ?? null,
-      ]
+         AND (NOT $11::boolean OR status.is_current)`;
+    const scopeParams = [
+      query.account_id,
+      query.consumer_id,
+      ledgerAsOf,
+      changesAfter ?? null,
+      query.delivery_config_ids ?? null,
+      period.start,
+      period.end,
+      query.feed_purposes ?? null,
+      query.media_buy_ids ?? null,
+      query.reporting_revision_id ?? null,
+      currentOnly,
+      SNAPSHOT_FETCH_MAX_ROWS,
+      query.subscription_principal?.tenantId ?? null,
+      query.subscription_principal?.principalId ?? null,
+    ];
+    return collectSnapshotRows<
+      ReportingLedgerConsumerStatementV1,
+      SnapshotRowKey & { consumer_status_id: string; recorded_at: string }
+    >(
+      async cursor => {
+        const result = await client.query<SnapshotRowKey & { consumer_status_id: string; recorded_at: string }>(
+          `WITH keys AS MATERIALIZED (
+              SELECT status.consumer_status_id, status.recorded_at
+                ${scopeSql}
+                AND (status.recorded_at, status.consumer_status_id) > ($15::timestamptz, $16::text)
+              ORDER BY status.recorded_at, status.consumer_status_id
+              LIMIT $12
+            )
+            SELECT keys.consumer_status_id, keys.recorded_at::text AS recorded_at,
+                   octet_length(status.data::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_consumer_statuses status
+                ON status.account_id = $1 AND status.consumer_id = $2
+               AND status.consumer_status_id = keys.consumer_status_id
+             ORDER BY keys.recorded_at, keys.consumer_status_id`,
+          [...scopeParams, cursor?.recorded_at ?? '-infinity', cursor?.consumer_status_id ?? '']
+        );
+        return result.rows;
+      },
+      async keys => {
+        const result = await client.query<JsonRow<ReportingLedgerConsumerStatementV1>>(
+          `SELECT data FROM adcp_reporting_consumer_statuses
+            WHERE account_id = $1 AND consumer_id = $2 AND consumer_status_id = ANY($3::text[])
+            ORDER BY recorded_at, consumer_status_id`,
+          [query.account_id, query.consumer_id, keys.map(key => key.consumer_status_id)]
+        );
+        return result.rows.map(row => row.data);
+      },
+      budget
     );
-    return result.rows.map(row => clone(row.data));
   }
 
   private async listSnapshotObligations(
     client: ReportingPgClient,
     query: ReportingLedgerSnapshotQueryV1,
     ledgerAsOf: string,
+    budget: SnapshotReadBudget,
     changesAfter?: string
   ): Promise<ReportingLedgerObligationV1[]> {
     const defaultPeriod =
@@ -5370,8 +5849,7 @@ ${managedDueArm}       )
             start: new Date(Date.parse(ledgerAsOf) - 24 * 60 * 60 * 1_000).toISOString(),
             end: ledgerAsOf,
           };
-    const result = await client.query<JsonRow<ReportingLedgerObligationV1>>(
-      `SELECT data FROM adcp_reporting_obligations
+    const scopeSql = `FROM adcp_reporting_obligations
         WHERE account_id = $1 AND created_at <= $2
           AND ($3::timestamptz IS NULL OR changed_at > $3 OR EXISTS (
             SELECT 1 FROM adcp_reporting_revisions revision
@@ -5425,26 +5903,57 @@ ${managedDueArm}       )
                AND exact_revision.revision_id = $9 AND exact_revision.recorded_at <= $2
           ))
           AND (NOT (data ? 'subscription')
-            OR (data->'subscription'->>'tenantId' = $12 AND data->'subscription'->>'principalId' = $13))
-        ORDER BY period_start, obligation_id
-        LIMIT $11`,
-      [
-        query.account_id,
-        ledgerAsOf,
-        changesAfter ?? null,
-        query.delivery_config_ids ?? null,
-        query.feed_purposes ?? null,
-        query.media_buy_ids ?? null,
-        query.period?.start ?? defaultPeriod.start,
-        query.period?.end ?? defaultPeriod.end,
-        query.reporting_revision_id ?? null,
-        query.consumer_id ?? null,
-        MAX_SNAPSHOT_ITEMS + 1,
-        query.subscription_principal?.tenantId ?? null,
-        query.subscription_principal?.principalId ?? null,
-      ]
+            OR (data->'subscription'->>'tenantId' = $11 AND data->'subscription'->>'principalId' = $12))`;
+    const scopeParams = [
+      query.account_id,
+      ledgerAsOf,
+      changesAfter ?? null,
+      query.delivery_config_ids ?? null,
+      query.feed_purposes ?? null,
+      query.media_buy_ids ?? null,
+      query.period?.start ?? defaultPeriod.start,
+      query.period?.end ?? defaultPeriod.end,
+      query.reporting_revision_id ?? null,
+      query.consumer_id ?? null,
+      query.subscription_principal?.tenantId ?? null,
+      query.subscription_principal?.principalId ?? null,
+    ];
+    return collectSnapshotRows<
+      ReportingLedgerObligationV1,
+      SnapshotRowKey & {
+        obligation_id: string;
+        period_start: string;
+      }
+    >(
+      async cursor => {
+        const result = await client.query<SnapshotRowKey & { obligation_id: string; period_start: string }>(
+          `WITH keys AS MATERIALIZED (
+              SELECT obligation_id, period_start
+                ${scopeSql}
+                AND (period_start, obligation_id) > ($13::timestamptz, $14::text)
+              ORDER BY period_start, obligation_id
+              LIMIT $15
+            )
+            SELECT keys.obligation_id, keys.period_start::text AS period_start,
+                   octet_length(obligation.data::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_obligations obligation USING (obligation_id)
+             ORDER BY keys.period_start, keys.obligation_id`,
+          [...scopeParams, cursor?.period_start ?? '-infinity', cursor?.obligation_id ?? '', SNAPSHOT_FETCH_MAX_ROWS]
+        );
+        return result.rows;
+      },
+      async keys => {
+        const result = await client.query<JsonRow<ReportingLedgerObligationV1>>(
+          `SELECT data FROM adcp_reporting_obligations
+            WHERE obligation_id = ANY($1::text[])
+            ORDER BY period_start, obligation_id`,
+          [keys.map(key => key.obligation_id)]
+        );
+        return result.rows.map(row => row.data);
+      },
+      budget
     );
-    return result.rows.map(row => row.data);
   }
 
   private async listSnapshotConfigurations(
@@ -5478,15 +5987,15 @@ ${managedDueArm}       )
     checkpointId: string
   ): Promise<string> {
     if (!UUID_PATTERN.test(checkpointId)) throw new ReportingLedgerSnapshotUnavailableError();
-    const result = await client.query<QueryResultRow & { ledger_as_of: Date }>(
-      `SELECT ledger_as_of FROM adcp_reporting_checkpoints
+    const result = await client.query<QueryResultRow & { ledger_as_of: string }>(
+      `SELECT ${rfc3339Microseconds('ledger_as_of')} AS ledger_as_of FROM adcp_reporting_checkpoints
         WHERE checkpoint_id = $1 AND account_id = $2 AND scope_fingerprint = $3
           AND expires_at > clock_timestamp()`,
       [checkpointId, query.account_id, checkpointScopeFingerprint(query)]
     );
     const value = result.rows[0]?.ledger_as_of;
     if (!value) throw new ReportingLedgerSnapshotUnavailableError();
-    return value.toISOString();
+    return value;
   }
 
   private async listSnapshotRevisions(
@@ -5494,51 +6003,176 @@ ${managedDueArm}       )
     obligationIds: string[],
     query: ReportingLedgerSnapshotQueryV1,
     ledgerAsOf: string,
-    limit: number
+    budget: SnapshotReadBudget
   ): Promise<ReportingLedgerRevisionSnapshotV1[]> {
     if (!obligationIds.length) return [];
-    const result = await client.query<JsonRow<ReportingLedgerRevisionSnapshotV1>>(
-      `SELECT data - 'rows' AS data FROM adcp_reporting_revisions
-        WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
-          AND ($3::text IS NULL OR revision_id = $3)
-        ORDER BY obligation_id, revision_number
-        LIMIT $4`,
-      [obligationIds, ledgerAsOf, query.reporting_revision_id ?? null, limit]
+    return collectSnapshotRows<
+      ReportingLedgerRevisionSnapshotV1,
+      SnapshotRowKey & { revision_id: string; obligation_id: string; revision_number: number }
+    >(
+      async cursor => {
+        const result = await client.query<
+          SnapshotRowKey & { revision_id: string; obligation_id: string; revision_number: number }
+        >(
+          `WITH keys AS MATERIALIZED (
+              SELECT revision_id, obligation_id, revision_number
+                FROM adcp_reporting_revisions
+               WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
+                 AND ($3::text IS NULL OR revision_id = $3)
+                 AND (obligation_id, revision_number, revision_id) > ($4::text, $5::integer, $6::text)
+               ORDER BY obligation_id, revision_number, revision_id
+               LIMIT $7
+            )
+            SELECT keys.revision_id, keys.obligation_id, keys.revision_number,
+                   octet_length((revision.data - 'rows')::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_revisions revision USING (revision_id)
+             ORDER BY keys.obligation_id, keys.revision_number, keys.revision_id`,
+          [
+            obligationIds,
+            ledgerAsOf,
+            query.reporting_revision_id ?? null,
+            cursor?.obligation_id ?? '',
+            cursor?.revision_number ?? -1,
+            cursor?.revision_id ?? '',
+            SNAPSHOT_FETCH_MAX_ROWS,
+          ]
+        );
+        return result.rows;
+      },
+      async keys => {
+        const result = await client.query<JsonRow<ReportingLedgerRevisionSnapshotV1>>(
+          `SELECT data - 'rows' AS data FROM adcp_reporting_revisions
+            WHERE revision_id = ANY($1::text[])
+            ORDER BY obligation_id, revision_number, revision_id`,
+          [keys.map(key => key.revision_id)]
+        );
+        return result.rows.map(row => row.data);
+      },
+      budget
     );
-    return result.rows.map(row => row.data);
   }
 
   private async listSnapshotIssues(
     client: ReportingPgClient,
     obligationIds: string[],
-    limit: number
+    budget: SnapshotReadBudget
   ): Promise<ReportingLedgerIssueV1[]> {
     if (!obligationIds.length) return [];
-    const result = await client.query<JsonRow<ReportingLedgerIssueV1>>(
-      `SELECT data FROM adcp_reporting_issues
-        WHERE obligation_id = ANY($1::text[])
-        ORDER BY obligation_id, observed_at, issue_id
-        LIMIT $2`,
-      [obligationIds, limit]
-    );
-    return result.rows.map(row => row.data);
+    const issues: ReportingLedgerIssueV1[] = [];
+    const orderedIds = (
+      await client.query<{ obligation_id: string }>(
+        'SELECT obligation_id FROM unnest($1::text[]) AS ids(obligation_id) ORDER BY obligation_id',
+        [obligationIds]
+      )
+    ).rows.map(row => row.obligation_id);
+    for (let start = 0; start < orderedIds.length; start += SNAPSHOT_FETCH_MAX_ROWS) {
+      const scopedIds = orderedIds.slice(start, start + SNAPSHOT_FETCH_MAX_ROWS);
+      const rows = await collectSnapshotRows<
+        ReportingLedgerIssueV1,
+        SnapshotRowKey & {
+          issue_id: string;
+          obligation_id: string;
+          observed_at: string;
+        }
+      >(
+        async cursor => {
+          const result = await client.query<
+            SnapshotRowKey & {
+              issue_id: string;
+              obligation_id: string;
+              observed_at: string;
+            }
+          >(
+            `WITH keys AS MATERIALIZED (
+              SELECT issue_id, obligation_id, observed_at
+                FROM adcp_reporting_issues
+               WHERE obligation_id = ANY($1::text[])
+                 AND (obligation_id, observed_at, issue_id) > ($2::text, $3::timestamptz, $4::text)
+               ORDER BY obligation_id, observed_at, issue_id
+               LIMIT $5
+            )
+            SELECT keys.issue_id, keys.obligation_id, keys.observed_at::text AS observed_at,
+                   octet_length(issue.data::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_issues issue USING (issue_id)
+             ORDER BY keys.obligation_id, keys.observed_at, keys.issue_id`,
+            [
+              scopedIds,
+              cursor?.obligation_id ?? '',
+              cursor?.observed_at ?? '-infinity',
+              cursor?.issue_id ?? '',
+              SNAPSHOT_FETCH_MAX_ROWS,
+            ]
+          );
+          return result.rows;
+        },
+        async keys => {
+          const result = await client.query<JsonRow<ReportingLedgerIssueV1>>(
+            `SELECT data FROM adcp_reporting_issues
+            WHERE issue_id = ANY($1::text[])
+            ORDER BY obligation_id, observed_at, issue_id`,
+            [keys.map(key => key.issue_id)]
+          );
+          return result.rows.map(row => row.data);
+        },
+        budget
+      );
+      for (const row of rows) issues.push(row);
+    }
+    return issues;
   }
 
   private async listSnapshotAdjustments(
     client: ReportingPgClient,
     obligationIds: string[],
     ledgerAsOf: string,
-    limit: number
+    budget: SnapshotReadBudget
   ): Promise<ReportingLedgerAdjustmentSnapshotV1[]> {
     if (!obligationIds.length) return [];
-    const result = await client.query<JsonRow<ReportingLedgerAdjustmentSnapshotV1>>(
-      `SELECT data - 'rows' AS data FROM adcp_reporting_adjustments
-        WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
-        ORDER BY obligation_id, adjustment_number
-        LIMIT $3`,
-      [obligationIds, ledgerAsOf, limit]
+    return collectSnapshotRows<
+      ReportingLedgerAdjustmentSnapshotV1,
+      SnapshotRowKey & { adjustment_id: string; obligation_id: string; adjustment_number: number }
+    >(
+      async cursor => {
+        const result = await client.query<
+          SnapshotRowKey & { adjustment_id: string; obligation_id: string; adjustment_number: number }
+        >(
+          `WITH keys AS MATERIALIZED (
+              SELECT adjustment_id, obligation_id, adjustment_number
+                FROM adcp_reporting_adjustments
+               WHERE obligation_id = ANY($1::text[]) AND recorded_at <= $2
+                 AND (obligation_id, adjustment_number, adjustment_id) > ($3::text, $4::integer, $5::text)
+               ORDER BY obligation_id, adjustment_number, adjustment_id
+               LIMIT $6
+            )
+            SELECT keys.adjustment_id, keys.obligation_id, keys.adjustment_number,
+                   octet_length((adjustment.data - 'rows')::text) AS byte_count
+              FROM keys
+              JOIN adcp_reporting_adjustments adjustment USING (adjustment_id)
+             ORDER BY keys.obligation_id, keys.adjustment_number, keys.adjustment_id`,
+          [
+            obligationIds,
+            ledgerAsOf,
+            cursor?.obligation_id ?? '',
+            cursor?.adjustment_number ?? -1,
+            cursor?.adjustment_id ?? '',
+            SNAPSHOT_FETCH_MAX_ROWS,
+          ]
+        );
+        return result.rows;
+      },
+      async keys => {
+        const result = await client.query<JsonRow<ReportingLedgerAdjustmentSnapshotV1>>(
+          `SELECT data - 'rows' AS data FROM adcp_reporting_adjustments
+            WHERE adjustment_id = ANY($1::text[])
+            ORDER BY obligation_id, adjustment_number, adjustment_id`,
+          [keys.map(key => key.adjustment_id)]
+        );
+        return result.rows.map(row => row.data);
+      },
+      budget
     );
-    return result.rows.map(row => row.data);
   }
 
   /**
@@ -6489,6 +7123,7 @@ ${managedDueArm}       )
         error instanceof ReportingLedgerIssueIntegrityError ||
         error instanceof ReportingLedgerPeriodRetiredError ||
         error instanceof ReportingLedgerSnapshotUnavailableError ||
+        isReportingLedgerCapacityError(error) ||
         error instanceof ReportingConsumerStatusConflictError ||
         isReportingRowStoreError(error)
       ) {
@@ -6534,13 +7169,875 @@ ${managedDueArm}       )
     }
   }
 
-  private async query<T extends QueryResultRow = QueryResultRow>(sql: string, params?: unknown[]) {
+  private async query<T extends QueryResultRow = QueryResultRow>(
+    sql: string,
+    params?: unknown[],
+    queryable: ReportingPgPool | ReportingPgClient = this.pool
+  ) {
     try {
-      return await this.pool.query<T>(sql, params);
+      return await queryable.query<T>(sql, params);
     } catch (cause) {
       throw new Error('PostgresReportingLedgerStore database operation failed', { cause });
     }
   }
+}
+
+const configurationScopeContext = new AsyncLocalStorage<ConfigurationScopeSession>();
+const CONFIGURATION_TIMEOUT_MAX_MILLISECONDS = 2_147_483_647;
+const CONFIGURATION_EXCLUDED_FIELDS = ['historyStart', 'historyStartOrdinal', 'subscription', 'owedSet'] as const;
+
+function rejectedConfigurationOperation<Value>(cause: unknown): Promise<Value> {
+  const rejected = Promise.reject<Value>(cause);
+  void rejected.catch(() => undefined);
+  return rejected;
+}
+
+function freezeConfigurationEvidence<Value>(value: Value): Value {
+  const detached = clone(value);
+  const freeze = (entry: unknown): void => {
+    if (entry === null || typeof entry !== 'object' || Object.isFrozen(entry)) return;
+    Object.freeze(entry);
+    for (const child of Object.values(entry)) freeze(child);
+  };
+  freeze(detached);
+  return detached;
+}
+
+function configurationIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !value.includes('\0') && isWellFormedUnicodeString(value);
+}
+
+function configurationCommand(result: unknown): string | undefined {
+  try {
+    return isRecord(result) && typeof result.command === 'string' ? result.command : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function configurationColumns(): string {
+  return `configuration_id, account_id, delivery_config_id, delivery_config_version,
+          subscription_key, semantic_fingerprint,
+          ${rfc3339Microseconds('history_start')} AS history_start,
+          ${rfc3339Microseconds('created_at')} AS created_at, data`;
+}
+
+type ConfigurationSql = Pick<ReportingPgClient, 'query'>;
+
+async function insertConfiguration<Row extends QueryResultRow>(
+  client: ConfigurationSql,
+  configuration: ReportingLedgerConfigurationV1,
+  subscriptionKey: string,
+  columns: string
+): Promise<ReportingPgResult<Row>> {
+  return client.query<Row>(
+    `INSERT INTO adcp_reporting_configurations
+           (configuration_id, account_id, delivery_config_id, delivery_config_version,
+            semantic_fingerprint, data, created_at, history_start, subscription_key)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), $7, $8)
+         ON CONFLICT DO NOTHING RETURNING ${columns}`,
+    [
+      configuration.configurationId,
+      configuration.account.account_id,
+      configuration.delivery_config_id,
+      configuration.delivery_config_version,
+      configuration.semanticFingerprint,
+      JSON.stringify(configuration),
+      configuration.historyStart ?? null,
+      subscriptionKey,
+    ]
+  );
+}
+
+async function findConfigurationGeneration<Row extends QueryResultRow>(
+  client: ConfigurationSql,
+  configuration: ReportingLedgerConfigurationV1,
+  subscriptionKey: string,
+  columns: string,
+  lock = false
+): Promise<ReportingPgResult<Row>> {
+  return client.query<Row>(
+    `SELECT ${columns} FROM adcp_reporting_configurations
+              WHERE account_id = $1 AND delivery_config_id = $2 AND delivery_config_version = $3
+                AND subscription_key = $4${lock ? '\n              FOR UPDATE' : ''}`,
+    [
+      configuration.account.account_id,
+      configuration.delivery_config_id,
+      configuration.delivery_config_version,
+      subscriptionKey,
+    ]
+  );
+}
+
+class ConfigurationScopeSession {
+  private readonly accountId: string;
+  private readonly families: readonly string[];
+  private readonly deadline: number;
+  private readonly monotonicDeadline: number;
+  private readonly signal?: AbortSignal;
+  private client?: ReportingPgClient;
+  private closed = false;
+  private transactionStarted = false;
+  private accountLocked = false;
+  private acquisitionUncertain = false;
+  private settingsChanged = false;
+  private settings?: { lock_timeout: string; statement_timeout: string };
+  private failure?: { cause: unknown };
+  private interruption?: Error;
+  private readonly interrupts = new Set<(cause: Error) => void>();
+  private readonly pendingSql = new Set<Promise<unknown>>();
+  private operations: Promise<void> = Promise.resolve();
+  private readonly records = new Map<string, ConfigurationRecordV1>();
+  private readonly capabilities = new Set<{ active: boolean }>();
+  private timer?: ReturnType<typeof setTimeout>;
+  private discardRequested = false;
+  private commitSent = false;
+  private commitEvidence?: string;
+  private committed = false;
+  private readonly onAbort = (): void => {
+    this.interrupt(new Error('Reporting configuration scope was aborted', { cause: this.signal?.reason }));
+  };
+
+  constructor(
+    private readonly pool: ReportingPgPool,
+    request: ConfigurationScopeRequestV1
+  ) {
+    if (!request || !configurationIdentifier(request.accountId)) throw new TypeError('Invalid configuration account');
+    if (!Array.isArray(request.deliveryConfigIds) || !request.deliveryConfigIds.length) {
+      throw new TypeError('Configuration scope requires a nonempty fixed family set');
+    }
+    const families = [...request.deliveryConfigIds];
+    if (families.some(family => !configurationIdentifier(family)) || new Set(families).size !== families.length) {
+      throw new TypeError('Configuration scope families must be distinct nonempty identifiers');
+    }
+    const deadline = request.deadline instanceof Date ? request.deadline.getTime() : NaN;
+    if (!Number.isFinite(deadline) || deadline <= Date.now())
+      throw new RangeError('Configuration deadline has expired');
+    this.accountId = request.accountId;
+    this.families = Object.freeze(families.sort());
+    this.deadline = deadline;
+    this.monotonicDeadline = performance.now() + deadline - Date.now();
+    this.signal = request.signal;
+  }
+
+  refuse<Value>(cause: unknown): Promise<Value> {
+    if (!this.closed) this.failure ??= { cause };
+    return rejectedConfigurationOperation(cause);
+  }
+
+  private remaining(): number {
+    return Math.ceil(Math.min(this.deadline - Date.now(), this.monotonicDeadline - performance.now()));
+  }
+
+  private interrupt(cause: Error): void {
+    this.interruption ??= cause;
+    for (const capability of this.capabilities) capability.active = false;
+    for (const notify of this.interrupts) notify(this.interruption);
+  }
+
+  private armDeadline(): void {
+    const remaining = this.remaining();
+    if (remaining <= 0) {
+      this.interrupt(new Error('Reporting configuration scope deadline exceeded'));
+      return;
+    }
+    this.timer = setTimeout(() => this.armDeadline(), Math.min(remaining, CONFIGURATION_TIMEOUT_MAX_MILLISECONDS));
+  }
+
+  private assertAvailable(cleanup = false): void {
+    if (this.closed && !cleanup) throw new Error('Reporting configuration scope is closed');
+    if (this.remaining() <= 0) throw new Error('Reporting configuration scope deadline exceeded');
+    if (!cleanup && this.signal?.aborted) this.onAbort();
+    if (!cleanup && this.interruption) throw this.interruption;
+    if (!cleanup && this.failure) throw this.failure.cause;
+  }
+
+  private wait<Value>(promise: Promise<Value>, cleanup = false): Promise<Value> {
+    return new Promise<Value>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        this.interrupts.delete(interrupted);
+      };
+      const interrupted = (cause: Error): void => {
+        done();
+        reject(cause);
+      };
+      const expire = (): void => {
+        const remaining = this.remaining();
+        if (remaining <= 0) interrupted(new Error('Reporting configuration scope deadline exceeded'));
+        else timer = setTimeout(expire, Math.min(remaining, CONFIGURATION_TIMEOUT_MAX_MILLISECONDS));
+      };
+      promise.then(
+        value => {
+          done();
+          resolve(value);
+        },
+        cause => {
+          done();
+          reject(cause);
+        }
+      );
+      if (!cleanup) this.interrupts.add(interrupted);
+      expire();
+      if (!cleanup && this.interruption) interrupted(this.interruption);
+    });
+  }
+
+  private async send<Row extends QueryResultRow = QueryResultRow>(
+    sql: string,
+    values?: unknown[],
+    cleanup = false
+  ): Promise<ReportingPgResult<Row>> {
+    this.assertAvailable(cleanup);
+    if (!this.client) throw new Error('Reporting configuration connection is unavailable');
+    if (sql === 'COMMIT') this.commitSent = true;
+    let issued: Promise<ReportingPgResult<Row>>;
+    try {
+      issued = Promise.resolve(this.client.query<Row>(sql, values));
+    } catch (cause) {
+      issued = Promise.reject(cause);
+    }
+    this.pendingSql.add(issued);
+    void issued.then(
+      result => {
+        if (sql === 'COMMIT') this.commitEvidence = configurationCommand(result);
+        this.pendingSql.delete(issued);
+      },
+      () => this.pendingSql.delete(issued)
+    );
+    const result = await this.wait(issued, cleanup);
+    if (sql !== 'COMMIT' && configurationCommand(result) !== sql.trim().split(/\s+/)[0]) {
+      throw new Error('Configuration scope requires PostgreSQL command-completion evidence');
+    }
+    return result;
+  }
+
+  private async enter(): Promise<void> {
+    this.assertAvailable();
+    const opening = this.pool.connect();
+    void opening.then(
+      client => {
+        this.client = client;
+        if (this.closed) {
+          this.discard(new Error('Configuration scope connection arrived after closure'));
+        }
+      },
+      () => undefined
+    );
+    this.client = await this.wait(opening);
+    const settings = await this.send<{ lock_timeout: string; statement_timeout: string }>(
+      "SELECT current_setting('lock_timeout') AS lock_timeout, current_setting('statement_timeout') AS statement_timeout"
+    );
+    const current = settings.rows[0];
+    if (!current || typeof current.lock_timeout !== 'string' || typeof current.statement_timeout !== 'string') {
+      throw new Error('Configuration scope could not retain connection timeout settings');
+    }
+    this.settings = { ...current };
+    this.settingsChanged = true;
+    await this.send("SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $1, false)", [
+      `${Math.min(this.remaining(), CONFIGURATION_TIMEOUT_MAX_MILLISECONDS)}ms`,
+    ]);
+    this.acquisitionUncertain = true;
+    await this.send('SELECT pg_advisory_lock(hashtextextended($1, 0))', [accountLock(this.accountId)]);
+    this.accountLocked = true;
+    this.acquisitionUncertain = false;
+    this.transactionStarted = true;
+    await this.send('BEGIN');
+    for (const family of this.families) {
+      await this.send('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-config:${this.accountId}:${family}`,
+      ]);
+    }
+    await this.read();
+  }
+
+  private admit<Value>(capability: { active: boolean }, capture: () => () => Promise<Value>): Promise<Value> {
+    let operation: () => Promise<Value>;
+    try {
+      if (!capability.active) throw new Error('Reporting configuration capability has expired');
+      this.assertAvailable();
+      operation = capture();
+    } catch (cause) {
+      return this.refuse(cause);
+    }
+    const result = this.operations.then(() => {
+      this.assertAvailable();
+      return operation();
+    });
+    this.operations = result.then(
+      () => undefined,
+      cause => {
+        this.failure ??= { cause };
+      }
+    );
+    return result;
+  }
+
+  private async phase<Value>(
+    callback: (reader: ConfigurationReaderV1 | ConfigurationWorkV1) => Promise<Value>,
+    writable: boolean
+  ): Promise<Value> {
+    const capability = { active: true };
+    this.capabilities.add(capability);
+    const reader: ConfigurationReaderV1 = Object.freeze({
+      listConfigurations: () => this.admit(capability, () => () => this.read()),
+    });
+    const scope: ConfigurationWorkV1 | ConfigurationReaderV1 = writable
+      ? Object.freeze({
+          ...reader,
+          putConfiguration: (input: ConfigurationInsertV1) =>
+            this.admit(capability, () => {
+              const captured = this.capture(input);
+              return () => this.insert(captured);
+            }),
+        })
+      : reader;
+    let callbackResult: Promise<Value>;
+    try {
+      callbackResult = Promise.resolve(configurationScopeContext.run(this, () => callback(scope)));
+    } catch (cause) {
+      callbackResult = Promise.reject(cause);
+    }
+    const settled = callbackResult.then(
+      value => {
+        capability.active = false;
+        return value;
+      },
+      cause => {
+        capability.active = false;
+        this.failure ??= { cause };
+        throw cause;
+      }
+    );
+    try {
+      const value = await this.wait(settled);
+      await this.wait(this.operations);
+      this.assertAvailable();
+      return value;
+    } catch (cause) {
+      capability.active = false;
+      this.failure ??= { cause };
+      try {
+        await this.wait(this.operations);
+      } catch {
+        throw cause;
+      }
+      throw cause;
+    } finally {
+      capability.active = false;
+      this.capabilities.delete(capability);
+    }
+  }
+
+  private capture(input: ConfigurationInsertV1): ConfigurationInsertV1 {
+    if (!isRecord(input) || CONFIGURATION_EXCLUDED_FIELDS.some(field => field in input)) {
+      throw new TypeError('Configuration scope excludes history, subscription and owed-set fields');
+    }
+    const captured = JSON.parse(JSON.stringify(clone(input))) as ConfigurationInsertV1;
+    if (
+      !configurationIdentifier(captured.configurationId) ||
+      captured.account?.account_id !== this.accountId ||
+      !this.families.includes(captured.delivery_config_id) ||
+      !Number.isSafeInteger(captured.delivery_config_version) ||
+      !configurationIdentifier(captured.semanticFingerprint)
+    ) {
+      throw new TypeError('Configuration insert is outside the fixed account/family scope or has invalid identity');
+    }
+    return freezeConfigurationEvidence(captured);
+  }
+
+  private async read(): Promise<readonly ConfigurationRecordV1[]> {
+    const result = await this.send<ConfigurationRecordV1 & QueryResultRow>(
+      `SELECT ${configurationColumns()} FROM adcp_reporting_configurations
+        WHERE account_id = $1 AND delivery_config_id = ANY($2::text[])
+        ORDER BY delivery_config_id, delivery_config_version, subscription_key, configuration_id
+        FOR UPDATE`,
+      [this.accountId, this.families]
+    );
+    return freezeConfigurationEvidence(result.rows);
+  }
+
+  private async insert(
+    configuration: ConfigurationInsertV1
+  ): Promise<{ inserted: boolean; record: ConfigurationRecordV1 }> {
+    const highest = await this.send<{ highest: number | null }>(
+      `SELECT MAX(delivery_config_version)::integer AS highest
+             FROM adcp_reporting_configurations
+            WHERE account_id = $1 AND delivery_config_id = $2 AND subscription_key = ''`,
+      [this.accountId, configuration.delivery_config_id]
+    );
+    if ((highest.rows[0]?.highest ?? -1) > configuration.delivery_config_version) {
+      throw new Error('Reporting configuration version cannot regress');
+    }
+    const sql: ConfigurationSql = {
+      query: <Row extends QueryResultRow>(text: string, values?: unknown[]) => this.send<Row>(text, values),
+    };
+    const inserted = await insertConfiguration<ConfigurationRecordV1 & QueryResultRow>(
+      sql,
+      configuration,
+      '',
+      configurationColumns()
+    );
+    const found = inserted.rows.length
+      ? inserted
+      : await findConfigurationGeneration<ConfigurationRecordV1 & QueryResultRow>(
+          sql,
+          configuration,
+          '',
+          configurationColumns(),
+          true
+        );
+    const record = found.rows[0];
+    if (
+      found.rows.length !== 1 ||
+      !record ||
+      typeof record.created_at !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(record.created_at) ||
+      !isDeepStrictEqual(record, {
+        configuration_id: configuration.configurationId,
+        account_id: this.accountId,
+        delivery_config_id: configuration.delivery_config_id,
+        delivery_config_version: configuration.delivery_config_version,
+        subscription_key: '',
+        semantic_fingerprint: configuration.semanticFingerprint,
+        history_start: null,
+        created_at: record.created_at,
+        data: configuration,
+      })
+    ) {
+      throw new Error('Immutable reporting configuration identity names different complete content');
+    }
+    const prior = this.records.get(record.configuration_id);
+    if (prior && !isDeepStrictEqual(prior, record)) throw new Error('Configuration effect changed within its scope');
+    this.records.set(record.configuration_id, freezeConfigurationEvidence(record));
+    return { inserted: inserted.rowCount === 1, record: freezeConfigurationEvidence(record) };
+  }
+
+  private effects(): ConfigurationEffectsV1 {
+    return freezeConfigurationEvidence({
+      accountId: this.accountId,
+      deliveryConfigIds: this.families,
+      records: [...this.records.values()].sort((a, b) =>
+        a.configuration_id < b.configuration_id ? -1 : a.configuration_id > b.configuration_id ? 1 : 0
+      ),
+    });
+  }
+
+  private async verify(effects: ConfigurationEffectsV1): Promise<void> {
+    const current = await this.read();
+    for (const expected of effects.records) {
+      const matches = current.filter(record => record.configuration_id === expected.configuration_id);
+      if (matches.length !== 1 || !isDeepStrictEqual(matches[0], expected)) {
+        throw new Error('Reporting configuration complete effect evidence changed');
+      }
+    }
+  }
+
+  private discard(cause: unknown): unknown {
+    if (!this.client || this.discardRequested) return cause;
+    this.discardRequested = true;
+    const client = this.client;
+    const error = cause instanceof Error ? cause : new Error('Reporting configuration connection discarded', { cause });
+    if (this.pendingSql.size) {
+      void Promise.allSettled([...this.pendingSql]).then(() => {
+        try {
+          client.release(error);
+        } catch {
+          return;
+        }
+      });
+      return new Error('Configuration connection quarantined until outstanding SQL settles; discard requested', {
+        cause: error,
+      });
+    }
+    try {
+      client.release(error);
+      return cause;
+    } catch (releaseCause) {
+      return new AggregateError([cause, releaseCause], 'Configuration connection discard failed', { cause });
+    }
+  }
+
+  private async cleanup(): Promise<ConfigurationCommitV1<unknown>['cleanup']> {
+    if (!this.client) return { outcome: 'released' };
+    try {
+      if (this.pendingSql.size || this.acquisitionUncertain) {
+        throw new Error('Reporting configuration connection state is uncertain');
+      }
+      if (this.transactionStarted) {
+        await this.send('ROLLBACK', undefined, true);
+        this.transactionStarted = false;
+      }
+      if (this.accountLocked) {
+        const unlocked = await this.send<{ unlocked: boolean }>(
+          'SELECT pg_advisory_unlock(hashtextextended($1, 0)) AS unlocked',
+          [accountLock(this.accountId)],
+          true
+        );
+        if (unlocked.rows[0]?.unlocked !== true) throw new Error('Configuration account unlock was not confirmed');
+        this.accountLocked = false;
+      }
+      if (this.settingsChanged) {
+        if (!this.settings) throw new Error('Configuration timeout restoration has no saved settings');
+        await this.send(
+          "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+          [this.settings.lock_timeout, this.settings.statement_timeout],
+          true
+        );
+        this.settingsChanged = false;
+      }
+      this.client.release();
+      return { outcome: 'released' };
+    } catch (cause) {
+      return { outcome: 'failed', cause: this.discard(cause), connectionDiscardRequested: true };
+    }
+  }
+
+  async run<Value>(
+    work: (scope: ConfigurationWorkV1) => Promise<Value>,
+    validate: (reader: ConfigurationReaderV1, effects: ConfigurationEffectsV1) => Promise<void>
+  ): Promise<ConfigurationCommitV1<Value>> {
+    let effects = this.effects();
+    let value: Value;
+    this.signal?.addEventListener('abort', this.onAbort, { once: true });
+    this.armDeadline();
+    try {
+      if (typeof work !== 'function' || typeof validate !== 'function') {
+        throw new TypeError('Configuration scope requires work and final validation callbacks');
+      }
+      await this.enter();
+      value = await this.phase(scope => work(scope as ConfigurationWorkV1), true);
+      effects = this.effects();
+      await this.verify(effects);
+      await this.phase(reader => validate(reader, freezeConfigurationEvidence(effects)), false);
+      await this.verify(effects);
+      this.assertAvailable();
+      try {
+        await this.send('COMMIT');
+      } catch (cause) {
+        if (this.commitEvidence !== 'COMMIT' && this.commitEvidence !== 'ROLLBACK') throw cause;
+      }
+      if (this.commitEvidence === 'COMMIT') {
+        this.committed = true;
+        this.transactionStarted = false;
+      } else if (this.commitEvidence === 'ROLLBACK') {
+        this.transactionStarted = false;
+        throw new Error('PostgreSQL rolled back the configuration transaction instead of committing');
+      } else {
+        throw new Error('Configuration COMMIT has no decisive command-completion evidence');
+      }
+      this.closed = true;
+      return { outcome: 'committed', value, effects, cleanup: await this.cleanup() };
+    } catch (cause) {
+      for (const capability of this.capabilities) capability.active = false;
+      this.closed = true;
+      if (this.commitSent && !this.committed && this.commitEvidence !== 'ROLLBACK') {
+        throw new ReportingConfigurationCommitUnknownError(effects, { cause: this.discard(cause) });
+      }
+      const cleanup = await this.cleanup();
+      if (cleanup.outcome === 'failed') {
+        throw new AggregateError([cause, cleanup.cause], 'Reporting configuration scope failed during cleanup', {
+          cause,
+        });
+      }
+      throw cause;
+    } finally {
+      this.closed = true;
+      if (this.timer !== undefined) clearTimeout(this.timer);
+      this.signal?.removeEventListener('abort', this.onAbort);
+      this.interrupts.clear();
+    }
+  }
+}
+
+function normalizeConfiguration(configuration: ReportingLedgerConfigurationV1): ReportingLedgerConfigurationV1 {
+  if (configuration.historyStart !== undefined) {
+    const historyStart = new Date(ReportingInstantV1Schema.parse(configuration.historyStart)).toISOString();
+    const schedule = reportingPeriodSchedule(configuration);
+    if (
+      !Number.isSafeInteger(configuration.historyStartOrdinal) ||
+      schedule.boundary(configuration.historyStartOrdinal!) !== Date.parse(historyStart)
+    ) {
+      throw new TypeError('Reporting historyStart must match its schedule ordinal');
+    }
+    configuration = { ...configuration, historyStart };
+  } else if (configuration.historyStartOrdinal !== undefined) {
+    throw new TypeError('Reporting historyStartOrdinal requires historyStart');
+  }
+  return configuration;
+}
+
+async function collectSnapshotRows<Row, Key extends SnapshotRowKey>(
+  readKeys: (cursor?: Key) => Promise<Key[]>,
+  readRows: (keys: Key[]) => Promise<Row[]>,
+  budget: SnapshotReadBudget
+): Promise<Row[]> {
+  const collected: Row[] = [];
+  let cursor: Key | undefined;
+  let pending: Key[] = [];
+  while (true) {
+    if (!pending.length) {
+      pending = await readKeys(cursor);
+      if (!pending.length) return collected;
+    }
+    const selected: Key[] = [];
+    let selectedBytes = 0;
+    for (const key of pending) {
+      const bytes = Number(key.byte_count);
+      if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_SNAPSHOT_BYTES) {
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
+      }
+      if (selected.length && selectedBytes + bytes > SNAPSHOT_FETCH_TARGET_BYTES) break;
+      if (budget.bytes + selectedBytes + bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+        throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
+      }
+      selected.push(key);
+      selectedBytes += bytes;
+    }
+    pending = pending.slice(selected.length);
+    const rows = (await readRows(selected)).map(row => budget.values.share(row));
+    if (rows.length !== selected.length) throw new ReportingLedgerSnapshotUnavailableError();
+    const actualBytes = rows.reduce((sum, row) => sum + budget.values.jsonBytes(row), 0);
+    budget.bytes += Math.max(selectedBytes, actualBytes);
+    if (budget.bytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+      throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
+    }
+    collected.push(...rows);
+    cursor = selected[selected.length - 1];
+  }
+}
+
+function snapshotTooLarge(message: string): ReportingLedgerCapacityError {
+  return new ReportingLedgerCapacityError(message, { snapshotTooLarge: true });
+}
+
+async function encodeReportingLedgerSnapshot(
+  snapshot: ReportingLedgerSnapshotV1,
+  values: SharedJsonValues
+): Promise<ReportingLedgerSnapshotDocumentV1> {
+  const compact = compactReportingLedgerSnapshot(snapshot);
+  const single = await encodeGzipDocument(compact, {
+    documentBytes: MAX_SNAPSHOT_BYTES,
+    expandedBytes: MAX_SINGLE_ROW_EXPANDED_BYTES,
+  });
+  if (!single) return shardReportingLedgerSnapshot(snapshot, values);
+  assertReadableValueCount(single.values + templatedValueCount(compact));
+  return { root: single.document, shards: [], bytes: single.bytes };
+}
+
+async function shardReportingLedgerSnapshot(
+  snapshot: ReportingLedgerSnapshotV1,
+  values: SharedJsonValues
+): Promise<ReportingLedgerSnapshotDocumentV1> {
+  const metadata = { ...snapshot } as Record<string, unknown>;
+  const groups: ReportingLedgerSnapshotShardV1[] = [];
+  const fields: string[] = [];
+  for (const field of SHARDED_SNAPSHOT_FIELDS) {
+    const items = metadata[field];
+    if (!Array.isArray(items)) continue;
+    fields.push(field);
+    delete metadata[field];
+    const emptyBytes = Buffer.byteLength(JSON.stringify({ field, values: [] }), 'utf8');
+    let group: unknown[] = [];
+    let groupBytes = emptyBytes;
+    const flush = () => {
+      if (!group.length) return;
+      groups.push({ field, values: group });
+      group = [];
+      groupBytes = emptyBytes;
+    };
+    for (const item of items) {
+      const itemBytes = values.jsonBytes(item) + (group.length ? 1 : 0);
+      if (group.length && groupBytes + itemBytes > SNAPSHOT_SHARD_TARGET_BYTES) flush();
+      group.push(item);
+      groupBytes += itemBytes;
+      if (groupBytes > MAX_SNAPSHOT_BYTES)
+        throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
+    }
+    flush();
+  }
+  const root = JSON.stringify({
+    storageFormat: SHARDED_SNAPSHOT_FORMAT,
+    snapshot: metadata,
+    shardCount: groups.length,
+    fields,
+  } satisfies ShardedReportingLedgerSnapshotV1);
+  let bytes = Buffer.byteLength(root, 'utf8');
+  if (bytes > MAX_SNAPSHOT_BYTES)
+    throw new ReportingLedgerCapacityError('Reporting ledger snapshot exceeds the byte limit');
+  let expandedBytes = bytes;
+  let jsonValues = 1 + countJsonValueMarkers(Buffer.from(root, 'utf8'));
+  const shards: ReportingLedgerSnapshotDocumentV1['shards'] = [];
+  for (const group of groups) {
+    const plain = JSON.stringify(group);
+    const encoded = Buffer.from(plain, 'utf8');
+    const plainBytes = encoded.byteLength;
+    expandedBytes += plainBytes;
+    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES) {
+      throw snapshotTooLarge('Reporting ledger snapshot exceeds the expanded byte limit');
+    }
+    jsonValues += 1 + countJsonValueMarkers(encoded);
+    assertReadableValueCount(jsonValues);
+    const compressed = await encodeGzipDocument(group, {
+      documentBytes: plainBytes,
+      expandedBytes: MAX_SNAPSHOT_BYTES,
+    });
+    const shard = compressed
+      ? { data: compressed.document, bytes: compressed.bytes }
+      : { data: plain, bytes: plainBytes };
+    shards.push(shard);
+    bytes += shard.bytes;
+  }
+  return { root, shards, bytes };
+}
+
+function assertReadableValueCount(count: number): void {
+  if (count > MAX_SNAPSHOT_JSON_VALUES) {
+    throw snapshotTooLarge('Reporting ledger snapshot exceeds the JSON value limit');
+  }
+}
+
+function templatedValueCount(stored: StoredReportingLedgerSnapshotV1): number {
+  if (!('storageFormat' in stored)) return 0;
+  const templateSizes = stored.obligationTemplates.map(template => Object.keys(template).length);
+  return stored.obligations.reduce((count, entry) => count + templateSizes[entry.templateIndex]!, 0);
+}
+
+function shardedSnapshotAssembly(root: ShardedReportingLedgerSnapshotV1): {
+  snapshot: ReportingLedgerSnapshotV1;
+  add(shard: ReportingLedgerSnapshotShardV1): void;
+} {
+  if (!isRecord(root.snapshot) || !Array.isArray(root.fields) || !Number.isSafeInteger(root.shardCount)) {
+    throw new ReportingLedgerSnapshotUnavailableError();
+  }
+  const snapshot = { ...root.snapshot } as Record<string, unknown>;
+  for (const field of root.fields) {
+    if (!SHARDED_SNAPSHOT_FIELDS.includes(field as ReportingLedgerSnapshotShardV1['field']) || field in snapshot) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    snapshot[field] = [];
+  }
+  return {
+    snapshot: snapshot as unknown as ReportingLedgerSnapshotV1,
+    add(shard) {
+      if (!isRecord(shard) || !root.fields.includes(shard.field) || !Array.isArray(shard.values)) {
+        throw new ReportingLedgerSnapshotUnavailableError();
+      }
+      const target = snapshot[shard.field] as unknown[];
+      for (const value of shard.values) target.push(value);
+    },
+  };
+}
+
+function isReadableSnapshot(snapshot: ReportingLedgerSnapshotV1, snapshotId: string): boolean {
+  return (
+    isRecord(snapshot) &&
+    snapshot.snapshotId === snapshotId &&
+    isRecord(snapshot.query) &&
+    [
+      snapshot.configurations,
+      snapshot.coverageOrdinals,
+      snapshot.obligations,
+      snapshot.revisions,
+      snapshot.adjustments,
+      snapshot.issues,
+    ].every(Array.isArray)
+  );
+}
+
+function compactReportingLedgerSnapshot(snapshot: ReportingLedgerSnapshotV1): StoredReportingLedgerSnapshotV1 {
+  if (snapshot.obligations.length < 2) return snapshot;
+  const indexesByConfiguration = new Map<string, number[]>();
+  for (const [index, obligation] of snapshot.obligations.entries()) {
+    const indexes = indexesByConfiguration.get(obligation.configurationId) ?? [];
+    indexes.push(index);
+    indexesByConfiguration.set(obligation.configurationId, indexes);
+  }
+  const obligationTemplates: Array<Record<string, unknown>> = [];
+  const templateIndexes = new Array<number>(snapshot.obligations.length);
+  for (const indexes of indexesByConfiguration.values()) {
+    const first = snapshot.obligations[indexes[0]!] as unknown as Record<string, unknown>;
+    const template: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(first)) {
+      if (
+        indexes.every(index => {
+          const obligation = snapshot.obligations[index] as unknown as Record<string, unknown>;
+          return Object.hasOwn(obligation, key) && obligation[key] === value;
+        })
+      ) {
+        template[key] = value;
+      }
+    }
+    const templateIndex = obligationTemplates.push(template) - 1;
+    for (const index of indexes) templateIndexes[index] = templateIndex;
+  }
+  const obligations = snapshot.obligations.map((obligation, index) => {
+    const templateIndex = templateIndexes[index]!;
+    const template = obligationTemplates[templateIndex]!;
+    return {
+      templateIndex,
+      fields: Object.fromEntries(
+        Object.entries(obligation as unknown as Record<string, unknown>).filter(
+          ([key]) => !Object.hasOwn(template, key)
+        )
+      ),
+    };
+  });
+  const { obligations: _obligations, ...snapshotWithoutObligations } = snapshot;
+  const compact: CompactReportingLedgerSnapshotV1 = {
+    storageFormat: COMPACT_SNAPSHOT_FORMAT,
+    snapshot: snapshotWithoutObligations,
+    obligationTemplates,
+    obligations,
+  };
+  return compact;
+}
+
+function expandReportingLedgerSnapshot(
+  stored: StoredReportingLedgerSnapshotV1,
+  remainingValues: number
+): ReportingLedgerSnapshotV1 {
+  if (!isRecord(stored) || !Object.hasOwn(stored, 'storageFormat')) {
+    return stored as ReportingLedgerSnapshotV1;
+  }
+  if (
+    stored.storageFormat !== COMPACT_SNAPSHOT_FORMAT ||
+    !isRecord(stored.snapshot) ||
+    !Array.isArray(stored.obligationTemplates) ||
+    !Array.isArray(stored.obligations)
+  ) {
+    throw new ReportingLedgerSnapshotUnavailableError();
+  }
+  const templates = stored.obligationTemplates;
+  if (templates.some(template => !isRecord(template))) throw new ReportingLedgerSnapshotUnavailableError();
+  const templateBytes = templates.map(template => Buffer.byteLength(JSON.stringify(template), 'utf8'));
+  const templateSizes = templates.map(template => Object.keys(template as Record<string, unknown>).length);
+  let expandedBytes = Buffer.byteLength(JSON.stringify(stored.snapshot), 'utf8') + 17;
+  const obligations = stored.obligations.map((entry, index) => {
+    if (
+      !isRecord(entry) ||
+      !Number.isSafeInteger(entry.templateIndex) ||
+      (entry.templateIndex as number) < 0 ||
+      (entry.templateIndex as number) >= templates.length ||
+      !isRecord(entry.fields)
+    ) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    const template = templates[entry.templateIndex as number]!;
+    if (Object.keys(entry.fields).some(key => Object.hasOwn(template, key))) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    const fieldsBytes = Buffer.byteLength(JSON.stringify(entry.fields), 'utf8');
+    const commonBytes = templateBytes[entry.templateIndex as number]!;
+    expandedBytes += commonBytes + fieldsBytes - 2 + (commonBytes > 2 && fieldsBytes > 2 ? 1 : 0) + (index > 0 ? 1 : 0);
+    remainingValues -= templateSizes[entry.templateIndex as number]!;
+    if (expandedBytes > MAX_EXPANDED_SNAPSHOT_BYTES || remainingValues < 0) {
+      throw new ReportingLedgerSnapshotUnavailableError();
+    }
+    return { ...template, ...entry.fields } as unknown as ReportingLedgerObligationV1;
+  });
+  return { ...(stored.snapshot as Omit<ReportingLedgerSnapshotV1, 'obligations'>), obligations };
 }
 
 function snapshotItems(snapshot: ReportingLedgerSnapshotV1) {

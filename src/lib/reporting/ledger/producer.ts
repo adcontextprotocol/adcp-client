@@ -39,6 +39,7 @@ import {
   reportingCalendarDayFingerprint,
   reportingCalendarDayRules,
   reportingCalendarDaySchedule,
+  reportingDeliveryExpectedAt,
   reportingPeriodSchedule,
 } from './schedule';
 import {
@@ -69,13 +70,25 @@ const DAY_MILLISECONDS = 86_400_000;
 const EXECUTION_DEADLINE_MS = 240_000;
 const DEFAULT_SETTLEMENT_GRACE_MS = 10_000;
 const MAX_SETTLEMENT_GRACE_MS = 30_000;
+const LIVE_CLAIMS_PER_HISTORY_CLAIM = 4;
 const MAX_REVISION_OBJECTS = 10_000;
 const MAX_REVISION_BYTES = 64 * 1024 * 1024;
 const MAX_REVISION_ROWS = 1_000_000;
 
 class ReportingSourceConfigurationError extends Error {}
 
+type ReportingPeriodRunResult = {
+  planned: number;
+  claimed: number;
+  revisionsCommitted: number;
+  notReady: number;
+  failed: number;
+  reconcilesDeferred: number;
+  lockContendedConfigurationIds?: string[];
+};
+
 export function createReportingProducer(options: CreateReportingProducerOptionsV1): ReportingProducerV1 {
+  const claimPositionByAccount = new Map<string, number>();
   const offeringById = new Map(options.offerings.map(offering => [offering.offeringId, offering]));
   if (offeringById.size !== options.offerings.length) throw new TypeError('Reporting offering IDs must be unique');
   const installedOfferings = new Map<string, ReportingSourceOfferingV1>();
@@ -105,7 +118,93 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
     subscribersByAccount.set(subscriber.account_id, count);
   }
 
-  const producer: ReportingProducerV1 = {
+  let producer: ReportingProducerV1;
+  const runScheduledSubdayPeriod = async (input: {
+    configurationId: string;
+    now: Date;
+    periodContaining?: Date;
+  }): Promise<ReportingPeriodRunResult> => {
+    const nowMs = input.now.getTime();
+    if (!Number.isFinite(nowMs)) throw new TypeError('now must be a valid Date');
+    const periodContainingMs = input.periodContaining?.getTime();
+    if (periodContainingMs !== undefined && !Number.isFinite(periodContainingMs)) {
+      throw new TypeError('periodContaining must be a valid Date');
+    }
+    const configurations = await options.store.listConfigurations();
+    const configuration = configurations.find(value => value.configurationId === input.configurationId);
+    if (!configuration) throw new Error('Unknown reporting configuration');
+    if (isReportingLedgerOwedSetV1(configuration)) {
+      throw new TypeError('Subscription generations are not scheduled by the sub-day producer');
+    }
+    if (
+      !Number.isSafeInteger(configuration.schedule.periodMilliseconds) ||
+      configuration.schedule.periodMilliseconds <= 0 ||
+      configuration.schedule.periodMilliseconds >= DAY_MILLISECONDS
+    ) {
+      throw new TypeError(
+        periodContainingMs === undefined
+          ? 'Latest-period production requires a sub-day reporting configuration'
+          : 'Exact-period production requires a sub-day reporting configuration'
+      );
+    }
+    const schedule = reportingPeriodSchedule(configuration);
+    const targetPeriodOrdinal =
+      periodContainingMs === undefined ? schedule.floor(nowMs) - 1 : schedule.floor(periodContainingMs);
+    const liveFirst = Math.max(0, schedule.ceil(instant(configuration.installedAt, 'installedAt')));
+    const empty = {
+      planned: 0,
+      claimed: 0,
+      revisionsCommitted: 0,
+      notReady: 0,
+      failed: 0,
+      reconcilesDeferred: 0,
+    };
+    const configurationOwnsPeriod = (ordinal: number) => {
+      const period = schedule.period(ordinal);
+      return relevantReportingLedgerConfigurations(
+        configurations,
+        new Date(period.start).toISOString(),
+        new Date(period.end).toISOString()
+      ).some(value => value.configurationId === configuration.configurationId);
+    };
+    const ensureObligation = (ordinal: number) =>
+      ensureScheduledObligation(options.store, configuration, ordinal, input.now.toISOString());
+    let planned = 0;
+    if (periodContainingMs === undefined) {
+      const followingPeriodOrdinal = targetPeriodOrdinal + 1;
+      if (followingPeriodOrdinal >= liveFirst && configurationOwnsPeriod(followingPeriodOrdinal)) {
+        const following = await ensureObligation(followingPeriodOrdinal);
+        if (following?.inserted) planned += 1;
+      }
+    }
+    if (targetPeriodOrdinal < liveFirst || !configurationOwnsPeriod(targetPeriodOrdinal)) {
+      return { ...empty, planned };
+    }
+    const elapsed = await ensureObligation(targetPeriodOrdinal);
+    if (!elapsed) return { ...empty, planned };
+    const obligation = elapsed.value;
+    if (elapsed.inserted) {
+      planned += 1;
+      await reconcileReportingStatusLifecycleV1({
+        store: options.store,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+        now: () => new Date(nowMs),
+        subscribers: options.subscribers,
+      });
+    }
+    const result = await producer.runWorker({
+      now: () => new Date(nowMs),
+      maxIterations: 1,
+      maxHistorySlicesPerSource: 0,
+      account_id: configuration.account.account_id,
+      reporting_obligation_id: obligation.reporting_obligation_id,
+      initialPublicationOnly: true,
+      omitLifecycleSweeps: true,
+    });
+    return { planned, ...result };
+  };
+
+  producer = {
     async installConfiguration(input, installOptions = {}) {
       if (Object.hasOwn(input, 'historyStart') || Object.hasOwn(input, 'historyStartOrdinal')) {
         throw new TypeError('Reporting history must be supplied through trusted install options');
@@ -273,6 +372,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       nonnegativeInteger(maxHistory, 'maxHistoryObligationsPerSource');
       const historyBySource = new Map<string, number>();
       const created: ReportingLedgerObligationV1[] = [];
+      const openCreated: ReportingLedgerObligationV1[] = [];
       let attempted = 0;
       // Owed-set (subscription) generations own exactly the obligations written into them by
       // planSubscriptionObligations and are never grid-filled here.
@@ -284,25 +384,72 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             left.delivery_config_version - right.delivery_config_version ||
             left.configurationId.localeCompare(right.configurationId)
         );
-      const obligationsByAccount = new Map<string, ReportingLedgerObligationV1[]>();
-      const retiredByAccount = new Map<string, { configurationId: string; periodOrdinal: number }[]>();
-      // Complete the live pass across all configurations before filling history budgets.
-      for (const historyPass of [false, true]) {
+      const generations = new Map<string, ReportingLedgerConfigurationV1[]>();
+      for (const configuration of configurations) {
+        const key = JSON.stringify([configuration.account.account_id, configuration.delivery_config_id]);
+        const group = generations.get(key) ?? [];
+        group.push(configuration);
+        generations.set(key, group);
+      }
+      const successors = new Map<string, ReportingLedgerConfigurationV1>();
+      const predecessors = new Map<string, ReportingLedgerConfigurationV1>();
+      for (const group of generations.values()) {
+        let next: ReportingLedgerConfigurationV1 | undefined;
+        for (let index = group.length - 1; index >= 0; index -= 1) {
+          const current = group[index]!;
+          const following = group[index + 1];
+          if (
+            following &&
+            (Date.parse(following.installedAt) !== Date.parse(current.installedAt) ||
+              following.delivery_config_version !== current.delivery_config_version)
+          ) {
+            next = following;
+          }
+          if (next) successors.set(current.configurationId, next);
+        }
+      }
+      for (const configuration of configurations) {
+        const successor = successors.get(configuration.configurationId);
+        if (successor && !predecessors.has(successor.configurationId)) {
+          predecessors.set(successor.configurationId, configuration);
+        }
+      }
+      const existingByAccount = new Map<string, Map<string, number[]>>();
+      const schedules = new Map<string, ReturnType<typeof reportingPeriodSchedule>>();
+      const localSubdaySchedules = new Map<string, ReturnType<typeof reportingPeriodSchedule>>();
+      let plannedConfigurations = 0;
+      // Reserve open sub-day periods before planning elapsed periods and history.
+      for (const planningPass of ['open', 'live', 'history'] as const) {
+        const historyPass = planningPass === 'history';
         for (const configuration of configurations) {
           if (planOptions.configurationId && configuration.configurationId !== planOptions.configurationId) continue;
-          const successor = reportingLedgerSuccessor(configuration, configurations);
+          if (configurations.length >= 32 && ++plannedConfigurations % 8 === 0) {
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
+          const successor = successors.get(configuration.configurationId);
           const anchor = instant(configuration.schedule.anchor, 'schedule.anchor');
           const effectiveFrom = configuration.historyStart
             ? instant(configuration.historyStart, 'historyStart')
             : Math.max(anchor, instant(configuration.installedAt, 'installedAt'));
           let schedule: ReturnType<typeof reportingPeriodSchedule>;
           try {
-            schedule = reportingPeriodSchedule(configuration);
+            const scheduleKey = isReportingLocalSubday(configuration.schedule, configuration.sourceTimezone)
+              ? JSON.stringify([
+                  configuration.sourceTimezone,
+                  configuration.installedAt,
+                  configuration.schedule.anchor,
+                  configuration.schedule.periodDuration,
+                  configuration.schedule.periodMilliseconds,
+                ])
+              : undefined;
+            schedule =
+              schedules.get(configuration.configurationId) ??
+              (scheduleKey === undefined ? undefined : localSubdaySchedules.get(scheduleKey)) ??
+              reportingPeriodSchedule(configuration);
+            schedules.set(configuration.configurationId, schedule);
+            if (scheduleKey) localSubdaySchedules.set(scheduleKey, schedule);
           } catch (error) {
-            const predecessor = configurations.find(
-              candidate =>
-                reportingLedgerSuccessor(candidate, configurations)?.configurationId === configuration.configurationId
-            );
+            const predecessor = predecessors.get(configuration.configurationId);
             if (
               isFrozenCalendarRulesMismatch(error) &&
               !successor &&
@@ -342,39 +489,44 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               Number.isFinite(ownershipLast) ? Math.min(nowMs, schedule.boundary(ownershipLast + 1)) : nowMs
             ) - 1;
           const last = Math.min(ownershipLast, latestClosed, historyPass ? liveFirst - 1 : Number.POSITIVE_INFINITY);
-          let accountObligations = obligationsByAccount.get(configuration.account.account_id);
-          if (!accountObligations) {
-            accountObligations = await options.store.listObligations(configuration.account.account_id);
-            obligationsByAccount.set(configuration.account.account_id, accountObligations);
-          }
-          let accountRetired = retiredByAccount.get(configuration.account.account_id);
-          if (!accountRetired) {
-            accountRetired =
+          let existingByConfiguration = existingByAccount.get(configuration.account.account_id);
+          if (!existingByConfiguration) {
+            const accountObligations = await options.store.listObligations(configuration.account.account_id);
+            const accountRetired =
               (await options.store.listRetiredObligationOrdinals?.(configuration.account.account_id)) ?? [];
-            retiredByAccount.set(configuration.account.account_id, accountRetired);
+            existingByConfiguration = new Map();
+            // Retired periods count as covered: their records were deleted by
+            // retention and must never be planned again.
+            for (const value of [...accountObligations, ...accountRetired]) {
+              const ordinals = existingByConfiguration.get(value.configurationId) ?? [];
+              ordinals.push(value.periodOrdinal);
+              existingByConfiguration.set(value.configurationId, ordinals);
+            }
+            existingByAccount.set(configuration.account.account_id, existingByConfiguration);
           }
-          // Retired periods count as covered: their records were deleted by
-          // retention and must never be planned again.
-          const existingOrdinals = [
-            ...accountObligations
-              .filter(value => value.configurationId === configuration.configurationId)
-              .map(value => value.periodOrdinal),
-            ...accountRetired
-              .filter(value => value.configurationId === configuration.configurationId)
-              .map(value => value.periodOrdinal),
-          ];
+          const existingOrdinals = existingByConfiguration.get(configuration.configurationId) ?? [];
           const historyRemaining = maxHistory - (historyBySource.get(configuration.offeringId) ?? 0);
-          const candidates = missingOrdinals(
-            first,
-            last,
-            existingOrdinals,
-            Math.min(maxObligations - attempted, historyPass ? historyRemaining : maxObligations)
-          );
+          const currentOrdinal = schedule.floor(nowMs);
+          const candidates =
+            planningPass === 'open'
+              ? configuration.schedule.periodMilliseconds < DAY_MILLISECONDS &&
+                currentOrdinal >= first &&
+                currentOrdinal <= ownershipLast &&
+                !existingOrdinals.includes(currentOrdinal)
+                ? [currentOrdinal]
+                : []
+              : missingOrdinals(
+                  first,
+                  last,
+                  existingOrdinals,
+                  Math.min(maxObligations - attempted, historyPass ? historyRemaining : maxObligations)
+                );
           for (const ordinal of candidates) {
             attempted += 1;
+            if (attempted % 8 === 0) await new Promise<void>(resolve => setImmediate(resolve));
             if (historyPass)
               historyBySource.set(configuration.offeringId, (historyBySource.get(configuration.offeringId) ?? 0) + 1);
-            const obligation = planObligation(configuration, ordinal, now);
+            const obligation = planObligation(configuration, ordinal, now, schedule);
             let written: Awaited<ReturnType<ReportingLedgerStore['putObligation']>>;
             try {
               written = await options.store.putObligation(obligation);
@@ -385,108 +537,38 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               throw error;
             }
             if (written.inserted) {
-              created.push(written.value);
-              await reconcileReportingStatusLifecycleV1({
-                store: options.store,
-                reporting_obligation_id: written.value.reporting_obligation_id,
-                // A fallback clock, never a pinned cutoff. `now` is this host's
-                // instant: a host running fast pinned a cutoff ahead of the
-                // database, the watermark was stamped with it, and every
-                // database-timestamped change inside that skew — a revocation,
-                // a receipt — landed behind the watermark and never made the
-                // obligation due again, so a `complete` transition and its
-                // webhook stood over state that had already contradicted it.
-                now: () => new Date(now),
-                subscribers: options.subscribers,
-              });
+              if (planningPass === 'open') {
+                openCreated.push(written.value);
+              } else {
+                created.push(written.value);
+                await reconcileReportingStatusLifecycleV1({
+                  store: options.store,
+                  reporting_obligation_id: written.value.reporting_obligation_id,
+                  // A fallback clock, never a pinned cutoff. `now` is this host's
+                  // instant: a host running fast pinned a cutoff ahead of the
+                  // database, the watermark was stamped with it, and every
+                  // database-timestamped change inside that skew — a revocation,
+                  // a receipt — landed behind the watermark and never made the
+                  // obligation due again, so a `complete` transition and its
+                  // webhook stood over state that had already contradicted it.
+                  now: () => new Date(now),
+                  subscribers: options.subscribers,
+                });
+              }
             }
-            if (attempted >= maxObligations) return created;
+            if (attempted >= maxObligations) return [...created, ...openCreated];
           }
         }
       }
-      return created;
+      return [...created, ...openCreated];
     },
 
     async runLatestClosedPeriod(input) {
-      const nowMs = input.now.getTime();
-      if (!Number.isFinite(nowMs)) throw new TypeError('now must be a valid Date');
-      const configurations = await options.store.listConfigurations();
-      const configuration = configurations.find(value => value.configurationId === input.configurationId);
-      if (!configuration) throw new Error('Unknown reporting configuration');
-      if (isReportingLedgerOwedSetV1(configuration)) {
-        throw new TypeError('Subscription generations are not scheduled by the sub-day producer');
-      }
-      if (
-        !Number.isSafeInteger(configuration.schedule.periodMilliseconds) ||
-        configuration.schedule.periodMilliseconds <= 0 ||
-        configuration.schedule.periodMilliseconds >= DAY_MILLISECONDS
-      ) {
-        throw new TypeError('Latest-period production requires a sub-day reporting configuration');
-      }
-      const schedule = reportingPeriodSchedule(configuration);
-      const periodOrdinal = schedule.floor(nowMs) - 1;
-      const liveFirst = Math.max(0, schedule.ceil(instant(configuration.installedAt, 'installedAt')));
-      const empty = {
-        planned: 0,
-        claimed: 0,
-        revisionsCommitted: 0,
-        notReady: 0,
-        failed: 0,
-        reconcilesDeferred: 0,
-      };
-      if (periodOrdinal < liveFirst) return empty;
-      const period = schedule.period(periodOrdinal);
-      if (
-        !relevantReportingLedgerConfigurations(
-          configurations,
-          new Date(period.start).toISOString(),
-          new Date(period.end).toISOString()
-        ).some(value => value.configurationId === configuration.configurationId)
-      ) {
-        return empty;
-      }
-      const plannedObligation = planObligation(configuration, periodOrdinal, input.now.toISOString());
-      const existing = options.store.findObligationByOrdinal
-        ? await options.store.findObligationByOrdinal({
-            account_id: configuration.account.account_id,
-            configurationId: configuration.configurationId,
-            periodOrdinal,
-          })
-        : await options.store.getObligation(
-            plannedObligation.reporting_obligation_id,
-            configuration.account.account_id
-          );
-      let obligation = existing;
-      let planned = 0;
-      if (!obligation) {
-        let written: { inserted: boolean; value: ReportingLedgerObligationV1 };
-        try {
-          written = await options.store.putObligation(plannedObligation);
-        } catch (error) {
-          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPeriodRetiredError')) return empty;
-          throw error;
-        }
-        obligation = written.value;
-        if (written.inserted) {
-          planned = 1;
-          await reconcileReportingStatusLifecycleV1({
-            store: options.store,
-            reporting_obligation_id: obligation.reporting_obligation_id,
-            now: () => new Date(nowMs),
-            subscribers: options.subscribers,
-          });
-        }
-      }
-      const result = await producer.runWorker({
-        now: () => new Date(nowMs),
-        maxIterations: 1,
-        maxHistorySlicesPerSource: 0,
-        account_id: configuration.account.account_id,
-        reporting_obligation_id: obligation.reporting_obligation_id,
-        initialPublicationOnly: true,
-        omitLifecycleSweeps: true,
-      });
-      return { planned, ...result };
+      return runScheduledSubdayPeriod(input);
+    },
+
+    async runSubdayPeriod(input) {
+      return runScheduledSubdayPeriod(input);
     },
 
     async planSubscriptionObligations(plan) {
@@ -727,10 +809,14 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       for (let iteration = 0; iteration < maxIterations; iteration += 1) {
         workerOptions.signal?.throwIfAborted();
         const nowValue = now();
+        const claimScope = workerOptions.account_id ?? '';
+        const claimPosition = claimPositionByAccount.get(claimScope) ?? 0;
+        claimPositionByAccount.set(claimScope, (claimPosition + 1) % (LIVE_CLAIMS_PER_HISTORY_CLAIM + 1));
         const lease = await options.store.claimObligation({
           owner,
           now: nowValue.toISOString(),
           leaseMilliseconds: DEFAULT_LEASE_MS,
+          preferHistory: claimPosition === LIVE_CLAIMS_PER_HISTORY_CLAIM,
           excludeHistoryOfferingIds: [...new Set([...historyOfferingIds, ...historyBySource.keys()])].filter(
             id => (historyBySource.get(id) ?? 0) >= maxHistory
           ),
@@ -928,7 +1014,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
           validateManifestFinalityForObligation(obligation, manifest);
           const unchangedProvisionalSnapshot =
             !replaysCommittedPublication &&
-            obligation.schedule.periodMilliseconds < DAY_MILLISECONDS &&
+            obligation.schedule.periodMilliseconds <= DAY_MILLISECONDS &&
             offering.publicationClass === 'PROVISIONAL_SNAPSHOT' &&
             latestSuccessfulRead?.sourceContentFingerprint !== undefined &&
             latestSuccessfulRead.sourceContentFingerprint === manifest.publication.contentFingerprint;
@@ -938,6 +1024,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               const official = previous.find(value => value.finality === 'official')!;
               const adjustment = buildAdjustment(
                 obligation,
+                offering,
                 official,
                 result.response.manifest,
                 manifest,
@@ -948,7 +1035,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
               if (committed.inserted) counts.revisionsCommitted += 1;
               if (committed.inserted) committedPublicationCount += 1;
             } else {
-              const revision = buildRevision(obligation, result.response.manifest, manifest, rows, previous);
+              const revision = buildRevision(obligation, offering, result.response.manifest, manifest, rows, previous);
               const committed = await options.store.commitRevision(revision, lease);
               if (committed.inserted) counts.revisionsCommitted += 1;
               if (committed.inserted) committedPublicationCount += 1;
@@ -1154,18 +1241,86 @@ function normalizeConfigurationHistory(
   return { historyStart: new Date(start).toISOString(), historyStartOrdinal: ordinal };
 }
 
+async function ensureScheduledObligation(
+  store: ReportingLedgerStore,
+  configuration: ReportingLedgerConfigurationV1,
+  ordinal: number,
+  now: string
+) {
+  const accountId = configuration.account.account_id;
+  const existing = store.findObligationByOrdinal
+    ? await store.findObligationByOrdinal({
+        account_id: accountId,
+        configurationId: configuration.configurationId,
+        periodOrdinal: ordinal,
+      })
+    : await store.getObligation(planObligation(configuration, ordinal, now).reporting_obligation_id, accountId);
+  if (existing) return { inserted: false, value: existing };
+  try {
+    return await store.putObligation(planObligation(configuration, ordinal, now));
+  } catch (error) {
+    if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPeriodRetiredError')) return undefined;
+    throw error;
+  }
+}
+
+export async function reserveReportingBoundaries(
+  store: ReportingLedgerStore,
+  accountId: string,
+  since: number,
+  signal: AbortSignal,
+  subscribers: CreateReportingProducerOptionsV1['subscribers'],
+  limit = 1_000
+) {
+  positiveInteger(limit, 'maxObligations');
+  const configurations = (await store.listConfigurations(accountId)).filter(
+    value => !isReportingLedgerOwedSetV1(value)
+  );
+  const now = new Date();
+  let inserted = 0;
+  for (const open of [true, false]) {
+    for (const configuration of configurations) {
+      if (signal.aborted || inserted >= limit) return;
+      if (open && configuration.schedule.periodMilliseconds >= DAY_MILLISECONDS) continue;
+      const successor = reportingLedgerSuccessor(configuration, configurations);
+      const until = Math.min(
+        successor ? Date.parse(successor.installedAt) : Infinity,
+        configuration.supersededAt ? Date.parse(configuration.supersededAt) : Infinity
+      );
+      if (until <= since) continue;
+      const schedule = reportingPeriodSchedule(configuration);
+      const ordinal = schedule.floor(now.getTime()) - (open ? 0 : 1);
+      const liveFirst = Math.max(0, schedule.ceil(instant(configuration.installedAt, 'installedAt')));
+      if (ordinal < Math.max(liveFirst, configuration.historyStartOrdinal ?? 0)) continue;
+      const { start, end } = schedule.period(ordinal);
+      if (start >= until || end <= since) continue;
+      const result = await ensureScheduledObligation(store, configuration, ordinal, now.toISOString());
+      if (!result?.inserted) continue;
+      inserted++;
+      if (!open) {
+        await reconcileReportingStatusLifecycleV1({
+          store,
+          reporting_obligation_id: result.value.reporting_obligation_id,
+          now: () => now,
+          subscribers,
+        });
+      }
+    }
+  }
+}
+
 function planObligation(
   configuration: ReportingLedgerConfigurationV1,
   periodOrdinal: number,
-  createdAt: string
+  createdAt: string,
+  periodSchedule = reportingPeriodSchedule(configuration)
 ): ReportingLedgerObligationV1 {
-  const schedule = reportingPeriodSchedule(configuration);
-  const { start, end } = schedule.period(periodOrdinal);
+  const { start, end } = periodSchedule.period(periodOrdinal);
   // `reporting-schedule.json` defines expected_at uniformly as period.end +
   // delivery_sla. `officialAfterMilliseconds` is a private source-finality
   // boundary and must not move the public obligation due time.
   const expectedOffset = configuration.schedule.deliverySlaMilliseconds;
-  const expectedAt = end + expectedOffset;
+  const expectedAt = reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, end);
   const recoveryDeadlineAt = expectedAt + configuration.schedule.recoveryWindowMilliseconds;
   const semantic = {
     configurationId: configuration.configurationId,
@@ -1191,7 +1346,7 @@ function planObligation(
     ...(configuration.canonicalization ? { canonicalization: structuredClone(configuration.canonicalization) } : {}),
     periodOrdinal,
     ...(configuration.historyStart !== undefined &&
-    periodOrdinal < Math.max(0, schedule.ceil(Date.parse(configuration.installedAt)))
+    periodOrdinal < Math.max(0, periodSchedule.ceil(Date.parse(configuration.installedAt)))
       ? { history: true as const }
       : {}),
     period: {
@@ -1383,7 +1538,7 @@ function planOwedSetObligation(
   // `reporting-schedule.json`: expected_at is period.end + delivery_sla, and the offering is
   // authoritative for timing.
   const expectedOffset = configuration.schedule.deliverySlaMilliseconds;
-  const expectedAt = end + expectedOffset;
+  const expectedAt = reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, end);
   const recoveryDeadlineAt = expectedAt + configuration.schedule.recoveryWindowMilliseconds;
   const semantic = {
     configurationId: configuration.configurationId,
@@ -1685,6 +1840,7 @@ function settleAfterAbort<T>(operation: Promise<T>, signal: AbortSignal, graceMi
 
 interface RevisionPublication {
   manifest: ReportingLedgerRevisionV1['manifest'];
+  coverageManifest?: ReportingSourceManifestV1;
   namespace: string;
   publicationId: string;
   sourceContentFingerprint?: string;
@@ -1742,6 +1898,7 @@ function buildZeroBuyOfficialRevision(
   );
   return buildLedgerRevision(
     obligation,
+    offering,
     {
       manifest: {
         stagedCommitRef: publicationId,
@@ -1767,6 +1924,7 @@ function buildZeroBuyOfficialRevision(
 
 function buildRevision(
   obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
   manifestReference: ReportingLedgerRevisionV1['manifest'],
   manifest: ReportingSourceManifestV1,
   rows: Record<string, unknown>[],
@@ -1775,8 +1933,10 @@ function buildRevision(
   const finality = manifest.publication.publicationClass === 'AUTHORITATIVE' ? 'official' : 'snapshot';
   return buildLedgerRevision(
     obligation,
+    offering,
     {
       manifest: manifestReference,
+      coverageManifest: manifest,
       namespace: manifest.publication.namespace,
       publicationId: manifest.publication.publicationId,
       sourceContentFingerprint: manifest.publication.contentFingerprint,
@@ -1797,6 +1957,7 @@ function buildRevision(
 
 function buildLedgerRevision(
   obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
   publication: RevisionPublication,
   rows: Record<string, unknown>[],
   previous: readonly ReportingLedgerRevisionMetadataV1[]
@@ -1807,7 +1968,16 @@ function buildLedgerRevision(
     publication.namespace,
     publication.publicationId,
   ]).slice(0, 32)}`;
-  const controlTotals = reportingControlTotals(rows, obligation.requestedMetrics);
+  const coverage = wireRevisionCoverage(obligation, publication.coverageManifest);
+  const excludedBuys = new Set(coverage.not_owed_media_buy_ids);
+  const excludedPackages = new Set(coverage.not_owed_package_ids);
+  if (rows.some(row => excludedBuys.has(String(row.media_buy_id)) || excludedPackages.has(String(row.package_id)))) {
+    throw new ReportingSourceConfigurationError('Not-owed constituents cannot have reporting rows');
+  }
+  const allExcluded = excludedBuys.size > 0 && excludedBuys.size === obligation.mediaBuyIds.length;
+  const controlTotals = allExcluded
+    ? []
+    : reportingControlTotals(rows, obligation.requestedMetrics, offering.metrics, obligation.sourceSettings.currency);
   const contentBytes = Buffer.from(
     canonicalize({
       reporting_revision_id: revisionId,
@@ -1835,7 +2005,7 @@ function buildLedgerRevision(
     schema_ref_policy: obligation.contract.schemaRefPolicy,
     account_id: obligation.account.account_id,
     media_buy_ids: obligation.mediaBuyIds,
-    coverage: wireCoverage(obligation),
+    coverage,
     period: {
       start: obligation.period.start,
       end: obligation.period.end,
@@ -1968,6 +2138,7 @@ function canonicalRowsSha256(rows: readonly Record<string, unknown>[], primaryKe
 
 function buildAdjustment(
   obligation: ReportingLedgerObligationV1,
+  offering: ReportingSourceOfferingV1,
   official: ReportingLedgerRevisionMetadataV1,
   manifestReference: ReportingLedgerAdjustmentV1['manifest'],
   manifest: ReportingSourceManifestV1,
@@ -1995,7 +2166,12 @@ function buildAdjustment(
     throw new Error('Reporting correction creation predates its source observation');
   }
   const createdAt = createdAtValue.toISOString();
-  const correctedTotals = reportingControlTotals(rows, obligation.requestedMetrics);
+  const correctedTotals = reportingControlTotals(
+    rows,
+    obligation.requestedMetrics,
+    offering.metrics,
+    obligation.sourceSettings.currency
+  );
   const effectiveTotals = effectiveControlTotals(official, previous);
   const controlTotalDeltas = correctedTotals.flatMap(total => {
     if (total.name === 'row_count') return [];
@@ -2062,8 +2238,11 @@ type Decimal = { coefficient: bigint; scale: number };
 
 function reportingControlTotals(
   rows: readonly Record<string, unknown>[],
-  metrics: readonly string[]
+  metrics: readonly string[],
+  declarations: ReportingSourceOfferingV1['metrics'],
+  currency: string
 ): ReportingControlTotal[] {
+  const metricUnits = new Map(declarations.map(metric => [metric.name, metric.unit]));
   return [...new Set(metrics)].sort().flatMap(name => {
     let sum: Decimal = { coefficient: 0n, scale: 0 };
     let valueType: 'integer' | 'decimal' = 'integer';
@@ -2080,6 +2259,7 @@ function reportingControlTotals(
         name,
         value: formatDecimal(sum),
         value_type: valueType,
+        ...(metricUnits.get(name) === 'currency' || metricUnits.get(name) === currency ? { unit: currency } : {}),
       } as ReportingControlTotal,
     ];
   });
@@ -2266,6 +2446,52 @@ function wireCoverage(obligation: ReportingLedgerObligationV1) {
     unsupported_package_ids: obligation.coverage.unsupportedPackageIds ?? [],
     unknown_package_ids: obligation.coverage.unknownPackageIds ?? [],
     limitations: [],
+  };
+}
+
+function wireRevisionCoverage(
+  obligation: ReportingLedgerObligationV1,
+  manifest: ReportingSourceManifestV1 | undefined
+): ReturnType<typeof wireCoverage> & { not_owed_media_buy_ids?: string[]; not_owed_package_ids?: string[] } {
+  const frozen = wireCoverage(obligation);
+  if (!manifest) return frozen;
+  const statusByConstituent = new Map(manifest.coverage.constituents.map(item => [item.constituentId, item.status]));
+  const mediaBuyByPackageConstituent = new Map(
+    (obligation.packageBindings ?? []).map(item => [item.constituentId, item.mediaBuyId])
+  );
+  const mediaBuyFor = (constituent: ReportingLedgerObligationV1['constituents'][number]) =>
+    constituent.mediaBuyId ?? mediaBuyByPackageConstituent.get(constituent.constituentId);
+  const notOwedBuys = obligation.mediaBuyIds.filter(mediaBuyId => {
+    const constituents = obligation.constituents.filter(item => mediaBuyFor(item) === mediaBuyId);
+    return (
+      constituents.length > 0 && constituents.every(item => statusByConstituent.get(item.constituentId) === 'not_owed')
+    );
+  });
+  const notOwedPackages = (obligation.coverage.packageIds ?? []).filter(packageId => {
+    const constituents = obligation.constituents.filter(item => item.packageId === packageId);
+    return (
+      constituents.length > 0 && constituents.every(item => statusByConstituent.get(item.constituentId) === 'not_owed')
+    );
+  });
+  if (notOwedBuys.length === 0 && notOwedPackages.length === 0) return frozen;
+  if (notOwedPackages.length && !obligation.requestedDimensions.includes('package_id')) {
+    throw new ReportingSourceConfigurationError('Not-owed packages require package_id in the report dimensions');
+  }
+  if (
+    obligation.constituents.some(
+      item =>
+        item.packageId && notOwedBuys.includes(mediaBuyFor(item) ?? '') && !notOwedPackages.includes(item.packageId)
+    )
+  ) {
+    throw new ReportingSourceConfigurationError('All frozen packages of a not-owed buy must be not owed');
+  }
+  return {
+    ...frozen,
+    evaluated_at: manifest.period.observedAt,
+    fully_covered_media_buy_ids: frozen.fully_covered_media_buy_ids.filter(id => !notOwedBuys.includes(id)),
+    covered_package_ids: frozen.covered_package_ids.filter(id => !notOwedPackages.includes(id)),
+    ...(notOwedBuys.length > 0 ? { not_owed_media_buy_ids: notOwedBuys } : {}),
+    ...(notOwedPackages.length > 0 ? { not_owed_package_ids: notOwedPackages } : {}),
   };
 }
 

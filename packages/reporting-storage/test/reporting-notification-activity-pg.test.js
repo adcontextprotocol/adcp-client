@@ -9,10 +9,16 @@ const {
   newReportingLedgerStoreForTest,
   reportingLedgerMigrationForTest,
 } = require('./helpers/reporting-row-storage-mode.js');
+const {
+  configurationFixture,
+  obligationFixture,
+  notificationRevision,
+} = require('./helpers/reporting-revision-slice-fixtures.js');
 const { createHash, generateKeyPairSync } = require('node:crypto');
 const { after, before, describe, test } = require('node:test');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
+const PUBLISHED_STORAGE_PATH = process.env.REPORTING_PREHISTORY_STORAGE_PATH;
 
 describe('transactional reporting notification activity', { skip: !DATABASE_URL && 'PostgreSQL URL not set' }, () => {
   const schema = `adcp_reporting_activity_${process.pid}`;
@@ -131,6 +137,10 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
           }
           if (failNextFetch) {
             failNextFetch = false;
+            authorizeDeliveryHook = () => {
+              authorizeDeliveryHook = undefined;
+              throw new Error('pause delivery until the recovery pass');
+            };
             return { status: 503, headers: { get: () => undefined } };
           }
           if (fetchHook) {
@@ -140,7 +150,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
           fetchCalls.push({ url, body });
           return { status: 204, headers: { get: () => undefined } };
         },
-        retries: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+        retries: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
         sleep: async () => {},
       },
       proofAdapter: { prove: async () => ({ proved: true }) },
@@ -221,7 +231,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal((await activity.listActivity({ tenantId: 'tenant-a', accountId: 'account-a' })).activities.length, 0);
   });
 
-  test('recovers after commit and keeps stable retry identity after an ambiguous worker crash', async () => {
+  test('recovers after commit without repeating a settled delivery after an ambiguous worker crash', async () => {
     const obligation = await putObligation('crash', 'account-a');
     const transition = await ledger.reconcileReportingStatusLifecycleV1({
       store,
@@ -282,12 +292,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     const second = await crashRuntime.recoverOnce({ ownerToken: 'activity-worker-two' });
     assert.equal(second.projected, 1);
     const replayedCalls = fetchCalls.filter(value => value.body.notification_id === transition.transitionId);
-    assert.equal(replayedCalls.length, 2, 'ambiguous delivery is allowed to repeat at least once');
-    assert.equal(
-      replayedCalls[0].body.idempotency_key,
-      replayedCalls[1].body.idempotency_key,
-      'stable emission identity reuses the existing webhook delivery binding and retry identity'
-    );
+    assert.equal(replayedCalls.length, 1, 'a settled durable delivery does not reopen its post budget');
   });
 
   test('fences concurrent workers and isolates account activity across tenants', async () => {
@@ -1085,6 +1090,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
           deliveryAttemptCheckpoint: attemptCheckpoint,
           emit: async event => {
             frozen = await event.freezeRecipients(candidates);
+            await pool.query('ANALYZE adcp_reporting_notification_activity_recipients');
             // None of the synthetic recipients resolves, so nothing is sent.
             return { notificationId: event.notificationId, emissionId: event.emissionId, matched: 0, deliveries: [] };
           },
@@ -2412,7 +2418,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
       // takeover used to be able to slip past.
       await makeClaimEligible(recovery.namespace, transition.transitionId);
       const inFlight = recovery.activity.recoverOnce({ ownerToken: 'inflight-holder', limit: 1 });
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await untilSessionWaitsOn(blocker);
 
       // A takeover attempted while that statement is in flight must not win.
       const thief = await pool.connect();
@@ -2437,6 +2443,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
       await blocker.query('COMMIT');
       settled = await inFlight;
     } finally {
+      await blocker.query('ROLLBACK');
       blocker.release();
     }
     assert.equal(
@@ -2618,6 +2625,48 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     return { scope, recovery, transition };
   }
 
+  function retryableNotificationPort(suffix, finalStatus) {
+    return {
+      hasDeliveryAttemptCheckpoint: true,
+      deliveryAttemptCheckpoint: attemptCheckpoint,
+      async emit(event) {
+        const [recipient] = await event.freezeRecipients([
+          {
+            scope: {
+              kind: 'account',
+              tenantId: event.tenantId,
+              principalId: `principal-${suffix}`,
+              accountId: event.accountId,
+            },
+            subscriberId: `sub-${suffix}`,
+            destinationGeneration: `destination-${suffix}`,
+          },
+        ]);
+        return {
+          notificationId: event.notificationId,
+          emissionId: event.emissionId,
+          matched: 1,
+          deliveries: [
+            {
+              scope: recipient.scope,
+              subscriberId: recipient.subscriberId,
+              destinationGeneration: recipient.destinationGeneration,
+              result: {
+                delivery_id: `delivery-${suffix}`,
+                idempotency_key: `idempotency-${suffix}`,
+                attempts: 1,
+                delivered: false,
+                terminal: false,
+                ...(finalStatus === undefined ? {} : { final_status: finalStatus }),
+                errors: ['retryable delivery failure'],
+              },
+            },
+          ],
+        };
+      },
+    };
+  }
+
   async function runPass(recovery, transition, label) {
     await makeClaimEligible(recovery.namespace, transition.transitionId);
     const errors = [];
@@ -2630,105 +2679,137 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     return { pass, errors };
   }
 
-  test('reports a subscriber answering 503 as a typed unsettled error without the subscriber URL', async () => {
-    const url = 'https://buyer.example/unsettled-503-secret-path';
-    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-503', url, { maxAttempts: 3 });
-    fetchHook = requestUrl =>
-      requestUrl.startsWith(url) ? { status: 503, headers: { get: () => undefined } } : undefined;
-    try {
-      const { pass, errors } = await runPass(recovery, transition, 'unsettled-503-worker');
-      assert.equal(pass.projected, 0);
-      assert.equal(pass.abandoned, 0);
-      assert.equal(errors.length, 1);
-      const error = errors[0];
-      assert.ok(error instanceof ledger.ReportingNotificationUnsettledError);
-      assert.equal(error.name, 'ReportingNotificationUnsettledError');
-      assert.equal(error.transitionId, transition.transitionId);
-      assert.equal(error.unsettled, 1);
-      assert.equal(error.attempt, 1);
-      assert.equal(error.maxAttempts, 3);
-      assert.match(error.message, /not settled for 1 recipient\(s\); retrying$/);
-      assert.equal(error.recipients.length, 1);
-      assert.equal(error.recipients[0].subscriberId, 'sub-unsettled-503');
-      assert.equal(error.recipients[0].scope.accountId, scope.accountId);
-      assert.equal(error.recipients[0].reason, 'delivery_failed');
-      assert.equal(error.recipients[0].finalStatus, 503);
-      assert.equal(JSON.stringify(error.recipients).includes('unsettled-503-secret-path'), false);
-      assert.equal(JSON.stringify(error.recipients).includes('buyer.example'), false);
-      const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
-      const record = page.activities.find(value => value.transitionId === transition.transitionId);
-      assert.equal(record.notificationProjectedAt, undefined, 'the activity stays pending');
-      assert.equal(record.notificationAbandonedAt, undefined);
-    } finally {
-      fetchHook = undefined;
+  test('claims each undeliverable activity at most once in one recovery pass', async () => {
+    const recovery = isolatedActivity('single-pass-undeliverable', {
+      notifications: retryableNotificationPort('single-pass-undeliverable', 503),
+    });
+    const transitionIds = [];
+    for (let index = 1; index <= 3; index += 1) {
+      const obligation = await putObligation(
+        `single-pass-undeliverable-${index}`,
+        `account-single-pass-${index}`,
+        recovery.store
+      );
+      const transition = {
+        transitionId: `rst_single_pass_undeliverable_${index}`,
+        reporting_obligation_id: obligation.reporting_obligation_id,
+        previousHealth: 'waiting',
+        health: 'delayed',
+        previousFinality: 'none',
+        finality: 'none',
+        issueIds: [`issue-single-pass-${index}`],
+        occurredAt: '2026-12-13T00:00:00.000Z',
+      };
+      await recordActivityIntent(recovery.activity, obligation, transition);
+      transitionIds.push(transition.transitionId);
     }
+
+    const pass = await recovery.activity.recoverOnce({
+      ownerToken: 'single-pass-undeliverable-worker',
+      limit: 10,
+      retryAfterMs: 1,
+    });
+
+    assert.equal(pass.claimed, transitionIds.length);
+    assert.equal(pass.retried, transitionIds.length);
+    const attempts = await pool.query(
+      `SELECT transition_id, attempt_count FROM adcp_reporting_notification_activity
+        WHERE namespace = $1 AND transition_id = ANY($2::text[])
+        ORDER BY transition_id`,
+      [recovery.namespace, transitionIds]
+    );
+    assert.deepEqual(
+      attempts.rows,
+      transitionIds.sort().map(transitionId => ({ transition_id: transitionId, attempt_count: 1 }))
+    );
+  });
+
+  test('reports a retryable 503 result as a typed unsettled error without the subscriber URL', async () => {
+    const url = 'https://buyer.example/unsettled-503-secret-path';
+    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-503', url, {
+      maxAttempts: 3,
+      notifications: retryableNotificationPort('unsettled-503', 503),
+    });
+    const { pass, errors } = await runPass(recovery, transition, 'unsettled-503-worker');
+    assert.equal(pass.projected, 0);
+    assert.equal(pass.abandoned, 0);
+    assert.equal(errors.length, 1);
+    const error = errors[0];
+    assert.ok(error instanceof ledger.ReportingNotificationUnsettledError);
+    assert.equal(error.name, 'ReportingNotificationUnsettledError');
+    assert.equal(error.transitionId, transition.transitionId);
+    assert.equal(error.unsettled, 1);
+    assert.equal(error.attempt, 1);
+    assert.equal(error.maxAttempts, 3);
+    assert.match(error.message, /not settled for 1 recipient\(s\); retrying$/);
+    assert.equal(error.recipients.length, 1);
+    assert.equal(error.recipients[0].subscriberId, 'sub-unsettled-503');
+    assert.equal(error.recipients[0].scope.accountId, scope.accountId);
+    assert.equal(error.recipients[0].reason, 'delivery_failed');
+    assert.equal(error.recipients[0].finalStatus, 503);
+    assert.equal(JSON.stringify(error.recipients).includes('unsettled-503-secret-path'), false);
+    assert.equal(JSON.stringify(error.recipients).includes('buyer.example'), false);
+    const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
+    const record = page.activities.find(value => value.transitionId === transition.transitionId);
+    assert.equal(record.notificationProjectedAt, undefined, 'the activity stays pending');
+    assert.equal(record.notificationAbandonedAt, undefined);
   });
 
   test('reports each unsettled attempt, then one abandonment whose cause is the final unsettled error', async () => {
     const url = 'https://buyer.example/unsettled-abandon';
-    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-abandon', url, { maxAttempts: 3 });
-    fetchHook = requestUrl =>
-      requestUrl.startsWith(url) ? { status: 503, headers: { get: () => undefined } } : undefined;
-    try {
-      const unsettled = [];
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        const { pass, errors } = await runPass(recovery, transition, `unsettled-abandon-worker-${attempt}`);
-        assert.equal(pass.projected, 0);
-        const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
-        assert.equal(typed.length, 1, `attempt ${attempt} reports one unsettled error`);
-        assert.equal(typed[0].attempt, attempt);
-        assert.equal(typed[0].maxAttempts, 3);
-        unsettled.push(typed[0]);
-        const abandonedErrors = errors.filter(error => error.name === 'ReportingNotificationAbandonedError');
-        if (attempt < 3) {
-          assert.equal(pass.abandoned, 0);
-          assert.equal(abandonedErrors.length, 0);
-          assert.match(typed[0].message, /; retrying$/);
-        } else {
-          assert.equal(pass.abandoned, 1);
-          assert.match(typed[0].message, /; attempt 3 of 3, not retrying$/);
-          assert.equal(abandonedErrors.length, 1, 'exactly one abandonment is reported');
-          const abandoned = abandonedErrors[0];
-          assert.ok(abandoned instanceof ledger.ReportingNotificationAbandonedError);
-          assert.equal(abandoned.transitionId, transition.transitionId);
-          assert.equal(abandoned.attempt, 3);
-          assert.equal(abandoned.maxAttempts, 3);
-          assert.equal(abandoned.cause, typed[0], 'the cause is the final attempt error');
-          assert.equal(errors.indexOf(abandoned), errors.indexOf(typed[0]) + 1);
-        }
+    const { scope, recovery, transition } = await seedUnsettledClaim('unsettled-abandon', url, {
+      maxAttempts: 3,
+      notifications: retryableNotificationPort('unsettled-abandon', 503),
+    });
+    const unsettled = [];
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const { pass, errors } = await runPass(recovery, transition, `unsettled-abandon-worker-${attempt}`);
+      assert.equal(pass.projected, 0);
+      const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
+      assert.equal(typed.length, 1, `attempt ${attempt} reports one unsettled error`);
+      assert.equal(typed[0].attempt, attempt);
+      assert.equal(typed[0].maxAttempts, 3);
+      unsettled.push(typed[0]);
+      const abandonedErrors = errors.filter(error => error.name === 'ReportingNotificationAbandonedError');
+      if (attempt < 3) {
+        assert.equal(pass.abandoned, 0);
+        assert.equal(abandonedErrors.length, 0);
+        assert.match(typed[0].message, /; retrying$/);
+      } else {
+        assert.equal(pass.abandoned, 1);
+        assert.match(typed[0].message, /; attempt 3 of 3, not retrying$/);
+        assert.equal(abandonedErrors.length, 1, 'exactly one abandonment is reported');
+        const abandoned = abandonedErrors[0];
+        assert.ok(abandoned instanceof ledger.ReportingNotificationAbandonedError);
+        assert.equal(abandoned.transitionId, transition.transitionId);
+        assert.equal(abandoned.attempt, 3);
+        assert.equal(abandoned.maxAttempts, 3);
+        assert.equal(abandoned.cause, typed[0], 'the cause is the final attempt error');
+        assert.equal(errors.indexOf(abandoned), errors.indexOf(typed[0]) + 1);
       }
-      assert.equal(unsettled.length, 3);
-      const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
-      const record = page.activities.find(value => value.transitionId === transition.transitionId);
-      assert.ok(record?.notificationAbandonedAt);
-      const after = await runPass(recovery, transition, 'unsettled-abandon-worker-after');
-      assert.equal(after.pass.claimed, 0);
-      assert.deepEqual(after.errors, []);
-    } finally {
-      fetchHook = undefined;
     }
+    assert.equal(unsettled.length, 3);
+    const page = await recovery.activity.listActivity({ tenantId: 'tenant-a', accountId: scope.accountId });
+    const record = page.activities.find(value => value.transitionId === transition.transitionId);
+    assert.ok(record?.notificationAbandonedAt);
+    const after = await runPass(recovery, transition, 'unsettled-abandon-worker-after');
+    assert.equal(after.pass.claimed, 0);
+    assert.deepEqual(after.errors, []);
   });
 
-  test('reports a transport error as an unsettled recipient with no final status', async () => {
-    // A fetch that throws is a transport error: the emitter returns delivered:false
-    // without a status, so this is delivery_failed rather than delivery_runtime_error.
+  test('reports a retryable transport result as an unsettled recipient with no final status', async () => {
     const url = 'https://buyer.example/unsettled-transport';
-    const { recovery, transition } = await seedUnsettledClaim('unsettled-transport', url, { maxAttempts: 3 });
-    fetchHook = requestUrl => {
-      if (requestUrl.startsWith(url)) throw new Error('connect ECONNREFUSED');
-      return undefined;
-    };
-    try {
-      const { errors } = await runPass(recovery, transition, 'unsettled-transport-worker');
-      const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
-      assert.equal(typed.length, 1);
-      assert.equal(typed[0].recipients.length, 1);
-      assert.equal(typed[0].recipients[0].reason, 'delivery_failed');
-      assert.equal('finalStatus' in typed[0].recipients[0], false);
-      assert.equal(JSON.stringify(typed[0].recipients).includes('buyer.example'), false);
-    } finally {
-      fetchHook = undefined;
-    }
+    const { recovery, transition } = await seedUnsettledClaim('unsettled-transport', url, {
+      maxAttempts: 3,
+      notifications: retryableNotificationPort('unsettled-transport'),
+    });
+    const { errors } = await runPass(recovery, transition, 'unsettled-transport-worker');
+    const typed = errors.filter(error => error.name === 'ReportingNotificationUnsettledError');
+    assert.equal(typed.length, 1);
+    assert.equal(typed[0].recipients.length, 1);
+    assert.equal(typed[0].recipients[0].reason, 'delivery_failed');
+    assert.equal('finalStatus' in typed[0].recipients[0], false);
+    assert.equal(JSON.stringify(typed[0].recipients).includes('buyer.example'), false);
   });
 
   test('runs the canonical documentation wiring against a fresh database', async () => {
@@ -2760,6 +2841,10 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
         text.includes('for (const sql of notifications.migrations.all) await pool.query(sql);') &&
           text.includes('for (const sql of reportingActivity.migrations.all) await pool.query(sql);'),
         `${name}: applies the notification and activity migrations before probing`
+      );
+      assert.ok(
+        !text.includes('pool.query(REPORTING_LEDGER_MIGRATION)'),
+        `${name}: applies every ledger migration, not one constant`
       );
       assert.ok(
         text.includes('@adcp/sdk/server'),
@@ -3986,7 +4071,33 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
   });
 
-  test('sends ledger_changed when an earlier slice revision has aged out of retention', async () => {
+  test('sends ledger_changed for a first empty snapshot with a live slice predecessor', async () => {
+    const fixture = await revisionNotificationFixture('live-slice-predecessor');
+    const predecessor = notificationRevision(fixture.obligation, {
+      reportingRevisionId: 'rrev_live_slice_predecessor',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
+    const current = await putSliceSibling('live-slice-current', fixture.obligation, fixture.store);
+    const lease = await fixture.store.claimObligation({
+      owner: 'live-slice-current-producer',
+      now: new Date().toISOString(),
+      leaseMilliseconds: 60_000,
+      account_id: current.account.account_id,
+    });
+    assert.ok(lease);
+    const revision = notificationRevision(current, {
+      reportingRevisionId: 'rrev_live_slice_current',
+      revisionNumber: 1,
+      rows: [],
+    });
+    assert.equal((await fixture.store.commitRevision(revision, lease)).inserted, true);
+    assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'live-slice-worker' })).projected, 1);
+    assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
+  });
+
+  test('sends ledger_changed when a retired slice has missing configuration metadata', async () => {
     const mediaBuyIds = ['media-buy-z', 'media-buy-A', 'media-buy-é', 'media-buy-𝄞'];
     const fixture = await revisionNotificationFixture('retained-commit-history', { mediaBuyIds });
     const predecessor = notificationRevision(fixture.obligation, {
@@ -3996,10 +4107,12 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     });
     assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
     await retireNotificationObligation(fixture, predecessor.reporting_revision_id);
-    await pool.query(`DELETE FROM adcp_reporting_revision_slice_history WHERE slice_identity->>'account_id' = $1`, [
-      fixture.obligation.account.account_id,
-    ]);
-    await pool.query(ledger.REPORTING_REVISION_SLICE_HISTORY_MIGRATION);
+    await pool.query(
+      `UPDATE adcp_reporting_configurations
+          SET data = data - 'report_definition_id' - 'sourceTimezone'
+        WHERE configuration_id = $1`,
+      [fixture.obligation.configurationId]
+    );
 
     const currentObligation = await putSliceSibling(
       'retained-commit-history-current',
@@ -4025,6 +4138,56 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(notificationCalls(revision.reporting_revision_id).length, 1);
     assert.equal(notificationCalls(revision.reporting_revision_id)[0].body.supersedes_reporting_revision_id, undefined);
   });
+
+  test(
+    'sends ledger_changed while a published writer retires the preceding slice revision',
+    {
+      skip: !PUBLISHED_STORAGE_PATH && 'Published storage package not set',
+    },
+    async () => {
+      const published = require(PUBLISHED_STORAGE_PATH);
+      const fixture = await revisionNotificationFixture('published-retirement');
+      const preceding = notificationRevision(fixture.obligation, {
+        reportingRevisionId: 'rrev_published_retirement_preceding',
+        revisionNumber: 1,
+        rows: [],
+      });
+      const publishedStore = new published.PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true });
+      assert.equal((await publishedStore.commitRevision(preceding, fixture.lease)).inserted, true);
+      const current = await putSliceSibling('published-retirement-current', fixture.obligation, fixture.store);
+      const currentLease = await fixture.store.claimObligation({
+        owner: 'published-retirement-current-producer',
+        now: new Date().toISOString(),
+        leaseMilliseconds: 60_000,
+        account_id: current.account.account_id,
+      });
+      assert.ok(currentLease);
+      await pool.query(
+        `UPDATE adcp_reporting_obligations
+          SET state = 'terminal', lease_expires_at = clock_timestamp() - interval '1 second'
+        WHERE obligation_id = $1`,
+        [fixture.obligation.reporting_obligation_id]
+      );
+      await pool.query(
+        `UPDATE adcp_reporting_revisions SET recorded_at = clock_timestamp() - interval '40 days'
+        WHERE obligation_id = $1`,
+        [fixture.obligation.reporting_obligation_id]
+      );
+      const candidate = notificationRevision(current, {
+        reportingRevisionId: 'rrev_published_retirement_current',
+        revisionNumber: 1,
+        rows: [],
+      });
+      const [retirement, committed] = await Promise.all([
+        publishedStore.retireExpiredPeriods({ statusRetentionDays: 30, account_id: current.account.account_id }),
+        fixture.store.commitRevision(candidate, currentLease),
+      ]);
+      assert.equal(retirement.retired, 1);
+      assert.equal(committed.inserted, true);
+      assert.equal((await fixture.activity.recoverOnce({ ownerToken: 'published-retirement-worker' })).projected, 1);
+      assert.equal(notificationCalls(candidate.reporting_revision_id).length, 1);
+    }
+  );
 
   test('keeps firstness separate across source timezones', async () => {
     const fixture = await revisionNotificationFixture('source-timezone-identity');
@@ -4057,7 +4220,7 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     assert.equal(notificationCalls(localRevision.reporting_revision_id).length, 0);
   });
 
-  test('rings conservatively when retired subscription scope predates slice history', async () => {
+  test('rings conservatively when retired subscription scope is ambiguous', async () => {
     const mediaBuyIds = ['media-buy-retired-subscription'];
     const fixture = await revisionNotificationFixture('retired-subscription-scope', {
       configurationMediaBuyIds: [],
@@ -4070,16 +4233,6 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     });
     assert.equal((await fixture.store.commitRevision(predecessor, fixture.lease)).inserted, true);
     await retireNotificationObligation(fixture, predecessor.reporting_revision_id);
-    await pool.query(`DELETE FROM adcp_reporting_revision_slice_history WHERE slice_identity->>'account_id' = $1`, [
-      fixture.obligation.account.account_id,
-    ]);
-    await pool.query(ledger.REPORTING_REVISION_SLICE_HISTORY_MIGRATION);
-    const ambiguous = await pool.query(
-      `SELECT 1 FROM adcp_reporting_revision_slice_history
-        WHERE slice_identity->>'account_id' = $1 AND slice_identity->'media_buy_ids' = 'null'::jsonb`,
-      [fixture.obligation.account.account_id]
-    );
-    assert.equal(ambiguous.rowCount, 1);
 
     const currentObligation = await putSliceSibling(
       'retired-subscription-scope-current',
@@ -4531,46 +4684,21 @@ describe('transactional reporting notification activity', { skip: !DATABASE_URL 
     );
   }
 
-  function notificationRevision(obligation, input) {
-    const canonicalize = require('@adcp/sdk').canonicalize;
-    const controlTotals = input.controlTotals ?? [];
-    const bytes = Buffer.from(
-      canonicalize({
-        reporting_revision_id: input.reportingRevisionId,
-        row_count: input.rows.length,
-        control_totals: controlTotals,
-        reporting_rows: input.rows,
-      })
-    );
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const finality = input.finality ?? 'snapshot';
-    return {
-      reporting_revision_id: input.reportingRevisionId,
-      reporting_obligation_id: obligation.reporting_obligation_id,
-      revisionNumber: input.revisionNumber,
-      finality,
-      kind: finality,
-      ...(input.supersedesReportingRevisionId
-        ? { supersedes_reporting_revision_id: input.supersedesReportingRevisionId }
-        : {}),
-      manifest: { level: 'basic', objectRef: 'manifest', sha256: 'a'.repeat(64), byteCount: 1 },
-      sourcePublicationId: `publication-${input.reportingRevisionId}`,
-      binding: { algorithm: 'rfc8785_jcs_v1', sha256, byteCount: bytes.byteLength, rowCount: input.rows.length },
-      rows: input.rows,
-      observedAt: '2026-09-02T00:00:00.000Z',
-      dataThrough: '2026-09-01T23:59:59.000Z',
-      sourceReadCutoffAt: '2026-09-02T00:00:00.000Z',
-      createdAt: '2026-09-02T00:00:00.000Z',
-      wireRevision: {
-        reporting_revision_id: input.reportingRevisionId,
-        revision_content_sha256: sha256,
-        control_totals: controlTotals,
-      },
-    };
-  }
-
   function notificationCalls(reportingRevisionId) {
     return fetchCalls.filter(call => call.body.reporting_revision_id === reportingRevisionId);
+  }
+
+  async function untilSessionWaitsOn(holder) {
+    const {
+      rows: [{ pid }],
+    } = await holder.query('SELECT pg_backend_pid() AS pid');
+    const deadline = performance.now() + 30_000;
+    while (performance.now() < deadline) {
+      const waiting = await pool.query('SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))', [pid]);
+      if (waiting.rowCount) return;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.fail('no session ever waited on the held recipient row');
   }
 
   /** Makes a released claim immediately claimable without depending on wall-clock slack. */
@@ -4680,80 +4808,5 @@ function signerKey() {
       adcp_use: 'request-signing',
       key_ops: ['sign'],
     },
-  };
-}
-
-function configurationFixture(suffix, accountId) {
-  return {
-    configurationId: `configuration-${suffix}`,
-    account: { account_id: accountId },
-    sourceScope: { route: `route-${suffix}` },
-    delivery_config_id: `delivery-${suffix}`,
-    delivery_config_version: 1,
-    offeringId: `offering-${suffix}`,
-    report_definition_id: `report-${suffix}`,
-    feedPurpose: 'analytics',
-    requiredFinality: 'snapshot',
-    requestedMetrics: ['impressions'],
-    requestedDimensions: ['media_buy_id'],
-    constituents: [],
-    mediaBuyIds: [`media-buy-${suffix}`],
-    sourceTimezone: 'UTC',
-    schedule: {
-      anchor: '2026-09-01T00:00:00.000Z',
-      periodMilliseconds: 86_400_000,
-      deliverySlaMilliseconds: 0,
-      recoveryWindowMilliseconds: 86_400_000,
-    },
-    sourceSettings: {},
-    contract: {
-      reportingProfile: 'analytics-v1',
-      schemaUri: 'https://example.invalid/reporting.json',
-      schemaSha256: 'a'.repeat(64),
-    },
-    installedAt: '2026-09-01T00:00:00.000Z',
-    semanticFingerprint: `sha256:${suffix}`,
-  };
-}
-
-function obligationFixture(suffix, configuration) {
-  return {
-    reporting_obligation_id: `obligation-${suffix}`,
-    configurationId: configuration.configurationId,
-    account: configuration.account,
-    sourceScope: configuration.sourceScope,
-    delivery_config_id: configuration.delivery_config_id,
-    delivery_config_version: configuration.delivery_config_version,
-    offeringId: configuration.offeringId,
-    report_definition_id: configuration.report_definition_id,
-    feedPurpose: configuration.feedPurpose,
-    requiredFinality: configuration.requiredFinality,
-    periodOrdinal: 0,
-    period: { start: '2026-09-01T00:00:00.000Z', end: '2026-09-02T00:00:00.000Z', sourceTimezone: 'UTC' },
-    schedule: configuration.schedule,
-    scopeResolvedAt: '2026-09-02T00:00:00.000Z',
-    coverage: {
-      status: 'full',
-      evaluatedAt: '2026-09-02T00:00:00.000Z',
-      mediaBuyIds: configuration.mediaBuyIds,
-      fullyCoveredMediaBuyIds: configuration.mediaBuyIds,
-      partiallyCoveredMediaBuyIds: [],
-      unsupportedMediaBuyIds: [],
-      unknownMediaBuyIds: [],
-    },
-    requestedMetrics: configuration.requestedMetrics,
-    requestedDimensions: configuration.requestedDimensions,
-    constituents: configuration.constituents,
-    mediaBuyIds: configuration.mediaBuyIds,
-    sourceSettings: configuration.sourceSettings,
-    contract: configuration.contract,
-    expectedAt: '2026-09-02T01:00:00.000Z',
-    recoveryDeadlineAt: '2026-09-02T02:00:00.000Z',
-    publicationOffsets: [],
-    nextAttemptAt: '2026-09-02T01:00:00.000Z',
-    attemptCount: 0,
-    state: 'pending',
-    semanticFingerprint: `sha256:obligation-${suffix}`,
-    createdAt: '2026-09-02T00:00:00.000Z',
   };
 }

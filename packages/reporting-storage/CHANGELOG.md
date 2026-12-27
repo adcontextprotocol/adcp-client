@@ -1,5 +1,106 @@
 # @adcp/reporting-storage
 
+## 0.7.0
+
+### Minor Changes
+
+- 2cd7d3f: Add an inactive configuration transaction scope on the concrete PostgreSQL ledger store. It enlists fixed-family reads and immutable configuration insert/replay on one client, seals and drains callback operations, validates complete effects, and distinguishes acknowledged commits, cleanup failures and unknown commit outcomes. Existing standalone APIs and schema remain unchanged. The scope does not provide host adoption, lifecycle operations or automatic uncertain-outcome recovery.
+
+## 0.6.0
+
+### Minor Changes
+
+- 122695f: Store reporting status snapshots gzip-compressed again, so large accounts can read them repeatedly. `reporting-storage` 0.3.6 and 0.3.7 compressed snapshots; 0.4.0 and later did not.
+  - The 128 MiB per-account cap on active snapshots now counts stored (compressed) bytes.
+  - One snapshot may expand to 256 MiB, up from 128 MiB, and hold 16,777,216 JSON values. Both limits are checked before a stored row is parsed, and the writer refuses what a reader would refuse. A larger snapshot returns `REPORTING_LEDGER_CAPACITY_EXCEEDED` with a message that asks for a shorter period or a narrower scope.
+  - Snapshots that fit one 8 MiB row use the `0.3.7` stored format, so `0.3.7` and this release read each other's rows. Larger ones use gzip-compressed shards, and older releases answer `NOT_FOUND` so the reader starts again.
+  - A process holds recently paged snapshots in memory (at most 192 MiB, or one larger snapshot on its own, for 60 idle seconds), so later pages no longer re-read and expand the stored snapshot.
+  - A process builds or loads one snapshot at a time, to bound concurrent snapshot work; the host must still reserve memory for snapshots alongside its other work. `setReportingSnapshotConcurrency(n)` allows more. Another request waits up to 10 seconds and then gets `SERVICE_UNAVAILABLE` with `recovery: transient` and `retry_after: 5`, and a request whose `signal` aborts leaves the queue at once. Upgrade `@adcp/sdk` with this release for that answer and for the signal.
+
+  Migration note: values that repeat across a snapshot's records are now held once, so records returned by `createSnapshot` and `readSnapshotPage` are read-only. Arrays on the snapshot and page are still copies you can change. To change a record, copy it first with `structuredClone`. No database migration is needed.
+
+- 3f500ff: Read reporting revisions, adjustments, and consumer statuses in bounded snapshot batches, build the consumer status index concurrently with invalid-index recovery, and shard their persisted evidence beyond 10,000 entries while retaining the expanded snapshot byte ceiling. Classify snapshot capacity failures across storage, seller responses, and SDK reconciliation, and support fresh scoped verification reads.
+- 8a3bfd3: Decide whether a first empty snapshot needs a notification from the persisted revisions and retirement tombstones, so rolling writers cannot lose notifications and fresh installs need no slice-history table or backfill. The lookup matches at most 101 live and 101 retired candidates, notifies when more than 100 live obligations of the account, counting the current one, start at the same instant or more than 100 retired ones share the period, and does not run without a notification port.
+
+  The production service's `setup.migrations` and `applyMigrations` list now includes the snapshot shard table (`0014`), without which a ledger status read larger than 8 MiB failed on a schema built from that list.
+
+  Migration: run `npx adcp-reporting-storage migrate` before starting the new workers. No worker has to stop.
+  - `0013` is now a version marker only.
+  - `0016` adds a trigger where `adcp_reporting_revision_slice_history` already exists, so 0.4.0 to 0.5.3 workers keep notifying. The trigger protects revisions written after it is installed, and does not repair history from an earlier unsupported overlap.
+  - `0017` concurrently indexes retirement tombstones by account and period.
+  - Running 0.4.0 to 0.5.3 against a database that has only the `0013` marker, including as a rollback, is not supported. 0.3.7 is unaffected.
+  - The old table and trigger can be dropped once no 0.4.0 to 0.5.3 worker can run again.
+
+### Patch Changes
+
+- 81bfd89: Reserve alternating intraday producer turns for the newest due PT5M intervals while daily work, older retries, and history claims keep their bounded turns. No migration is required.
+- 8acbb6a: Keep reporting snapshot revision, adjustment, and consumer status collections bounded at 10,000 entries, with specific errors when a collection exceeds its limit.
+- 7a21461: Store large Reliable Reporting ledger snapshots in bounded, immutable shards so status reads can include more than 10,000 pending or overdue obligations and issues under one stable cursor and observation boundary.
+- 861554f: Expose snapshot stalls in change feed pages and emit a rate limited warning and metric when an open transaction holds committed changes back.
+- Updated dependencies [4015580]
+- Updated dependencies [122695f]
+- Updated dependencies [a74ef3c]
+- Updated dependencies [6b2d5e3]
+- Updated dependencies [88b9d6e]
+- Updated dependencies [0625098]
+- Updated dependencies [007242c]
+- Updated dependencies [a5d5b40]
+- Updated dependencies [0e092bc]
+- Updated dependencies [b0910a0]
+- Updated dependencies [3f500ff]
+- Updated dependencies [367b717]
+- Updated dependencies [7f92a5f]
+- Updated dependencies [122695f]
+- Updated dependencies [442f40b]
+- Updated dependencies [6868602]
+- Updated dependencies [8a3bfd3]
+- Updated dependencies [339ed6d]
+- Updated dependencies [a793c3b]
+- Updated dependencies [06aa197]
+- Updated dependencies [d68b4c8]
+  - @adcp/sdk@17.6.0
+
+## 0.5.3
+
+### Patch Changes
+
+- b6396ac: Claim due daily and Official reporting obligations first while reserving every fifth ordinary claim for intraday retries.
+
+  The priority order sorts all eligible due obligations for global claims and one account's due obligations for account-scoped claims. A staging sort took 73 ms at 1,385 due rows. A default producer pass can perform up to 25 such sorts, so larger backlogs increase claim CPU. This patch does not require a schema migration.
+
+- 6566c67: Apply the PostgreSQL reporting snapshot limit of 10,000 items separately to each collection. Status reads can now page through more than 10,000 combined items while retaining the existing snapshot byte limits.
+- Updated dependencies [f2e33c6]
+  - @adcp/sdk@17.5.18
+
+## 0.5.2
+
+### Patch Changes
+
+- 07a1148: Bound the expanded size of compact reporting status snapshots before storing or reading them.
+- bd4e6c9: Reserve a bounded share of reporting producer claims for overdue history so continuous live pacing work cannot starve backfills.
+- Updated dependencies [bd4e6c9]
+  - @adcp/sdk@17.5.8
+
+## 0.5.1
+
+### Patch Changes
+
+- e23a42b: Compact repeated obligation fields in durable reporting status snapshots while retaining compatibility with existing snapshots.
+- Updated dependencies [180cc15]
+  - @adcp/sdk@17.5.6
+
+## 0.5.0
+
+### Minor Changes
+
+- 90b0c98: Allow managed-delivery runtimes to retain a larger internal offering registry while advertising a bounded buyer-visible subset.
+
+## 0.4.4
+
+### Patch Changes
+
+- 6514aaa: Bound Reliable Reporting notification recovery passes to the requested limit and abort signal, with at most one claim per activity in each pass.
+
 ## 0.4.4-beta.0
 
 ### Patch Changes

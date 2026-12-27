@@ -352,6 +352,47 @@ describe('a client that sets no adcpVersion', () => {
       assert.equal(pinned.adcpError.details.missing_connections[0].connection_type, 'publisher_identity');
     }
   });
+
+  test('reads an error sent only in errors[] in the names of the types', async t => {
+    const connection = {
+      code: 'AUTHORIZATION_REQUIRED',
+      message: 'Connect the page',
+      recovery: 'correctable',
+      field: 'account',
+      suggestion: 'Reconnect it',
+      details: { missing_connections: [{ connection_type: 'publisher_identity', provider: 'meta' }] },
+    };
+    const limited = scope => ({
+      code: 'RATE_LIMITED',
+      message: 'Slow down',
+      recovery: 'transient',
+      details: { scope },
+    });
+    for (const [release, error, details] of [
+      ['3.3', connection, { missing_connections: [{ connection_type: 'advertiser_identity', provider: 'meta' }] }],
+      ['3.2', limited('global'), { scope: 'all' }],
+      ['3.0', limited('global'), { scope: 'all' }],
+    ]) {
+      const seller = await startSeller(t, {
+        supported: [release],
+        answers: {
+          list_creatives: () => ({
+            status: 'failed',
+            ...(release !== '3.0' && { adcp_version: release }),
+            errors: [error],
+          }),
+        },
+      });
+      const query = { account: { account_id: 'a' } };
+      const { success, adcpError } = await clientFor(seller, {
+        validation: { requests: 'strict', responses: 'off' },
+      }).executeTask('list_creatives', query);
+      assert.equal(success, false);
+      assert.deepEqual(adcpError.details, details, `${release} ${error.code}`);
+      assert.equal(adcpError.field, error.field);
+      assert.equal(adcpError.suggestion, error.suggestion);
+    }
+  });
 });
 
 const deliver = async (config, taskType, result) => {
@@ -559,6 +600,13 @@ describe('a server that names no release', () => {
   });
 
   for (const release of RELEASES) {
+    test(`refuses an AdCP ${release} buyer's malformed request as INVALID_REQUEST, by its release's schema`, async () => {
+      const failed = await call(release, 'get_media_buys', { account: { account_id: 'a' }, status_filter: 7 });
+      assert.equal(failed.adcp_error?.code, 'INVALID_REQUEST', JSON.stringify(failed));
+      assert.ok(failed.adcp_error.issues.every(issue => issue.pointer.startsWith('/status_filter')));
+      assert.deepEqual(seen, [], 'the handler does not run');
+    });
+
     test(`serves an AdCP ${release} buyer from handlers written to the types`, async () => {
       const buys = await call(release, 'get_media_buys', { account: { account_id: 'a' }, status_filter: 'active' });
       assert.deepEqual(buys.media_buys, [], JSON.stringify(buys));
