@@ -26,6 +26,8 @@ export interface VersionDrift {
   strippedFields?: string[];
   /** Paths of fields that were sent although the target release does not define them. */
   undeclaredFields?: string[];
+  /** Paths of fields the target release requires, added with the only value that is true. */
+  addedFields?: string[];
   /** Fields whose values were moved or rewritten rather than removed. */
   movedFields?: Array<{ from: string; to: string }>;
   /** Individual drift types when one adaptation aggregates multiple changes. */
@@ -34,6 +36,16 @@ export interface VersionDrift {
   fromVersion?: string;
   /** Release the payload was converted to. Set by the translation chain. */
   toVersion?: string;
+}
+
+/** A value of a request that the older release has no form for, so the request must not be sent. */
+export interface RequestRefusal {
+  /** Path of the field. */
+  path: string;
+  /** The field with its value, for the message: `webhook_url: null`. */
+  value: string;
+  /** What the caller can do instead. */
+  suggestion: string;
 }
 
 export interface VersionAdapter {
@@ -46,7 +58,7 @@ export interface VersionAdapter {
    * description. When no adaptation is needed the original params reference
    * is returned unchanged.
    */
-  adaptRequest?(params: unknown): { params: unknown; drift?: VersionDrift };
+  adaptRequest?(params: unknown): { params: unknown; drift?: VersionDrift; refused?: RequestRefusal[] };
 
   /** Compatibility fallback when no authoritative wire release was negotiated. */
   adaptUnnegotiatedRequest?(params: unknown): { params: unknown; drift?: VersionDrift };
@@ -69,4 +81,10 @@ export interface VersionAdapter {
    * this release cannot express.
    */
   downgradeResponse?(data: unknown): { data: unknown; drift?: VersionDrift };
+
+  /**
+   * Server side: paths of response fields this release doesn't declare but
+   * accepts, which the schema projection leaves in because the caller needs them.
+   */
+  readonly keepUndeclared?: RegExp;
 }

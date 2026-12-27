@@ -73,6 +73,20 @@ const INTENDED = [
       /\/(?:component_)?assets\/[^/]+$/.test(place) && release === '3.0' && typeof now?.asset_type === 'string',
   },
   {
+    name: 'a plan that never existed has version 0',
+    reason: 'Every 3.x release requires a version on each plan, and 4.0 leaves it out when there is none.',
+    matches: ({ tool, place, baseline: before, now }) =>
+      tool === 'sync_plans' && place === '/plans[]/version' && before === 'as written' && now === 0,
+  },
+  {
+    name: 'why a plan failed moves to the answer before 3.3',
+    reason: 'A 3.0 to 3.2 plan takes no `errors`, which 4.0 added. The answer does.',
+    matches: ({ tool, place, release, now }) =>
+      tool === 'sync_plans' &&
+      BEFORE_3_3.includes(release) &&
+      ((place === '/plans[]/errors' && now === 'removed') || (place === '/errors[]' && now?.field === 'plans[1]')),
+  },
+  {
     name: 'reporting coverage exemptions are removed before 3.3',
     // On 3.0 and 3.1 only the conversion alone shows it. Callers there receive
     // what they did: `get_reporting_status` is not defined for them, and the
