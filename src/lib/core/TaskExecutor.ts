@@ -4902,6 +4902,11 @@ export class TaskExecutor {
     if (!state) {
       throw new Error('Deferred task not found.');
     }
+    // A task saved before clients converted between releases names none. It was
+    // answered in the release such a client spoke.
+    if (state.negotiatedAdcpVersion === undefined && this.config.defaultWireAdcpVersion !== undefined) {
+      state = { ...state, negotiatedAdcpVersion: state.wireAdcpVersion ?? this.config.defaultWireAdcpVersion };
+    }
     if (state.serverVersion === 'v2') {
       throw new VersionUnsupportedError(state.taskName, 'version', 'v2');
     }

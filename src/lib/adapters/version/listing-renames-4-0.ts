@@ -512,8 +512,8 @@ export function toArrayAssetSlots<T>(payload: T, options?: { keepSubmittedCreati
 
 /**
  * The reverse of {@link toArrayAssetSlots}, for AdCP 3.0, where a slot holds
- * exactly one asset: a list of one becomes that asset. A longer list has no 3.0
- * form and is left for validation to report.
+ * exactly one asset: a list of one becomes that asset. A longer list, or an
+ * asset 3.0 doesn't define, has no 3.0 form and is left for validation to report.
  */
 export function toSingleAssetSlots<T>(payload: T): T {
   return mapAssetSlots(payload, new WeakSet(), unwrapSlot, false) as T;
@@ -529,8 +529,26 @@ const wrapSlot: SlotMapping = slot => (isAsset(slot) ? [slot] : slot);
 const unwrapSlot: SlotMapping = slot => {
   if (!Array.isArray(slot) || slot.length !== 1) return slot;
   const only: unknown = Object.getOwnPropertyDescriptor(slot, 0)?.value;
-  return isAsset(only) ? only : slot;
+  return isAsset(only) && ASSET_TYPES_3_0.has((only as { asset_type: string }).asset_type) ? only : slot;
 };
+
+/** `core/assets/asset-union.json` in the final 3.0 release. */
+const ASSET_TYPES_3_0: ReadonlySet<string> = new Set([
+  'image',
+  'video',
+  'audio',
+  'vast',
+  'text',
+  'url',
+  'html',
+  'javascript',
+  'webhook',
+  'css',
+  'daast',
+  'markdown',
+  'brief',
+  'catalog',
+]);
 
 function mapAssetSlots(
   value: unknown,

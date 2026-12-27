@@ -4,8 +4,9 @@
  * Converting a payload between releases rewrites names, forms and timestamps.
  * An object someone has hashed or signed has to keep the bytes that were
  * hashed, or the digest no longer verifies: a billing adjustment is rejected,
- * a proposal's terms look tampered with. So the conversion takes those parts
- * out of the payload first and puts them back unchanged afterwards.
+ * a proposal's terms look tampered with. So the step between AdCP 4.0 and 3.3
+ * takes those parts out of the payload first and puts them back unchanged
+ * afterwards. The steps between 3.x releases convert them, as they always have.
  *
  * `DIGEST_FIELDS` classifies every digest, hash and signature field AdCP
  * defines by what it covers. `test/lib/digest-fields.test.js` reads the schemas
@@ -18,8 +19,8 @@ import { isRecord } from './renames';
 export type DigestCoverage =
   /** The object that holds the field, wherever that object is. */
   | { covers: 'holder' }
-  /** The object whose member of this name holds the field. */
-  | { covers: 'parent'; member: string }
+  /** The object whose member of this name holds the field, except in the named tools. */
+  | { covers: 'parent'; member: string; exceptTools?: readonly string[] }
   /** Members of these names, wherever they are; for the named tools only, when given. */
   | { covers: 'members'; members: readonly string[]; tools?: readonly string[] }
   /** Nothing in an AdCP payload. */
@@ -56,8 +57,10 @@ export const DIGEST_FIELDS: Readonly<Record<string, DigestCoverage>> = {
   credential_digest: HOLDER,
   payload_digest_sha256: HOLDER,
   signature: HOLDER,
-  // The manifest that carries the selection.
-  selected_output_digest: { covers: 'parent', member: 'representation_selection' },
+  // The manifest that carries the selection, or the creative it is synced as. A
+  // listed creative only repeats the selection: it adds its own members, such
+  // as `created_at`, and cannot be hashed.
+  selected_output_digest: { covers: 'parent', member: 'representation_selection', exceptTools: ['list_creatives'] },
 
   // An object beside, above or below the digest.
   terms_digest: TERMS,
@@ -143,12 +146,9 @@ export function isGovernedRequest(params: unknown): boolean {
 /** Root members that no ledger record fingerprint covers. */
 const LEDGER_ENVELOPE: ReadonlySet<string> = new Set(['errors', 'adcp_error', 'context', 'ext', 'status']);
 
-/** Members that mark the object they are in as covered. */
-const HOLDER_FIELDS = Object.entries(DIGEST_FIELDS).flatMap(([field, coverage]) =>
-  coverage.covers === 'holder' ? [field] : coverage.covers === 'parent' ? [coverage.member] : []
-);
-
 interface Protection {
+  /** Members that mark the object they are in as covered. */
+  holders: readonly string[];
   members: ReadonlySet<string>;
   /** Every root member but the envelope. */
   root: boolean;
@@ -160,8 +160,11 @@ function protectionFor(toolName: string): Protection {
   const cached = protections.get(toolName);
   if (cached) return cached;
   const names = new Set<string>();
+  const holders: string[] = [];
   let root = false;
-  for (const coverage of Object.values(DIGEST_FIELDS)) {
+  for (const [field, coverage] of Object.entries(DIGEST_FIELDS)) {
+    if (coverage.covers === 'holder') holders.push(field);
+    if (coverage.covers === 'parent' && !coverage.exceptTools?.includes(toolName)) holders.push(coverage.member);
     if (coverage.covers !== 'members' || (coverage.tools && !coverage.tools.includes(toolName))) continue;
     for (const name of coverage.members) names.add(name);
   }
@@ -170,7 +173,7 @@ function protectionFor(toolName: string): Protection {
     if (coverage.members === 'all') root = true;
     else for (const name of coverage.members) names.add(name);
   }
-  const protection = { members: names, root };
+  const protection = { holders, members: names, root };
   if (protections.size < 256) protections.set(toolName, protection);
   return protection;
 }
@@ -203,7 +206,7 @@ export function sealDigested(
   };
   const visit = (value: unknown, depth: number, ancestors: WeakSet<object>): unknown => {
     if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
-    if (!Array.isArray(value) && isDigestHolder(value)) return seal(value);
+    if (!Array.isArray(value) && isDigestHolder(value, protection.holders)) return seal(value);
     ancestors.add(value);
     try {
       return mapData(value, (key, entry) => {
@@ -231,8 +234,8 @@ export function sealDigested(
   return { payload: open, restore: converted => (converted === open && !adjusted ? payload : restore(converted)) };
 }
 
-function isDigestHolder(value: object): boolean {
-  return HOLDER_FIELDS.some(field => {
+function isDigestHolder(value: object, holders: readonly string[]): boolean {
+  return holders.some(field => {
     const held: unknown = Object.getOwnPropertyDescriptor(value, field)?.value;
     return held !== undefined && held !== null;
   });

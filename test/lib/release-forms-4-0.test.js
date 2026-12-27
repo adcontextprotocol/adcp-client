@@ -156,8 +156,8 @@ describe('forms 4.0 narrowed', () => {
   test('brand color roles become lists', () => {
     convert(
       up('get_brand_identity', '3.3'),
-      { colors: { primary: '#000000', accent: ['#ffffff'] } },
-      { colors: { primary: ['#000000'], accent: ['#ffffff'] } }
+      { colors: { primary: '#000000', accent: ['#ffffff'], house_teal: '#008080' } },
+      { colors: { primary: ['#000000'], accent: ['#ffffff'], house_teal: '#008080' } }
     );
   });
 
@@ -176,9 +176,14 @@ describe('forms 4.0 narrowed', () => {
     convert(requestDown('preview_creative', '3.0'), manifest([asset]), manifest(asset));
     convert(down('build_creative', '3.0'), manifest([asset]), manifest(asset));
     convert(requestDown('preview_creative', '3.1'), manifest([asset]), manifest([asset]), { reported: false });
-    // Two assets have no 3.0 form.
-    const two = manifest([asset, asset]);
-    convert(requestDown('preview_creative', '3.0'), two, two, { reported: false });
+    // Two assets, and an asset 3.0 doesn't define, have no 3.0 form.
+    for (const slot of [
+      [asset, asset],
+      [{ asset_type: 'card', title: 'x' }],
+    ]) {
+      const sent = manifest(slot);
+      convert(requestDown('preview_creative', '3.0'), sent, sent, { reported: false });
+    }
   });
 
   test('a lone status_filter becomes a list, and a list is sent to 3.x as it is', () => {

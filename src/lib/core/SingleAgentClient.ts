@@ -3795,7 +3795,7 @@ export class SingleAgentClient {
   async recoverDirectPauseContinuation<T>(request: DirectPauseRecoveryRequest): Promise<TaskResult<T>> {
     const recovered = await this.executor.recoverDirectPauseContinuation<T>(request);
     return isDeferredClientFinalizationContext(recovered.clientContext)
-      ? this.finalizeTaskResult(recovered.result, recovered.clientContext)
+      ? this.finalizeTaskResult(recovered.result, this.savedContext(recovered.clientContext))
       : recovered.result;
   }
 
@@ -11690,6 +11690,17 @@ export class SingleAgentClient {
   // ====== DEFERRED TASK MANAGEMENT ======
 
   /**
+   * A finalization context read from storage. One saved before clients converted
+   * between releases names none: its seller answers in the release such a
+   * client spoke, and this client reads the answer in its own shapes.
+   */
+  private savedContext(context: DeferredClientFinalizationContext): DeferredClientFinalizationContext {
+    const spoken = this.unpinnedWireRelease && (this.config.wireAdcpVersion ?? this.unpinnedWireRelease);
+    if (context.negotiatedAdcpVersion !== undefined || spoken === undefined) return context;
+    return { ...context, negotiatedAdcpVersion: spoken };
+  }
+
+  /**
    * Resume a deferred task using its token
    *
    * @param token - Deferred task token
@@ -11706,7 +11717,7 @@ export class SingleAgentClient {
   async resumeDeferredTask<T = any>(token: string, input: unknown): Promise<TaskResult<T>> {
     const { result, clientContext } = await this.executor.resumeDeferredTaskWithContext<T>(token, input);
     const finalized = isDeferredClientFinalizationContext(clientContext)
-      ? await this.finalizeTaskResult(result, clientContext)
+      ? await this.finalizeTaskResult(result, this.savedContext(clientContext))
       : result;
     if (!isDeferredClientFinalizationContext(clientContext)) {
       await acknowledgeDeferredSettlement(finalized);

@@ -412,6 +412,74 @@ describe('requests from a 3.3 buyer, on a server that names no release', () => {
   });
 });
 
+describe('a creative list with a creative selected from a representation set', () => {
+  const selection = {
+    creative_id: 'c1',
+    revision_id: 'v1',
+    revision_content_digest: `sha256:${'a'.repeat(64)}`,
+    selected_representation_id: 'a',
+    strategy: 'representation_order',
+    selected_output_digest: `sha256:${'b'.repeat(64)}`,
+    resolved_by: 'seller',
+  };
+  const list = (dates, slot) => ({
+    query_summary: { total_matching: 2, returned: 2 },
+    pagination: { has_more: false },
+    creatives: [undefined, selection].map((representation_selection, index) => ({
+      creative_id: `c${index}`,
+      name: 'n',
+      status: 'approved',
+      format_kind: 'image',
+      ...(representation_selection && { representation_selection }),
+      ...dates,
+      assets: { headline: slot },
+    })),
+  });
+
+  test('is read in the 4.0 shapes, every creative of it', async t => {
+    const data = await readFromSeller(t, 'list_creatives', list({ created_date: ISO, updated_date: EAST }, TEXT));
+    for (const creative of data.creatives) {
+      assert.equal(creative.created_at, '2027-01-01T00:00:00Z', creative.creative_id);
+      assert.equal(creative.updated_at, '2027-01-01T00:00:00Z');
+      assert.equal(Object.hasOwn(creative, 'created_date'), false);
+      assert.deepEqual(creative.assets.headline, [TEXT]);
+    }
+    assert.deepEqual(data.creatives[1].representation_selection, selection);
+  });
+
+  test('reaches 3.x buyers in their names, every creative of it', async () => {
+    const at = '2027-01-01T00:00:00Z';
+    const server = createAdcpServer({
+      name: 'unpinned',
+      version: '1.0.0',
+      idempotency: 'disabled',
+      validation: { requests: 'off', responses: 'strict' },
+      resolveAccount: async () => ({ id: 'a' }),
+      creative: {
+        listCreatives: async () => {
+          const answer = list({ created_at: at, updated_at: at }, [TEXT]);
+          for (const creative of answer.creatives) {
+            delete creative.format_kind;
+            creative.format_id = { agent_url: 'https://c.example', id: 'f' };
+          }
+          return answer;
+        },
+      },
+    });
+    for (const adcp_version of ['3.0', '3.1', '3.2', '3.3']) {
+      const { structuredContent } = await server.dispatchTestRequest({
+        method: 'tools/call',
+        params: { name: 'list_creatives', arguments: { adcp_version, account: { account_id: 'a' } } },
+      });
+      assert.ok(structuredContent.creatives, `${adcp_version}: ${JSON.stringify(structuredContent).slice(0, 400)}`);
+      for (const creative of structuredContent.creatives) {
+        assert.equal(creative.created_date, at, `${adcp_version} ${creative.creative_id}`);
+        assert.equal(Object.hasOwn(creative, 'created_at'), false);
+      }
+    }
+  });
+});
+
 test('a webhook handled before the SDK read results in 4.0 shapes is still a duplicate when it is sent again', async () => {
   const backend = memoryBackend();
   const handled = [];

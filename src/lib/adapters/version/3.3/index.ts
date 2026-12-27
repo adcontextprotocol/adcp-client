@@ -38,12 +38,17 @@ function statusFilterAdapter(toolName: string): VersionAdapter {
   };
 }
 
+/** The roles the schema defines. A seller's own role may have any form. */
+const COLOR_ROLES: ReadonlySet<string> = new Set(['primary', 'secondary', 'accent', 'background', 'text']);
+
 /** Each of a brand's `colors` roles becomes a list. */
 const brandIdentityAdapter: VersionAdapter = {
   toolName: 'get_brand_identity',
   adaptResponse(data) {
     if (!isRecord(data) || !isRecord(data.colors)) return { data };
-    const single = Object.entries(data.colors).filter(([, value]) => typeof value === 'string');
+    const single = Object.entries(data.colors).filter(
+      ([role, value]) => COLOR_ROLES.has(role) && typeof value === 'string'
+    );
     if (single.length === 0) return { data };
     const colors = { ...data.colors, ...Object.fromEntries(single.map(([role, value]) => [role, [value]])) };
     return {

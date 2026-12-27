@@ -11,7 +11,12 @@ const { after, describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 
-const { ADCP_VERSION, LegacyContentStandardsAdapter, SingleAgentClient } = require('../../dist/lib/index.js');
+const {
+  ADCP_VERSION,
+  LegacyContentStandardsAdapter,
+  MemoryStorage,
+  SingleAgentClient,
+} = require('../../dist/lib/index.js');
 const { AdcpError } = require('../../dist/lib/server/decisioning/index.js');
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
 const protocols = require('../../dist/lib/protocols');
@@ -76,14 +81,19 @@ async function startSeller(t, { supported, protocol = 'mcp', answers = {} }) {
     const reply = result => json(res, { jsonrpc: '2.0', id: rpc.id, result });
     if (protocol === 'a2a') {
       const { skill, parameters, input } = rpc.params.message.parts.find(part => part.data).data;
+      const data = answer(skill, parameters ?? input ?? {});
+      const paused = data.pause !== undefined;
+      const parts = [{ kind: 'data', data: paused ? { question: data.pause, field: 'approval' } : data }];
       return reply({
         kind: 'task',
-        id: `task-${calls.length}`,
+        id: 'task-1',
         contextId: 'ctx',
-        status: { state: 'completed', timestamp: new Date().toISOString() },
-        artifacts: [
-          { artifactId: 'result', parts: [{ kind: 'data', data: answer(skill, parameters ?? input ?? {}) }] },
-        ],
+        status: {
+          state: paused ? 'input-required' : 'completed',
+          timestamp: new Date().toISOString(),
+          ...(paused && { message: { kind: 'message', messageId: 'm1', role: 'agent', parts } }),
+        },
+        artifacts: paused ? [] : [{ artifactId: 'result', parts }],
       });
     }
     if (rpc.method === 'notifications/initialized') return void res.writeHead(202).end();
@@ -380,6 +390,49 @@ describe('a webhook that names no release, for an operation this process did not
   });
 });
 
+test('a task paused before results were read in the 4.0 shapes is read in them when it resumes', async t => {
+  const answers = [
+    { pause: 'Approve the change?' },
+    {
+      status: 'completed',
+      adcp_version: '3.3',
+      media_buy_id: 'mb1',
+      media_buy_status: 'active',
+      revision: 2,
+      affected_packages: [],
+      implementation_date: '2027-01-01T00:00:00Z',
+    },
+  ];
+  const seller = await startSeller(t, {
+    supported: ['3.3'],
+    protocol: 'a2a',
+    answers: { update_media_buy: () => answers.shift() },
+  });
+  const deferredStorage = new MemoryStorage({ autoCleanup: false });
+  t.after(() => deferredStorage.destroy());
+  // Every client was on the 3.3 shapes, so nothing about a release was saved with the task.
+  const before = clientFor(seller, { adcpVersion: '3.3', deferredStorage });
+  const paused = await before.executeTask('update_media_buy', {
+    account: { account_id: 'a' },
+    media_buy_id: 'mb1',
+    revision: 1,
+    paused: true,
+    idempotency_key: 'k-0123456789abcdef',
+  });
+  assert.equal(paused.status, 'input-required', paused.error);
+  assert.equal(
+    JSON.stringify(await deferredStorage.get(paused.deferred.token)).includes('negotiatedAdcpVersion'),
+    false
+  );
+
+  const resumed = await clientFor(seller, { deferredStorage }).resumeDeferredTask(paused.deferred.token, {
+    approved: true,
+  });
+  assert.equal(resumed.success, true, resumed.error);
+  assert.equal(resumed.data.effective_at, '2027-01-01T00:00:00Z');
+  assert.equal(Object.hasOwn(resumed.data, 'implementation_date'), false);
+});
+
 describe('a webhook that names no release, on a client pinned to AdCP 4.0', () => {
   test('from a 3.3 seller is read in the 4.0 shapes, and one already in them is left alone', async () => {
     const at = '2027-01-01T00:00:00Z';
@@ -488,6 +541,22 @@ describe('a server that names no release', () => {
     };
     return (await server.dispatchTestRequest({ method: 'tools/call', params })).structuredContent;
   };
+
+  test('reports a governed request it leaves in the 3.3 form', async () => {
+    const written = { account: { account_id: 'a' }, status_filter: 'active' };
+    await call('3.3', 'get_media_buys', { ...written, governance_context: 'eyJhbGciOiJFZERTQSJ9.e30.c2ln' });
+    assert.equal(seen[0].status_filter, 'active');
+    const [event] = events.filter(({ direction }) => direction === 'request');
+    assert.equal(event?.drifts[0].type, 'governed_request_as_sent');
+    assert.match(event.drifts[0].message, /status_filter/);
+
+    await call('3.3', 'get_media_buys', { ...written, status_filter: ['active'], governance_context: 'a.b.c' });
+    assert.deepEqual(
+      events.filter(({ direction }) => direction === 'request'),
+      [],
+      'nothing to report when conversion would change nothing'
+    );
+  });
 
   for (const release of RELEASES) {
     test(`serves an AdCP ${release} buyer from handlers written to the types`, async () => {
