@@ -186,6 +186,36 @@ function isDenialPayload(payload: Record<string, unknown>, crossList: boolean, v
   );
 }
 
+const OAUTH_DENIALS: ReadonlySet<string> = new Set(['invalid_token', 'insufficient_scope', 'invalid_client']);
+
+/** JSON-RPC's own errors (parse, request, method, params, internal) say nothing about authorization. */
+const JSON_RPC_PROTOCOL_ERRORS: ReadonlySet<number> = new Set([-32700, -32600, -32601, -32602, -32603]);
+
+/** Whether a `WWW-Authenticate` challenge names an OAuth denial, e.g. `Bearer error="insufficient_scope"`. */
+function hasBearerDenialChallenge(header: string | undefined): boolean {
+  const match = /(?:^|[\s,])error\s*=\s*"?([a-z_]+)"?/i.exec(header ?? '');
+  return match !== null && OAUTH_DENIALS.has(match[1]!.toLowerCase());
+}
+
+/**
+ * Whether the body of a 401/403 is a JSON-RPC error that can stand for the
+ * denial. The status carries the denial (runner-output-contract.yaml: "HTTP
+ * 401/403 ... is acceptable"), so the body only has to be a well-formed error
+ * that doesn't name another cause: not one of JSON-RPC's own errors, and not
+ * an AdCP code other than an authorization denial. A cross-list read may also
+ * answer REFERENCE_NOT_FOUND, so as not to reveal that the list exists.
+ */
+function isJsonRpcDenial(body: Record<string, unknown>, crossList: boolean): boolean {
+  const error = record(body.error);
+  if (body.jsonrpc !== '2.0' || !Number.isInteger(error.code) || typeof error.message !== 'string') return false;
+  if (JSON_RPC_PROTOCOL_ERRORS.has(error.code as number)) return false;
+  const adcpCode = record(error.data).code;
+  if (adcpCode === undefined) return true;
+  return (
+    typeof adcpCode === 'string' && (AUTH_DENIALS.has(adcpCode) || (crossList && adcpCode === 'REFERENCE_NOT_FOUND'))
+  );
+}
+
 function isHttpScopeDenial(capture: WireResponseEvidence, crossList: boolean, version: string): boolean {
   if (capture.status !== 401 && capture.status !== 403) return false;
   if (capture.headers['content-type']?.includes('text/event-stream')) return false;
@@ -201,7 +231,11 @@ function isHttpScopeDenial(capture: WireResponseEvidence, crossList: boolean, ve
   if (containsListPayload(body) || 'result' in body || 'payload' in body) return false;
   if ('errors' in body || 'adcp_error' in body || 'status' in body)
     return isScopeDenial({ isError: true, structuredContent: body }, crossList, version);
-  if ('error' in body) return ['invalid_token', 'insufficient_scope', 'invalid_client'].includes(String(body.error));
+  if ('error' in body) {
+    if (typeof body.error === 'string' && OAUTH_DENIALS.has(body.error)) return true;
+    if (hasBearerDenialChallenge(capture.headers['www-authenticate'])) return true;
+    return isJsonRpcDenial(body, crossList);
+  }
   if ('code' in body)
     return isScopeDenial(
       { isError: true, structuredContent: { status: 'failed', adcp_error: body } },
