@@ -532,7 +532,7 @@ Request parameters for cross-protocol capability discovery.
 _Request:_
 ```
 {
-  protocols: ('media_buy' | 'signals' | 'governance' | 'sponsored_intelligence' | 'creative')[]
+  protocols: ('media_buy' | 'signals' | 'governance' | 'sponsored_intelligence' | 'creative' | 'brand' | 'measurement')[]
   context: Context
 }
 ```
@@ -562,7 +562,7 @@ _Response (success branch):_
   extensions_supported: string[]
   experimental_features: Experimental Feature Id[]
   wholesale_feed_versioning: object
-  last_updated: string
+  last_updated: Timestamp
   errors: Error[]
   context: Context
   wholesale_feed_webhooks: object
@@ -589,9 +589,9 @@ _Response (success branch):_
 {
   task_type: Task Type  // required
   protocol: Adcp Protocol  // required
-  created_at: string  // required
-  updated_at: string  // required
-  completed_at: string
+  created_at: Timestamp  // required
+  updated_at: Timestamp  // required
+  completed_at: Timestamp
   has_webhook: boolean
   progress: object
   error: object
@@ -721,8 +721,8 @@ _Response (success branch):_
   changes: Account Change[]  // required
   cursor: string  // required
   has_more: boolean  // required
-  available_since: string  // required
-  generated_at: string  // required
+  available_since: Timestamp  // required
+  generated_at: Timestamp  // required
   status: 'completed'  // required
   source_coverage: object[]
   errors: Error[]
@@ -922,7 +922,7 @@ _Request:_
   required_overlay_support: Targeting Overlay Requirements
   required_media_buy_support: Media Buy Support Requirements
   property_list: Property List Ref
-  fields: ('product_id' | 'name' | 'description' | 'publisher_properties' | 'channels' | 'video_placement_types' | 'audio_distribution_types' | 'sponsored_placement_types' | 'social_placement_surfaces' | 'format_options' | 'placements' | 'delivery_type' | 'exclusivity' | 'pricing_options' | 'forecast' | 'reporting_capabilities' | 'measurement_terms' | 'performance_standards' | 'catalog_types' | 'signal_targeting_allowed' | 'signal_targeting_rules' | 'demographic_targeting' | 'overlay_support' | 'collections' | 'collection_targeting_allowed' | 'installments' | 'media_buy_support' | 'audience_evidence' | 'audience_evidence_selections' | 'max_optimization_goals' | 'catalog_match' | 'list_applications' | 'brief_relevance' | 'targeting_resolution' | 'acceptance_policy_profile_ids' | 'identity' | 'execution_requirements' | 'expires_at' | 'allowed_actions' | 'creative_policy' | 'format_ids' | 'outcome_measurement' | 'delivery_measurement' | 'creative_policy' | 'metric_optimization' | 'conversion_tracking' | 'data_provider_signals' | 'included_signals' | 'signal_targeting_options' | 'overlay_support' | 'media_buy_support' | 'installments' | 'is_custom' | 'product_card' | 'product_card_detailed' | 'enforced_policies' | 'trusted_match')[]
+  fields: ('product_id' | 'name' | 'description' | 'publisher_properties' | 'channels' | 'video_placement_types' | 'audio_distribution_types' | 'sponsored_placement_types' | 'social_placement_surfaces' | 'format_options' | 'placements' | 'delivery_type' | 'exclusivity' | 'pricing_options' | 'forecast' | 'reporting_capabilities' | 'measurement_terms' | 'performance_standards' | 'catalog_types' | 'signal_targeting_allowed' | 'signal_targeting_rules' | 'demographic_targeting' | 'overlay_support' | 'collections' | 'collection_targeting_allowed' | 'installments' | 'media_buy_support' | 'audience_evidence' | 'audience_evidence_selections' | 'max_optimization_goals' | 'catalog_match' | 'list_applications' | 'brief_relevance' | 'targeting_resolution' | 'acceptance_policy_profile_ids' | 'identity' | 'execution_requirements' | 'expires_at' | 'allowed_actions' | 'creative_policy' | 'product_card' | 'product_card_detailed' | 'format_ids' | 'outcome_measurement' | 'delivery_measurement' | 'creative_policy' | 'metric_optimization' | 'conversion_tracking' | 'data_provider_signals' | 'included_signals' | 'signal_targeting_options' | 'overlay_support' | 'media_buy_support' | 'installments' | 'is_custom' | 'product_card' | 'product_card_detailed' | 'enforced_policies' | 'trusted_match')[]
   time_budget: Duration
   push_notification_config: Push Notification Config
   pagination: Pagination Request
@@ -1120,6 +1120,7 @@ _Request:_
   context: Context
   governance_context: string
   push_notification_config: Push Notification Config
+  account: Canonical Account Ref
   include_collections: boolean
 }
 ```
@@ -1176,7 +1177,7 @@ _Request:_
   feed_version: string  // required
   purchases: Product Purchase Input[]  // required
   start_time: Start Timing  // required
-  end_time: string  // required
+  end_time: Timestamp  // required
   adcp_version: string
   name: string
   brand: Brand Key
@@ -1271,7 +1272,7 @@ _Response (success branch):_
   media_buy_id: string  // required
   revision: integer  // required
   media_buy_status: Media Buy Status
-  implementation_date: string,null
+  effective_at: Timestamp | null
   affected_package_ids: string[]
   available_actions: Canonical Media Buy Action[]
   warnings: Warning[]
@@ -1286,7 +1287,6 @@ Deprecated 3.
 _Request:_
 ```
 {
-  format_ids: Format Id[]
   asset_types: Asset Content Type[]
   max_width: integer
   max_height: integer
@@ -1336,9 +1336,8 @@ _Request:_
   account: Account Ref  // required
   brand: Brand Ref  // required
   start_time: Start Timing  // required
-  end_time: string  // required
+  end_time: Timestamp  // required
   governance_context: string
-  plan_id: string
   proposal_id: string
   opportunity: Opportunity Context
   total_budget: object
@@ -1367,7 +1366,7 @@ _Response (success branch):_
 ```
 {
   media_buy_id: string  // required
-  confirmed_at: string,null  // required
+  confirmed_at: Timestamp | null  // required
   revision: integer  // required
   packages: Package[]  // required
   proposal_id: string
@@ -1375,7 +1374,7 @@ _Response (success branch):_
   account: Account
   invoice_recipient: Business Entity
   media_buy_status: Media Buy Status
-  creative_deadline: string
+  creative_deadline: Timestamp
   currency: string
   total_budget: number
   daily_budget_cap: number
@@ -1384,7 +1383,6 @@ _Response (success branch):_
   budget_allocation: Budget Allocation
   pacing: Pacing
   bidding: Bidding Policy
-  valid_actions: Media Buy Valid Action[]
   available_actions: Media Buy Available Action[]
   planned_delivery: Planned Delivery
   warnings: Warning[]
@@ -1413,7 +1411,7 @@ _Request:_
   canceled: 'true'
   cancellation_reason: string
   start_time: Start Timing
-  end_time: string
+  end_time: Timestamp
   total_budget: object
   daily_budget_cap: number,null
   frequency_cap: Media Buy Frequency Cap | null
@@ -1445,10 +1443,9 @@ _Response (success branch):_
   budget_allocation: Budget Allocation
   pacing: Pacing
   bidding: Bidding Policy
-  implementation_date: string,null
+  effective_at: Timestamp | null
   invoice_recipient: Business Entity
   affected_packages: Package[]
-  valid_actions: Media Buy Valid Action[]
   available_actions: Media Buy Available Action[]
   warnings: Warning[]
   sandbox: boolean
@@ -1469,7 +1466,7 @@ _Request:_
   account: Account Ref
   media_buy_ids: string[]
   predecessor_media_buy_id: string
-  status_filter: Media Buy Status | Media Buy Status[]
+  status_filter: Media Buy Status[]
   indicator_types: Indicator Type[]
   include_snapshot: boolean
   include_history: integer
@@ -1502,7 +1499,7 @@ _Request:_
   media_buy_ids: string[]
   reporting_revision_id: string
   pagination: Pagination Request
-  status_filter: Media Buy Status | Media Buy Status[]
+  status_filter: Media Buy Status[]
   start_date: string
   end_date: string
   include_package_daily_breakdown: boolean
@@ -1524,14 +1521,12 @@ _Response (success branch):_
   partial_data: boolean
   unavailable_count: integer
   sequence_number: integer
-  next_expected_at: string
+  next_expected_at: Timestamp
   reporting_revision_binding: object
   reporting_revision: Reporting Revision
   reporting_rows: object[]
   pagination: Pagination Response
-  currency: string
   attribution_window: Attribution Window
-  aggregated_totals: object
   errors: Error[]
   sandbox: boolean
   context: Context
@@ -1566,14 +1561,14 @@ _Response (success branch):_
   status: 'completed'  // required
   view: 'summary' | 'periods' | 'revision'
   ledger_snapshot_id: string
-  ledger_as_of: string
+  ledger_as_of: Timestamp
   changes_checkpoint: string
   account_id: string
   scope: object
   health: Reporting Health
   coverage: Reporting Coverage
-  data_through: string,null
-  next_expected_at: string
+  data_through: Timestamp | null
+  next_expected_at: Timestamp
   obligation_counts: object
   issues: Reporting Status Issue[]
   periods: Reporting Obligation[]
@@ -1721,8 +1716,8 @@ _Response (success branch):_
   feedback_id: string
   application_status: 'accepted' | 'applied' | 'not_applied'
   status_reason: string
-  received_at: string
-  applied_at: string
+  received_at: Timestamp
+  applied_at: Timestamp
   sandbox: boolean
   context: Context
 }
@@ -1895,7 +1890,7 @@ _Response (success branch):_
   build_variant_id: string
   recipe_hash: string
   sandbox: boolean
-  expires_at: string
+  expires_at: Timestamp
   preview: object
   preview_error: Error
   pricing_option_id: string
@@ -1944,7 +1939,7 @@ _Response (success branch):_
   previews: object[]  // required
   quality_used: Creative Quality
   interactive_url: string
-  expires_at: string
+  expires_at: Timestamp
   context: Context
 }
 ```
@@ -1959,7 +1954,6 @@ Deprecated 3.
 _Request:_
 ```
 {
-  format_ids: Format Id[]
   type: 'audio' | 'video' | 'display' | 'dooh'
   asset_types: Asset Content Type[]
   max_width: integer
@@ -1973,7 +1967,6 @@ _Request:_
   disclosure_persistence: Disclosure Persistence[]
   output_format_ids: Format Id[]
   input_format_ids: Format Id[]
-  include_pricing: boolean
   account: Account Ref
   pagination: Pagination Request
   context: Context
@@ -2082,7 +2075,7 @@ _Request:_
   include_webhook_activity: boolean
   webhook_activity_limit: integer
   account: Account Ref
-  fields: ('creative_id' | 'name' | 'format_id' | 'format_kind' | 'format_option_ref' | 'assets' | 'status' | 'created_date' | 'updated_date' | 'tags' | 'provenance' | 'rights' | 'rights_attestation_evaluations' | 'localization' | 'localization_unavailable' | 'assignments' | 'snapshot' | 'items' | 'variables' | 'concept' | 'pricing_options' | 'staged_update')[]
+  fields: ('creative_id' | 'name' | 'format_id' | 'format_kind' | 'format_option_ref' | 'assets' | 'status' | 'created_at' | 'updated_at' | 'tags' | 'provenance' | 'rights' | 'rights_attestation_evaluations' | 'localization' | 'localization_unavailable' | 'assignments' | 'snapshot' | 'items' | 'variables' | 'concept' | 'pricing_options' | 'staged_update')[]
   context: Context
 }
 ```
@@ -2172,7 +2165,6 @@ _Request:_
   countries: string[]
   filters: Signal Filters
   fields: ('signal_ref' | 'signal_id' | 'signal_agent_segment_id' | 'name' | 'description' | 'value_type' | 'categories' | 'range' | 'demographic_predicate' | 'age_determination_bases' | 'signal_type' | 'signal_status' | 'source_audience_id' | 'data_provider' | 'coverage_percentage' | 'deployments' | 'pricing_options' | 'taxonomy' | 'data_sources' | 'methodology' | 'segmentation_criteria' | 'criteria_url' | 'refresh_cadence' | 'lookback_window' | 'onboarder' | 'modeling' | 'audience_expansion' | 'device_expansion' | 'countries' | 'consent_basis' | 'restricted_attributes' | 'policy_categories' | 'art9_basis' | 'data_subject_rights' | 'last_updated')[]
-  max_results: integer
   pagination: Pagination Request
   push_notification_config: Push Notification Config
   if_wholesale_feed_version: string
@@ -2269,7 +2261,7 @@ _Request:_
   base_properties: Base Property Source[]
   filters: Property List Filters
   brand: Brand Ref
-  webhook_url: string
+  webhook_url: string,null
   context: Context
 }
 ```
@@ -2303,8 +2295,8 @@ _Response (success branch):_
   list: Property List  // required
   identifiers: Identifier[]
   pagination: Pagination Response
-  resolved_at: string
-  cache_valid_until: string
+  resolved_at: Timestamp
+  cache_valid_until: Timestamp
   coverage_gaps: object
   context: Context
 }
@@ -2398,7 +2390,7 @@ _Request:_
   base_collections: Base Collection Source[]
   filters: Collection List Filters
   brand: Brand Ref
-  webhook_url: string
+  webhook_url: string,null
   context: Context
 }
 ```
@@ -2432,8 +2424,8 @@ _Response (success branch):_
   list: Collection List  // required
   collections: object[]
   pagination: Pagination Response
-  resolved_at: string
-  cache_valid_until: string
+  resolved_at: Timestamp
+  cache_valid_until: Timestamp
   coverage_gaps: object
   context: Context
 }
@@ -2759,7 +2751,7 @@ _Request:_
   adjustment_type: 'decommitment' | 'refund' | 'credit' | 'makegood'
   amount: object
   reason: string
-  effective_at: string
+  effective_at: Timestamp
   evidence: object
   context: Context
 }
@@ -2843,8 +2835,8 @@ _Response (success branch):_
   findings: object[]
   conditions: object[]
   consultation_context: string
-  expires_at: string
-  next_check: string
+  expires_at: Timestamp
+  next_check: Timestamp
   delivery_statement: object
   categories_evaluated: string[]
   policies_evaluated: string[]
@@ -2878,7 +2870,7 @@ _Response (success branch):_
   available: boolean  // required
   offering_token: string
   ttl_seconds: integer
-  checked_at: string
+  checked_at: Timestamp
   offering: object
   matching_products: object[]
   sponsored_context: Si Sponsored Context

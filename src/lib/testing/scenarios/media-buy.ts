@@ -19,6 +19,7 @@ import type {
 } from '../../types/tools.generated';
 import type { Product, PricingOption, FormatReferenceStructuredObject as FormatID } from '../../types/core.generated';
 import type { TestOptions, TestStepResult, AgentProfile, TaskResult } from '../types';
+import type { Adcp3FormatIds } from '../../types/adcp-3x-fields';
 import {
   getOrCreateClient,
   runStep,
@@ -153,11 +154,12 @@ function formatIdToString(formatId: FormatID): string {
 }
 
 function selectFormatId(product: Product, fallback: FormatID = getDefaultFormatId()): FormatID {
-  if (!product?.format_ids?.length) {
+  const formatIds = (product as Adcp3FormatIds | undefined)?.format_ids;
+  if (!formatIds?.length) {
     return fallback;
   }
 
-  const format = product.format_ids[0] as unknown as string | FormatID | { format_id?: FormatID };
+  const format = formatIds[0] as unknown as string | FormatID | { format_id?: FormatID };
   if (typeof format === 'string') {
     return { ...fallback, id: format };
   }

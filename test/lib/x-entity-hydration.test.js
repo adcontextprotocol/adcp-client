@@ -185,15 +185,16 @@ describe('rename-firewall: codegen rebuilds the map when a fixture schema rename
 
 describe('runtime hydration: graceful skip on unknown x-entity', () => {
   // `governance_plan` is a valid x-entity tag in the spec
-  // (`create_media_buy.plan_id`) but has no SDK ResourceKind — should
+  // (`check_governance.plan_id`) but has no SDK ResourceKind — should
   // be silently skipped, NOT throw.
 
   it('TOOL_ENTITY_FIELDS surfaces unmapped entities so the runtime can no-op them', async () => {
     const { TOOL_ENTITY_FIELDS } =
       await import('../../dist/lib/server/decisioning/runtime/entity-hydration.generated.js');
-    const createMediaBuy = TOOL_ENTITY_FIELDS.create_media_buy;
-    assert.ok(createMediaBuy, 'create_media_buy must appear in the map');
-    const planField = createMediaBuy.find(f => f.field === 'plan_id');
+    // AdCP 4.0 removed `create_media_buy.plan_id`, which 3.x used here.
+    const checkGovernance = TOOL_ENTITY_FIELDS.check_governance;
+    assert.ok(checkGovernance, 'check_governance must appear in the map');
+    const planField = checkGovernance.find(f => f.field === 'plan_id');
     assert.ok(planField, 'plan_id with x-entity governance_plan must be in the map');
     assert.equal(planField.xEntity, 'governance_plan');
     // Note: governance_plan is NOT in ENTITY_TO_RESOURCE_KIND, so the

@@ -27,7 +27,7 @@
  */
 
 import type { CreativeStatus, MediaBuyStatus } from '../types/core.generated';
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 import { AdcpError } from './decisioning/async-outcome';
 
@@ -68,7 +68,7 @@ const CREATIVE_REVIEW_MEDIA_BUY_TRANSITIONS: ReadonlyMap<MediaBuyStatus, Readonl
  * Accepts full-semver or release-precision versions, including 3.3 candidates.
  */
 export function getMediaBuyTransitions(
-  adcpVersion = ADCP_VERSION
+  adcpVersion = DEFAULT_ADCP_VERSION
 ): ReadonlyMap<MediaBuyStatus, ReadonlySet<MediaBuyStatus>> {
   return isAdcpVersionAtLeast(adcpVersion, '3.3-beta')
     ? CREATIVE_REVIEW_MEDIA_BUY_TRANSITIONS
@@ -102,7 +102,7 @@ export const CREATIVE_ASSET_TRANSITIONS: ReadonlyMap<CreativeStatus, ReadonlySet
 export function isLegalMediaBuyTransition(
   from: MediaBuyStatus,
   to: MediaBuyStatus,
-  adcpVersion = ADCP_VERSION
+  adcpVersion = DEFAULT_ADCP_VERSION
 ): boolean {
   return getMediaBuyTransitions(adcpVersion).get(from)?.has(to) ?? false;
 }
@@ -132,7 +132,11 @@ export function isLegalCreativeTransition(from: CreativeStatus, to: CreativeStat
  * `STANDARD_ERROR_CODES` — the buyer can adjust their request (re-fetch
  * current state, choose a different action) rather than escalating.
  */
-export function assertMediaBuyTransition(from: MediaBuyStatus, to: MediaBuyStatus, adcpVersion = ADCP_VERSION): void {
+export function assertMediaBuyTransition(
+  from: MediaBuyStatus,
+  to: MediaBuyStatus,
+  adcpVersion = DEFAULT_ADCP_VERSION
+): void {
   if (isLegalMediaBuyTransition(from, to, adcpVersion)) return;
   if (to === 'canceled') {
     throw new AdcpError('NOT_CANCELLABLE', {

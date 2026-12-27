@@ -457,6 +457,7 @@ describe('the payload the seller sent is what gets judged', () => {
   test('a client on the 3.x names validates a 4.0-named answer before renaming it', t => {
     t.after(registerSyntheticPreviewRoot('4.0.0-beta.1', { mutate: useListingNames }));
     const { executor } = new SingleAgentClient(AGENT, {
+      adcpVersion: '3.3',
       validation: { responses: 'strict' },
       logSchemaViolations: false,
     });
@@ -493,6 +494,7 @@ describe('the payload the seller sent is what gets judged', () => {
     };
     t.after(registerSyntheticPreviewRoot('4.0.0-beta.1', { mutate }));
     const { executor } = new SingleAgentClient(AGENT, {
+      adcpVersion: '3.3',
       validation: { responses: 'strict', filterInvalidProducts: true },
       logSchemaViolations: false,
     });
@@ -503,7 +505,14 @@ describe('the payload the seller sent is what gets judged', () => {
       cache_scope: 'public',
       listing_version: 'feed-v1',
       pricing_version: 'price-v1',
-      products: [{ ...createTestProduct({ product_id: 'kept' }), buying_modes: ['listed'] }, { product_id: 'broken' }],
+      products: [
+        {
+          ...createTestProduct({ product_id: 'kept' }),
+          format_options: [{ format_kind: 'image', params: {} }],
+          buying_modes: ['listed'],
+        },
+        { product_id: 'broken' },
+      ],
     };
     const data = executor.extractResponseData({ structuredContent }, [], 'get_products', undefined, '4.0-beta.1');
     assert.deepEqual(

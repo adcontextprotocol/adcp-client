@@ -2,7 +2,13 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { ADCP_VERSION, TaskExecutor, type AgentConfig, type TaskResult, type WebhookHandlerRequest } from '@adcp/sdk';
+import {
+  DEFAULT_ADCP_VERSION,
+  TaskExecutor,
+  type AgentConfig,
+  type TaskResult,
+  type WebhookHandlerRequest,
+} from '@adcp/sdk';
 
 import {
   STORE_NAMES,
@@ -102,7 +108,7 @@ export async function recoverByPolling(
     protocol: session.sellerProtocol,
     auth_token: session.authToken,
   };
-  const task = await new TaskExecutor({ adcpVersion: ADCP_VERSION }).getTaskStatus(
+  const task = await new TaskExecutor({ adcpVersion: DEFAULT_ADCP_VERSION }).getTaskStatus(
     seller,
     operation.sellerTaskId,
     undefined,

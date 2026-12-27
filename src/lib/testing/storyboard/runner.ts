@@ -76,6 +76,7 @@ import {
   runValidations,
   decorateValidationResult,
   isExternalResponseSchemaAuthoritative,
+  zodJudgesGradedRelease,
   validationFailsStep,
   RUNNER_CAPABILITY_VERSION,
   type ValidationContext,
@@ -135,7 +136,7 @@ import {
   withExternalSchemaRoot,
   withServedReleaseSchemaRoots,
 } from '../../validation/schema-loader';
-import { ADCP_VERSION, parseAdcpMajorVersion } from '../../version';
+import { DEFAULT_ADCP_VERSION, parseAdcpMajorVersion } from '../../version';
 import {
   PROBE_TASKS,
   probeProtectedResourceMetadata,
@@ -8770,7 +8771,7 @@ export function buildStepRequest(
   // 5. Empty object (only reachable for non-mutating tasks with neither fixture nor enricher)
   let request: Record<string, unknown>;
   const governedSource = options.request ?? step.sample_request;
-  const payloadBoundGovernance = isAdcpVersionAtLeast(options.adcpVersion ?? ADCP_VERSION, '3.2.0-beta.1');
+  const payloadBoundGovernance = isAdcpVersionAtLeast(options.adcpVersion ?? DEFAULT_ADCP_VERSION, '3.2.0-beta.1');
   const contextGovernance =
     step.context_inputs?.length &&
     Object.prototype.hasOwnProperty.call(applyContextInputs({}, step.context_inputs, context), 'governance_context');
@@ -9392,7 +9393,7 @@ async function executeStepUnclassified(
   // A governed request with no authored key must do the same: minting a key
   // after check_governance approved the payload would change its wire hash.
   const governedRequest =
-    isAdcpVersionAtLeast(options.adcpVersion ?? ADCP_VERSION, '3.2.0-beta.1') &&
+    isAdcpVersionAtLeast(options.adcpVersion ?? DEFAULT_ADCP_VERSION, '3.2.0-beta.1') &&
     effectiveStep.task !== 'check_governance' &&
     effectiveStep.task !== 'report_plan_outcome' &&
     Object.prototype.hasOwnProperty.call(request, 'governance_context');
@@ -9819,7 +9820,7 @@ async function executeStepUnclassified(
             phaseId,
             context,
             observation,
-            options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION
+            options._serverAdcpVersion ?? options.adcpVersion ?? DEFAULT_ADCP_VERSION
           );
           await runState.onCollectedProductPage?.(physical, observation.page_index);
           pagesPassed &&= physical.passed;
@@ -10511,16 +10512,18 @@ async function executeStepUnclassified(
       request: requestRecord,
       ...(responseRecord && { response: responseRecord }),
     };
-    if (isExternalResponseSchemaAuthoritative(schemaValidationContext)) {
+    let regradedSchemaResults: ValidationResult[] | undefined;
+    const schemaIsExternal = isExternalResponseSchemaAuthoritative(schemaValidationContext);
+    if (schemaIsExternal || !zodJudgesGradedRelease(effectiveStep.task, schemaValidationContext)) {
       // The installed SDK's generated Zod snapshot can reject a response that
-      // the caller's current-source schemaRoot accepts. Re-grade the raw
-      // payload preserved on ResponseSchemaValidationError through that
-      // authoritative bundle instead of replacing its verdict with the stale
-      // packaged rejection.
-      const authoredExternalResults = validations.filter(result => result.check === 'response_schema');
-      const externalSchemaResults =
-        authoredExternalResults.length > 0
-          ? authoredExternalResults
+      // the caller's current-source schemaRoot, or the graded release's own
+      // JSON Schema, accepts. Re-grade the raw payload preserved on
+      // ResponseSchemaValidationError through that authoritative bundle
+      // instead of replacing its verdict with another release's rejection.
+      const authoredResults = validations.filter(result => result.check === 'response_schema');
+      regradedSchemaResults =
+        authoredResults.length > 0
+          ? authoredResults
           : runValidations(
               [
                 {
@@ -10530,6 +10533,12 @@ async function executeStepUnclassified(
               ],
               schemaValidationContext
             );
+      // A rejection both make keeps the unwrapper's report, which names the
+      // field it stopped at.
+      if (!schemaIsExternal && !regradedSchemaResults.every(result => result.passed)) regradedSchemaResults = undefined;
+    }
+    if (regradedSchemaResults) {
+      const externalSchemaResults = regradedSchemaResults;
       const externalPayloadAccepted =
         externalSchemaResults.length > 0 && externalSchemaResults.every(result => result.passed);
       schemaRejectionIsAdvisory = externalSchemaResults.every(result => !validationFailsStep(result));
@@ -11562,7 +11571,7 @@ export function applyFixtureBindingsSafely(
       request,
       task,
       runState.fixtureBindings,
-      options.adcpVersion ?? ADCP_VERSION
+      options.adcpVersion ?? DEFAULT_ADCP_VERSION
     );
     // check_governance.payload is schema-opaque, so its fixture handles need
     // the downstream tool schema that will also bind the governed request.
@@ -11582,7 +11591,7 @@ export function applyFixtureBindingsSafely(
             boundRequest.payload as Record<string, unknown>,
             boundRequest.tool,
             runState.fixtureBindings,
-            options.adcpVersion ?? ADCP_VERSION
+            options.adcpVersion ?? DEFAULT_ADCP_VERSION
           ),
         },
       };

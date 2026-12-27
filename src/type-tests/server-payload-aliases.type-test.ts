@@ -74,6 +74,7 @@ void successOnlyPayload;
 // @ts-expect-error Primary server payload packages never expose legacy format_ids.
 void rootCreateMediaBuyPayload.packages[0]?.format_ids;
 declare const legacyCreateMediaBuyPayload: Extract<ServerLegacyCreateMediaBuyPayload, { packages: unknown }>;
+// @ts-expect-error AdCP 4.0 removed format_ids from packages.
 void legacyCreateMediaBuyPayload.packages[0]?.format_ids;
 
 const rootGetProductsPayload: RootGetProductsPayload = {

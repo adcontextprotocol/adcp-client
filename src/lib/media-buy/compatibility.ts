@@ -58,6 +58,7 @@ import type {
   RequestProposalsResponse,
   UpdateMediaBuyResponse,
 } from '../types/tools.generated';
+import type { Adcp3PurchaseContinuation } from '../types/adcp-3x-fields';
 import type { CompatibilityPurchaseCoordinatorInput } from '../types/core.generated';
 import type {
   CanonicalCreateMediaBuyRequest,
@@ -624,10 +625,7 @@ export type CompatibleRequestProposalsResponse = CompatibleRequestProposalsRespo
   );
 
 type RequestProposalsIncomplete = NonNullable<Extract<RequestProposalsResponse, { outcome: 'proposed' }>['incomplete']>;
-type RequestProposalsPurchaseContinuation = Extract<
-  RequestProposalsResponse,
-  { outcome: 'products_available' }
->['purchase_continuation'];
+type RequestProposalsPurchaseContinuation = Adcp3PurchaseContinuation;
 
 export interface CompatibleRefineProposalsResponse extends CompatibleProposalResponseBase {
   operation: 'refine';

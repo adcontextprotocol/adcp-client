@@ -543,8 +543,8 @@ type PackedAssignedPackage = NonNullable<
 >[number];
 declare const _packedAssignment: PackedAssignedPackage;
 const _packedAssignmentId: string = _packedAssignment.package_id;
-const _packedAssignedDate: string = _packedAssignment.assigned_date;
-void [_packedAssignmentId, _packedAssignedDate, _packedAssignment.approval_status, _packedAssignment.indicators];
+const _packedAssignedAt: string = _packedAssignment.assigned_at;
+void [_packedAssignmentId, _packedAssignedAt, _packedAssignment.approval_status, _packedAssignment.indicators];
 
 declare const _server: AdcpServer;
 void _server;

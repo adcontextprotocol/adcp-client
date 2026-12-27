@@ -2,20 +2,21 @@
   "$comment": "Publish-size budgets, enforced by scripts/check-package-size.mjs (policy in its header). A ceiling is the measured size plus deliberate headroom, so parallel PRs do not collide on main; perPullRequest caps what one PR may add against its merge base. A PR that needs more raises the ceiling here, which reviewers then see in the diff.",
   "packages": {
     "@adcp/sdk": {
+      "$review": "Raised for the 4.0 betas, about 5% over the measured size. The package now carries five AdCP bundles: 4.0.0-beta.1 and the 3.0, 3.1, 3.2 and 3.3 side bundles. Review the 3.0 bundle and this budget before AdCP 4.0 GA.",
       "ceiling": {
-        "packedBytes": 26400000,
-        "unpackedBytes": 135000000,
-        "files": 8560
+        "packedBytes": 31950000,
+        "unpackedBytes": 169900000,
+        "files": 10750
       },
       "perPullRequest": {
         "packedBytes": 100000,
         "files": 25
       },
       "measuredWhenSet": {
-        "packedBytes": 24993401,
-        "unpackedBytes": 129047083,
-        "files": 8176,
-        "at": "17.0.0-beta.11 after the package-size trim"
+        "packedBytes": 30438377,
+        "unpackedBytes": 161816586,
+        "files": 10243,
+        "at": "the AdCP 4.0.0-beta.1 pin"
       }
     },
     "@adcp/reporting-storage": {

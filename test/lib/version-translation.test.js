@@ -28,7 +28,7 @@ const {
 
 const CLIENT_VERSION = '3.2.5';
 // The SDK's own 3.3 pin, as a bundle version.
-const { ADCP_VERSION: BETA_PIN } = require('../../dist/lib/version.js');
+const { ADCP_VERSION: BETA_PIN, DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 
 function caps(supportedVersions, overrides = {}) {
   return {
@@ -191,14 +191,22 @@ describe('projectToolPayload', () => {
         { record_id: 'r2', verdict: 'fail' },
       ],
     };
-    const { value, dropped } = projectToolPayload('validate_content_delivery', 'sync', response, BETA_PIN, '3.2.8');
+    const { value, dropped } = projectToolPayload(
+      'validate_content_delivery',
+      'sync',
+      response,
+      DEFAULT_ADCP_VERSION,
+      '3.2.8'
+    );
     assert.deepEqual(
       value.results.map(result => result.verdict),
       ['pass', 'fail']
     );
     assert.deepEqual(dropped, []);
     // A 3.3 receiver keeps the replacement.
-    assert.equal(projectToolPayload('validate_content_delivery', 'sync', response, BETA_PIN, BETA_PIN).value, response);
+    for (const release of [DEFAULT_ADCP_VERSION, BETA_PIN]) {
+      assert.equal(projectToolPayload('validate_content_delivery', 'sync', response, release, release).value, response);
+    }
   });
 });
 

@@ -1271,7 +1271,7 @@ export interface GetProductsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -1410,6 +1410,8 @@ export interface GetProductsRequest {
         | 'expires_at'
         | 'allowed_actions'
         | 'creative_policy'
+        | 'product_card'
+        | 'product_card_detailed'
       )
     | (
         | 'format_ids'
@@ -1451,6 +1453,30 @@ export interface GetProductsRequest {
    */
   required_policies?: string[];
   ext?: ExtensionObject;
+}
+/**
+ * A font file with weight, style, and variable font metadata
+ */
+export interface BrandFontFile {
+  /**
+   * HTTPS URL to the font file (WOFF2, TTF, or OTF)
+   */
+  url: string;
+  /**
+   * CSS numeric font-weight for static fonts (100-900)
+   */
+  weight?: number;
+  /**
+   * Variable font weight axis range as [min, max] (e.g., [100, 900]). Use instead of weight for variable fonts.
+   *
+   * @minItems 2
+   * @maxItems 2
+   */
+  weight_range?: [number, number];
+  /**
+   * CSS font-style
+   */
+  style?: 'normal' | 'italic' | 'oblique';
 }
 /**
  * Structured campaign and advertiser facts for seller acceptance-policy preflight. Sellers may infer omitted facts from brand and brief, but uncertainty never implies acceptance.
@@ -1594,13 +1620,6 @@ export interface ProductFilters {
    * @minItems 1
    */
   pricing_currencies?: [string, ...string[]];
-  /**
-   * @deprecated
-   * Deprecated in AdCP 3.2; removed in AdCP 4.0. Filter by legacy named-format references. Use `format_kinds` or `format_option_refs`.
-   *
-   * @minItems 1
-   */
-  format_ids?: [FormatReferenceStructuredObject, ...FormatReferenceStructuredObject[]];
   /**
    * Filter to products accepting any of these canonical format kinds.
    *
@@ -2483,6 +2502,12 @@ export interface PostalAreaSupport {
    */
   ZA?: ['postal_code', ...'postal_code'[]];
   /**
+   * Dutch postal systems: pc4 is the four-digit postcode area (1012), full is the full postcode (1012 AB). postal_code is deprecated in favour of full.
+   *
+   * @minItems 1
+   */
+  NL?: ['pc4' | 'full' | 'postal_code' | 'custom', ...('pc4' | 'full' | 'postal_code' | 'custom')[]];
+  /**
    * @deprecated
    */
   us_zip?: boolean;
@@ -2529,7 +2554,7 @@ export interface PostalAreaSupport {
   /**
    * @minItems 1
    */
-  [country: `${Uppercase<string>}`]: ('zip' | 'zip_plus_four' | 'outward' | 'full' | 'fsa' | 'plz' | 'code_postal' | 'postcode' | 'cep' | 'pin' | 'postal_code' | 'custom')[] | undefined;
+  [country: `${Uppercase<string>}`]: ('zip' | 'zip_plus_four' | 'outward' | 'full' | 'fsa' | 'plz' | 'code_postal' | 'postcode' | 'cep' | 'pin' | 'pc4' | 'postal_code' | 'custom')[] | undefined;
 }
 /**
  * Minimum structured package-cap support. Matches a broad legacy frequency_cap: true or a containing frequency_cap_support object. Mutually exclusive with a frequency_cap: true requirement, which would exclude every constrained product.
@@ -2640,502 +2665,441 @@ export type TaskMessage = string;
  * Represents available advertising inventory
  */
 export type Product = {
+} & {
+  /**
+   * Opaque identifier for this buyable product. For a non-custom wholesale product, sellers MUST reuse the ID for the same logical catalog offer within the seller and declared cache_scope across reads and wholesale-feed webhooks; feed and pricing versions communicate temporal catalog mutation, while retirement or replacement may end the identity. Concurrent or request-bound configurations whose effective targeting, disclosed targeting modifications, forecast assumptions, terms, or overlay support differ MUST use distinguishable configured product IDs. For is_custom: true, the ID identifies only the request-specific discovery/refinement lineage and is not stable across independent contexts. Sellers MUST keep every issued configured ID resolvable for its promised lifetime. Pricing variants within one logical product are distinguished by pricing_option_id: a seller MUST mint a new pricing_option_id whenever a binding fixed price, floor, currency, model, or priced applicability changes, and MUST NOT reinterpret an issued option ID at a new price. Selecting product_id plus pricing_option_id in create_media_buy accepts that returned configuration and commercial option.
+   */
+  product_id: string;
+  /**
+   * Human-readable product name
+   */
+  name: string;
+  /**
+   * Detailed description of the product and its inventory
+   */
+  description: string;
+  /**
+   * SDK implementers MUST enforce singular-only at runtime: each entry uses the singular `publisher_domain` form; the compact `publisher_domains[]` form is rejected on products. Codegen toolchains (json-schema-to-typescript, quicktype, datamodel-code-generator, openapi-typescript-codegen) often flatten the `allOf + $ref + not.required` restriction below poorly and may drop the rejection constraint silently, emitting an unrestricted type — runtime enforcement is the safety net. Publisher properties covered by this product. A non-empty array is the complete roster. `[]` means the seller does not disclose it (undisclosed), not that the product has no properties; it bounds nothing. MUST NOT be `[]` on a response served below 3.3. Buyers fetch actual property definitions from each publisher's adagents.json and validate agent authorization. Selection patterns mirror the authorization patterns in adagents.json for consistency. The compact `publisher_domains[]` form is reserved for adagents.json `authorized_agents[].publisher_properties[]` so that buy-side traffic-and-pricing flatteners can always treat each entry as exactly one publisher.
+   */
+  publisher_properties: (PublisherPropertySelector & {
+  })[];
+  /**
+   * Advertising channels this product is sold as. Products inherit from their properties' supported_channels but may narrow the scope. For example, a product covering YouTube properties might be sold as ['ctv'] even though those properties support ['olv', 'social', 'ctv'].
+   */
+  channels?: MediaChannel[];
+  /**
+   * Canonical format-option path: one or more inline format declarations the product accepts. Each element narrows a canonical format with parameters, slots, platform_extensions, and optional locale_policy. Required: every product carries format_options. 4.0 removes `format_ids`, the 3.x named-format projection of these declarations (#7629). A declaration carrying locale_policy is canonical-only because a legacy format_id cannot preserve locale eligibility; no format_id (for example a v1_format_ref) may project to an effective locale-constrained option.
+   *
+   * When placements are published, product-level format_options are the union of formats deliverable somewhere in the product and the upper bound for every placement. A placement's effective accepted set is the intersection of every applicable layer: (1) the product format_options; (2) the product placement's inline format_options, when present; and (3) for kind publisher_ref, the named publisher's adagents.json catalog narrowing. Resolve layer 3 by locating the matching placements[] entry: use its format_options when present, resolving bare format_option_id references against that same file's top-level formats[]; otherwise use top-level formats[] applicable to the placement's property_ids/property_tags. An omitted optional layer is unconstrained, but an unresolved publisher placement or format-option reference MUST fail closed. A publisher-referenced placement without inline product format_options therefore does NOT inherit the full product union when the publisher catalog supplies narrower placement or property-scoped acceptance.
+   *
+   * Match publisher-declared options by {publisher_domain, format_option_id}, match product-local options by format_option_id when publisher_domain is omitted, and otherwise match declarations with the same format_kind whose narrower parameters satisfy the broader declaration. A product- or placement-level declaration MUST NOT introduce a format outside the product upper bound. Locale policy follows the same intersection. If the product locale policy is absent, a placement may introduce any concrete policy as a narrowing of an unconstrained option; when both are present, every placement range must be contained by a product range under RFC 4647 Basic Filtering. Locale eligibility is checked independently for every placement where an assignment may serve.
+   *
+   * For a product or package containing multiple included placements, a single creative intended for every placement MUST lie in the intersection of every selected placement's effective set. Distinct per-placement creatives MAY use the union, but the selected creative set MUST cover every included placement; uncovered inventory MUST be rejected or refined, never silently omitted. If a product spans multiple publishers but omits placements[], there is no public routing key for per-placement creatives: its format_options MUST therefore be the common intersection accepted across every selected publisher/property scope. A seller that needs a union of publisher-specific formats MUST publish placements[] with publisher-scoped identities and narrowing. Commercial terms such as price, floor, availability, and deal eligibility are product facts, not format parameters.
+   *
+   * @minItems 1
+   */
+  format_options?: [ProductFormatDeclaration, ...ProductFormatDeclaration[]];
+  /**
+   * Optional array of specific public placements within this product. Product placements declare `kind` to distinguish publisher-catalog placements (`publisher_ref`) from sales-agent-defined placements (`seller_inline`). Publisher references use canonical `{publisher_domain, placement_id}` identity and may omit name because adagents.json resolves it. New seller-inline placements SHOULD carry `seller_agent`; legacy rows without it remain scoped to the enclosing seller and product. A seller-inline publisher_domain is inventory attribution, not authority to mint an ID in that publisher's catalog namespace. Each placement MUST declare mode: targetable or included. Creative assignments route creatives only after placement inventory is purchased.
+   *
+   * @minItems 1
+   */
+  placements?: [Placement, ...Placement[]];
+  /**
+   * Declared video placement types that may be included in this product, using IAB Tech Lab/OpenRTB 2.6 video.plcmt definitions with AdCP-native names. Use on OLV, CTV, and other video products when buyers need to distinguish instream, accompanying-content, interstitial, and standalone/no-content inventory. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `video_placement_types`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
+   *
+   * @minItems 1
+   */
+  video_placement_types?: [VideoPlacementType, ...VideoPlacementType[]];
+  /**
+   * Declared audio distribution types that may be included in this product, using IAB Tech Lab/OpenRTB 2.6 audio.feed definitions with AdCP-native names. Use on radio, streaming-audio, podcast, gaming, and other audio products when buyers need to distinguish music streaming services, FM/AM broadcast, podcasts, catch-up radio, web radio, video-game audio, and text-to-speech inventory without changing the buyer-facing channel or adagents.json property type. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `audio_distribution_types`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
+   *
+   * @minItems 1
+   */
+  audio_distribution_types?: [AudioDistributionType, ...AudioDistributionType[]];
+  /**
+   * Declared sponsored-placement types that may be included in this product, distinguishing where catalog-driven retail-media placements render on the retailer surface (sponsored search, sponsored display, or sponsored native). Use on retail-media products when buyers need to distinguish search-keyed, display, and native in-grid sponsored inventory. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `sponsored_placement_types`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
+   *
+   * @minItems 1
+   */
+  sponsored_placement_types?: [SponsoredPlacementType, ...SponsoredPlacementType[]];
+  /**
+   * Declared social-placement surfaces that may be included in this product, distinguishing the in-app surface where social placements render (feed, stories, short_video, explore, or search). Use on social products when buyers need to distinguish feed, story, short-video, and discovery surfaces. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `social_placement_surfaces`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
+   *
+   * @minItems 1
+   */
+  social_placement_surfaces?: [SocialPlacementSurface, ...SocialPlacementSurface[]];
+  delivery_type: DeliveryType;
+  exclusivity?: Exclusivity;
+  /**
+   * Available pricing models for this product. Fixed prices and auction floors are binding for every later targeting selection permitted by this product's overlay_support; price_guidance remains non-binding. Declaring broad overlay support alongside a binding option is therefore a uniform-price promise, not permission to calculate a different price at create time. A seller with value-dependent rates MUST return a request-specific configured product after rediscovery with concrete targeting, split the inventory into separately priced products, or expose only non-binding guidance until it can issue a binding option. The seller MUST mint a new pricing_option_id whenever a binding price, floor, currency, model, or priced applicability changes. It MUST NOT silently reprice a create request or reuse the selected option ID with different terms.
+   *
+   * @minItems 1
+   */
+  pricing_options: [PricingOption, ...PricingOption[]];
+  forecast?: DeliveryForecast;
+  outcome_measurement?: OutcomeMeasurement;
+  /**
+   * Measurement vendors and methodology for delivery metrics. The buyer accepts the declared vendors as the source of truth for the buy. When absent, buyers should apply their own measurement defaults. Senders SHOULD populate `vendors` (structured BrandRef array) for new implementations; the legacy `provider` string field is deprecated and retained for one-minor backwards compatibility.
+   */
+  delivery_measurement?: {
     /**
-     * Opaque identifier for this buyable product. For a non-custom wholesale product, sellers MUST reuse the ID for the same logical catalog offer within the seller and declared cache_scope across reads and wholesale-feed webhooks; feed and pricing versions communicate temporal catalog mutation, while retirement or replacement may end the identity. Concurrent or request-bound configurations whose effective targeting, disclosed targeting modifications, forecast assumptions, terms, or overlay support differ MUST use distinguishable configured product IDs. For is_custom: true, the ID identifies only the request-specific discovery/refinement lineage and is not stable across independent contexts. Sellers MUST keep every issued configured ID resolvable for its promised lifetime. Pricing variants within one logical product are distinguished by pricing_option_id: a seller MUST mint a new pricing_option_id whenever a binding fixed price, floor, currency, model, or priced applicability changes, and MUST NOT reinterpret an issued option ID at a new price. Selecting product_id plus pricing_option_id in create_media_buy accepts that returned configuration and commercial option.
+     * Measurement vendors used for this product, as structured `BrandRef` identities. Multiple entries when multiple vendors play different roles (e.g., the ad server plus a separate viewability vendor like IAS or DV; or a retail-media seller plus a third-party retail measurement vendor like Circana or NielsenIQ). Each vendor's `brand.json` `agents[type='measurement']` is the discovery anchor; metric definitions live on the agent's `get_adcp_capabilities.measurement.metrics[]` block. Distinct from `performance_standards[].vendor` which carries vendor identity for *committed* metrics with thresholds — this field carries vendor identity for the overall measurement story, including non-committed-but-reported metrics.
+     *
+     * @minItems 1
      */
-    product_id: string;
-    /**
-     * Human-readable product name
-     */
-    name: string;
-    /**
-     * Detailed description of the product and its inventory
-     */
-    description: string;
-    /**
-     * SDK implementers MUST enforce singular-only at runtime: each entry uses the singular `publisher_domain` form; the compact `publisher_domains[]` form is rejected on products. Codegen toolchains (json-schema-to-typescript, quicktype, datamodel-code-generator, openapi-typescript-codegen) often flatten the `allOf + $ref + not.required` restriction below poorly and may drop the rejection constraint silently, emitting an unrestricted type — runtime enforcement is the safety net. Publisher properties covered by this product. A non-empty array is the complete roster. `[]` means the seller does not disclose it (undisclosed), not that the product has no properties; it bounds nothing. MUST NOT be `[]` on a response served below 3.3. Buyers fetch actual property definitions from each publisher's adagents.json and validate agent authorization. Selection patterns mirror the authorization patterns in adagents.json for consistency. The compact `publisher_domains[]` form is reserved for adagents.json `authorized_agents[].publisher_properties[]` so that buy-side traffic-and-pricing flatteners can always treat each entry as exactly one publisher.
-     */
-    publisher_properties: (PublisherPropertySelector & {
-    })[];
-    /**
-     * Advertising channels this product is sold as. Products inherit from their properties' supported_channels but may narrow the scope. For example, a product covering YouTube properties might be sold as ['ctv'] even though those properties support ['olv', 'social', 'ctv'].
-     */
-    channels?: MediaChannel[];
+    vendors?: [BrandReference, ...BrandReference[]];
     /**
      * @deprecated
-     * Deprecated in AdCP 3.2; removed in AdCP 4.0. Legacy named-format compatibility path. Products MUST carry `format_ids`, `format_options`, or both during the 3.x migration window. New products MUST author canonical `format_options[]`; sellers MAY additionally project those declarations to `format_ids` for legacy buyers. When both fields are present they MUST describe the same underlying formats, and buyers MUST prefer `format_options`. Do not author a new product from `format_ids` alone.
+     * **Deprecated as of this minor.** Free-form measurement provider description (e.g., 'Google Ad Manager with IAS viewability', 'Nielsen DAR', 'Geopath for DOOH impressions'). New implementations SHOULD use the structured `vendors` field instead. Retained for one-minor backwards compatibility; removed at the next major. When both `vendors` and `provider` are present, consumers MUST use `vendors` for vendor identity and treat `provider` as informational text.
      */
-    format_ids?: FormatReferenceStructuredObject[];
+    provider?: string;
     /**
-     * Canonical format-option path: one or more inline format declarations the product accepts. Each element narrows a canonical format with parameters, slots, platform_extensions, and optional locale_policy. New 3.2 products MUST carry format_options; a seller MAY additionally project the same declarations to deprecated format_ids for older 3.x peers. A declaration carrying locale_policy is canonical-only because legacy format_ids cannot preserve locale eligibility; no product or placement format_id may project to an effective locale-constrained option.
-     *
-     * When placements are published, product-level format_options are the union of formats deliverable somewhere in the product and the upper bound for every placement. A placement's effective accepted set is the intersection of every applicable layer: (1) the product format_options; (2) the product placement's inline format_options, when present; and (3) for kind publisher_ref, the named publisher's adagents.json catalog narrowing. Resolve layer 3 by locating the matching placements[] entry: use its format_options when present, resolving bare format_option_id references against that same file's top-level formats[]; otherwise use top-level formats[] applicable to the placement's property_ids/property_tags. An omitted optional layer is unconstrained, but an unresolved publisher placement or format-option reference MUST fail closed. A publisher-referenced placement without inline product format_options therefore does NOT inherit the full product union when the publisher catalog supplies narrower placement or property-scoped acceptance.
-     *
-     * Match publisher-declared options by {publisher_domain, format_option_id}, match product-local options by format_option_id when publisher_domain is omitted, and otherwise match declarations with the same format_kind whose narrower parameters satisfy the broader declaration. A product- or placement-level declaration MUST NOT introduce a format outside the product upper bound. Locale policy follows the same intersection. If the product locale policy is absent, a placement may introduce any concrete policy as a narrowing of an unconstrained option; when both are present, every placement range must be contained by a product range under RFC 4647 Basic Filtering. Locale eligibility is checked independently for every placement where an assignment may serve.
-     *
-     * For a product or package containing multiple included placements, a single creative intended for every placement MUST lie in the intersection of every selected placement's effective set. Distinct per-placement creatives MAY use the union, but the selected creative set MUST cover every included placement; uncovered inventory MUST be rejected or refined, never silently omitted. If a product spans multiple publishers but omits placements[], there is no public routing key for per-placement creatives: its format_options MUST therefore be the common intersection accepted across every selected publisher/property scope. A seller that needs a union of publisher-specific formats MUST publish placements[] with publisher-scoped identities and narrowing. Commercial terms such as price, floor, availability, and deal eligibility are product facts, not format parameters.
-     *
-     * @minItems 1
+     * Additional details about measurement methodology in plain language (e.g., 'MRC-accredited viewability. 50% in-view for 1s display / 2s video', 'Panel-based demographic measurement updated monthly'). Free-form prose for context that doesn't fit the structured `vendors` field.
      */
-    format_options?: [ProductFormatDeclaration, ...ProductFormatDeclaration[]];
+    notes?: string;
+  };
+  measurement_terms?: MeasurementTerms;
+  /**
+   * Seller's default performance standards for this product: viewability, IVT, completion rate, brand safety, attention score. Buyers may propose different standards at media buy creation. When absent, no structured performance standards apply.
+   *
+   * @minItems 1
+   */
+  performance_standards?: [PerformanceStandard, ...PerformanceStandard[]];
+  cancellation_policy?: CancellationPolicy;
+  hold_policy?: HoldPolicy;
+  /**
+   * Actions buyers may perform on buys created against this product, scoped to statuses and modes. Advisory template — the authoritative per-buy capability is `available_actions[]` on the buy response, which resolves modes against current buy state, account tier, and negotiated terms. Buyers SHOULD use this for pre-flight product selection ("which products let me self-serve cancel within 72hr?") and read `available_actions[]` for runtime decisions. The array is uniquely keyed by `action` — sellers MUST NOT emit two entries with the same `action` value. Absence means the seller has not declared a structured action surface for this product — buyers fall back to `valid_actions[]` on buy responses for the flat string vocabulary.
+   *
+   * @minItems 1
+   */
+  allowed_actions?: [ProductAllowedAction, ...ProductAllowedAction[]];
+  reporting_capabilities: ReportingCapabilities;
+  dooh_inventory_summary?: DOOHInventorySummary;
+  creative_policy?: CreativePolicy;
+  /**
+   * Whether this product is a request-specific configured offer rather than a reusable baseline product. Sellers MUST set true when targeting, disclosed resolution, pricing, forecast assumptions, inventory, or terms are bound for a particular discovery/refinement lineage. Products issued through targeting-aware discovery include expires_at even when exact acceptance omits targeting_resolution. For backward compatibility, is_custom alone does not make expires_at schema-required.
+   */
+  is_custom?: boolean;
+  /**
+   * Whether buyers can select a subset of this product's publisher_properties through targeting_overlay.property_list. When false, the product is fixed inventory: it matches requested property targeting only when its inherent property set already satisfies the request, or when a configured product discloses additional inventory through targeting_resolution.
+   */
+  property_targeting_allowed?: boolean;
+  /**
+   * @deprecated
+   * Deprecated. Legacy/non-selectable metadata for data-provider signals already bundled into or associated with this product. This field does not provide buyer-selectable options, prices, or seller activation handles. Use included_signals for non-selectable product signal metadata, or signal_targeting_options for selectable package-level signal groups.
+   */
+  data_provider_signals?: DataProviderSignalSelector[];
+  /**
+   * Non-selectable signal metadata for signals already included in, bundled with, or planned into this product. These signals describe what the product is; buyers do not select them in packages[].targeting_overlay.signal_targeting_groups and this field does not imply package-level signal targeting. Use signal_ref scope 'data_provider' or 'signal_source' to reference externally defined signals without redefining their name or value_type. Use signal_ref scope 'product' with name and value_type when the included signal is defined only by this product.
+   *
+   * @minItems 1
+   */
+  included_signals?: [SignalListing, ...SignalListing[]];
+  /**
+   * Inline seller-offered signals that may be applied to packages for this product at create_media_buy time. Each entry references a named signal definition with signal_ref scope 'product' for a product-local signal option, scope 'data_provider' for an external signal definition published in adagents.json signals[] that the seller is authorized to apply, or scope 'signal_source' for a source-native signal. Product-local options define name and value_type inline; data-provider and signal-source options may omit those fields when the referenced definition or source is authoritative. Use this field when the selectable menu is product-specific, has product-specific pricing or activation handles, is the relevant subset for a brief/refine result, or should be rendered without an additional get_signals call. Wholesale products may omit this field and rely on get_signals for the selectable signal feed. Buyers select eligible signals through packages[].targeting_overlay.signal_targeting_groups when signal_targeting_rules allow; fixed/default entries are applied by the seller and echoed on the package state. Sellers MUST set signal_targeting_allowed to true whenever this field is present. Bundled, non-selectable signal metadata belongs in included_signals; legacy data_provider_signals may appear only for backwards compatibility.
+   *
+   * @minItems 1
+   */
+  signal_targeting_options?: [ProductSignalTargetingOption, ...ProductSignalTargetingOption[]];
+  signal_targeting_rules?: SignalTargetingRules;
+  /**
+   * Whether this product has a package-level signal_targeting_groups surface. When false (default), signals are bundled into the product terms and cannot be selected or explicitly echoed as package signal groups. When true, eligible signals from inline signal_targeting_options or from get_signals may be buyer-selected or seller-applied according to signal_targeting_rules and are represented through packages[].targeting_overlay.signal_targeting_groups. Editability is controlled by signal_targeting_rules; fixed/default-only products still set this to true when applied signal groups are echoed.
+   */
+  signal_targeting_allowed?: boolean;
+  demographic_targeting?: DemographicTargetingCapability;
+  overlay_support?: TargetingOverlaySupport;
+  media_buy_support?: ProductMediaBuySupport;
+  identity?: ProductIdentity;
+  /**
+   * Experimental (`media_buy.execution_requirements`). Account resources a package on this product needs before `create_media_buy` succeeds. Every entry is required. Account-independent: it does not change `cache_scope` and carries no account resource IDs or names. When present, it plus the `required_connections` of the package's selected format declarations is complete for the kinds in `product-execution-requirement.json`: a seller MUST NOT reject a package that satisfies all of them for lacking an undeclared kind. Absence means undeclared. A declaring seller MUST reject an unmet `event_source` or `catalog` entry on a buyer-supplied `create_media_buy` `packages[]` or `update_media_buy` `new_packages[]` entry, or an update that removes a satisfying binding, with `VALIDATION_ERROR`, `error.field` at the binding, and `error.details` per `error-details/execution-requirement-unmet.json`.
+   *
+   * @minItems 1
+   */
+  execution_requirements?: [ProductExecutionRequirement, ...ProductExecutionRequirement[]];
+  targeting_resolution?: ProductTargetingResolution;
+  /**
+   * Immutable population-level evidence explaining why this inventory may suit an audience. This supports discovery, comparison, and planning only. It does not imply exact demographic targeting, user-level signal membership, or legal-age verification. Sellers MUST publish each distinct snapshot with a new snapshot_id and content_digest.
+   *
+   * @minItems 1
+   */
+  audience_evidence?: [AudienceEvidence, ...AudienceEvidence[]];
+  /**
+   * Exact evidence snapshots that satisfied required eligibility or affected seller ranking for this get_products result. When audience_evidence_requirements was supplied and evidence influenced inclusion or rank, sellers MUST return the relevant selections; an absent-evidence match under evidence_presence when_available has no selection. Product selections use decision_use recommendation or eligibility.
+   *
+   * @minItems 1
+   */
+  audience_evidence_selections?: [AudienceEvidenceSelection, ...AudienceEvidenceSelection[]];
+  /**
+   * Catalog types this product supports for catalog-driven campaigns. A sponsored product listing declares ["product"], a job board declares ["job", "offering"]. Buyers match synced catalogs to products via this field.
+   *
+   * @minItems 1
+   */
+  catalog_types?: [CatalogType, ...CatalogType[]];
+  /**
+   * Metric optimization capabilities for this product. Presence indicates the product supports optimization_goals with kind: 'metric'. No event source or conversion tracking setup required — the seller tracks these metrics natively.
+   */
+  metric_optimization?: {
     /**
-     * Optional array of specific public placements within this product. Product placements declare `kind` to distinguish publisher-catalog placements (`publisher_ref`) from sales-agent-defined placements (`seller_inline`). Publisher references use canonical `{publisher_domain, placement_id}` identity and may omit name because adagents.json resolves it. New seller-inline placements SHOULD carry `seller_agent`; legacy rows without it remain scoped to the enclosing seller and product. A seller-inline publisher_domain is inventory attribution, not authority to mint an ID in that publisher's catalog namespace. Each placement MUST declare mode: targetable or included. Creative assignments route creatives only after placement inventory is purchased.
-     *
-     * @minItems 1
-     */
-    placements?: [Placement, ...Placement[]];
-    /**
-     * Declared video placement types that may be included in this product, using IAB Tech Lab/OpenRTB 2.6 video.plcmt definitions with AdCP-native names. Use on OLV, CTV, and other video products when buyers need to distinguish instream, accompanying-content, interstitial, and standalone/no-content inventory. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `video_placement_types`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
-     *
-     * @minItems 1
-     */
-    video_placement_types?: [VideoPlacementType, ...VideoPlacementType[]];
-    /**
-     * Declared audio distribution types that may be included in this product, using IAB Tech Lab/OpenRTB 2.6 audio.feed definitions with AdCP-native names. Use on radio, streaming-audio, podcast, gaming, and other audio products when buyers need to distinguish music streaming services, FM/AM broadcast, podcasts, catch-up radio, web radio, video-game audio, and text-to-speech inventory without changing the buyer-facing channel or adagents.json property type. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `audio_distribution_types`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
-     *
-     * @minItems 1
-     */
-    audio_distribution_types?: [AudioDistributionType, ...AudioDistributionType[]];
-    /**
-     * Declared sponsored-placement types that may be included in this product, distinguishing where catalog-driven retail-media placements render on the retailer surface (sponsored search, sponsored display, or sponsored native). Use on retail-media products when buyers need to distinguish search-keyed, display, and native in-grid sponsored inventory. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `sponsored_placement_types`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
-     *
-     * @minItems 1
-     */
-    sponsored_placement_types?: [SponsoredPlacementType, ...SponsoredPlacementType[]];
-    /**
-     * Declared social-placement surfaces that may be included in this product, distinguishing the in-app surface where social placements render (feed, stories, short_video, explore, or search). Use on social products when buyers need to distinguish feed, story, short-video, and discovery surfaces. Aggregate products and ad-network products MAY declare multiple values. When `placements[]` also carry `social_placement_surfaces`, this product-level array SHOULD be the union of the placement-level declarations the seller may deliver under the product. This is seller-declared discovery metadata, not independent verification of inventory quality or delivery context.
-     *
-     * @minItems 1
-     */
-    social_placement_surfaces?: [SocialPlacementSurface, ...SocialPlacementSurface[]];
-    delivery_type: DeliveryType;
-    exclusivity?: Exclusivity;
-    /**
-     * Available pricing models for this product. Fixed prices and auction floors are binding for every later targeting selection permitted by this product's overlay_support; price_guidance remains non-binding. Declaring broad overlay support alongside a binding option is therefore a uniform-price promise, not permission to calculate a different price at create time. A seller with value-dependent rates MUST return a request-specific configured product after rediscovery with concrete targeting, split the inventory into separately priced products, or expose only non-binding guidance until it can issue a binding option. The seller MUST mint a new pricing_option_id whenever a binding price, floor, currency, model, or priced applicability changes. It MUST NOT silently reprice a create request or reuse the selected option ID with different terms.
-     *
-     * @minItems 1
-     */
-    pricing_options: [PricingOption, ...PricingOption[]];
-    forecast?: DeliveryForecast;
-    outcome_measurement?: OutcomeMeasurement;
-    /**
-     * Measurement vendors and methodology for delivery metrics. The buyer accepts the declared vendors as the source of truth for the buy. When absent, buyers should apply their own measurement defaults. Senders SHOULD populate `vendors` (structured BrandRef array) for new implementations; the legacy `provider` string field is deprecated and retained for one-minor backwards compatibility.
-     */
-    delivery_measurement?: {
-      /**
-       * Measurement vendors used for this product, as structured `BrandRef` identities. Multiple entries when multiple vendors play different roles (e.g., the ad server plus a separate viewability vendor like IAS or DV; or a retail-media seller plus a third-party retail measurement vendor like Circana or NielsenIQ). Each vendor's `brand.json` `agents[type='measurement']` is the discovery anchor; metric definitions live on the agent's `get_adcp_capabilities.measurement.metrics[]` block. Distinct from `performance_standards[].vendor` which carries vendor identity for *committed* metrics with thresholds — this field carries vendor identity for the overall measurement story, including non-committed-but-reported metrics.
-       *
-       * @minItems 1
-       */
-      vendors?: [BrandReference, ...BrandReference[]];
-      /**
-       * @deprecated
-       * **Deprecated as of this minor.** Free-form measurement provider description (e.g., 'Google Ad Manager with IAS viewability', 'Nielsen DAR', 'Geopath for DOOH impressions'). New implementations SHOULD use the structured `vendors` field instead. Retained for one-minor backwards compatibility; removed at the next major. When both `vendors` and `provider` are present, consumers MUST use `vendors` for vendor identity and treat `provider` as informational text.
-       */
-      provider?: string;
-      /**
-       * Additional details about measurement methodology in plain language (e.g., 'MRC-accredited viewability. 50% in-view for 1s display / 2s video', 'Panel-based demographic measurement updated monthly'). Free-form prose for context that doesn't fit the structured `vendors` field.
-       */
-      notes?: string;
-    };
-    measurement_terms?: MeasurementTerms;
-    /**
-     * Seller's default performance standards for this product: viewability, IVT, completion rate, brand safety, attention score. Buyers may propose different standards at media buy creation. When absent, no structured performance standards apply.
-     *
-     * @minItems 1
-     */
-    performance_standards?: [PerformanceStandard, ...PerformanceStandard[]];
-    cancellation_policy?: CancellationPolicy;
-    hold_policy?: HoldPolicy;
-    /**
-     * Actions buyers may perform on buys created against this product, scoped to statuses and modes. Advisory template — the authoritative per-buy capability is `available_actions[]` on the buy response, which resolves modes against current buy state, account tier, and negotiated terms. Buyers SHOULD use this for pre-flight product selection ("which products let me self-serve cancel within 72hr?") and read `available_actions[]` for runtime decisions. The array is uniquely keyed by `action` — sellers MUST NOT emit two entries with the same `action` value. Absence means the seller has not declared a structured action surface for this product — buyers fall back to `valid_actions[]` on buy responses for the flat string vocabulary.
-     *
-     * @minItems 1
-     */
-    allowed_actions?: [ProductAllowedAction, ...ProductAllowedAction[]];
-    reporting_capabilities: ReportingCapabilities;
-    dooh_inventory_summary?: DOOHInventorySummary;
-    creative_policy?: CreativePolicy;
-    /**
-     * Whether this product is a request-specific configured offer rather than a reusable baseline product. Sellers MUST set true when targeting, disclosed resolution, pricing, forecast assumptions, inventory, or terms are bound for a particular discovery/refinement lineage. Products issued through targeting-aware discovery include expires_at even when exact acceptance omits targeting_resolution. For backward compatibility, is_custom alone does not make expires_at schema-required.
-     */
-    is_custom?: boolean;
-    /**
-     * Whether buyers can select a subset of this product's publisher_properties through targeting_overlay.property_list. When false, the product is fixed inventory: it matches requested property targeting only when its inherent property set already satisfies the request, or when a configured product discloses additional inventory through targeting_resolution.
-     */
-    property_targeting_allowed?: boolean;
-    /**
-     * @deprecated
-     * Deprecated. Legacy/non-selectable metadata for data-provider signals already bundled into or associated with this product. This field does not provide buyer-selectable options, prices, or seller activation handles. Use included_signals for non-selectable product signal metadata, or signal_targeting_options for selectable package-level signal groups.
-     */
-    data_provider_signals?: DataProviderSignalSelector[];
-    /**
-     * Non-selectable signal metadata for signals already included in, bundled with, or planned into this product. These signals describe what the product is; buyers do not select them in packages[].targeting_overlay.signal_targeting_groups and this field does not imply package-level signal targeting. Use signal_ref scope 'data_provider' or 'signal_source' to reference externally defined signals without redefining their name or value_type. Use signal_ref scope 'product' with name and value_type when the included signal is defined only by this product.
+     * Metric kinds this product can optimize for. Buyers should only request metric goals for kinds listed here. **DEPRECATED values** (slated for removal at next major): `attention_seconds` and `attention_score` — declare vendor-attested attention/quality metrics via `vendor_metric_optimization.supported_metrics[]` with an explicit vendor binding instead. Sellers MAY reject the deprecated values with `TERMS_REJECTED` and a suggestion to use the `vendor_metric` kind.
      *
      * @minItems 1
      */
-    included_signals?: [SignalListing, ...SignalListing[]];
+    supported_metrics: [
+      (
+        | 'clicks'
+        | 'views'
+        | 'completed_views'
+        | 'viewed_seconds'
+        | 'viewable_rate'
+        | 'attention_seconds'
+        | 'attention_score'
+        | 'engagements'
+        | 'follows'
+        | 'saves'
+        | 'profile_visits'
+        | 'reach'
+      ),
+      ...(
+        | 'clicks'
+        | 'views'
+        | 'completed_views'
+        | 'viewed_seconds'
+        | 'viewable_rate'
+        | 'attention_seconds'
+        | 'attention_score'
+        | 'engagements'
+        | 'follows'
+        | 'saves'
+        | 'profile_visits'
+        | 'reach'
+      )[]
+    ];
     /**
-     * Inline seller-offered signals that may be applied to packages for this product at create_media_buy time. Each entry references a named signal definition with signal_ref scope 'product' for a product-local signal option, scope 'data_provider' for an external signal definition published in adagents.json signals[] that the seller is authorized to apply, or scope 'signal_source' for a source-native signal. Product-local options define name and value_type inline; data-provider and signal-source options may omit those fields when the referenced definition or source is authoritative. Use this field when the selectable menu is product-specific, has product-specific pricing or activation handles, is the relevant subset for a brief/refine result, or should be rendered without an additional get_signals call. Wholesale products may omit this field and rely on get_signals for the selectable signal feed. Buyers select eligible signals through packages[].targeting_overlay.signal_targeting_groups when signal_targeting_rules allow; fixed/default entries are applied by the seller and echoed on the package state. Sellers MUST set signal_targeting_allowed to true whenever this field is present. Bundled, non-selectable signal metadata belongs in included_signals; legacy data_provider_signals may appear only for backwards compatibility.
+     * Reach units this product can optimize for. Required when supported_metrics includes 'reach'. Buyers must set reach_unit to a value in this list on reach optimization goals — sellers reject unsupported values.
      *
      * @minItems 1
      */
-    signal_targeting_options?: [ProductSignalTargetingOption, ...ProductSignalTargetingOption[]];
-    signal_targeting_rules?: SignalTargetingRules;
+    supported_reach_units?: [ReachUnit, ...ReachUnit[]];
     /**
-     * Whether this product has a package-level signal_targeting_groups surface. When false (default), signals are bundled into the product terms and cannot be selected or explicitly echoed as package signal groups. When true, eligible signals from inline signal_targeting_options or from get_signals may be buyer-selected or seller-applied according to signal_targeting_rules and are represented through packages[].targeting_overlay.signal_targeting_groups. Editability is controlled by signal_targeting_rules; fixed/default-only products still set this to true when applied signal groups are echoed.
+     * Video view duration thresholds (in seconds) this product supports for completed_views goals. Only relevant when supported_metrics includes 'completed_views'. When absent, the seller uses their platform default. Buyers must set view_duration_seconds to a value in this list — sellers reject unsupported values.
      */
-    signal_targeting_allowed?: boolean;
-    demographic_targeting?: DemographicTargetingCapability;
-    overlay_support?: TargetingOverlaySupport;
-    media_buy_support?: ProductMediaBuySupport;
-    identity?: ProductIdentity;
+    supported_view_durations?: number[];
     /**
-     * Experimental (`media_buy.execution_requirements`). Account resources a package on this product needs before `create_media_buy` succeeds. Every entry is required. Account-independent: it does not change `cache_scope` and carries no account resource IDs or names. When present, it plus the `required_connections` of the package's selected format declarations is complete for the kinds in `product-execution-requirement.json`: a seller MUST NOT reject a package that satisfies all of them for lacking an undeclared kind. Absence means undeclared. A declaring seller MUST reject an unmet `event_source` or `catalog` entry on a buyer-supplied `create_media_buy` `packages[]` or `update_media_buy` `new_packages[]` entry, or an update that removes a satisfying binding, with `VALIDATION_ERROR`, `error.field` at the binding, and `error.details` per `error-details/execution-requirement-unmet.json`.
+     * Viewability standards this product can optimize viewable_rate goals against. Only relevant when supported_metrics includes 'viewable_rate'. When absent, buyers cannot assume a specific standard is supported and sellers reject unsupported values. Buyers must set the goal's standard to a value in this list when it is present.
      *
      * @minItems 1
      */
-    execution_requirements?: [ProductExecutionRequirement, ...ProductExecutionRequirement[]];
-    targeting_resolution?: ProductTargetingResolution;
+    supported_viewability_standards?: [ViewabilityStandard, ...ViewabilityStandard[]];
     /**
-     * Immutable population-level evidence explaining why this inventory may suit an audience. This supports discovery, comparison, and planning only. It does not imply exact demographic targeting, user-level signal membership, or legal-age verification. Sellers MUST publish each distinct snapshot with a new snapshot_id and content_digest.
+     * Target kinds available for metric goals on this product. Values match target.kind on the optimization goal. Only these target kinds are accepted — goals with unlisted target kinds will be rejected. When omitted, buyers can set target-less metric goals (maximize volume within budget) but cannot set specific targets.
+     */
+    supported_targets?: ('cost_per' | 'threshold_rate')[];
+  };
+  vendor_metric_optimization?: VendorMetricOptimization;
+  /**
+   * Maximum number of optimization_goals this product accepts on a package. When absent, no limit is declared. Most social platforms accept only 1 goal — buyers sending arrays longer than this value should expect the seller to use only the highest-priority (lowest priority number) goal.
+   */
+  max_optimization_goals?: number;
+  measurement_readiness?: MeasurementReadiness;
+  /**
+   * Conversion event tracking for this product. Presence indicates the product supports optimization_goals with kind: 'event'. Seller-level capabilities (supported event types, UID types, attribution windows) are declared in get_adcp_capabilities.
+   */
+  conversion_tracking?: {
+    /**
+     * Action sources relevant to this product (e.g. a retail media product might have 'in_store' and 'website', while a display product might only have 'website')
      *
      * @minItems 1
      */
-    audience_evidence?: [AudienceEvidence, ...AudienceEvidence[]];
+    action_sources?: [ActionSource, ...ActionSource[]];
     /**
-     * Exact evidence snapshots that satisfied required eligibility or affected seller ranking for this get_products result. When audience_evidence_requirements was supplied and evidence influenced inclusion or rank, sellers MUST return the relevant selections; an absent-evidence match under evidence_presence when_available has no selection. Product selections use decision_use recommendation or eligibility.
+     * Target kinds available for event goals on this product. Values match target.kind on the optimization goal. cost_per: target cost per conversion event. per_ad_spend: target return on ad spend (requires value_field on event sources). maximize_value: maximize total conversion value without a specific ratio target (requires value_field). Only these target kinds are accepted — goals with unlisted target kinds will be rejected. A goal without a target implicitly maximizes conversion count within budget — no declaration needed for that mode. When omitted, buyers can still set target-less event goals.
      *
      * @minItems 1
      */
-    audience_evidence_selections?: [AudienceEvidenceSelection, ...AudienceEvidenceSelection[]];
+    supported_targets?: [
+      'cost_per' | 'per_ad_spend' | 'maximize_value',
+      ...('cost_per' | 'per_ad_spend' | 'maximize_value')[]
+    ];
     /**
-     * Catalog types this product supports for catalog-driven campaigns. A sponsored product listing declares ["product"], a job board declares ["job", "offering"]. Buyers match synced catalogs to products via this field.
+     * Whether the seller provides its own always-on measurement (e.g. Amazon sales attribution for Amazon advertisers). When true, sync_event_sources response will include seller-managed event sources with managed_by='seller'.
+     */
+    platform_managed?: boolean;
+  };
+  /**
+   * When the buyer provides a catalog on get_products, indicates which catalog items are eligible for this product. Only present for products where catalog matching is relevant (e.g., sponsored product listings, job boards, hotel ads).
+   */
+  catalog_match?: {
+    /**
+     * GTINs from the buyer's catalog that are eligible on this product's inventory. Standard GTIN formats (GTIN-8 through GTIN-14). Only present for product-type catalogs with GTIN matching.
+     */
+    matched_gtins?: string[];
+    /**
+     * Item IDs from the buyer's catalog that matched this product's inventory. The ID type depends on the catalog type and content_id_type (e.g., SKUs for product catalogs, job_ids for job catalogs, offering_ids for offering catalogs).
+     */
+    matched_ids?: string[];
+    /**
+     * Number of catalog items that matched this product's inventory.
+     */
+    matched_count?: number;
+    /**
+     * Total catalog items evaluated from the buyer's catalog.
+     */
+    submitted_count: number;
+  };
+  /**
+   * Explanation of why this product matches the brief (only included when brief is provided)
+   */
+  brief_relevance?: string;
+  /**
+   * Expiration timestamp. Required for request-specific configured products whose targeting resolution, price, forecast, inventory, or terms are time-bound. After this time, a seller that still recognizes the issued configured ID within the authenticated account and referenced discovery/refinement lineage rejects create_media_buy with PRODUCT_EXPIRED and the buyer re-runs get_products. Once the seller no longer retains an expiry tombstone, or whenever the ID belongs to another account or lineage, PRODUCT_NOT_FOUND applies instead; sellers are not required to retain tombstones indefinitely and MUST NOT disclose cross-tenant existence through error choice.
+   */
+  expires_at?: string;
+  product_card?: ProductCard;
+  product_card_detailed?: ProductCardDetailed;
+  /**
+   * Collections available in this product. A non-empty array is the complete roster. `[]` means the seller does not disclose it (undisclosed); absent makes no collection declaration. It bounds nothing. MUST NOT be `[]` on a response served below 3.3. Each entry references collections declared in an adagents.json by domain and collection ID. Buyers resolve full collection objects from the referenced adagents.json. Product selectors must name explicit collection_ids — the domain-only bulk-grant selector form is for authorization scoping, not product composition.
+   */
+  collections?: (CollectionSelector & {
+  })[];
+  /**
+   * Whether buyers can select a subset of this product's collections through targeting_overlay.collection_list, collection_lists, or collection_selection. When false, the product is a fixed bundle (a collection_selection that exactly restates the complete bundle remains an inherent match); when true, collection selection is a product-scoped overlay capability.
+   */
+  collection_targeting_allowed?: boolean;
+  /**
+   * Product-scoped receipts for every effective property- or collection-list targeting reference. Sellers MUST return one receipt per application regardless of response field projection; exclusion applications receive a receipt even when summary.matched is zero, while zero matches for any inclusion application make the product ineligible and it is not returned. Each receipt uses the same pre-list product inventory baseline; pricing and forecast reflect inventory remaining after all effective lists are composed.
+   *
+   * @minItems 1
+   */
+  list_applications?: [InventoryListApplication, ...InventoryListApplication[]];
+  /**
+   * Specific installments included in this product. Each installment references its parent through canonical collection_ref when the product spans multiple collections or publisher namespaces; collection_id remains a deprecated single-namespace shorthand. When absent with collections present, the product covers the collections broadly (run-of-collection).
+   */
+  installments?: Installment[];
+  /**
+   * Registry policy IDs the seller enforces for this product. Enforcement level comes from the policy registry. Buyers can filter products by required policies.
+   */
+  enforced_policies?: string[];
+  acceptance_policy_profile_ids?: AcceptancePolicyProfileIDs;
+  /**
+   * Trusted Match Protocol capabilities for this product. When present, the product supports real-time contextual and/or identity matching via TMP. Buyers use this to determine what response types the publisher can accept and whether brands can be selected dynamically at match time.
+   */
+  trusted_match?: {
+    /**
+     * Whether this product supports Context Match requests. When true, the publisher's TMP router will send context match requests to registered providers for this product's inventory.
+     */
+    context_match: boolean;
+    /**
+     * Whether this product supports Identity Match requests. When true, the publisher's TMP router will send identity match requests to evaluate user eligibility.
+     */
+    identity_match?: boolean;
+    /**
+     * What the publisher can accept back from context match.
      *
      * @minItems 1
      */
-    catalog_types?: [CatalogType, ...CatalogType[]];
+    response_types?: [TMPResponseType, ...TMPResponseType[]];
     /**
-     * Metric optimization capabilities for this product. Presence indicates the product supports optimization_goals with kind: 'metric'. No event source or conversion tracking setup required — the seller tracks these metrics natively.
+     * Whether the buyer can select a brand at match time. When false (default), the brand must be specified on the media buy/package. When true, the buyer's offer can include any brand — the publisher applies approval rules at match time. Enables multi-brand agreements where the holding company or buyer agent selects brand based on context.
      */
-    metric_optimization?: {
-      /**
-       * Metric kinds this product can optimize for. Buyers should only request metric goals for kinds listed here. **DEPRECATED values** (slated for removal at next major): `attention_seconds` and `attention_score` — declare vendor-attested attention/quality metrics via `vendor_metric_optimization.supported_metrics[]` with an explicit vendor binding instead. Sellers MAY reject the deprecated values with `TERMS_REJECTED` and a suggestion to use the `vendor_metric` kind.
-       *
-       * @minItems 1
-       */
-      supported_metrics: [
-        (
-          | 'clicks'
-          | 'views'
-          | 'completed_views'
-          | 'viewed_seconds'
-          | 'viewable_rate'
-          | 'attention_seconds'
-          | 'attention_score'
-          | 'engagements'
-          | 'follows'
-          | 'saves'
-          | 'profile_visits'
-          | 'reach'
-        ),
-        ...(
-          | 'clicks'
-          | 'views'
-          | 'completed_views'
-          | 'viewed_seconds'
-          | 'viewable_rate'
-          | 'attention_seconds'
-          | 'attention_score'
-          | 'engagements'
-          | 'follows'
-          | 'saves'
-          | 'profile_visits'
-          | 'reach'
-        )[]
-      ];
-      /**
-       * Reach units this product can optimize for. Required when supported_metrics includes 'reach'. Buyers must set reach_unit to a value in this list on reach optimization goals — sellers reject unsupported values.
-       *
-       * @minItems 1
-       */
-      supported_reach_units?: [ReachUnit, ...ReachUnit[]];
-      /**
-       * Video view duration thresholds (in seconds) this product supports for completed_views goals. Only relevant when supported_metrics includes 'completed_views'. When absent, the seller uses their platform default. Buyers must set view_duration_seconds to a value in this list — sellers reject unsupported values.
-       */
-      supported_view_durations?: number[];
-      /**
-       * Viewability standards this product can optimize viewable_rate goals against. Only relevant when supported_metrics includes 'viewable_rate'. When absent, buyers cannot assume a specific standard is supported and sellers reject unsupported values. Buyers must set the goal's standard to a value in this list when it is present.
-       *
-       * @minItems 1
-       */
-      supported_viewability_standards?: [ViewabilityStandard, ...ViewabilityStandard[]];
-      /**
-       * Target kinds available for metric goals on this product. Values match target.kind on the optimization goal. Only these target kinds are accepted — goals with unlisted target kinds will be rejected. When omitted, buyers can set target-less metric goals (maximize volume within budget) but cannot set specific targets.
-       */
-      supported_targets?: ('cost_per' | 'threshold_rate')[];
-    };
-    vendor_metric_optimization?: VendorMetricOptimization;
+    dynamic_brands?: boolean;
     /**
-     * Maximum number of optimization_goals this product accepts on a package. When absent, no limit is declared. Most social platforms accept only 1 goal — buyers sending arrays longer than this value should expect the seller to use only the highest-priority (lowest priority number) goal.
-     */
-    max_optimization_goals?: number;
-    measurement_readiness?: MeasurementReadiness;
-    /**
-     * Conversion event tracking for this product. Presence indicates the product supports optimization_goals with kind: 'event'. Seller-level capabilities (supported event types, UID types, attribution windows) are declared in get_adcp_capabilities.
-     */
-    conversion_tracking?: {
-      /**
-       * Action sources relevant to this product (e.g. a retail media product might have 'in_store' and 'website', while a display product might only have 'website')
-       *
-       * @minItems 1
-       */
-      action_sources?: [ActionSource, ...ActionSource[]];
-      /**
-       * Target kinds available for event goals on this product. Values match target.kind on the optimization goal. cost_per: target cost per conversion event. per_ad_spend: target return on ad spend (requires value_field on event sources). maximize_value: maximize total conversion value without a specific ratio target (requires value_field). Only these target kinds are accepted — goals with unlisted target kinds will be rejected. A goal without a target implicitly maximizes conversion count within budget — no declaration needed for that mode. When omitted, buyers can still set target-less event goals.
-       *
-       * @minItems 1
-       */
-      supported_targets?: [
-        'cost_per' | 'per_ad_spend' | 'maximize_value',
-        ...('cost_per' | 'per_ad_spend' | 'maximize_value')[]
-      ];
-      /**
-       * Whether the seller provides its own always-on measurement (e.g. Amazon sales attribution for Amazon advertisers). When true, sync_event_sources response will include seller-managed event sources with managed_by='seller'.
-       */
-      platform_managed?: boolean;
-    };
-    /**
-     * When the buyer provides a catalog on get_products, indicates which catalog items are eligible for this product. Only present for products where catalog matching is relevant (e.g., sponsored product listings, job boards, hotel ads).
-     */
-    catalog_match?: {
-      /**
-       * GTINs from the buyer's catalog that are eligible on this product's inventory. Standard GTIN formats (GTIN-8 through GTIN-14). Only present for product-type catalogs with GTIN matching.
-       */
-      matched_gtins?: string[];
-      /**
-       * Item IDs from the buyer's catalog that matched this product's inventory. The ID type depends on the catalog type and content_id_type (e.g., SKUs for product catalogs, job_ids for job catalogs, offering_ids for offering catalogs).
-       */
-      matched_ids?: string[];
-      /**
-       * Number of catalog items that matched this product's inventory.
-       */
-      matched_count?: number;
-      /**
-       * Total catalog items evaluated from the buyer's catalog.
-       */
-      submitted_count: number;
-    };
-    /**
-     * Explanation of why this product matches the brief (only included when brief is provided)
-     */
-    brief_relevance?: string;
-    /**
-     * Expiration timestamp. Required for request-specific configured products whose targeting resolution, price, forecast, inventory, or terms are time-bound. After this time, a seller that still recognizes the issued configured ID within the authenticated account and referenced discovery/refinement lineage rejects create_media_buy with PRODUCT_EXPIRED and the buyer re-runs get_products. Once the seller no longer retains an expiry tombstone, or whenever the ID belongs to another account or lineage, PRODUCT_NOT_FOUND applies instead; sellers are not required to retain tombstones indefinitely and MUST NOT disclose cross-tenant existence through error choice.
-     */
-    expires_at?: string;
-    /**
-     * Optional standard visual card for displaying this product in user interfaces (catalog browsers, dashboards, agent UIs). Distinct from `format` — product_card describes the UI rendering of the product itself, not the ad creative the product accepts. Typed inline; no format_id indirection. Receivers render the card directly from these fields.
-     */
-    product_card?: {
-      image?: ImageAsset;
-      /**
-       * Card title (typically the product name).
-       */
-      title?: string;
-      /**
-       * Short descriptive blurb shown below the title.
-       */
-      description?: string;
-      /**
-       * Formatted price or pricing summary (e.g., 'From $5 CPM', 'Auction floor $0.50 CPC'). Free-text — receivers render verbatim.
-       */
-      price_label?: string;
-      /**
-       * Call-to-action button label (e.g., 'View details', 'Get proposal').
-       */
-      cta_label?: string;
-    };
-    /**
-     * Optional detailed card with hero + carousel + structured specifications, for rich product presentation (media-kit-style pages, full product detail views). Distinct from `format` — describes the UI rendering of the product itself, not the ad creative the product accepts. Typed inline; no format_id indirection.
-     */
-    product_card_detailed?: {
-      hero_image?: ImageAsset;
-      /**
-       * Additional images for a swipeable carousel below the hero.
-       */
-      carousel_images?: ImageAsset[];
-      /**
-       * Page title (typically the product name).
-       */
-      title?: string;
-      /**
-       * Full descriptive copy. Markdown allowed in client renderers that support it; otherwise treat as plain text.
-       */
-      description?: string;
-      /**
-       * Structured key/value specifications (e.g., 'Aspect ratio: 9:16', 'Duration: 30s'). Each item is a labeled fact about the product.
-       */
-      specifications?: {
-        label: string;
-        value: string;
-      }[];
-      /**
-       * Formatted price or pricing summary.
-       */
-      price_label?: string;
-      /**
-       * Call-to-action button label.
-       */
-      cta_label?: string;
-      /**
-       * Typed seller collateral for buyer planning — coverage maps, sample renders, environment photos, media kits. Distinct from hero_image/carousel_images, which are display-oriented.
-       */
-      reference_assets?: ProductCardReferenceAsset[];
-    };
-    /**
-     * Collections available in this product. A non-empty array is the complete roster. `[]` means the seller does not disclose it (undisclosed); absent makes no collection declaration. It bounds nothing. MUST NOT be `[]` on a response served below 3.3. Each entry references collections declared in an adagents.json by domain and collection ID. Buyers resolve full collection objects from the referenced adagents.json. Product selectors must name explicit collection_ids — the domain-only bulk-grant selector form is for authorization scoping, not product composition.
-     */
-    collections?: (CollectionSelector & {
-    })[];
-    /**
-     * Whether buyers can select a subset of this product's collections through targeting_overlay.collection_list, collection_lists, or collection_selection. When false, the product is a fixed bundle (a collection_selection that exactly restates the complete bundle remains an inherent match); when true, collection selection is a product-scoped overlay capability.
-     */
-    collection_targeting_allowed?: boolean;
-    /**
-     * Product-scoped receipts for every effective property- or collection-list targeting reference. Sellers MUST return one receipt per application regardless of response field projection; exclusion applications receive a receipt even when summary.matched is zero, while zero matches for any inclusion application make the product ineligible and it is not returned. Each receipt uses the same pre-list product inventory baseline; pricing and forecast reflect inventory remaining after all effective lists are composed.
+     * TMP providers integrated with this product's inventory. Each entry identifies a provider by agent_url (from the registry) and declares what match types it supports for this product. The product-level context_match and identity_match booleans declare what the product supports overall; the per-provider booleans declare which provider handles each match type. Enables buyer discovery: 'find products where a specific provider does context matching.'
      *
      * @minItems 1
      */
-    list_applications?: [InventoryListApplication, ...InventoryListApplication[]];
+    providers?: [
+      {
+        /**
+         * Provider's agent URL from the registry. Canonical identifier for this TMP provider.
+         */
+        agent_url: string;
+        /**
+         * Whether this provider handles context match for this product.
+         */
+        context_match?: boolean;
+        /**
+         * Whether this provider handles identity match for this product.
+         */
+        identity_match?: boolean;
+        /**
+         * ISO 3166-1 alpha-2 country codes this provider serves for identity match. The router uses this to select the correct regional provider based on the request's country field. Required when identity_match is true.
+         *
+         * @minItems 1
+         */
+        countries?: [string, ...string[]];
+        /**
+         * Identity types this regional provider can resolve. The router filters providers whose uid_types includes the request's uid_type. Required when identity_match is true.
+         *
+         * @minItems 1
+         */
+        uid_types?: [UIDType, ...UIDType[]];
+      },
+      ...{
+        /**
+         * Provider's agent URL from the registry. Canonical identifier for this TMP provider.
+         */
+        agent_url: string;
+        /**
+         * Whether this provider handles context match for this product.
+         */
+        context_match?: boolean;
+        /**
+         * Whether this provider handles identity match for this product.
+         */
+        identity_match?: boolean;
+        /**
+         * ISO 3166-1 alpha-2 country codes this provider serves for identity match. The router uses this to select the correct regional provider based on the request's country field. Required when identity_match is true.
+         *
+         * @minItems 1
+         */
+        countries?: [string, ...string[]];
+        /**
+         * Identity types this regional provider can resolve. The router filters providers whose uid_types includes the request's uid_type. Required when identity_match is true.
+         *
+         * @minItems 1
+         */
+        uid_types?: [UIDType, ...UIDType[]];
+      }[]
+    ];
+  };
+  /**
+   * How buyer audience data can reach this product's targeting. Absence means undeclared — buyers SHOULD treat it as needs-clarification rather than non-support, except under an audience_activation_methods filter, where sellers MUST exclude undeclared products. Declare when the product accepts buyer audiences. Experimental: sellers declaring this MUST list media_buy.audience_activation in experimental_features on get_adcp_capabilities.
+   */
+  audience_activation?: {
     /**
-     * Specific installments included in this product. Each installment references its parent through canonical collection_ref when the product spans multiple collections or publisher namespaces; collection_id remains a deprecated single-namespace shorthand. When absent with collections present, the product covers the collections broadly (run-of-collection).
+     * Activation capabilities available on this product, as an unordered set. Entries are usually independent options; a clean_room entry may compose with dataset_query or platform_distribution to declare how a targetable result leaves the room or reaches the buying platform.
+     *
+     * @minItems 1
+     * @maxItems 32
      */
-    installments?: Installment[];
+    methods: AudienceActivationMethod[];
+    preferred_method?: AudienceActivationMethod;
     /**
-     * Registry policy IDs the seller enforces for this product. Enforcement level comes from the policy registry. Buyers can filter products by required policies.
+     * Free-text caveats (onboarding lead times, data-format constraints, regional restrictions).
      */
-    enforced_policies?: string[];
-    acceptance_policy_profile_ids?: AcceptancePolicyProfileIDs;
+    notes?: string;
+  };
+  /**
+   * Instructions for submitting physical creative materials (print, static OOH, cinema). Present only for products requiring physical delivery outside the digital creative assignment flow. Buyer agents MUST validate url and email domains against the seller's known domains (from adagents.json) before submitting materials. Never auto-submit without human confirmation.
+   */
+  material_submission?: {
     /**
-     * Trusted Match Protocol capabilities for this product. When present, the product supports real-time contextual and/or identity matching via TMP. Buyers use this to determine what response types the publisher can accept and whether brands can be selected dynamically at match time.
+     * HTTPS URL for uploading or submitting physical creative materials
      */
-    trusted_match?: {
-      /**
-       * Whether this product supports Context Match requests. When true, the publisher's TMP router will send context match requests to registered providers for this product's inventory.
-       */
-      context_match: boolean;
-      /**
-       * Whether this product supports Identity Match requests. When true, the publisher's TMP router will send identity match requests to evaluate user eligibility.
-       */
-      identity_match?: boolean;
-      /**
-       * What the publisher can accept back from context match.
-       *
-       * @minItems 1
-       */
-      response_types?: [TMPResponseType, ...TMPResponseType[]];
-      /**
-       * Whether the buyer can select a brand at match time. When false (default), the brand must be specified on the media buy/package. When true, the buyer's offer can include any brand — the publisher applies approval rules at match time. Enables multi-brand agreements where the holding company or buyer agent selects brand based on context.
-       */
-      dynamic_brands?: boolean;
-      /**
-       * TMP providers integrated with this product's inventory. Each entry identifies a provider by agent_url (from the registry) and declares what match types it supports for this product. The product-level context_match and identity_match booleans declare what the product supports overall; the per-provider booleans declare which provider handles each match type. Enables buyer discovery: 'find products where a specific provider does context matching.'
-       *
-       * @minItems 1
-       */
-      providers?: [
-        {
-          /**
-           * Provider's agent URL from the registry. Canonical identifier for this TMP provider.
-           */
-          agent_url: string;
-          /**
-           * Whether this provider handles context match for this product.
-           */
-          context_match?: boolean;
-          /**
-           * Whether this provider handles identity match for this product.
-           */
-          identity_match?: boolean;
-          /**
-           * ISO 3166-1 alpha-2 country codes this provider serves for identity match. The router uses this to select the correct regional provider based on the request's country field. Required when identity_match is true.
-           *
-           * @minItems 1
-           */
-          countries?: [string, ...string[]];
-          /**
-           * Identity types this regional provider can resolve. The router filters providers whose uid_types includes the request's uid_type. Required when identity_match is true.
-           *
-           * @minItems 1
-           */
-          uid_types?: [UIDType, ...UIDType[]];
-        },
-        ...{
-          /**
-           * Provider's agent URL from the registry. Canonical identifier for this TMP provider.
-           */
-          agent_url: string;
-          /**
-           * Whether this provider handles context match for this product.
-           */
-          context_match?: boolean;
-          /**
-           * Whether this provider handles identity match for this product.
-           */
-          identity_match?: boolean;
-          /**
-           * ISO 3166-1 alpha-2 country codes this provider serves for identity match. The router uses this to select the correct regional provider based on the request's country field. Required when identity_match is true.
-           *
-           * @minItems 1
-           */
-          countries?: [string, ...string[]];
-          /**
-           * Identity types this regional provider can resolve. The router filters providers whose uid_types includes the request's uid_type. Required when identity_match is true.
-           *
-           * @minItems 1
-           */
-          uid_types?: [UIDType, ...UIDType[]];
-        }[]
-      ];
-    };
+    url?: string;
     /**
-     * How buyer audience data can reach this product's targeting. Absence means undeclared — buyers SHOULD treat it as needs-clarification rather than non-support, except under an audience_activation_methods filter, where sellers MUST exclude undeclared products. Declare when the product accepts buyer audiences. Experimental: sellers declaring this MUST list media_buy.audience_activation in experimental_features on get_adcp_capabilities.
+     * Email address for creative material submission
      */
-    audience_activation?: {
-      /**
-       * Activation capabilities available on this product, as an unordered set. Entries are usually independent options; a clean_room entry may compose with dataset_query or platform_distribution to declare how a targetable result leaves the room or reaches the buying platform.
-       *
-       * @minItems 1
-       * @maxItems 32
-       */
-      methods: AudienceActivationMethod[];
-      preferred_method?: AudienceActivationMethod;
-      /**
-       * Free-text caveats (onboarding lead times, data-format constraints, regional restrictions).
-       */
-      notes?: string;
-    };
+    email?: string;
     /**
-     * Instructions for submitting physical creative materials (print, static OOH, cinema). Present only for products requiring physical delivery outside the digital creative assignment flow. Buyer agents MUST validate url and email domains against the seller's known domains (from adagents.json) before submitting materials. Never auto-submit without human confirmation.
+     * Human-readable instructions for material submission (file naming conventions, shipping address, etc.)
      */
-    material_submission?: {
-      /**
-       * HTTPS URL for uploading or submitting physical creative materials
-       */
-      url?: string;
-      /**
-       * Email address for creative material submission
-       */
-      email?: string;
-      /**
-       * Human-readable instructions for material submission (file naming conventions, shipping address, etc.)
-       */
-      instructions?: string;
-      ext?: ExtensionObject;
-    };
+    instructions?: string;
     ext?: ExtensionObject;
   };
+  ext?: ExtensionObject;
+};
 /**
  * Identifier for a publisher property. Must be lowercase alphanumeric with underscores only.
  */
@@ -3166,7 +3130,7 @@ export type ProductFormatDeclaration = {
   publisher_domain?: string;
   tracker_execution_contract?: TrackerExecutionContract;
   /**
-   * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired.
+   * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired. Seller-derived and read-only: the seller's platform computes it when the product is published, and a client does not author it. A read returns it. A write that sends it MUST send the value the read returns for that `format_option_id`, or omit it; a different value is rejected with `INVALID_REQUEST` naming this field in `error.field`. It is absent on a new declaration.
    *
    * @minItems 1
    */
@@ -3259,7 +3223,7 @@ export type ProductFormatDeclaration = {
     publisher_domain?: string;
     tracker_execution_contract?: TrackerExecutionContract;
     /**
-     * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired.
+     * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired. Seller-derived and read-only: the seller's platform computes it when the product is published, and a client does not author it. A read returns it. A write that sends it MUST send the value the read returns for that `format_option_id`, or omit it; a different value is rejected with `INVALID_REQUEST` naming this field in `error.field`. It is absent on a new declaration.
      *
      * @minItems 1
      */
@@ -3352,7 +3316,7 @@ export type ProductFormatDeclaration = {
     publisher_domain?: string;
     tracker_execution_contract?: TrackerExecutionContract;
     /**
-     * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired.
+     * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired. Seller-derived and read-only: the seller's platform computes it when the product is published, and a client does not author it. A read returns it. A write that sends it MUST send the value the read returns for that `format_option_id`, or omit it; a different value is rejected with `INVALID_REQUEST` naming this field in `error.field`. It is absent on a new declaration.
      *
      * @minItems 1
      */
@@ -3445,7 +3409,7 @@ export type ProductFormatDeclaration = {
     publisher_domain?: string;
     tracker_execution_contract?: TrackerExecutionContract;
     /**
-     * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired.
+     * Binding format-option processing capabilities for exact macro dialect identities, semantics, operations, actors, contexts, and encodings. Absence means undeclared, not supported on the opt-in declared-token path. Seller-wide capabilities are only a ceiling. This field does not claim that a buyer tracker asset is honored or fired. Seller-derived and read-only: the seller's platform computes it when the product is published, and a client does not author it. A read returns it. A write that sends it MUST send the value the read returns for that `format_option_id`, or omit it; a different value is rejected with `INVALID_REQUEST` naming this field in `error.field`. It is absent on a new declaration.
      *
      * @minItems 1
      */
@@ -3722,7 +3686,7 @@ export type MacroTranslationTarget = {
   encoding: MacroEncoding;
 };
 /**
- * A seller/platform-side connection or grant required by a product, format, or request. This is not the AdCP caller credential: the AdCP request is still authenticated once, and the seller uses these stored downstream connections to call a platform or service on the buyer's behalf. Use this shape for platforms that require more than one downstream grant, such as an advertiser account connection plus a publisher identity or post authorization for published-post references.
+ * A seller/platform-side connection or grant required by a product, format, or request. This is not the AdCP caller credential: the AdCP request is still authenticated once, and the seller uses these stored downstream connections to call a platform or service on the buyer's behalf. Use this shape for platforms that require more than one downstream grant, such as an advertiser account connection plus an advertiser identity or post authorization for published-post references.
  */
 export type DownstreamConnectionRequirement = {
 } & {
@@ -3731,9 +3695,9 @@ export type DownstreamConnectionRequirement = {
    */
   provider?: string;
   /**
-   * Kind of downstream connection required. `advertiser_account` is the platform account used to buy/manage ads. `publisher_identity` is the creator, page, channel, organization, or profile that owns source posts. `post_authorization` is a post-scoped grant when the platform authorizes individual posts instead of, or in addition to, the owning identity.
+   * Kind of downstream connection required. `advertiser_account` is the platform account used to buy/manage ads. `advertiser_identity` is the identity the ads run as: the creator, page, channel, organization, or profile, usually the one that owns the source posts. `post_authorization` is a post-scoped grant when the platform authorizes individual posts instead of, or in addition to, the owning identity.
    */
-  connection_type: 'advertiser_account' | 'publisher_identity' | 'post_authorization';
+  connection_type: 'advertiser_account' | 'advertiser_identity' | 'post_authorization';
   /**
    * Concrete AdCP protocol operation names that require this downstream connection. Sellers SHOULD include this in product declarations when the requirement is known ahead of time, and in AUTHORIZATION_REQUIRED details when it explains the failed operation. Prefer specific operation names such as `list_creatives`, `sync_creatives`, `create_media_buy`, `get_media_buy_delivery`, or `get_creative_delivery` over broad category labels such as `reporting`.
    */
@@ -3797,9 +3761,9 @@ export type DownstreamConnectionRequirement = {
    */
   provider?: string;
   /**
-   * Kind of downstream connection required. `advertiser_account` is the platform account used to buy/manage ads. `publisher_identity` is the creator, page, channel, organization, or profile that owns source posts. `post_authorization` is a post-scoped grant when the platform authorizes individual posts instead of, or in addition to, the owning identity.
+   * Kind of downstream connection required. `advertiser_account` is the platform account used to buy/manage ads. `advertiser_identity` is the identity the ads run as: the creator, page, channel, organization, or profile, usually the one that owns the source posts. `post_authorization` is a post-scoped grant when the platform authorizes individual posts instead of, or in addition to, the owning identity.
    */
-  connection_type: 'advertiser_account' | 'publisher_identity' | 'post_authorization';
+  connection_type: 'advertiser_account' | 'advertiser_identity' | 'post_authorization';
   /**
    * Concrete AdCP protocol operation names that require this downstream connection. Sellers SHOULD include this in product declarations when the requirement is known ahead of time, and in AUTHORIZATION_REQUIRED details when it explains the failed operation. Prefer specific operation names such as `list_creatives`, `sync_creatives`, `create_media_buy`, `get_media_buy_delivery`, or `get_creative_delivery` over broad category labels such as `reporting`.
    */
@@ -3900,13 +3864,6 @@ export type Placement = {
      */
     tags?: string[];
     /**
-     * @deprecated
-     * Deprecated in AdCP 3.2; removed in AdCP 4.0. Legacy named-format placement narrowing. Can include concrete, template, or parameterized format IDs. When present on a product placement, this field narrows the product-level `format_ids` contract and MUST NOT introduce formats the product does not accept. Use canonical `format_options`.
-     *
-     * @minItems 1
-     */
-    format_ids?: [FormatReferenceStructuredObject, ...FormatReferenceStructuredObject[]];
-    /**
      * Canonical seller-side narrowing for this product placement. When present, these declarations are intersected with the product-level format_options and MUST NOT introduce a format outside that product upper bound. For kind publisher_ref, buyers MUST also resolve {publisher_domain, placement_id} in the publisher's adagents.json and intersect the publisher catalog constraint: use the public placement's format_options when present (resolving bare format_option_id references against same-file top-level formats[]), otherwise use applicable top-level formats[] scoped to that placement's properties. Omitting this inline field removes only the seller-inline layer; it does not bypass a publisher placement or property-scoped narrowing. The placement inherits the full product-level set only when no applicable publisher catalog narrowing exists. Unresolved publisher placement or format-option references fail closed. Locale policy participates in the same intersection: when the product policy is absent, a placement may introduce any concrete policy as a narrowing of the unconstrained option; when both are present, every placement accepted_language_range must be contained by a product range under RFC 4647 Basic Filtering (`fr-CA` narrows `fr`; `fr` does not narrow `fr-CA`). Buyers compute effective locale eligibility independently for each placement. Any effective locale-constrained route is canonical-only and has no projecting product or placement format_id.
      *
      * @minItems 1
@@ -3993,13 +3950,6 @@ export type Placement = {
      * Optional tags for grouping placements within a product (e.g., 'homepage', 'native', 'premium'). When the placement_id comes from the publisher registry, these should align with the registry tags unless the product is narrowing scope.
      */
     tags?: string[];
-    /**
-     * @deprecated
-     * Deprecated in AdCP 3.2; removed in AdCP 4.0. Legacy named-format placement narrowing. Can include concrete, template, or parameterized format IDs. When present on a product placement, this field narrows the product-level `format_ids` contract and MUST NOT introduce formats the product does not accept. Use canonical `format_options`.
-     *
-     * @minItems 1
-     */
-    format_ids?: [FormatReferenceStructuredObject, ...FormatReferenceStructuredObject[]];
     /**
      * Canonical seller-side narrowing for this product placement. When present, these declarations are intersected with the product-level format_options and MUST NOT introduce a format outside that product upper bound. For kind publisher_ref, buyers MUST also resolve {publisher_domain, placement_id} in the publisher's adagents.json and intersect the publisher catalog constraint: use the public placement's format_options when present (resolving bare format_option_id references against same-file top-level formats[]), otherwise use applicable top-level formats[] scoped to that placement's properties. Omitting this inline field removes only the seller-inline layer; it does not bypass a publisher placement or property-scoped narrowing. The placement inherits the full product-level set only when no applicable publisher catalog narrowing exists. Unresolved publisher placement or format-option references fail closed. Locale policy participates in the same intersection: when the product policy is absent, a placement may introduce any concrete policy as a narrowing of the unconstrained option; when both are present, every placement accepted_language_range must be contained by a product range under RFC 4647 Basic Filtering (`fr-CA` narrows `fr`; `fr` does not narrow `fr-CA`). Buyers compute effective locale eligibility independently for each placement. Any effective locale-constrained route is canonical-only and has no projecting product or placement format_id.
      *
@@ -5081,9 +5031,11 @@ export type AudienceCharacteristic = {
     ) &
       string;
     /**
-     * Scalar or set value for the dimension.
+     * Set of values for the dimension, as an array. 4.0 removes the single scalar form; send a one-item array (#8477).
+     *
+     * @minItems 1
      */
-    value?: string | number | boolean | [string | number | boolean, ...(string | number | boolean)[]];
+    value?: [string | number | boolean, ...(string | number | boolean)[]];
     /**
      * Inclusive numeric interval. For dimension `age`, values are completed years and MUST be non-negative integers, and min MUST be less than or equal to max. JSON Schema enforces the age value and bound types; implementations enforce the relational min <= max constraint.
      */
@@ -5119,9 +5071,11 @@ export type AudienceCharacteristic = {
     ) &
       string;
     /**
-     * Scalar or set value for the dimension.
+     * Set of values for the dimension, as an array. 4.0 removes the single scalar form; send a one-item array (#8477).
+     *
+     * @minItems 1
      */
-    value?: string | number | boolean | [string | number | boolean, ...(string | number | boolean)[]];
+    value?: [string | number | boolean, ...(string | number | boolean)[]];
     /**
      * Inclusive numeric interval. For dimension `age`, values are completed years and MUST be non-negative integers, and min MUST be less than or equal to max. JSON Schema enforces the age value and bound types; implementations enforce the relational min <= max constraint.
      */
@@ -5539,7 +5493,7 @@ export interface GetProductsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -5610,13 +5564,13 @@ export interface GetProductsResponse {
    */
   errors?: Error[];
   /**
-   * Buyer-facing market explanation required only on the GetProductsRejected arm. MAY be sanitized to protect confidential seller rules. Plain text only.
+   * Buyer-facing market explanation required on the GetProductsRejected arm and forbidden on completed or failed responses; in-flight statuses (for example input-required, whose envelope carries a reason code) follow their status-specific schemas. MAY be sanitized to protect confidential seller rules. Plain text only.
    * @minLength 1
    * @maxLength 2000
    */
   reason?: string;
   /**
-   * Actionable alternatives available only on the GetProductsRejected arm.
+   * Actionable alternatives available on the GetProductsRejected arm. MUST NOT appear on a completed or failed response; in-flight statuses (for example input-required) follow their status-specific schemas.
    * @maxItems 20
    */
   suggestions?: string[];
@@ -5880,17 +5834,6 @@ export interface Error {
    * Optional identifier for the SDK that augmented this error entry. Format: `<sdk_package_name>@<version>` (e.g., `@adcontextprotocol/adcp@7.3.0`, `adcontextprotocol-adcp-python@1.2.0`). MUST be set when `source: "sdk"`; MUST be absent when `source: "producer"` or absent. Lets downstream consumers identify which intermediate processor inserted the entry, useful for debugging cross-SDK divergence (e.g., one SDK detects a projection failure that another SDK's registry version doesn't).
    */
   sdk_id?: string;
-}
-/**
- * @deprecated
- * Deprecated 3.x compatibility branch. Product references one or more named formats by structured format_id ({ agent_url, id }). New 3.2 products use format_options.
- */
-export interface NamedFormatProduct {
-}
-/**
- * Product carries one or more inline ProductFormatDeclarations, each narrowing a canonical format. This is the 3.1+ format-option path introduced by RFC #3305. A single-element `format_options` array is the 90% case; multi-element arrays declare that the product accepts any of the listed format options.
- */
-export interface CanonicalFormatProduct {
 }
 /**
  * Seller- or publisher-authored commitment describing which first-class manifest trackers the selected format option accepts and initiates in production. The seller-returned Product declaration is binding; publisher and placement declarations are upstream inputs that the seller resolves into that effective contract. Presence requires a stable format_option_id. Creative-agent capability projections, transformer inputs, and deprecated canonical_parameters MUST reject this seller-authority field rather than copying it.
@@ -7340,7 +7283,7 @@ export interface CatalogExecutionRequirement {
   ext?: ExtensionObject;
 }
 /**
- * The product needs a seller-side platform connection or grant, such as the advertiser account or the publisher identity the ads run as. Satisfied by completing the connection, not by a request field; a missing, pending, expired, or revoked connection fails with `AUTHORIZATION_REQUIRED` per `error-details/authorization-required.json`. A connection needed by every package MUST be declared here; one needed only by some formats stays in that format declaration's `required_connections`. With several eligible connected identities, the seller applies its documented default.
+ * The product needs a seller-side platform connection or grant, such as the advertiser account or the advertiser identity the ads run as. Satisfied by completing the connection, not by a request field; a missing, pending, expired, or revoked connection fails with `AUTHORIZATION_REQUIRED` per `error-details/authorization-required.json`. A connection needed by every package MUST be declared here; one needed only by some formats stays in that format declaration's `required_connections`. With several eligible connected identities, the seller applies its documented default.
  */
 export interface DownstreamConnectionExecutionRequirement {
   kind: 'downstream_connection';
@@ -7538,6 +7481,65 @@ export interface DiagnosticIssue {
    * Human/agent-readable description of the issue and how to resolve it.
    */
   message: string;
+}
+/**
+ * Optional standard visual card for displaying this product in user interfaces. Seller-supplied display content; see core/product-card.json.
+ */
+export interface ProductCard {
+  image?: ImageAsset;
+  /**
+   * Card title (typically the product name).
+   */
+  title?: string;
+  /**
+   * Short descriptive blurb shown below the title.
+   */
+  description?: string;
+  /**
+   * Formatted price or pricing summary (e.g., 'From $5 CPM', 'Auction floor $0.50 CPC'). Free-text — receivers render verbatim.
+   */
+  price_label?: string;
+  /**
+   * Call-to-action button label (e.g., 'View details', 'Get proposal').
+   */
+  cta_label?: string;
+}
+/**
+ * Optional detailed card for rich product presentation (media-kit-style pages, full product detail views). Seller-supplied display content; see core/product-card-detailed.json.
+ */
+export interface ProductCardDetailed {
+  hero_image?: ImageAsset;
+  /**
+   * Additional images for a swipeable carousel below the hero.
+   */
+  carousel_images?: ImageAsset[];
+  /**
+   * Page title (typically the product name).
+   */
+  title?: string;
+  /**
+   * Full descriptive copy. Markdown allowed in client renderers that support it; otherwise treat as plain text.
+   */
+  description?: string;
+  /**
+   * Structured key/value specifications (e.g., 'Aspect ratio: 9:16', 'Duration: 30s'). Each item is a labeled fact about the product.
+   */
+  specifications?: {
+    label: string;
+    value: string;
+  }[];
+  /**
+   * Formatted price or pricing summary.
+   */
+  price_label?: string;
+  /**
+   * Call-to-action button label.
+   */
+  cta_label?: string;
+  /**
+   * Typed seller collateral for buyer planning — coverage maps, sample renders, environment photos, media kits. Distinct from hero_image/carousel_images, which are display-oriented.
+   */
+  reference_assets?: ProductCardReferenceAsset[];
 }
 /**
  * A hosted video file delivered directly (e.g., an MP4 you host), with URL and technical specifications including audio track properties. `width` and `height` are required because a hosted video file has intrinsic, native pixel dimensions that are known when the file is created. Tag-delivered video uses the separate `vast` asset, which carries no `width`/`height`: a VAST response resolves geometry per-`MediaFile` at serve time, so there is no single width/height for the ad. Aspect-ratio and size *constraints* (what a placement accepts) belong on the format/requirements layer, not on the asset.
@@ -8236,6 +8238,12 @@ export type CanonicalAccountReference =
  */
 export type ProductOfferFilters = {
 } & {
+  /**
+   * Seller-issued product_ids the buyer does not want offered. A seller MUST NOT return these products, and MUST NOT allocate to them in any proposal returned for this request. An exclusion wins when the same product_id is also in criteria.product_ids.
+   *
+   * @minItems 1
+   */
+  product_ids_exclude?: [string, ...string[]];
   delivery_type?: DeliveryType;
   exclusivity?: Exclusivity;
   /**
@@ -8627,6 +8635,8 @@ export type ProductResponseFields = [
     | 'expires_at'
     | 'allowed_actions'
     | 'creative_policy'
+    | 'product_card'
+    | 'product_card_detailed'
   ),
   ...(
     | 'product_id'
@@ -8669,6 +8679,8 @@ export type ProductResponseFields = [
     | 'expires_at'
     | 'allowed_actions'
     | 'creative_policy'
+    | 'product_card'
+    | 'product_card_detailed'
   )[]
 ];
 
@@ -8682,7 +8694,7 @@ export interface ListProductsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -8863,7 +8875,7 @@ export type ListProductsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -9193,6 +9205,8 @@ export type CanonicalProduct = {
   allowed_actions?: CanonicalProductAction[];
   hold_policy?: HoldPolicy;
   acceptance_policy_profile_ids?: AcceptancePolicyProfileIDs;
+  product_card?: ProductCard;
+  product_card_detailed?: ProductCardDetailed;
   ext?: ExtensionObject;
 };
 /**
@@ -10781,7 +10795,7 @@ export interface ListProposalsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -10981,7 +10995,7 @@ export type ProductPurchaseAudienceEvidenceRequirements = {
   ext?: ExtensionObject;
 };
 /**
- * Campaign start timing: 'asap' or ISO 8601 date-time
+ * Campaign start timing: 'asap' or a UTC timestamp
  */
 export type StartTiming = 'asap' | string;
 /**
@@ -11025,7 +11039,7 @@ export interface ListProposalsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -11096,6 +11110,7 @@ export interface ListProposalsResponse {
       | 'not_pursued'
       | 'budget_changed'
       | 'timing_changed'
+      | 'response_deadline_passed'
       | 'other';
     later_proposals?: LaterProposalsState;
   }[];
@@ -11115,6 +11130,97 @@ export interface InstallmentReference {
    * Installment ID within the referenced collection.
    */
   installment_id: string;
+}
+/**
+ * Optional visuals for the proposal as a whole: hero image, linked documents, and sample creatives. Seller-supplied display content, never instructions; see /docs/media-buy/product-discovery/media-products#seller-supplied-display-content. Not part of commercial_terms, so terms_digest does not cover it. Omitted for callers below 4.0.
+ */
+export interface ProposalPresentation {
+  hero_image?: ImageAsset;
+  /**
+   * Linked documents for the proposal, such as a pitch deck, media kit, or case study.
+   *
+   * @minItems 1
+   * @maxItems 20
+   */
+  documents?:
+    {
+        }[];
+  /**
+   * Sample creatives that show what the proposed buy could look like: a rendered image or video, or a link to a hosted preview.
+   *
+   * @minItems 1
+   * @maxItems 20
+   */
+  sample_creatives?:
+    {
+          /**
+           * The sample, discriminated on asset_type (image, video, audio, url). A url asset links to a hosted preview; url_type is clickthrough when present.
+           */
+          asset: ImageAsset | VideoAsset | AudioAsset | URLAsset;
+          /**
+           * Short title for the sample.
+           */
+          title?: string;
+          /**
+           * What the sample shows, for example which product or placement it illustrates.
+           */
+          description?: string;
+        }[];
+}
+/**
+ * Audio asset with URL and technical specifications
+ */
+export interface AudioAsset {
+  /**
+   * Discriminator identifying this as an audio asset. See /schemas/creative/asset-types for the registry.
+   */
+  asset_type: 'audio';
+  /**
+   * URL to the audio asset
+   */
+  url: string;
+  /**
+   * Audio duration in milliseconds
+   */
+  duration_ms?: number;
+  /**
+   * File size in bytes
+   */
+  file_size_bytes?: number;
+  /**
+   * Audio container/file format (mp3, m4a, aac, wav, ogg, flac, etc.)
+   */
+  container_format?: string;
+  /**
+   * Audio codec used (aac, aac_lc, he_aac, pcm, mp3, vorbis, opus, flac, ac3, eac3, etc.)
+   */
+  codec?: string;
+  /**
+   * Sampling rate in Hz (e.g., 44100, 48000, 96000)
+   */
+  sampling_rate_hz?: number;
+  channels?: AudioChannelLayout;
+  /**
+   * Bit depth
+   */
+  bit_depth?: 16 | 24 | 32;
+  /**
+   * Bitrate in kilobits per second
+   */
+  bitrate_kbps?: number;
+  /**
+   * Integrated loudness in LUFS
+   */
+  loudness_lufs?: number;
+  /**
+   * True peak level in dBFS
+   */
+  true_peak_dbfs?: number;
+  /**
+   * URL to text transcript of the audio content
+   */
+  transcript_url?: string;
+  provenance?: Provenance;
 }
 /**
  * Complete typed commercial envelope for a compact-lifecycle proposal. This is the authoritative audit and refinement snapshot; allocations and narrative fields are explanatory views rather than substitutes for these terms. terms_digest covers this entire JSON value: every member at every depth, including ext and members a party does not recognize. Accepting the terms binds the accepting party to every member, so a party that cannot interpret every member MUST NOT accept them: a buyer declines the proposal with decline_proposals reason unrecognized_terms, a seller rejects the request that carries them (such as buy_products purchases) with error code UNRECOGNIZED_TERMS, and a governance agent denies through its existing deny path. A member whose schema defines it as opaque, such as context, is interpreted by that definition. A party computes or verifies terms_digest over the JSON value as received, never over a re-serialized parsed model, which can drop members the model does not declare.
@@ -11383,7 +11489,7 @@ export interface ListCollectionsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -11478,7 +11584,7 @@ export type ListCollectionsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -11603,7 +11709,7 @@ export type OpportunityContext = {
    */
   status?: 'open' | 'closed';
   /**
-   * Why the opportunity closed. Required when status is closed.
+   * Why the opportunity closed. Required when status is closed. response_deadline_passed (added in 4.0) means the buyer closed the opportunity for this seller because no answer arrived by response_deadline. Earlier releases reject this value, so send it only to a seller that negotiates a release defining it.
    */
   close_reason?:
     | 'accepted_with_seller'
@@ -11612,6 +11718,7 @@ export type OpportunityContext = {
     | 'not_pursued'
     | 'budget_changed'
     | 'timing_changed'
+    | 'response_deadline_passed'
     | 'other';
   /**
    * Optional non-sensitive context about closure. MUST NOT identify a competitor or disclose confidential clearing terms.
@@ -11651,7 +11758,7 @@ export interface RequestProposalsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -11793,7 +11900,7 @@ export interface RefineProposalsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -11808,6 +11915,10 @@ export interface RefineProposalsRequest {
    */
   governance_context?: string;
   push_notification_config?: PushNotificationConfig;
+  /**
+   * Account the refinements act for, in the same form as on accept_proposal. Optional: without it, proposal identity plus the authenticated caller remain the lookup key. When present, a source proposal the seller issued for a different account is not visible to the request: its entry returns unable with reason_code source_unavailable, and otherwise-eligible entries of a finalize or extend_hold batch return batch_aborted. Whether or not the request names it, a finalize of a proposal issued for a sandbox account, or one whose account is a sandbox account, never reserves production inventory. Depending on its release, an earlier seller either rejects this field or silently ignores it, so the account check applies only on a seller that negotiates a release that defines it.
+   */
+  account?: CanonicalAccountReference;
   /**
    * Client-generated key required for retry-safe proposal refinement.
    * @minLength 16
@@ -12254,7 +12365,7 @@ export interface DeclineProposalsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -12688,7 +12799,7 @@ export interface BuyProductsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -12923,7 +13034,6 @@ export type CanonicalMediaBuyActionFields = {
   sla?: SLAWindow;
   review_sla?: CreativeReviewSLA;
   change_term_id?: MediaBuyChangeTermID;
-  terms_ref?: MediaBuyTermsReference;
   /**
    * Exact eligible packages for a package-scoped action; omission means all relevant packages.
    *
@@ -12935,10 +13045,6 @@ export type CanonicalMediaBuyActionFields = {
  * The accepted proposal change_terms[].term_id from which this current-state action projection was derived.
  */
 export type MediaBuyChangeTermID = string;
-/**
- * Deprecated 3.1 opaque commercial-terms pointer. A 3.2 compatibility projection MAY echo change_term_id here for older buyers, but new buyers MUST prefer change_term_id and MUST NOT assume an arbitrary 3.1 value identifies an accepted change term.
- */
-export type MediaBuyTermsReference = string;
 /**
  * A package identifier to which a package-scoped media-buy action currently applies.
  */
@@ -12992,7 +13098,7 @@ export interface AcceptProposalRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -13163,7 +13269,7 @@ export interface ControlMediaBuyRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -13270,7 +13376,7 @@ export interface ControlApplied {
   /**
    * @format date-time
    */
-  implementation_date?: string | null;
+  effective_at?: string | null;
   affected_package_ids?: string[];
   available_actions?: CanonicalMediaBuyAction[];
   /**
@@ -13309,14 +13415,9 @@ export interface ListCreativeFormatsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
-  /**
-   * @deprecated
-   * Deprecated in AdCP 3.2; removed in AdCP 4.0. Return only these specific named-format IDs (for example, from a 3.x get_products response). Use canonical-format discovery in 4.0.
-   */
-  format_ids?: FormatReferenceStructuredObject[];
   /**
    * Filter to formats that include these asset types. For third-party tags, search for 'html' or 'javascript'. For published-post reference formats, search for 'published_post'. E.g., ['image', 'text'] returns formats with images and text, ['javascript'] returns formats accepting JavaScript tags.
    */
@@ -13643,7 +13744,7 @@ export interface ListCreativeFormatsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -13933,7 +14034,7 @@ export type CreateMediaBuyRequest = (
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -13950,11 +14051,6 @@ export type CreateMediaBuyRequest = (
    * @pattern ^[A-Za-z0-9_.:-]{16,255}$
    */
   idempotency_key: string;
-  /**
-   * @deprecated
-   * DEPRECATED on seller-facing requests. New buyers send the approved governance_context on the protocol envelope; the seller forwards that opaque context and does not need the plan identifier. If both are present, the governance agent MUST reject a mismatch. Removed in 4.0.
-   */
-  plan_id?: string;
   account: AccountReference;
   /**
    * ID of the exact committed proposal snapshot to execute. With total_budget, the publisher creates packages using the proposal's fixed percentages or seller-optimized constraints. Mutually exclusive: provide packages or proposal_id, not both. AdCP 3.2 request_proposals and ordinary refine_proposals revisions issue drafts; refine_proposals action finalize creates the executable committed hold. Sellers reject draft, declined, or previously executed snapshots, while exact retries with the original idempotency key replay historical success. Changed commercial terms are issued under a new proposal_id, so no separate proposal version is required.
@@ -14108,9 +14204,9 @@ export type CreateMediaBuyRequest = (
 /**
  * Package configuration for media buy creation.
  *
- * **Format selector contract (normative).** New 3.2 buyers author at most one canonical selector route: `format_option_refs`, or `format_kind` with optional `params`; omitting both selects all formats supported by the product. New buyers MUST NOT emit deprecated `format_ids`. During the 3.x compatibility window, receivers MUST continue to accept legacy-only `format_ids` and older requests that carry more than one selector route.
+ * **Format selector contract (normative).** New buyers author at most one canonical selector route: `format_option_refs`, or `format_kind` with optional `params`; omitting both selects all formats supported by the product. Receivers MUST continue to accept older requests that carry both routes. 4.0 removes `format_ids`, the 3.x named-format selector (#7629); a seller that also serves 3.x callers keeps accepting it from them as their release specifies.
  *
- * Receivers process selectors in this order: (1) independently resolve each present route to canonical declarations, without applying route precedence; an unresolved `format_option_ref` or a legacy `format_id` that cannot be normalized through the canonical mapping path MUST be rejected with `UNSUPPORTED_FEATURE`; (2) when every route resolves, derive the product `format_options[]` entries selected by each route using directional product satisfaction, and require the selected option sets to match; legacy-to-canonical parameter compatibility uses the asymmetric [v2 narrows v1](/docs/creative/canonical-formats#narrows-formal-definition-normative) relation, not raw object equality; (3) reject different format shapes, selected option sets, or incompatible dimensions with `CONFLICTING_SELECTORS`; and only then (4) apply precedence: `format_option_refs`, then `format_kind` plus `params`, then `format_ids`. Equivalent legacy dual emission remains valid. A single resolved route that does not satisfy the product is rejected with `UNSUPPORTED_FEATURE`. `params` requires `format_kind`; for fixed-size image selectors, `width` and `height` MUST either both be present or both be absent.
+ * Receivers process selectors in this order: (1) independently resolve each present route to canonical declarations, without applying route precedence; an unresolved `format_option_ref` MUST be rejected with `UNSUPPORTED_FEATURE`; (2) when every route resolves, derive the product `format_options[]` entries selected by each route using directional product satisfaction, and require the selected option sets to match; (3) reject different format shapes, selected option sets, or incompatible dimensions with `CONFLICTING_SELECTORS`; and only then (4) apply precedence: `format_option_refs`, then `format_kind` plus `params`. A single resolved route that does not satisfy the product is rejected with `UNSUPPORTED_FEATURE`. `params` requires `format_kind`; for fixed-size image selectors, `width` and `height` MUST either both be present or both be absent.
  */
 export type PackageRequest = AdCPVersionEnvelope & {
 } & {
@@ -14119,21 +14215,14 @@ export type PackageRequest = AdCPVersionEnvelope & {
    */
   product_id: string;
   /**
-   * @deprecated
-   * Deprecated in AdCP 3.2; removed in AdCP 4.0. Legacy named-format selector retained for older 3.x peers. New buyers MUST NOT emit this field. Sellers MUST normalize every entry through the canonical mapping path before product satisfaction checks; an entry that cannot be normalized is rejected with `UNSUPPORTED_FEATURE` before any equivalence check. When this field coexists with `format_option_refs` or `format_kind` plus `params`, sellers MUST compare the product option sets selected by each resolved route. Legacy parameter compatibility follows the asymmetric v2-narrows-v1 relation defined by canonical formats, not raw object equality. Different format shapes, selected option sets, or incompatible dimensions are rejected with `CONFLICTING_SELECTORS`; sellers MUST NOT silently ignore the legacy projection. Equivalent dual emission remains valid during the 3.x compatibility window. If omitted and no canonical selector is present, all formats supported by the product are active.
-   *
-   * @minItems 1
-   */
-  format_ids?: [FormatReferenceStructuredObject, ...FormatReferenceStructuredObject[]];
-  /**
-   * Canonical 3.2 format-option selector. Each reference matches one target product `format_options[]` entry. Publisher-backed options match `{ scope: "publisher", publisher_domain, format_option_id }`; product-local options match `{ scope: "product", format_option_id }`. Sellers reject unresolved options with `UNSUPPORTED_FEATURE` and a field path to the failing entry before comparing co-present routes. New buyers MUST use this route by itself and MUST NOT dual-emit either a direct canonical selector or deprecated `format_ids`. Receivers handling older 3.x multi-route requests MUST resolve every present route, require each route to select the same product option set, and reject disagreement with `CONFLICTING_SELECTORS` before treating `format_option_refs` as authoritative.
+   * Canonical 3.2 format-option selector. Each reference matches one target product `format_options[]` entry. Publisher-backed options match `{ scope: "publisher", publisher_domain, format_option_id }`; product-local options match `{ scope: "product", format_option_id }`. Sellers reject unresolved options with `UNSUPPORTED_FEATURE` and a field path to the failing entry before comparing co-present routes. New buyers MUST use this route by itself and MUST NOT dual-emit a direct canonical selector. Receivers handling older multi-route requests MUST resolve every present route, require each route to select the same product option set, and reject disagreement with `CONFLICTING_SELECTORS` before treating `format_option_refs` as authoritative.
    *
    * @minItems 1
    */
   format_option_refs?: [FormatOptionReference, ...FormatOptionReference[]];
   format_kind?: CanonicalFormatKind;
   /**
-   * Parameters for the direct canonical selector in `format_kind`. Shape follows the selected canonical's parameter vocabulary: dimensions (`width`, `height`, `sizes`), duration (`duration_ms_exact`, `duration_ms_range`), codecs, asset-source and slot narrowing, or other canonical-specific constraints. Requires `format_kind`. For fixed-size image selectors, `width` and `height` MUST co-occur; a selector containing only one dimension is schema-invalid. New buyers omit `params` when selecting by `format_option_refs` or `format_ids`; older multi-route requests are accepted only when every route selects the same product option set.
+   * Parameters for the direct canonical selector in `format_kind`. Shape follows the selected canonical's parameter vocabulary: dimensions (`width`, `height`, `sizes`), duration (`duration_ms_exact`, `duration_ms_range`), codecs, asset-source and slot narrowing, or other canonical-specific constraints. Requires `format_kind`. For fixed-size image selectors, `width` and `height` MUST co-occur; a selector containing only one dimension is schema-invalid. New buyers omit `params` when selecting by `format_option_refs`; older multi-route requests are accepted only when every route selects the same product option set.
    */
   params?: {
   };
@@ -14168,11 +14257,11 @@ export type PackageRequest = AdCPVersionEnvelope & {
    */
   daily_budget_cap?: number;
   /**
-   * Flight start date/time for this package in ISO 8601 format. When omitted, the package inherits the media buy's start_time. Must fall within the media buy's date range.
+   * Flight start date/time for this package in ISO 8601 format. When omitted, the package inherits the media buy's start_time. Must fall within the media buy's date range. A seller that declares `media_buy.execution.package_flight_dates: false` does not accept this field.
    */
   start_time?: string;
   /**
-   * Flight end date/time for this package in ISO 8601 format. When omitted, the package inherits the media buy's end_time. Must fall within the media buy's date range.
+   * Flight end date/time for this package in ISO 8601 format. When omitted, the package inherits the media buy's end_time. Must fall within the media buy's date range. A seller that declares `media_buy.execution.package_flight_dates: false` does not accept this field.
    */
   end_time?: string;
   /**
@@ -14315,7 +14404,7 @@ export type PackageRequest = AdCPVersionEnvelope & {
   ext?: ExtensionObject;
 };
 /**
- * Assignment of a creative asset to a package with optional rotation and placement routing. Used in create_media_buy and update_media_buy requests. Buyers identify the stored creative with `creative_id` only. A generic `id` alias, if present due to adapter-internal payload reuse, is not an AdCP identifier and sellers MUST ignore it on input. Note: sync_creatives does not support package rotation, placement_refs, or placement_ids - use create/update_media_buy for package-level trafficking controls.
+ * Assignment of a creative asset to a package with optional rotation and placement routing. Used in create_media_buy and update_media_buy requests. Buyers identify the stored creative with `creative_id` only. A generic `id` alias, if present due to adapter-internal payload reuse, is not an AdCP identifier and sellers MUST ignore it on input. Note: sync_creatives assignment rows carry only part of this object. Its deprecated assignments[] shorthand and its assignment_operations assign and replace carry weight and legacy placement_ids; none of them carry rotation_mode, group_id, sequence_position, or placement_refs. A replace transfers the replaced assignment's rotation settings to the replacement, and its placement routing too, placement_refs included, unless the replace supplies placement_ids. Use create/update_media_buy creative_assignments to set rotation or placement_refs.
  */
 export type CreativeAssignment = {
 } & {
@@ -14518,67 +14607,6 @@ export type VASTAsset = {
           };
         }[];
       }
-  ) & {
-    /**
-     * Discriminator identifying this as a VAST asset. See /schemas/creative/asset-types for the registry.
-     */
-    asset_type: 'vast';
-    vast_version?: VASTVersion;
-    /**
-     * One declaration per exact occurrence in a field carried by this asset. A URL-delivered asset can declare only occurrences in its locator `url`; tokens discovered later in a fetched VAST response require document validation evidence or an inline/snapshotted asset and MUST NOT be guessed from the locator. IAB tokens cite a registry namespace and revision rather than copying the live registry into AdCP.
-     *
-     * @minItems 1
-     */
-    macro_declarations?: [MacroDeclaration, ...MacroDeclaration[]];
-    /**
-     * Whether VPAID (Video Player-Ad Interface Definition) is supported
-     */
-    vpaid_enabled?: boolean;
-    /**
-     * Expected media duration in milliseconds (if known)
-     */
-    duration_ms?: number;
-    /**
-     * Tracking events supported by this VAST tag
-     */
-    tracking_events?: VASTTrackingEvent[];
-    /**
-     * URL to captions file (WebVTT, SRT, etc.)
-     */
-    captions_url?: string;
-    /**
-     * URL to audio description track for visually impaired users
-     */
-    audio_description_url?: string;
-    provenance?: Provenance;
-  } & (
-    | {
-        /**
-         * Discriminator indicating VAST is delivered via URL endpoint
-         */
-        delivery_type: 'url';
-        url: MacroBearingURL;
-        macro_declarations?: {
-          location?: {
-            field?: 'url';
-          };
-        }[];
-      }
-    | {
-        /**
-         * Discriminator indicating VAST is delivered as inline XML content
-         */
-        delivery_type: 'inline';
-        /**
-         * Inline VAST XML content
-         */
-        content: string;
-        macro_declarations?: {
-          location?: {
-            field?: 'content';
-          };
-        }[];
-      }
   );
 /**
  * One atomic third-party display delivery representation. `delivery_type` distinguishes a single ad-request URL, byte-preserved inline markup, and a paired redirect whose ad-request and click-through URLs MUST travel together. This is not an HTML5 bundle: seller-hosted HTML5 zip files use `asset_type: "zip"` under `format_kind: "html5"`.
@@ -14614,36 +14642,6 @@ export type DisplayTagAsset = {
     }[];
   provenance?: Provenance;
 } & (TagURL | InlineMarkup | PairedRedirect) & {
-    /**
-     * Discriminator identifying an atomic third-party display-tag representation.
-     */
-    asset_type: 'display_tag';
-    /**
-     * Exact macro tokens present anywhere in this representation. Tokens remain byte-preserved until the resolver named by each declaration substitutes them.
-     *
-     * @minItems 1
-     */
-    macro_declarations?: [MacroDeclaration, ...MacroDeclaration[]];
-    /**
-     * Rendered width in logical pixels of the entry canvas, independent of target placement and embedded image density. For expandable units, this is the initial width. When set, height must also be set. Mutually exclusive with sizes.
-     */
-    width?: number;
-    /**
-     * Rendered height in logical pixels of the entry canvas. For expandable units, this is the initial height. When set, width must also be set. Mutually exclusive with sizes.
-     */
-    height?: number;
-    /**
-     * Selectable entry-canvas sizes in logical pixels at which the same representation can render, rather than placement constraints or expanded states. Mutually exclusive with width/height. Omit all size fields for an unsized or responsive asset; absence does not establish compatibility with a size-constrained option.
-     *
-     * @minItems 1
-     * @maxItems 32
-     */
-    sizes?: {
-        width: number;
-        height: number;
-      }[];
-    provenance?: Provenance;
-  } & (TagURL | InlineMarkup | PairedRedirect) & {
     /**
      * Discriminator identifying an atomic third-party display-tag representation.
      */
@@ -14839,63 +14837,6 @@ export type DAASTAsset = {
           };
         }[];
       }
-  ) & {
-    /**
-     * Discriminator identifying this as a DAAST asset. See /schemas/creative/asset-types for the registry.
-     */
-    asset_type: 'daast';
-    daast_version?: DAASTVersion;
-    /**
-     * Expected audio duration in milliseconds (if known)
-     */
-    duration_ms?: number;
-    /**
-     * Tracking events supported by this DAAST tag
-     */
-    tracking_events?: DAASTTrackingEvent[];
-    /**
-     * Whether companion display ads are included
-     */
-    companion_ads?: boolean;
-    /**
-     * URL to text transcript of the audio content
-     */
-    transcript_url?: string;
-    provenance?: Provenance;
-    /**
-     * One declaration per occurrence in a field carried by this asset. URL-delivered assets declare only locator-URL occurrences; receivers do not infer declarations for tokens discovered later in a fetched document.
-     *
-     * @minItems 1
-     */
-    macro_declarations?: [MacroDeclaration, ...MacroDeclaration[]];
-  } & (
-    | {
-        /**
-         * Discriminator indicating DAAST is delivered via URL endpoint
-         */
-        delivery_type: 'url';
-        url: MacroBearingURL5;
-        macro_declarations?: {
-          location?: {
-            field?: 'url';
-          };
-        }[];
-      }
-    | {
-        /**
-         * Discriminator indicating DAAST is delivered as inline XML content
-         */
-        delivery_type: 'inline';
-        /**
-         * Inline DAAST XML content
-         */
-        content: string;
-        macro_declarations?: {
-          location?: {
-            field?: 'content';
-          };
-        }[];
-      }
   );
 /**
  * Re-export of `MacroBearingURL` under the legacy codegen artifact name.
@@ -14922,11 +14863,6 @@ export type BriefAsset = CreativeBrief & {
    * Discriminator identifying this as a brief asset. See /schemas/creative/asset-types for the registry.
    */
   asset_type: 'brief';
-} & {
-  /**
-   * Discriminator identifying this as a brief asset. See /schemas/creative/asset-types for the registry.
-   */
-  asset_type: 'brief';
 };
 /**
  * Typed per-segment generation brief supplied in a creative manifest's video_brief slot. Carries the existing VideoBrief structure as an asset, independently of the generated video output.
@@ -14937,19 +14873,11 @@ export type VideoBriefAsset = VideoBrief & {
 } & {
   asset_type: 'video_brief';
   provenance?: Provenance;
-} & {
-  asset_type: 'video_brief';
-  provenance?: Provenance;
 };
 /**
  * A typed data feed as a creative asset. Carries catalog context (products, stores, jobs, etc.) within the manifest's assets map.
  */
 export type CatalogAsset = Catalog & {
-  /**
-   * Discriminator identifying this as a catalog asset. See /schemas/creative/asset-types for the registry.
-   */
-  asset_type: 'catalog';
-} & {
   /**
    * Discriminator identifying this as a catalog asset. See /schemas/creative/asset-types for the registry.
    */
@@ -15009,43 +14937,6 @@ export type CatalogAsset = Catalog & {
  * All v1→v2 upgrades surface `PIXEL_TRACKER_UPGRADE_INFERRED` so consumers can see that event/method were inferred rather than explicitly declared.
  */
 export type PixelTrackerAsset = {
-} & {
-  /**
-   * Discriminator identifying this as a renderer-fired pixel tracker asset. See /schemas/creative/asset-types for the registry.
-   */
-  asset_type: 'pixel_tracker';
-  event: PixelTrackingEvent;
-  /**
-   * How the tracker URL is invoked at serve time:
-   * - `img` — fired as an image pixel (HTTP GET with `<img>`-like semantics; no JS execution)
-   * - `js` — fired as a script include (renderer evaluates the URL's response as JavaScript)
-   *
-   * Matches IAB OpenRTB Native 1.2 method enum (1=img, 2=js). `js` MUST only be used by sellers whose renderer supports JavaScript trackers; sellers without JS-tracker support MUST reject `method: js` declarations at sync_creatives time with `CREATIVE_REJECTED` carrying the reason.
-   */
-  method?: 'img' | 'js';
-  url: MacroBearingURL6;
-  /**
-   * One declaration per token occurrence in `url`; declaration_id values MUST be unique and locations MUST resolve. When omitted, legacy behavior applies.
-   *
-   * @minItems 1
-   */
-  macro_declarations?: [
-    MacroDeclaration & {
-      location?: {
-        field?: 'url';
-      };
-    },
-    ...(MacroDeclaration & {
-      location?: {
-        field?: 'url';
-      };
-    })[]
-  ];
-  /**
-   * REQUIRED when `event` is `custom`; otherwise MUST be absent. Adopter-defined event name. When tracker execution is undeclared, an unknown custom event is a forward-compatible probe and the seller silently no-ops instead of rejecting the creative. An effective tracker_execution_contract overrides that legacy fallback: with complete:true an unlisted custom selector is unsupported and rejects compatibility with tracker_contract_mismatch; a listed custom selector is an affirmative accept-and-initiate commitment.
-   */
-  custom_event_name?: string;
-  provenance?: Provenance;
 } & {
   /**
    * Discriminator identifying this as a renderer-fired pixel tracker asset. See /schemas/creative/asset-types for the registry.
@@ -15211,43 +15102,6 @@ export type VASTTrackerAsset = {
    */
   target?: 'linear' | 'non_linear' | 'companion';
   provenance?: Provenance;
-} & {
-  /**
-   * Discriminator identifying this as a VAST tracker asset. See /schemas/creative/asset-types for the registry.
-   */
-  asset_type: 'vast_tracker';
-  /**
-   * The VAST tracking event this URL fires on. Maps 1:1 to the VAST `Tracking event="..."` attribute inside `TrackingEvents`. MUST NOT be `impression` (belongs in the VAST `Impression` element — model as a `url` asset with `url_type: "tracker_pixel"`), `clickTracking` / `customClick` (belong in `VideoClicks`), `error` (VAST `Error` element), or any of `viewable` / `notViewable` / `viewUndetermined` / `measurableImpression` / `viewableImpression` (children of the VAST `ViewableImpression` element, not `TrackingEvents`).
-   */
-  vast_event: VASTTrackingEvent & {
-  };
-  url: MacroBearingURL7;
-  /**
-   * Exact tokens in `url` and their resolver/encoding contracts.
-   *
-   * @minItems 1
-   */
-  macro_declarations?: [
-    MacroDeclaration & {
-      location?: {
-        field?: 'url';
-      };
-    },
-    ...(MacroDeclaration & {
-      location?: {
-        field?: 'url';
-      };
-    })[]
-  ];
-  /**
-   * VAST `offset` attribute. Required when `vast_event` is `progress`; ignored otherwise for compatibility with existing 3.x manifests. Format matches the VAST 4.2 XSD `Tracking@offset` pattern: `HH:MM:SS` or `HH:MM:SS.mmm` for absolute time (two-digit hours, minutes 00–59, seconds 00–59), or an integer percentage 0–100 suffixed with `%`. Negative offsets are NOT permitted — the VAST 4.2 XSD pattern does not allow a leading minus.
-   */
-  offset?: string;
-  /**
-   * Which VAST creative element this tracker scopes to — `linear` for `<Linear>/<TrackingEvents>`, `non_linear` for `<NonLinearAds>/<TrackingEvents>`, `companion` for `<CompanionAds>/<Companion>/<TrackingEvents>`. Defaults to `linear`. Existing 3.x assets remain structurally permissive; a tracker execution contract applies the standards-valid event/target matrix when matching a creative to a product.
-   */
-  target?: 'linear' | 'non_linear' | 'companion';
-  provenance?: Provenance;
 };
 /**
  * Re-export of `MacroBearingURL` under the legacy codegen artifact name.
@@ -15265,43 +15119,6 @@ export type MacroBearingURL7 = MacroBearingURL;
  * A single tracker URL bound to a DAAST `TrackingEvents` event. Audio-side analogue of vast-tracker-asset. The `Impression` URL MUST be modeled as a `url` asset with `url_type: "tracker_pixel"`, not as a daast_tracker with `daast_event: "impression"`.
  */
 export type DAASTTrackerAsset = {
-} & {
-  /**
-   * Discriminator identifying this as a DAAST tracker asset. See /schemas/creative/asset-types for the registry.
-   */
-  asset_type: 'daast_tracker';
-  /**
-   * The DAAST tracking event this URL fires on. MUST NOT be `impression` (model as `url` asset with `url_type: "tracker_pixel"`), `clickTracking` / `customClick` (click-tracking trackers go on their own URL asset), `error`, or any of the `ViewableImpression`-element children (`viewable`, `notViewable`, `viewUndetermined`, `measurableImpression`, `viewableImpression`).
-   */
-  daast_event: DAASTTrackingEvent & {
-  };
-  url: MacroBearingURL8;
-  /**
-   * Exact tokens in `url` and their resolver/encoding contracts.
-   *
-   * @minItems 1
-   */
-  macro_declarations?: [
-    MacroDeclaration & {
-      location?: {
-        field?: 'url';
-      };
-    },
-    ...(MacroDeclaration & {
-      location?: {
-        field?: 'url';
-      };
-    })[]
-  ];
-  /**
-   * DAAST `offset` attribute. Required when `daast_event` is `progress` (DAAST 1.1 §3.2.4.3); ignored otherwise for compatibility with existing 3.x manifests. Same format as VAST 4.2 `Tracking@offset`: `HH:MM:SS` or `HH:MM:SS.mmm` for absolute time (two-digit hours, minutes 00–59, seconds 00–59), or an integer percentage 0–100 suffixed with `%`. Negative offsets are NOT permitted.
-   */
-  offset?: string;
-  /**
-   * Which DAAST creative element this tracker scopes to — `linear` for `<Linear>/<TrackingEvents>` (DAAST 1.1 §3.2.1.7), `companion` for `<CompanionAds>/<Companion>/<TrackingEvents>` (DAAST 1.1 §3.2.2.7). DAAST has no `<NonLinearAds>` element. Defaults to `linear`. Existing 3.x assets remain structurally permissive; a tracker execution contract applies the standards-valid event/target matrix when matching a creative to a product.
-   */
-  target?: 'linear' | 'companion';
-  provenance?: Provenance;
 } & {
   /**
    * Discriminator identifying this as a DAAST tracker asset. See /schemas/creative/asset-types for the registry.
@@ -15420,61 +15237,6 @@ export interface RepresentationSelection {
    * Who performed deterministic compatibility resolution. A buyer may resolve locally from seller discovery. Seller resolution is valid only on the destination sales agent when it advertised representation_resolution; an independent creative agent cannot claim seller-bound compatibility.
    */
   resolved_by: 'buyer' | 'seller';
-}
-/**
- * Audio asset with URL and technical specifications
- */
-export interface AudioAsset {
-  /**
-   * Discriminator identifying this as an audio asset. See /schemas/creative/asset-types for the registry.
-   */
-  asset_type: 'audio';
-  /**
-   * URL to the audio asset
-   */
-  url: string;
-  /**
-   * Audio duration in milliseconds
-   */
-  duration_ms?: number;
-  /**
-   * File size in bytes
-   */
-  file_size_bytes?: number;
-  /**
-   * Audio container/file format (mp3, m4a, aac, wav, ogg, flac, etc.)
-   */
-  container_format?: string;
-  /**
-   * Audio codec used (aac, aac_lc, he_aac, pcm, mp3, vorbis, opus, flac, ac3, eac3, etc.)
-   */
-  codec?: string;
-  /**
-   * Sampling rate in Hz (e.g., 44100, 48000, 96000)
-   */
-  sampling_rate_hz?: number;
-  channels?: AudioChannelLayout;
-  /**
-   * Bit depth
-   */
-  bit_depth?: 16 | 24 | 32;
-  /**
-   * Bitrate in kilobits per second
-   */
-  bitrate_kbps?: number;
-  /**
-   * Integrated loudness in LUFS
-   */
-  loudness_lufs?: number;
-  /**
-   * True peak level in dBFS
-   */
-  true_peak_dbfs?: number;
-  /**
-   * URL to text transcript of the audio content
-   */
-  transcript_url?: string;
-  provenance?: Provenance;
 }
 export interface TagURL {
   asset_type: 'display_tag';
@@ -15904,7 +15666,7 @@ export interface URLAsset1 {
   provenance?: Provenance;
 }
 /**
- * Map of canonical asset-group or legacy asset identifiers to supplied creative assets. Values are either a single discriminated asset or a non-empty repeatable asset array.
+ * Map of canonical asset-group or legacy asset identifiers to supplied creative assets. Each value is a non-empty array of discriminated assets, a one-item array for a single-valued slot. 4.0 removes the single-object value (#8477).
  *
  * This interface was referenced by `undefined`'s JSON-Schema definition
  * via the `patternProperty` "^[a-z][a-z0-9_]*$".
@@ -15956,7 +15718,7 @@ export type CreateMediaBuyResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -18353,6 +18115,7 @@ export type Package = {
    * ID of the product this package is based on. For packages created from an explicit create_media_buy package request, sellers MUST echo the request package's product_id on every response package object that represents that requested package.
    */
   product_id?: string;
+  delivery_type?: DeliveryType;
   /**
    * Exact immutable audience-evidence snapshots that affected recommendation, eligibility, or package construction. A confirmed package MUST include a package_construction selection matching every buyer audience_evidence_pin and every snapshot used to satisfy package audience_evidence_requirements; this readback remains mandatory on subsequent package read surfaces. This is decision provenance only; applied targeting remains exclusively in targeting_overlay and targeting_resolution.demographics.
    *
@@ -18394,11 +18157,6 @@ export type Package = {
    * Catalogs this package promotes. Each catalog MUST have a distinct type (e.g., one product catalog, one store catalog). This constraint is enforced at the application level — sellers MUST reject requests containing multiple catalogs of the same type with a validation_error. Echoed from the create_media_buy request.
    */
   catalogs?: Catalog[];
-  /**
-   * @deprecated
-   * Deprecated in AdCP 3.2; removed in AdCP 4.0. Legacy named-format IDs supplied for this package on create_media_buy. Sellers SHOULD echo this field whenever the request included it, including dual-emission cases where `format_option_refs` was the winning selector, so read surfaces preserve the original wire contract. Omitted means the request did not carry legacy format_ids unless the seller cannot reconstruct legacy requests created before this field was persisted.
-   */
-  format_ids?: FormatReferenceStructuredObject[];
   /**
    * Structured 3.1+ format option references supplied for this package on create_media_buy. Sellers SHOULD echo this field whenever the request included it. Publisher-catalog-backed options are identified by `{ scope: "publisher", publisher_domain, format_option_id }`; product-local options are identified by `{ scope: "product", format_option_id }` and resolve only against this package's target product. Omitted means the request did not carry format_option_refs unless the seller cannot reconstruct legacy requests created before this field was persisted.
    *
@@ -18879,11 +18637,6 @@ export interface CreateMediaBuySuccess {
    */
   bidding?: BiddingPolicy;
   /**
-   * @deprecated
-   * Flat-vocabulary actions the buyer can perform on this media buy after creation. Saves a round-trip to get_media_buys. Deprecated in favor of `available_actions[]`, which carries mode, optional SLA, and in 3.2 an optional change_term_id. Sellers SHOULD populate both during the 3.x deprecation window; consumers MUST prefer `available_actions[]` when both are present. Removed in 4.0.
-   */
-  valid_actions?: MediaBuyValidAction[];
-  /**
    * Structured per-buy resolution of actions available immediately after creation. Authoritative — see `get-media-buys-response.json` for full semantics.
    */
   available_actions?: MediaBuyAvailableAction[];
@@ -19099,7 +18852,7 @@ export interface AccountIdentityChangeRejected {
 export interface ExistingBinding {
   mode: 'existing';
   /**
-   * Seller-issued immutable destination-generation reference returned by sync_agent_configuration, an earlier sync, or bilateral setup.
+   * Seller-issued immutable destination-generation reference returned by sync_principal (reporting_destinations), an earlier sync, or bilateral setup.
    */
   destination_ref: string;
 }
@@ -19206,6 +18959,10 @@ export interface ReportingCoverage {
    */
   unknown_media_buy_ids: ReportingMediaBuyID[];
   /**
+   * @maxItems 1000
+   */
+  not_owed_media_buy_ids?: ReportingMediaBuyID[];
+  /**
    * Exact package denominator for the evaluated media buys.
    *
    * @maxItems 1000
@@ -19223,6 +18980,10 @@ export interface ReportingCoverage {
    * @maxItems 1000
    */
   unknown_package_ids: ReportingPackageID[];
+  /**
+   * @maxItems 1000
+   */
+  not_owed_package_ids?: ReportingPackageID[];
   /**
    * Stable reasons that some requested scope is not covered by the exact selected offering. These are capability facts, not delivery failures.
    *
@@ -19351,7 +19112,7 @@ export interface UpdateMediaBuyRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -19467,7 +19228,7 @@ export type UpdateMediaBuyResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -19556,17 +19317,12 @@ export interface UpdateMediaBuySuccess {
    * ISO 8601 timestamp when changes take effect (null if pending approval)
    * @format date-time
    */
-  implementation_date?: string | null;
+  effective_at?: string | null;
   invoice_recipient?: BusinessEntity;
   /**
    * Array of full Package objects showing complete post-update state for each modified package. This includes every active package whose budget was proportionally changed by a fixed-mode total_budget update. This is a state snapshot, not a sparse delta: sellers MUST NOT return package_id-only stubs. Campaign-level updates that do not modify packages may return an empty array.
    */
   affected_packages?: Package[];
-  /**
-   * @deprecated
-   * Flat-vocabulary actions the buyer can perform after this update. Saves a round-trip to get_media_buys. Deprecated in favor of `available_actions[]`, which carries mode, optional SLA, and in 3.2 an optional change_term_id. Sellers SHOULD populate both during the 3.x deprecation window; consumers MUST prefer `available_actions[]` when both are present. Removed in 4.0.
-   */
-  valid_actions?: MediaBuyValidAction[];
   /**
    * Structured per-buy resolution of actions available after this update. Authoritative — see `get-media-buys-response.json` for full semantics.
    */
@@ -19618,7 +19374,7 @@ export interface GetMediaBuysRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -19633,9 +19389,9 @@ export interface GetMediaBuysRequest {
    */
   predecessor_media_buy_id?: string;
   /**
-   * Filter by status. Can be a single status or array of statuses. Defaults to ["active"] when both media_buy_ids and predecessor_media_buy_id are omitted. When either is provided, no implicit status filter is applied.
+   * Filter by status, as an array of statuses. 4.0 removes the single-status form (#8477). Defaults to ["active"] when both media_buy_ids and predecessor_media_buy_id are omitted. When either is provided, no implicit status filter is applied.
    */
-  status_filter?: MediaBuyStatus | MediaBuyStatus[];
+  status_filter?: MediaBuyStatus[];
   /**
    * Return media buys with at least one matching current indicator on the media buy, a package, or a package–creative assignment. Values within this field use OR logic; this field composes with status_filter using AND logic. Buyers MUST NOT send this filter unless the seller advertises every requested type in get_adcp_capabilities.media_buy.supported_indicator_types. A seller MAY reject a request that violates this precondition with UNSUPPORTED_FEATURE rather than silently returning an unfiltered superset.
    */
@@ -19678,7 +19434,7 @@ export type AssignmentTracker = {
    * Required when event is custom; MUST be absent otherwise. The seller must recognize and fire this event or reject the assignment.
    */
   custom_event_name?: string;
-  url: MacroBearingURL;
+  url: MacroBearingURL1;
 };
 /**
  * Response payload for get_media_buys task. Returns media buy configuration, creative approval state, current seller indicators at buy/package/assignment scope, and optional delivery snapshots.
@@ -19690,7 +19446,7 @@ export interface GetMediaBuysResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -19916,12 +19672,7 @@ export interface GetMediaBuysResponseMediaBuy {
   updated_at?: string;
   context?: ContextObject;
   /**
-   * @deprecated
-   * Flat-vocabulary actions the buyer can perform on this media buy in its current state. Eliminates the need for agents to internalize the state machine — the seller declares what is permitted right now. Deprecated in favor of `available_actions[]`, which carries mode, optional SLA, and a 3.2 change_term_id link. Sellers SHOULD populate both during the 3.x deprecation window; consumers MUST prefer `available_actions[]` when both are present. Removed in 4.0.
-   */
-  valid_actions?: MediaBuyValidAction[];
-  /**
-   * Structured per-buy resolution of the actions buyer can perform right now. Authoritative — divergence from product `allowed_actions[]` is expected because accepted proposal terms, current state, authorization, and governance delegation are buy-specific. Each entry carries the resolved mode, optional SLA commitment, and in 3.2 an optional change_term_id linking the accepted proposal right. Deprecated 3.1 terms_ref remains readable as an opaque compatibility pointer. Predicate queries via #4425's `requires` grammar address fields by dotted path, e.g. `available_actions.extend_flight.sla.response_max`. Absent SLA means no commitment, not zero commitment — callers composing duration predicates MUST also compose with `present: true` to avoid silently matching sellers who never declared one.
+   * Structured per-buy resolution of the actions buyer can perform right now. Authoritative — divergence from product `allowed_actions[]` is expected because accepted proposal terms, current state, authorization, and governance delegation are buy-specific. Each entry carries the resolved mode, optional SLA commitment, and in 3.2 an optional change_term_id linking the accepted proposal right. Predicate queries via #4425's `requires` grammar address fields by dotted path, e.g. `available_actions.extend_flight.sla.response_max`. Absent SLA means no commitment, not zero commitment — callers composing duration predicates MUST also compose with `present: true` to avoid silently matching sellers who never declared one.
    */
   available_actions?: (CanonicalMediaBuyAction | MediaBuyAvailableAction)[];
   /**
@@ -20042,6 +19793,7 @@ export interface PackageStatus {
    * Product identifier this package is purchased from. For packages created from an explicit create_media_buy package request, sellers MUST echo the request package's product_id on every response package object that represents that requested package.
    */
   product_id?: string;
+  delivery_type?: DeliveryType;
   /**
    * Hard lifetime package spend cap denominated in media_buy.currency. In seller-optimized mode this is not a current allocation.
    * @minimum 0
@@ -20076,11 +19828,6 @@ export interface PackageStatus {
    * Current package objective functions. Currency-bearing execution controls are returned separately in package.bidding or inherited from media_buy.bidding.
    */
   optimization_goals?: OptimizationGoal[];
-  /**
-   * @deprecated
-   * Deprecated in AdCP 3.2; removed in AdCP 4.0. Legacy named-format IDs supplied for this package on create_media_buy. Sellers SHOULD echo this field whenever the request included it, including dual-emission cases where another selector won precedence.
-   */
-  format_ids?: FormatReferenceStructuredObject[];
   /**
    * Structured 3.1+ format option references supplied for this package on create_media_buy. Sellers SHOULD echo this field whenever the request included it.
    */
@@ -20170,7 +19917,7 @@ export interface PackageStatus {
      * @maxItems 100
      */
     trackers?: AssignmentTracker[];
-    landing_page_url?: MacroBearingURL1;
+    landing_page_url?: MacroBearingURL2;
     /**
      * Experimental (media_buy.installment_creative_assignment). The installments this assignment is limited to, as accepted from a sync_creatives assign or replace. Sellers that list the feature MUST return it on every assignment with an installment scope and omit it when the assignment applies to every installment of the package, so absent means every installment.
      * @maxItems 500
@@ -20333,7 +20080,7 @@ export interface GetMediaBuyDeliveryRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -20350,9 +20097,9 @@ export interface GetMediaBuyDeliveryRequest {
   reporting_revision_id?: string;
   pagination?: PaginationRequest;
   /**
-   * Filter by status. Can be a single status or array of statuses
+   * Filter by status, as an array of statuses. 4.0 removes the single-status form (#8477).
    */
-  status_filter?: MediaBuyStatus | MediaBuyStatus[];
+  status_filter?: MediaBuyStatus[];
   /**
    * Inclusive start date for the reporting period (YYYY-MM-DD), as a calendar date in the reporting timezone: the reporting_capabilities.timezone of the products behind the in-scope packages. It is a UTC day only when that timezone is UTC. When omitted along with end_date, returns campaign lifetime data. Only accepted when the product's reporting_capabilities.date_range_support is 'date_range'. A date-bounded request whose in-scope packages span more than one reporting timezone MUST be rejected with VALIDATION_ERROR. The buyer narrows media_buy_ids to buys that share one reporting timezone, or omits both dates when a single buy's packages span reporting timezones.
    * @pattern ^\d{4}-\d{2}-\d{2}$
@@ -21005,7 +20752,7 @@ export interface GetMediaBuyDeliveryResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -21068,12 +20815,12 @@ export interface GetMediaBuyDeliveryResponse {
    */
   reporting_period: {
     /**
-     * Inclusive RFC 3339 start instant. For a date-bounded request, the start of start_date in the reporting timezone, written with that zone's UTC offset or as the equivalent UTC instant (e.g., 2026-04-15T00:00:00-04:00 or 2026-04-15T04:00:00Z for America/New_York; 2026-04-15T00:00:00Z for UTC).
+     * Inclusive RFC 3339 start instant. For a date-bounded request, the start of start_date in the reporting timezone, written as the equivalent UTC instant (e.g., 2026-04-15T04:00:00Z for America/New_York; 2026-04-15T00:00:00Z for UTC).
      * @format date-time
      */
     start: string;
     /**
-     * Exclusive RFC 3339 end instant. For a date-bounded request, the start of end_date in the reporting timezone (e.g., 2026-04-16T00:00:00-04:00 for a report covering 2026-04-15 in America/New_York).
+     * Exclusive RFC 3339 end instant. For a date-bounded request, the start of end_date in the reporting timezone (e.g., 2026-04-16T04:00:00Z for a report covering 2026-04-15 in America/New_York).
      * @format date-time
      */
     end: string;
@@ -21110,109 +20857,7 @@ export interface GetMediaBuyDeliveryResponse {
    */
   reporting_rows?: {}[];
   pagination?: PaginationResponse;
-  /**
-   * @deprecated
-   * Deprecated in AdCP 3.2 and removed in AdCP 4.0. Optional legacy response-wide ISO 4217 currency code. It may be used only when every monetary value in the response has that denomination. A delivery response can contain media buys with different currencies, so buyers MUST NOT interpret this field as an aggregation currency or evidence of currency conversion. Prefer media_buy_deliveries[].currency when present and package-level currency otherwise.
-   * @pattern ^[A-Z]{3}$
-   */
-  currency?: string;
   attribution_window?: AttributionWindow;
-  /**
-   * @deprecated
-   * Deprecated in AdCP 3.2 and removed in AdCP 4.0. Legacy combined metrics across all returned media buys. When this field is present, the deprecated response-wide currency is required and denominates its spend. Cross-buy totals are unsafe when currencies, metric qualifiers, measurement windows, finality, or deduplication semantics differ. Sellers SHOULD omit this field; buyers SHOULD aggregate media_buy_deliveries[] only when the relevant row semantics are compatible.
-   */
-  aggregated_totals?: {
-    /**
-     * Total impressions delivered across all media buys
-     * @minimum 0
-     */
-    impressions: number;
-    /**
-     * Total amount spent across all media buys
-     * @minimum 0
-     */
-    spend: number;
-    /**
-     * Total clicks across all media buys (if applicable)
-     * @minimum 0
-     */
-    clicks?: number;
-    /**
-     * Total audio/video completions across all media buys (if applicable)
-     * @minimum 0
-     */
-    completed_views?: number;
-    /**
-     * Total views across all media buys (if applicable)
-     * @minimum 0
-     */
-    views?: number;
-    /**
-     * Total conversions across all media buys (if applicable)
-     * @minimum 0
-     */
-    conversions?: number;
-    /**
-     * Total conversion value across all media buys (if applicable)
-     * @minimum 0
-     */
-    conversion_value?: number;
-    /**
-     * Total settled conversion value eligible for revenue-share commission across all media buys (if applicable)
-     * @minimum 0
-     */
-    commissionable_value?: number;
-    /**
-     * Aggregate return on ad spend across all media buys (total conversion_value / total spend)
-     * @minimum 0
-     */
-    roas?: number;
-    /**
-     * Fraction of total conversions across all media buys from first-time brand buyers (weighted by conversion volume, not a simple average of per-buy rates)
-     * @minimum 0
-     * @maximum 1
-     */
-    new_to_brand_rate?: number;
-    /**
-     * Aggregate cost per conversion across all media buys (total spend / total conversions)
-     * @minimum 0
-     */
-    cost_per_acquisition?: number;
-    /**
-     * Aggregate completion rate across all media buys (weighted by impressions, not a simple average of per-buy rates). Null indicates the metric is not applicable to the aggregated buys (e.g. all non-video inventory).
-     * @minimum 0
-     * @maximum 1
-     */
-    completion_rate?: number | null;
-    /**
-     * Reach across all media buys. Only present when all media buys share the same reach_unit. Omitted when reach units are heterogeneous — use per-buy reach values instead. The optional reach_aggregation field declares whether this value is deduplicated across buys or is a sum of constituent reach values.
-     * @minimum 0
-     */
-    reach?: number;
-    /**
-     * How reach was combined across the media buys in this aggregate. When omitted, legacy reach semantics are unknown and consumers MUST NOT use reach as the denominator for frequency.
-     */
-    reach_aggregation?: ReachAggregation;
-    /**
-     * Unit of measurement for reach. Only present when all aggregated media buys use the same reach_unit.
-     */
-    reach_unit?: ReachUnit;
-    /**
-     * Average frequency per reach unit across all media buys (impressions / reach). In new payloads, only present when reach is present and reach_aggregation is deduplicated. MUST be omitted when reach_aggregation is sum_of_constituent_reach. Legacy payloads that omit reach_aggregation remain schema-valid, but consumers MUST NOT treat their reach as a safe frequency denominator.
-     * @minimum 0
-     */
-    frequency?: number;
-    /**
-     * Number of media buys included in the response
-     * @minimum 0
-     * @format int
-     */
-    media_buy_count: number;
-    /**
-     * Cross-buy delivery aggregates partitioned by qualifier. Row-symmetric with `package.committed_metrics` and `by_package[].missing_metrics` — same atomic unit `(scope, metric_id, qualifier)` — so reconciliation collapses to a row-level join on the tuple. Granularity rule: one row per `(metric_id, full-qualifier-set)`, reported at the finest available granularity; buyers re-aggregate up if they want a coarser view. Used only for metrics with non-empty qualifier sets — unqualified metrics (`impressions`, `spend`, `media_buy_count`, etc.) remain at the top of `aggregated_totals`. **Mutual exclusion MUST**: for any `metric_id` appearing in `metric_aggregates`, the corresponding top-level scalar in `aggregated_totals` MUST be omitted (not zeroed) — avoids duplicate sources of truth. The qualifier vocabulary on this delivery surface is closed today (`additionalProperties: false`, same content as `committed_metrics.qualifier`) but is expected to **diverge from contract qualifier in future minors** as transparency disclosures buyers don't commit to ship delivery-only (e.g., `tracker_firing` pending #3832 resolution). Each row carries a `value` plus inlined per-metric component fields (e.g., `measurable_impressions` and `viewable_impressions` for `viewable_rate`; `spend` and `conversions` for `cost_per_acquisition`). Per-buy `totals` keeps its flat shape and omits the flat carrier of any metric the buy's packages report under more than one qualifier set; only the aggregate spans qualifiers. **Qualifier-set drift across reports**: when a campaign gains a new qualifier mid-flight (e.g., adds `tracker_firing` partitioning in week 2), prior periods' rows remain valid at their original granularity; buyers SHOULD NOT retroactively repartition.
-     */
-    metric_aggregates?: DeliveryMetricAggregate[];
-  };
   /**
    * Array of delivery data for media buys. When used in webhook notifications, may contain multiple media buys aggregated by publisher. When used in get_media_buy_delivery API responses, typically contains requested media buys.
    */
@@ -21671,7 +21316,7 @@ export interface GetMediaBuyDeliveryResponse {
          */
         package_id: string;
         /**
-         * ISO 4217 denomination for this package window's monetary values. Required by the runtime currency-coherence rule when neither the parent media-buy row nor deprecated response-wide field supplies a currency and this package window contains monetary values; otherwise it MUST match the row or response currency when present.
+         * ISO 4217 denomination for this package window's monetary values. Required by the runtime currency-coherence rule when the parent media-buy row supplies no currency and this package window contains monetary values; otherwise it MUST match the row currency when present.
          * @pattern ^[A-Z]{3}$
          */
         currency?: string;
@@ -21940,7 +21585,7 @@ export interface GetReportingStatusRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: CanonicalAccountReference;
@@ -22011,7 +21656,7 @@ export type GetReportingStatusResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -22255,7 +21900,7 @@ export type ReportingObligation = {
   reporting_profile: string;
   account_id: string;
   /**
-   * Exact frozen media-buy denominator resolved for this period, including buys with zero rows. An empty array is the definitive zero-buy set; omission is never used to mean all, empty, or unknown.
+   * Frozen period buy denominator, including zero-row buys and buys outside their flight. Revisions classify the latter not owed without waiving other constituents or changing obligation identity. Empty means no buys; omission never means all, empty, or unknown.
    *
    * @maxItems 1000
    */
@@ -22392,7 +22037,7 @@ export type ReportingConsumerStatus = {
    */
   status_as_of: string;
   /**
-   * Closed reason the consumed revision contradicts the accepted configuration generation. Each value is decidable from the obligation, the pinned report definition, and the revision itself, with no reference to either party's own measurement. scope_media_buy_missing: a media buy frozen in the obligation's media_buy_ids denominator is absent from the revision and is not represented by an explicit zero row, so the revision cannot distinguish zero delivery from an omitted buy. coverage_short: the revision covers fewer packages than the obligation's frozen coverage.covered_package_ids claims. metric_missing: a metric named in the pinned report definition's metrics[].name is absent from the revision. schema_nonconformant: rows do not validate against the reporting profile's pinned schema_uri and schema_sha256. currency_mismatch: a value's unit disagrees with the unit the pinned report definition fixed for that metric, or a control total's unit disagrees with the profile-defined unit for that name. period_mismatch: the revision carries a time dimension declared by the pinned grain whose values fall outside the obligation's half-open period. Precedence when more than one applies: schema_nonconformant is used only when the failure is structural validation against the pinned schema; a metric that is simply absent uses metric_missing even when the pinned schema declares it required. Each names a contract fact already fixed by the accepted generation, never a difference of opinion about counts. Agents dispatch on this value, not on prose.
+   * Closed reason the consumed revision contradicts the accepted configuration generation. Each value is decidable from the obligation, the pinned report definition, and the revision itself, with no reference to either party's own measurement. scope_media_buy_missing: a frozen media buy has neither rows nor an explicit zero and is absent from revision coverage.not_owed_media_buy_ids. coverage_short: an ID in the obligation’s coverage.covered_package_ids is in neither covered_package_ids nor not_owed_package_ids of the revision coverage. Only valid not-owed classifications exempt those exact IDs. An omitted exemption array is empty. metric_missing: a metric named in the pinned report definition's metrics[].name is absent where owed. A valid not-owed classification requires no metric row for that ID. schema_nonconformant: rows do not validate against the reporting profile's pinned schema_uri and schema_sha256. currency_mismatch: a value's unit disagrees with the unit the pinned report definition fixed for that metric, or a control total's unit disagrees with the profile-defined unit for that name. period_mismatch: the revision carries a time dimension declared by the pinned grain whose values fall outside the obligation's half-open period. Precedence when more than one applies: schema_nonconformant is used only when the failure is structural validation against the pinned schema; a metric that is simply absent uses metric_missing even when the pinned schema declares it required. Each names a contract fact already fixed by the accepted generation, never a difference of opinion about counts. Agents dispatch on this value, not on prose.
    */
   mismatch_code?:
     | 'scope_media_buy_missing'
@@ -22730,7 +22375,33 @@ export interface ReportingAdjustment {
    */
   control_total_deltas: ReportingControlTotal[];
   /**
-   * SHA-256 of the RFC 8785 JCS serialization of this adjustment with canonical_adjustment_sha256 omitted. Reconciled Billing consumers recompute this digest before accepting or rejecting the adjustment.
+   * Optional complete allocation of additive deltas within covered scope. The 1000-entry bound matches both coverage.covered_package_ids and coverage.media_buy_ids. Omit the field rather than truncate it.
+   *
+   * @minItems 1
+   * @maxItems 1000
+   */
+  media_buy_deltas?: {}[] & {
+    /**
+     * Opaque buy or package identifier copied unchanged from the official revision's coverage.
+     */
+    media_buy_id: string;
+    /**
+     * Covered package paired with media_buy_id. Required on every entry for a package_id dimension and forbidden otherwise.
+     */
+    package_id?: string;
+    /**
+     * Nonzero additive deltas for the identified package or buy. Each name occurs at most once and matches a top-level name, value type and unit.
+     *
+     * @minItems 1
+     * @maxItems 100
+     */
+    control_total_deltas: [
+        ReportingControlTotal,
+        ...ReportingControlTotal[]
+    ];
+}[];
+  /**
+   * SHA-256 of the RFC 8785 JCS serialization of this adjustment, including media_buy_deltas when present, with canonical_adjustment_sha256 omitted. Reconciled Billing consumers recompute this digest before accepting or rejecting the adjustment.
    */
   canonical_adjustment_sha256?: string;
   correction_observed_at: string;
@@ -22820,7 +22491,7 @@ export interface SyncReportingStatusRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: CanonicalAccountReference;
@@ -22851,7 +22522,7 @@ export interface SyncReportingStatusResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -22925,7 +22596,7 @@ export interface SyncReportingReceiptsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: CanonicalAccountReference;
@@ -22960,7 +22631,7 @@ export interface SyncReportingReceiptsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -23050,7 +22721,7 @@ export interface ReportMediaBuyIssueRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: CanonicalAccountReference;
@@ -23155,7 +22826,7 @@ export interface GetMediaBuyIssueRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: CanonicalAccountReference;
@@ -23318,7 +22989,7 @@ export interface ProvidePerformanceFeedbackRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -23356,7 +23027,7 @@ export type ProvidePerformanceFeedbackResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -23453,7 +23124,7 @@ export interface SyncEventSourcesRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -23546,7 +23217,7 @@ export type SyncEventSourcesResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -23806,7 +23477,7 @@ export interface LogEventRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -23915,7 +23586,7 @@ export type LogEventResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -24062,7 +23733,7 @@ export interface SyncAudiencesRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -24157,7 +23828,7 @@ export type SyncAudiencesResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -24363,7 +24034,7 @@ export type SyncCatalogsRequest = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -24485,7 +24156,7 @@ export type SyncCatalogsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -24768,7 +24439,7 @@ export type BuildCreativeRequest = {
     adcp_version?: string;
     /**
      * @deprecated
-     * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+     * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
      */
     adcp_major_version?: number;
     /**
@@ -24963,7 +24634,7 @@ export type CreativeManifest = {
   /**
    * Map of slot keys to actual asset content. Legacy named-format path: each key matches an `asset_id` from the format's `assets` array (e.g., 'banner_image', 'clickthrough_url', 'video_file', 'vast_tag'). 3.1+ canonical-format path: each key matches an `asset_group_id` from the format's `slots` declaration drawn from the canonical vocabulary registry (e.g., 'images_landscape', 'video', 'published_post', 'landing_page_url', 'vast_tag', 'script', 'creative_brief'). Either path produces the same envelope shape; only the slot-key vocabulary differs.
    *
-   * Each slot value is **either** a single asset object (most slots — image, video, published_post, vast_tag, landing_page_url, etc.) **or** an array of asset objects (slots with `min`/`max` counts on the format declaration — `cards` on `image_carousel`, `headlines` / `descriptions` / `images_landscape` on `responsive_creative`, etc.). Single-vs-array shape is governed by the format's `slots[].min` and `slots[].max` parameters: when `max > 1` (or when the slot is conceptually a pool), the value MUST be an array; when the slot is single-valued, the value MUST be a single object. Each asset value (single or array element) carries an `asset_type` discriminator (image, video, audio, vast, daast, text, markdown, url, html, css, webhook, javascript, brief, catalog, published_post, zip, card) that selects the matching asset schema. Validators with OpenAPI-style discriminator support use `asset_type` to report errors against only the selected branch instead of all branches.
+   * Each slot value is an array of asset objects. A single-valued slot (most slots — image, video, published_post, vast_tag, landing_page_url, etc.) carries a one-item array; a slot with `min`/`max` counts on the format declaration (`cards` on `image_carousel`, `headlines` / `descriptions` / `images_landscape` on `responsive_creative`, etc.) carries as many items as its `slots[].min` and `slots[].max` allow. 4.0 removes the single-object slot value (#8477); a 3.x counterparty may still send one. Each asset (array element) carries an `asset_type` discriminator (image, video, audio, vast, daast, text, markdown, url, html, css, webhook, javascript, brief, catalog, published_post, zip, card) that selects the matching asset schema. Validators with OpenAPI-style discriminator support use `asset_type` to report errors against only the selected branch instead of all branches.
    */
   assets: {
     [k: string]: AssetVariant | AssetVariant[];
@@ -25128,12 +24799,6 @@ export type AssetAccess =
        * Cloud provider
        */
       provider: 'gcp' | 'aws';
-      /**
-       * @deprecated
-       * Deprecated in AdCP 3.2 and eligible for removal in 4.0 or later only after the deprecation-policy notice and release-cycle gates are satisfied. Presence denotes the legacy inline-credential form, not workload-identity authorization. New producers MUST omit this field. Consumers MUST NOT activate received credentials automatically; they may process them only for an explicitly allowlisted legacy peer and otherwise MUST reject or quarantine them. Consumers MUST redact the complete value from logs, traces, errors, metrics, analytics, model context, and durable storage. Use the consumer's pre-authorized workload identity or `signed_url` instead.
-       */
-      credentials?: {
-      };
     }
   | {
       method: 'signed_url';
@@ -25444,7 +25109,7 @@ export type BuildCreativeResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -26201,7 +25866,7 @@ export type PreviewCreativeRequest = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -26320,7 +25985,7 @@ export type PreviewCreativeResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -26503,7 +26168,7 @@ export interface ListTransformersRequestCreativeAgent {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -26789,7 +26454,7 @@ export interface ListTransformersResponseCreativeAgent {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -26852,7 +26517,7 @@ export interface GetCreativeDeliveryRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -26931,7 +26596,7 @@ export interface GetCreativeDeliveryResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -27024,7 +26689,7 @@ export interface GetCreativeDeliveryResponse {
     variants: CreativeVariant[];
   }[];
   /**
-   * Pagination information. Present when the request included pagination parameters. **Note:** `get_creative_delivery` uses page-based pagination (`limit`/`offset`) for historical reasons, distinct from the cursor-based [`PaginationResponse`](/schemas/v3/core/pagination-response.json) used by `list_*` tools. Field naming aligned with `PaginationResponse.total_count` in 3.1; the legacy `total` field is retained as a deprecated alias until 4.0. Sellers MUST populate both fields identically; buyers SHOULD prefer `total_count` (the canonical name) and ignore `total` if both are present.
+   * Pagination information. Present when the request included pagination parameters. **Note:** `get_creative_delivery` uses page-based pagination (`limit`/`offset`) for historical reasons, distinct from the cursor-based [`PaginationResponse`](/schemas/v3/core/pagination-response.json) used by `list_*` tools. Field naming aligned with `PaginationResponse.total_count`. 4.0 removes the 3.x `total` alias (#8383).
    */
   pagination?: {
     /**
@@ -27044,18 +26709,11 @@ export interface GetCreativeDeliveryResponse {
      */
     has_more: boolean;
     /**
-     * Total number of creatives matching the request filters. Canonical field name (matches `PaginationResponse.total_count`). Sellers SHOULD populate this and the deprecated `total` field identically until 4.0; buyers SHOULD prefer this field.
+     * Total number of creatives matching the request filters. Canonical field name (matches `PaginationResponse.total_count`).
      * @minimum 0
      * @format int
      */
     total_count?: number;
-    /**
-     * @deprecated
-     * **Deprecated** — use `total_count` instead. Retained as a legacy alias for 3.x backward compatibility; removed in AdCP 4.0. Sellers populating this field MUST also populate `total_count` with the same value.
-     * @minimum 0
-     * @format int
-     */
-    total?: number;
   };
   /**
    * Task-specific errors and warnings
@@ -27073,7 +26731,7 @@ export interface ListCreativesRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   filters?: CreativeFilters;
@@ -27117,11 +26775,11 @@ export interface ListCreativesRequest {
    */
   include_pricing?: boolean;
   /**
-   * Include soft-purged creative tombstones in the result set. When true, creatives destroyed via `creative.purged` with `purge_kind: soft` surface as tombstone records carrying `purged: true`, `purged_at`, and the purge reason — within the seller's webhook activity retention window (30 days from `purged_at`, MUST match `webhook-activity-record` retention). Hard-purged creatives MUST NOT appear regardless of this flag. When false or omitted, the result set excludes all purged creatives — same default as today.
+   * Include soft-purged creative tombstones in the result set. When true, creatives destroyed via `creative.purged` with `purge_kind: soft` surface as tombstone records carrying a `purge` block (`purge.kind: soft`, `purge.at`, and `purge.reason_code`) — within the seller's webhook activity retention window (30 days from `purge.at`, MUST match `webhook-activity-record` retention). Hard-purged creatives MUST NOT appear regardless of this flag. When false or omitted, the result set excludes all purged creatives — same default as today.
    */
   include_purged?: boolean;
   /**
-   * Include recent webhook activity per creative. When true, each returned creative carries a `webhook_activity[]` array of the most recent fires scoped to that creative — `creative.status_changed` and `creative.purged` deliveries. Adoption of the `webhook_activity[]` pattern per `snapshot-and-log.mdx § Webhook activity log pattern`. Retention is 30 days from `completed_at` (MUST). Three-state presence applies: omitted = seller does not surface; `[]` = persists but no recent fires; non-empty = actual records.
+   * Include recent webhook activity per creative. When true, each returned creative carries a `webhook_activity[]` array of the most recent fires scoped to that creative — `creative.status_changed`, `creative.staged_update_changed`, `creative.purged`, `creative.assignment_changed`, and assignment-level `indicators.changed` deliveries. Adoption of the `webhook_activity[]` pattern per `snapshot-and-log.mdx § Webhook activity log pattern`. Retention is 30 days from `completed_at` (MUST). Three-state presence applies: omitted = seller does not surface; `[]` = persists but no recent fires; non-empty = actual records.
    */
   include_webhook_activity?: boolean;
   /**
@@ -27143,8 +26801,8 @@ export interface ListCreativesRequest {
     | 'format_option_ref'
     | 'assets'
     | 'status'
-    | 'created_date'
-    | 'updated_date'
+    | 'created_at'
+    | 'updated_at'
     | 'tags'
     | 'provenance'
     | 'rights'
@@ -27250,20 +26908,13 @@ export interface CreativeFilters {
    */
   concept_ids?: [string, ...string[]];
   /**
-   * @deprecated
-   * Deprecated in AdCP 3.2; removed in AdCP 4.0. Filter legacy named-format creatives. Use `format_kinds` for canonical libraries.
-   *
-   * @minItems 1
-   */
-  format_ids?: [FormatReferenceStructuredObject, ...FormatReferenceStructuredObject[]];
-  /**
    * Filter by canonical format kinds. Returns creatives matching any supplied kind.
    *
    * @minItems 1
    */
   format_kinds?: [CanonicalFormatKind, ...CanonicalFormatKind[]];
   /**
-   * Filter by asset types present on direct object values in the creative's top-level `assets` map. A creative matches when any directly assigned object has an `asset_type` in this array (OR within this field); this filter is conjunctive with every other active filter (AND across fields). Do not inspect array-valued slots or recurse into nested asset fields such as `cards[].media`; broader traversal is deferred. Agents that do not implement this filter MUST ignore it and apply the remaining filters rather than reject the request. Exact asset-type values use the shared AssetContentType vocabulary; `published_post` selects existing-published-post reference creatives without relying on publisher-specific format IDs.
+   * Filter by asset types present in the creative's top-level `assets` map. A creative matches when any asset in a top-level slot's array has an `asset_type` in this array (OR within this field); this filter is conjunctive with every other active filter (AND across fields). Do not recurse into nested asset fields such as `cards[].media`; broader traversal is deferred. 3.x matched only single-object slot values; 4.0 removes that form, so matching inspects the items of each slot array (#8477). Agents that do not implement this filter MUST ignore it and apply the remaining filters rather than reject the request. Exact asset-type values use the shared AssetContentType vocabulary; `published_post` selects existing-published-post reference creatives without relying on publisher-specific format IDs.
    *
    * @minItems 1
    */
@@ -27303,7 +26954,7 @@ export type CreativeStagedUpdate = {
   rejection_reason?: string;
 };
 /**
- * Deprecated in 3.3, removed in 4.0. The single-value form: send a one-item array instead.
+ * An asset inside a materialized creative locale variant. Text and markdown assets may omit language when they make no language claim. When language is present, it MUST use the shared AdCP BCP 47 wire profile; conformance additionally requires exact equality with the enclosing variant locale.
  */
 export type LocalizedCreativeAsset = AssetVariant & {
 };
@@ -27357,7 +27008,7 @@ export interface ListCreativesResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -27516,21 +27167,21 @@ export interface ListedCreativeNamedFormatReference {
    * When the creative was created
    * @format date-time
    */
-  created_date: string;
+  created_at: string;
   /**
    * When the creative was last modified
    * @format date-time
    */
-  updated_date: string;
+  updated_at: string;
   /**
-   * Assets for this creative, keyed by asset_id. Each slot value is either a single asset object or an array of asset objects (for slots with `min`/`max > 1`). Each asset value carries an `asset_type` discriminator that selects the matching asset schema.
+   * Assets for this creative, keyed by asset_id. Each slot value is an array of asset objects, a one-item array for a single-valued slot; slots with `min`/`max > 1` carry more. Each asset carries an `asset_type` discriminator that selects the matching asset schema. 4.0 removes the single-object slot value (#8477).
    */
   assets?: {
     /**
      * This interface was referenced by `undefined`'s JSON-Schema definition
      * via the `patternProperty` "^".
      */
-    [k: string]: AssetVariant | AssetVariant[];
+    [k: string]: AssetVariant[];
   };
   /**
    * Preserved component-addressed asset maps for `coordinated_placements`, keyed by coordinated component ID.
@@ -27617,7 +27268,7 @@ export interface ListedCreativeNamedFormatReference {
        * When this assignment was created
        * @format date-time
        */
-      assigned_date: string;
+      assigned_at: string;
       /**
        * The complete assignment-scoped tracker list for this creative on this package, retaining the accepted URL templates, events, multiplicity, and order. Sellers supporting creative.supports_assignment_trackers MUST return this array, using [] when no assignment trackers exist. Excludes the creative's own trackers, which remain in its assets and also fire for this placement; this is not a combined effective tracker list.
        * @maxItems 100
@@ -27765,14 +27416,16 @@ export interface SourceLocalizationReadback {
   assets: ResolvedAssets;
 }
 /**
- * Complete resolved assets for this locale, keyed by creative slot.
+ * Complete resolved assets for this locale, keyed by creative slot, each an array of assets (a one-item array for a single-valued slot). 4.0 removes the single-object slot value (#8477).
  */
 export interface ResolvedAssets {
   /**
+   * @minItems 1
+   *
    * This interface was referenced by `ResolvedAssets`'s JSON-Schema definition
    * via the `patternProperty` "^[a-z0-9_]+$".
    */
-  [k: string]: LocalizedCreativeAsset | [LocalizedCreativeAsset, ...LocalizedCreativeAsset[]];
+  [k: string]: [LocalizedCreativeAsset, ...LocalizedCreativeAsset[]];
 }
 export interface TargetLocalizationReadback {
   /**
@@ -27873,21 +27526,21 @@ export interface ListedCreativeCanonicalFormatKind {
    * When the creative was created
    * @format date-time
    */
-  created_date: string;
+  created_at: string;
   /**
    * When the creative was last modified
    * @format date-time
    */
-  updated_date: string;
+  updated_at: string;
   /**
-   * Assets for this creative, keyed by asset_id. Each slot value is either a single asset object or an array of asset objects (for slots with `min`/`max > 1`). Each asset value carries an `asset_type` discriminator that selects the matching asset schema.
+   * Assets for this creative, keyed by asset_id. Each slot value is an array of asset objects, a one-item array for a single-valued slot; slots with `min`/`max > 1` carry more. Each asset carries an `asset_type` discriminator that selects the matching asset schema. 4.0 removes the single-object slot value (#8477).
    */
   assets?: {
     /**
      * This interface was referenced by `undefined`'s JSON-Schema definition
      * via the `patternProperty` "^".
      */
-    [k: string]: AssetVariant | AssetVariant[];
+    [k: string]: AssetVariant[];
   };
   /**
    * Preserved component-addressed asset maps for `coordinated_placements`, keyed by coordinated component ID.
@@ -27974,7 +27627,7 @@ export interface ListedCreativeCanonicalFormatKind {
        * When this assignment was created
        * @format date-time
        */
-      assigned_date: string;
+      assigned_at: string;
       /**
        * The complete assignment-scoped tracker list for this creative on this package, retaining the accepted URL templates, events, multiplicity, and order. Sellers supporting creative.supports_assignment_trackers MUST return this array, using [] when no assignment trackers exist. Excludes the creative's own trackers, which remain in its assets and also fire for this placement; this is not a combined effective tracker list.
        * @maxItems 100
@@ -28088,7 +27741,7 @@ export interface SyncCreativesRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: AccountReference;
@@ -28184,14 +27837,16 @@ export interface CreativeLocalization {
     locale_variant_id: string;
     locale: LanguageTag;
     /**
-     * Materialized locale-specific asset overrides keyed by the same slot IDs as the source creative. Missing slots inherit source assets.
+     * Materialized locale-specific asset overrides keyed by the same slot IDs as the source creative, each an array of assets (a one-item array for a single-valued slot). Missing slots inherit source assets. 4.0 removes the single-object slot value (#8477).
      */
     assets: {
       /**
+       * @minItems 1
+       *
        * This interface was referenced by `undefined`'s JSON-Schema definition
        * via the `patternProperty` "^[a-z0-9_]+$".
        */
-      [k: string]: LocalizedCreativeAsset | [LocalizedCreativeAsset, ...LocalizedCreativeAsset[]];
+      [k: string]: [LocalizedCreativeAsset, ...LocalizedCreativeAsset[]];
     };
   }[];
   /**
@@ -28323,7 +27978,7 @@ export type SyncCreativesResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -28636,7 +28291,7 @@ export interface ValidateInputResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -28728,7 +28383,7 @@ export interface GetSignalsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -28798,13 +28453,6 @@ export interface GetSignalsRequest {
     | 'data_subject_rights'
     | 'last_updated'
   )[];
-  /**
-   * @deprecated
-   * DEPRECATED: Use pagination.max_results instead. When both fields are present, agents MUST honor pagination.max_results. When only this field is present without a pagination envelope, agents SHOULD treat it as the page size subject to a maximum of 100 results. This field will be removed in AdCP 4.0.
-   * @minimum 1
-   * @format int
-   */
-  max_results?: number;
   pagination?: PaginationRequest;
   push_notification_config?: PushNotificationConfig;
   /**
@@ -29086,7 +28734,7 @@ export interface GetSignalsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29201,10 +28849,9 @@ export interface GetSignalsResponse {
       | 'annually';
     onboarder?: {
       /**
-       * Identifiers the onboarder matched on. `full_name` replaces `name`, which is deprecated in 3.3 and removed in 4.0; receivers treat the two as the same key.
+       * Identifiers the onboarder matched on. 4.0 removes `name`, which 3.x accepted as the same key as `full_name` (#8791).
        */
       match_keys: (
-        | 'name'
         | 'address'
         | 'email'
         | 'postal'
@@ -29340,11 +28987,11 @@ export interface GetSignalsResponse {
    */
   errors?: Error[];
   /**
-   * Declares what the agent could not finish within the caller's time_budget or due to internal limits. Each entry identifies a scope that is missing or partial. Absent when the response is fully complete.
+   * Declares what the agent could not finish within its own time or resource limits (for example, an internal query timeout or an unavailable upstream source). get_signals has no caller-supplied time budget; the agent sets these limits. Each entry identifies a scope that is missing or partial. Absent when the response is fully complete.
    */
   incomplete?: {
     /**
-     * 'signals': not all matching signals were returned. 'pricing': signals returned but pricing is absent or unconfirmed. 'wholesale_feed': in wholesale mode, full feed enumeration could not complete in the time budget.
+     * 'signals': not all matching signals were returned. 'pricing': signals returned but pricing is absent or unconfirmed. 'wholesale_feed': in wholesale mode, full feed enumeration could not complete within the agent's limits.
      */
     scope: 'signals' | 'pricing' | 'wholesale_feed';
     /**
@@ -29352,7 +28999,7 @@ export interface GetSignalsResponse {
      */
     description: string;
     /**
-     * How much additional time would resolve this scope. Allows the caller to decide whether to retry with a larger time_budget.
+     * How much additional time the agent estimates would resolve this scope. Allows the caller to decide whether, and when, to repeat the request.
      */
     estimated_wait?: Duration;
   }[];
@@ -29391,7 +29038,7 @@ export interface ActivateSignalRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29440,7 +29087,7 @@ export type ActivateSignalResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29520,7 +29167,7 @@ export interface CreatePropertyListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -29648,7 +29295,7 @@ export interface CreatePropertyListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29750,7 +29397,7 @@ export interface UpdatePropertyListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29773,9 +29420,9 @@ export interface UpdatePropertyListRequest {
   filters?: PropertyListFilters;
   brand?: BrandReference;
   /**
-   * Update the webhook URL for list change notifications (set to empty string to remove)
+   * Set or replace the webhook URL for list change notifications. Send `null` to remove the webhook; omit the field to leave it unchanged.
    */
-  webhook_url?: string;
+  webhook_url?: string | null;
   context?: ContextObject;
   ext?: ExtensionObject;
   /**
@@ -29798,7 +29445,7 @@ export interface UpdatePropertyListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29846,7 +29493,7 @@ export interface GetPropertyListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29889,7 +29536,7 @@ export interface GetPropertyListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -29958,7 +29605,7 @@ export interface ListPropertyListsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -29982,7 +29629,7 @@ export interface ListPropertyListsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30034,7 +29681,7 @@ export interface DeletePropertyListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30064,7 +29711,7 @@ export interface DeletePropertyListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30123,7 +29770,7 @@ export interface CreateCollectionListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -30295,7 +29942,7 @@ export interface CreateCollectionListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30391,7 +30038,7 @@ export interface UpdateCollectionListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30414,9 +30061,9 @@ export interface UpdateCollectionListRequest {
   filters?: CollectionListFilters;
   brand?: BrandReference;
   /**
-   * Update the webhook URL for list change notifications (set to empty string to remove). Governance agents MUST validate this URL against SSRF per docs/building/by-layer/L1/security#webhook-url-validation-ssrf.
+   * Set or replace the webhook URL for list change notifications. Send `null` to remove the webhook; omit the field to leave it unchanged. Governance agents MUST validate this URL against SSRF per docs/building/by-layer/L1/security#webhook-url-validation-ssrf.
    */
-  webhook_url?: string;
+  webhook_url?: string | null;
   context?: ContextObject;
   ext?: ExtensionObject;
   /**
@@ -30439,7 +30086,7 @@ export interface UpdateCollectionListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30487,7 +30134,7 @@ export interface GetCollectionListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30530,7 +30177,7 @@ export interface GetCollectionListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30641,7 +30288,7 @@ export interface ListCollectionListsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -30665,7 +30312,7 @@ export interface ListCollectionListsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30717,7 +30364,7 @@ export interface DeleteCollectionListRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30747,7 +30394,7 @@ export interface DeleteCollectionListResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30802,7 +30449,7 @@ export interface ListContentStandardsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -30833,7 +30480,7 @@ export type ListContentStandardsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -31141,13 +30788,6 @@ export type AcceptancePolicyRequirement =
     }
   | {
       kind: 'format_restriction';
-      /**
-       * @deprecated
-       * Deprecated in AdCP 3.2 and removed in AdCP 4.0. This named-format restriction is retained for 3.x compatibility; new policies identify canonical format options in description or an extension until a registry-stable format-option identity is standardized.
-       *
-       * @minItems 1
-       */
-      format_ids?: [string, ...string[]];
       description?: string;
     }
   | {
@@ -31347,7 +30987,7 @@ export interface GetContentStandardsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -31369,7 +31009,7 @@ export type GetContentStandardsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -31466,7 +31106,7 @@ export interface CreateContentStandardsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -31763,7 +31403,7 @@ export type CreateContentStandardsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -31827,7 +31467,7 @@ export interface UpdateContentStandardsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -31930,7 +31570,7 @@ export type UpdateContentStandardsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32004,7 +31644,7 @@ export interface CalibrateContentRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32034,7 +31674,7 @@ export type CalibrateContentResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32125,7 +31765,7 @@ export interface ValidateContentDeliveryRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32196,7 +31836,7 @@ export type ValidateContentDeliveryResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32303,7 +31943,7 @@ export interface GetMediaBuyArtifactsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -32365,7 +32005,7 @@ export type GetMediaBuyArtifactsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32444,9 +32084,9 @@ export type GetMediaBuyArtifactsResponse = {
           sku_id?: string;
         };
         /**
-         * Seller's local model verdict for this artifact. `passed` replaces `pass`, which is deprecated in 3.3 and removed in 4.0; buyers treat the two as the same verdict.
+         * Seller's local model verdict for this artifact. 4.0 removes `pass`, the 3.x spelling of `passed` (#8791).
          */
-        local_verdict?: 'pass' | 'fail' | 'unevaluated' | 'passed';
+        local_verdict?: 'fail' | 'unevaluated' | 'passed';
       }[];
       /**
        * Information about artifact collection for this media buy. Sampling is configured at buy creation time — this reports what was actually collected.
@@ -32494,7 +32134,7 @@ export interface GetCreativeFeaturesRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32526,7 +32166,7 @@ export type GetCreativeFeaturesResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32700,7 +32340,7 @@ export interface SyncPlansRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -32956,6 +32596,27 @@ export interface SyncPlansRequest {
      */
     human_review_required?: boolean;
     /**
+     * Record of the human decision that permits lowering human_review_required from true to false on a re-sync. A sync that would change a stored plan from human review required to not required, whether it sends false or omits the flag, MUST carry this object; without it the governance agent rejects the sync with VALIDATION_ERROR and leaves the plan unchanged. It never permits false while a resolved policy or policy category requires human review. A governance agent MAY apply stricter checks, such as a minimum reason length, a freshness window on approved_at, or binding approver to an authenticated identity. Part of the plan_hash preimage: a buyer SHOULD resend it on later re-syncs while the flag stays lowered, because omitting it changes plan_hash.
+     */
+    human_override?: {
+      /**
+       * Why the plan no longer needs human review.
+       * @minLength 1
+       * @maxLength 2000
+       */
+      reason: string;
+      /**
+       * Who approved lowering the flag. A governance agent MAY require an email address or bind this to an authenticated identity.
+       * @maxLength 500
+       */
+      approver: string;
+      /**
+       * When the approver approved lowering the flag.
+       * @format date-time
+       */
+      approved_at?: string;
+    };
+    /**
      * Bespoke policies specific to this campaign, using the same shape as registry entries. Each policy has a policy_id, enforcement (must|should), and natural-language policy text. A policy_id MUST NOT equal an ID in policy_ids. Governance findings reference policy_id to identify which policy triggered. For quick authoring, omit version/name/category — servers default them.
      * @maxItems 100
      */
@@ -33042,7 +32703,7 @@ export interface SyncPlansResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -33079,58 +32740,122 @@ export interface SyncPlansResponse {
    * Status for each synced plan.
    * @maxItems 100
    */
-  plans: {
-    /**
-     * Plan identifier.
-     * @maxLength 255
-     */
-    plan_id: string;
-    /**
-     * Sync result status. 'active' means sync succeeded; 'error' means sync failed.
-     */
-    status: 'active' | 'error';
-    /**
-     * Plan version (increments on each sync).
-     * @format int
-     */
-    version: number;
-    /**
-     * Validation categories active for this plan.
-     * @maxItems 32
-     */
-    categories?: {
-      /**
-       * Validation category identifier.
-       * @maxLength 255
-       */
-      category_id: string;
-      /**
-       * Whether this category is active for this plan.
-       */
-      status: 'active' | 'inactive';
-    }[];
-    /**
-     * Policies the governance agent will enforce for this plan. Includes explicitly referenced policies from the brand compliance configuration and auto-applied policies matched by jurisdiction or policy category. Present when the governance agent supports policy resolution.
-     * @maxItems 100
-     */
-    resolved_policies?: {
-      /**
-       * Registry policy ID.
-       * @maxLength 255
-       */
-      policy_id: string;
-      /**
-       * How this policy was included. 'explicit': referenced in the brand compliance configuration. 'auto_applied': matched automatically by jurisdiction or policy category.
-       */
-      source: 'explicit' | 'auto_applied';
-      enforcement: PolicyEnforcementLevel;
-      /**
-       * Why this policy was included (e.g., 'Matched jurisdiction US and policy category pharmaceutical_advertising').
-       * @maxLength 2000
-       */
-      reason?: string;
-    }[];
-  }[];
+  plans: (
+    | {
+        /**
+         * Plan identifier.
+         * @maxLength 255
+         */
+        plan_id: string;
+        /**
+         * Sync result status. 'active' means sync succeeded; 'error' means sync failed.
+         */
+        status: 'active';
+        /**
+         * Plan version (increments on each sync). Required when `status` is `active`. An `error` row carries it only when the plan already existed; a rejected sync leaves that version unchanged.
+         * @format int
+         */
+        version: number;
+        /**
+         * Why this plan's sync failed. Required when `status` is `error`.
+         * @maxItems 100
+         */
+        errors?: Error[];
+        /**
+         * Validation categories active for this plan.
+         * @maxItems 32
+         */
+        categories?: {
+          /**
+           * Validation category identifier.
+           * @maxLength 255
+           */
+          category_id: string;
+          /**
+           * Whether this category is active for this plan.
+           */
+          status: 'active' | 'inactive';
+        }[];
+        /**
+         * Policies the governance agent will enforce for this plan. Includes explicitly referenced policies from the brand compliance configuration and auto-applied policies matched by jurisdiction or policy category. Present when the governance agent supports policy resolution.
+         * @maxItems 100
+         */
+        resolved_policies?: {
+          /**
+           * Registry policy ID.
+           * @maxLength 255
+           */
+          policy_id: string;
+          /**
+           * How this policy was included. 'explicit': referenced in the brand compliance configuration. 'auto_applied': matched automatically by jurisdiction or policy category.
+           */
+          source: 'explicit' | 'auto_applied';
+          enforcement: PolicyEnforcementLevel;
+          /**
+           * Why this policy was included (e.g., 'Matched jurisdiction US and policy category pharmaceutical_advertising').
+           * @maxLength 2000
+           */
+          reason?: string;
+        }[];
+      }
+    | {
+        /**
+         * Plan identifier.
+         * @maxLength 255
+         */
+        plan_id: string;
+        /**
+         * Sync result status. 'active' means sync succeeded; 'error' means sync failed.
+         */
+        status: 'error';
+        /**
+         * Plan version (increments on each sync). Required when `status` is `active`. An `error` row carries it only when the plan already existed; a rejected sync leaves that version unchanged.
+         * @format int
+         */
+        version?: number;
+        /**
+         * Why this plan's sync failed. Required when `status` is `error`.
+         * @maxItems 100
+         */
+        errors: Error[];
+        /**
+         * Validation categories active for this plan.
+         * @maxItems 32
+         */
+        categories?: {
+          /**
+           * Validation category identifier.
+           * @maxLength 255
+           */
+          category_id: string;
+          /**
+           * Whether this category is active for this plan.
+           */
+          status: 'active' | 'inactive';
+        }[];
+        /**
+         * Policies the governance agent will enforce for this plan. Includes explicitly referenced policies from the brand compliance configuration and auto-applied policies matched by jurisdiction or policy category. Present when the governance agent supports policy resolution.
+         * @maxItems 100
+         */
+        resolved_policies?: {
+          /**
+           * Registry policy ID.
+           * @maxLength 255
+           */
+          policy_id: string;
+          /**
+           * How this policy was included. 'explicit': referenced in the brand compliance configuration. 'auto_applied': matched automatically by jurisdiction or policy category.
+           */
+          source: 'explicit' | 'auto_applied';
+          enforcement: PolicyEnforcementLevel;
+          /**
+           * Why this policy was included (e.g., 'Matched jurisdiction US and policy category pharmaceutical_advertising').
+           * @maxLength 2000
+           */
+          reason?: string;
+        }[];
+      }
+  )[];
   ext?: ExtensionObject;
 }
 
@@ -33145,7 +32870,7 @@ export interface ReportPlanOutcomeRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -33443,7 +33168,7 @@ export interface ReportPlanOutcomeResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -33550,7 +33275,7 @@ export interface ReportPlanAdjustmentRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -33661,7 +33386,7 @@ export interface ReportPlanAdjustmentResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -33762,7 +33487,7 @@ export interface GetPlanAuditLogsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -33804,7 +33529,7 @@ export interface GetPlanAuditLogsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -34500,7 +34225,7 @@ export type CheckGovernanceRequest = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -34730,7 +34455,7 @@ export interface CheckGovernanceResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -34967,7 +34692,7 @@ export interface SIGetOfferingRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35011,7 +34736,7 @@ export interface SIGetOfferingResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35285,7 +35010,7 @@ export interface SIInitiateSessionRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35534,7 +35259,7 @@ export interface SIInitiateSessionResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35615,7 +35340,7 @@ export interface SISendMessageRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35665,7 +35390,7 @@ export interface SISendMessageResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35816,7 +35541,7 @@ export interface A2UIComponent {
    */
   id: string;
   /**
-   * ID of the parent component (null for root)
+   * ID of the parent component. Omit this field on the root component; null is not a valid value.
    */
   parentId?: string;
   /**
@@ -35841,7 +35566,7 @@ export interface SITerminateSessionRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35893,7 +35618,7 @@ export interface SITerminateSessionResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -35987,13 +35712,21 @@ export interface GetAdCPCapabilitiesRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
-   * Specific protocols to query capabilities for. If omitted, returns capabilities for all supported protocols.
+   * Specific protocols to query capabilities for. Values match `supported_protocols` on the response. If omitted, returns capabilities for all supported protocols.
    */
-  protocols?: ('media_buy' | 'signals' | 'governance' | 'sponsored_intelligence' | 'creative')[];
+  protocols?: (
+    | 'media_buy'
+    | 'signals'
+    | 'governance'
+    | 'sponsored_intelligence'
+    | 'creative'
+    | 'brand'
+    | 'measurement'
+  )[];
   context?: ContextObject;
   ext?: ExtensionObject;
 }
@@ -36742,11 +36475,11 @@ export type ReportingDeliveryCapabilities = {
    */
   readiness_notification?: 'reporting.delivery_ready';
   /**
-   * Optional tier-independent invalidation doorbell for health transitions in either direction, including clock-driven waiting-to-delayed and delayed-to-action_required. Valid for Core: it names no destination. Polling status_task remains the authoritative recovery path whether or not this is offered.
+   * Optional tier-independent invalidation doorbell for health transitions in either direction, including clock-driven waiting-to-delayed and delayed-to-action_required. A seller SHOULD NOT fire it when the only health change is an empty first snapshot moving an obligation from waiting to healthy or complete: a snapshot revision with row_count 0 when no earlier revision of the same logical slice was ever committed. Firstness comes from the slice's commit history, not the presence of supersedes_reporting_revision_id. Valid for Core: it names no destination. Polling status_task remains the authoritative recovery path whether or not this is offered.
    */
   status_notification?: 'reporting.status_changed';
   /**
-   * Optional tier-independent invalidation for every newly committed revision or post-official adjustment, even when health does not change. Receivers repair through get_reporting_status changes_after; polling remains authoritative.
+   * Optional tier-independent invalidation for each newly committed revision or post-official adjustment, even when health does not change. A seller SHOULD NOT fire it for an empty first snapshot: a snapshot revision with row_count 0 when no earlier revision of the same logical slice was ever committed. Firstness comes from the slice's commit history, not the presence of supersedes_reporting_revision_id. Receivers repair through get_reporting_status changes_after; polling remains authoritative.
    */
   ledger_notification?: 'reporting.ledger_changed';
   /**
@@ -37142,7 +36875,7 @@ export interface GetAdCPCapabilitiesResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -37185,12 +36918,7 @@ export interface GetAdCPCapabilitiesResponse {
    */
   adcp: {
     /**
-     * @deprecated
-     * DEPRECATED in favor of `supported_versions` (release-precision strings). Servers MUST continue to emit this field through 3.x for backwards compatibility. Removed in 4.0. Original semantics: AdCP major versions supported by this seller. Major versions indicate breaking changes.
-     */
-    major_versions: number[];
-    /**
-     * Release-precision (VERSION.RELEASE) AdCP versions this seller speaks. Authoritative for buyer-side release pinning — buyers SHOULD declare `adcp_version` (release-precision string) on each request. Sellers downshift to the highest supported release ≤ the buyer's pin within the same major; cross-major mismatch returns VERSION_UNSUPPORTED. Pre-release tags (e.g. `"3.1-beta"`) hang off release.
+     * Release-precision (VERSION.RELEASE) AdCP versions this seller speaks. Authoritative for buyer-side release pinning — buyers SHOULD declare `adcp_version` (release-precision string) on each request. Sellers downshift to the highest supported release ≤ the buyer's pin within the same major; cross-major mismatch returns VERSION_UNSUPPORTED. Pre-release tags (e.g. `"3.1-beta"`) hang off release. Required: 4.0 removes the major-precision `major_versions` list it replaces (#3572, #9462).
      */
     supported_versions?: string[];
     /**
@@ -37672,6 +37400,10 @@ export interface GetAdCPCapabilitiesResponse {
      * Technical execution capabilities for media buying
      */
     execution?: {
+      /**
+       * Whether this seller accepts start_time and end_time on individual packages of a create_media_buy or update_media_buy. When false, a request that sets them on a package is refused with UNSUPPORTED_FEATURE and the field naming the package date; the buyer sets the flight on the media buy and omits package dates.
+       */
+      package_flight_dates?: boolean;
       /**
        * Trusted Match Protocol (TMP) support. Presence of this object indicates the seller has TMP infrastructure deployed. Check individual products via get_products for per-product TMP capabilities.
        */
@@ -39254,7 +38986,7 @@ export interface GetTaskStatusRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   task_id: TaskID;
@@ -39282,7 +39014,7 @@ export interface GetTaskStatusResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -39426,7 +39158,7 @@ export interface ListTasksRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -39513,7 +39245,7 @@ export interface ListTasksResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -39653,7 +39385,7 @@ export interface SyncAgentNotificationConfigsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -39740,7 +39472,7 @@ export interface SyncAgentNotificationConfigsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -39933,7 +39665,7 @@ export interface SyncPrincipalRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -40256,7 +39988,7 @@ export interface SyncPrincipalResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -40492,7 +40224,7 @@ export interface GetPrincipalRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -40523,7 +40255,7 @@ export interface GetPrincipalResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -40671,7 +40403,7 @@ export interface ListAccountChangesRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: AccountReference;
@@ -40712,7 +40444,7 @@ export type ListAccountChangesResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -41101,7 +40833,7 @@ export interface ListAccountsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account?: AccountReference;
@@ -41222,7 +40954,7 @@ export interface ListAccountsResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -41346,7 +41078,7 @@ export interface RequestAccountRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -41418,7 +41150,7 @@ export type RequestAccountResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -41499,7 +41231,7 @@ export interface SyncAccountsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -41556,7 +41288,7 @@ export interface ProvisioningMode {
   sandbox?: boolean;
   preferred_reporting_protocol?: CloudStorageProtocol;
   /**
-   * Caller-owned desired state for durable reporting delivery on this account. Declarative replacement is scoped to (authenticated caller, resolved account): omission leaves that caller's set unchanged; [] deactivates that caller's set and starts grant revocation; another caller's entries MUST NOT be read, replaced, or deleted. Entries are keyed by immutable (delivery_config_id, delivery_config_version); duplicate tuples MUST reject the entire account entry, and reusing a tuple with changed content MUST be rejected. Each generation binds the exact report_definition_id advertised by its offering. destination.mode provision asks the seller to verify caller disclosure authority and destination/recipient control from non-secret provider coordinates; destination.mode existing reuses a caller-scoped immutable destination-generation reference, including one registered through sync_agent_configuration. The account configuration independently authorizes disclosure for this feed and scope, so possession of a reusable reference is never account authority. Unknown, unauthorized, and cross-caller refs MUST be indistinguishable. Credentials never transit AdCP, including nested extension fields. Permitted in both provisioning and settings-update modes. Sellers accepting this field MUST advertise media_buy.reporting_delivery in experimental_features and echo resolved secret-free state on sync_accounts and list_accounts. delivery_config_id shares a namespace with the caller's sync_principal reporting subscription_id values: an entry whose delivery_config_id equals one of the caller's subscription_id values MUST be rejected. An active entry takes precedence over every reporting subscription of the same caller for this account and its feed_purpose; it never affects another caller's subscriptions.
+   * Caller-owned desired state for durable reporting delivery on this account. Declarative replacement is scoped to (authenticated caller, resolved account): omission leaves that caller's set unchanged; [] deactivates that caller's set and starts grant revocation; another caller's entries MUST NOT be read, replaced, or deleted. Entries are keyed by immutable (delivery_config_id, delivery_config_version); duplicate tuples MUST reject the entire account entry, and reusing a tuple with changed content MUST be rejected. Each generation binds the exact report_definition_id advertised by its offering. destination.mode provision asks the seller to verify caller disclosure authority and destination/recipient control from non-secret provider coordinates; destination.mode existing reuses a caller-scoped immutable destination-generation reference, including one registered through sync_principal (reporting_destinations). The account configuration independently authorizes disclosure for this feed and scope, so possession of a reusable reference is never account authority. Unknown, unauthorized, and cross-caller refs MUST be indistinguishable. Credentials never transit AdCP, including nested extension fields. Permitted in both provisioning and settings-update modes. Sellers accepting this field MUST advertise media_buy.reporting_delivery in experimental_features and echo resolved secret-free state on sync_accounts and list_accounts. delivery_config_id shares a namespace with the caller's sync_principal reporting subscription_id values: an entry whose delivery_config_id equals one of the caller's subscription_id values MUST be rejected. An active entry takes precedence over every reporting subscription of the same caller for this account and its feed_purpose; it never affects another caller's subscriptions.
    * @maxItems 16
    */
   reporting_delivery_configs?: ReportingDeliveryConfiguration[];
@@ -41604,7 +41336,7 @@ export interface SettingsUpdateMode {
   sandbox?: boolean;
   preferred_reporting_protocol?: CloudStorageProtocol;
   /**
-   * Caller-owned desired state for durable reporting delivery on this account. Declarative replacement is scoped to (authenticated caller, resolved account): omission leaves that caller's set unchanged; [] deactivates that caller's set and starts grant revocation; another caller's entries MUST NOT be read, replaced, or deleted. Entries are keyed by immutable (delivery_config_id, delivery_config_version); duplicate tuples MUST reject the entire account entry, and reusing a tuple with changed content MUST be rejected. Each generation binds the exact report_definition_id advertised by its offering. destination.mode provision asks the seller to verify caller disclosure authority and destination/recipient control from non-secret provider coordinates; destination.mode existing reuses a caller-scoped immutable destination-generation reference, including one registered through sync_agent_configuration. The account configuration independently authorizes disclosure for this feed and scope, so possession of a reusable reference is never account authority. Unknown, unauthorized, and cross-caller refs MUST be indistinguishable. Credentials never transit AdCP, including nested extension fields. Permitted in both provisioning and settings-update modes. Sellers accepting this field MUST advertise media_buy.reporting_delivery in experimental_features and echo resolved secret-free state on sync_accounts and list_accounts. delivery_config_id shares a namespace with the caller's sync_principal reporting subscription_id values: an entry whose delivery_config_id equals one of the caller's subscription_id values MUST be rejected. An active entry takes precedence over every reporting subscription of the same caller for this account and its feed_purpose; it never affects another caller's subscriptions.
+   * Caller-owned desired state for durable reporting delivery on this account. Declarative replacement is scoped to (authenticated caller, resolved account): omission leaves that caller's set unchanged; [] deactivates that caller's set and starts grant revocation; another caller's entries MUST NOT be read, replaced, or deleted. Entries are keyed by immutable (delivery_config_id, delivery_config_version); duplicate tuples MUST reject the entire account entry, and reusing a tuple with changed content MUST be rejected. Each generation binds the exact report_definition_id advertised by its offering. destination.mode provision asks the seller to verify caller disclosure authority and destination/recipient control from non-secret provider coordinates; destination.mode existing reuses a caller-scoped immutable destination-generation reference, including one registered through sync_principal (reporting_destinations). The account configuration independently authorizes disclosure for this feed and scope, so possession of a reusable reference is never account authority. Unknown, unauthorized, and cross-caller refs MUST be indistinguishable. Credentials never transit AdCP, including nested extension fields. Permitted in both provisioning and settings-update modes. Sellers accepting this field MUST advertise media_buy.reporting_delivery in experimental_features and echo resolved secret-free state on sync_accounts and list_accounts. delivery_config_id shares a namespace with the caller's sync_principal reporting subscription_id values: an entry whose delivery_config_id equals one of the caller's subscription_id values MUST be rejected. An active entry takes precedence over every reporting subscription of the same caller for this account and its feed_purpose; it never affects another caller's subscriptions.
    * @maxItems 16
    */
   reporting_delivery_configs?: ReportingDeliveryConfiguration[];
@@ -41628,7 +41360,7 @@ export type SyncAccountsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -41869,7 +41601,7 @@ export interface SyncGovernanceRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -41927,7 +41659,7 @@ export type SyncGovernanceResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -42017,7 +41749,7 @@ export interface ReportUsageRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -42128,7 +41860,7 @@ export interface ReportUsageResponse {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -42189,7 +41921,7 @@ export interface GetAccountFinancialsRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   account: AccountReference;
@@ -42209,7 +41941,7 @@ export type GetAccountFinancialsResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -42529,11 +42261,11 @@ export type GetProductsCompletion = ProtocolEnvelope & {
    */
   errors?: Error[];
   /**
-   * Buyer-facing market explanation required only on the GetProductsRejected arm. MAY be sanitized to protect confidential seller rules. Plain text only.
+   * Buyer-facing market explanation required on the GetProductsRejected arm and forbidden on completed or failed responses; in-flight statuses (for example input-required, whose envelope carries a reason code) follow their status-specific schemas. MAY be sanitized to protect confidential seller rules. Plain text only.
    */
   reason?: string;
   /**
-   * Actionable alternatives available only on the GetProductsRejected arm.
+   * Actionable alternatives available on the GetProductsRejected arm. MUST NOT appear on a completed or failed response; in-flight statuses (for example input-required) follow their status-specific schemas.
    *
    * @maxItems 20
    */
@@ -42717,14 +42449,14 @@ export type GetSignalsCompletion = ProtocolEnvelope & {
    */
   errors?: Error[];
   /**
-   * Declares what the agent could not finish within the caller's time_budget or due to internal limits. Each entry identifies a scope that is missing or partial. Absent when the response is fully complete.
+   * Declares what the agent could not finish within its own time or resource limits (for example, an internal query timeout or an unavailable upstream source). get_signals has no caller-supplied time budget; the agent sets these limits. Each entry identifies a scope that is missing or partial. Absent when the response is fully complete.
    *
    * @minItems 1
    */
   incomplete?: [
     {
       /**
-       * 'signals': not all matching signals were returned. 'pricing': signals returned but pricing is absent or unconfirmed. 'wholesale_feed': in wholesale mode, full feed enumeration could not complete in the time budget.
+       * 'signals': not all matching signals were returned. 'pricing': signals returned but pricing is absent or unconfirmed. 'wholesale_feed': in wholesale mode, full feed enumeration could not complete within the agent's limits.
        */
       scope: 'signals' | 'pricing' | 'wholesale_feed';
       /**
@@ -42732,13 +42464,13 @@ export type GetSignalsCompletion = ProtocolEnvelope & {
        */
       description: string;
       /**
-       * How much additional time would resolve this scope. Allows the caller to decide whether to retry with a larger time_budget.
+       * How much additional time the agent estimates would resolve this scope. Allows the caller to decide whether, and when, to repeat the request.
        */
       estimated_wait?: Duration;
     },
     ...{
       /**
-       * 'signals': not all matching signals were returned. 'pricing': signals returned but pricing is absent or unconfirmed. 'wholesale_feed': in wholesale mode, full feed enumeration could not complete in the time budget.
+       * 'signals': not all matching signals were returned. 'pricing': signals returned but pricing is absent or unconfirmed. 'wholesale_feed': in wholesale mode, full feed enumeration could not complete within the agent's limits.
        */
       scope: 'signals' | 'pricing' | 'wholesale_feed';
       /**
@@ -42746,7 +42478,7 @@ export type GetSignalsCompletion = ProtocolEnvelope & {
        */
       description: string;
       /**
-       * How much additional time would resolve this scope. Allows the caller to decide whether to retry with a larger time_budget.
+       * How much additional time the agent estimates would resolve this scope. Allows the caller to decide whether, and when, to repeat the request.
        */
       estimated_wait?: Duration;
     }[]
@@ -42799,7 +42531,7 @@ export interface ComplyTestControllerRequest {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**
@@ -43333,7 +43065,7 @@ export type ComplyTestControllerResponse = {
   adcp_version?: string;
   /**
    * @deprecated
-   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. When omitted, the seller assumes its highest supported version.
+   * DEPRECATED in favor of adcp_version (release-precision string). Servers MUST continue to honor this field through 3.x. Removed in 4.0. Original semantics: the AdCP major version the buyer's payloads conform to. Sellers validate against their supported major_versions and return VERSION_UNSUPPORTED if unsupported. Sent alone, it is served the oldest release in that major (DR-0034).
    */
   adcp_major_version?: number;
   /**

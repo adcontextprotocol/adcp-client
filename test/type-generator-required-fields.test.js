@@ -451,11 +451,11 @@ writeFileSync(__OUTPUT__, JSON.stringify({
 
   assert.equal(result.hasAllOf, false);
   assert.ok(result.required.includes('package_id'));
-  assert.ok(result.required.includes('assigned_date'));
+  assert.ok(result.required.includes('assigned_at'));
   for (const field of [
     'package_id',
     'media_buy_id',
-    'assigned_date',
+    'assigned_at',
     'approval_status',
     'rejection_reason',
     'approval_scopes',
@@ -577,6 +577,7 @@ test('CanonicalProposal exposes beta.5 budget guidance and forecast fields', () 
   assert.equal(forecast.type.typeName.text, 'CanonicalDeliveryForecast');
 });
 
+// AdCP 4.0 removed the products-only outcome; the generator still handles the 3.3 document.
 test('request_proposals outcome branches retain products and legacy continuation fields', () => {
   const result = runGeneratorHarness(`
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -584,7 +585,7 @@ import path from 'node:path';
 import { applyCodegenSchemaWorkarounds, enforceStrictSchema } from __GENERATOR__;
 
 const source = JSON.parse(
-  readFileSync(path.join(__REPO_ROOT__, 'schemas/cache/latest/media-buy/request-proposals-response.json'), 'utf8')
+  readFileSync(path.join(__REPO_ROOT__, 'schemas/cache/3.3.7/media-buy/request-proposals-response.json'), 'utf8')
 );
 const transformed = enforceStrictSchema(applyCodegenSchemaWorkarounds(source, 'RequestProposalsResponse'));
 // AdCP 3.3.0-beta.3 composes the protocol envelope at the root, so each materialized
@@ -967,5 +968,12 @@ test('every unconditional canonical core required property is required in genera
   }
 
   assert.ok(requiredCellCount >= 380, `expected at least 380 required-field cells, found ${requiredCellCount}`);
-  assert.deepEqual(drift, [], `schema-required fields drifted in generated TypeScript:\n${drift.join('\n')}`);
+  // AdCP 4.0 requires `format_options`, and the types leave it optional on purpose: the same type
+  // describes a converted answer from a 3.x seller, which may not send it. Validation at 4.0 still
+  // requires it (test/lib/default-release.test.js).
+  assert.deepEqual(
+    drift,
+    ['Product.format_options (optional)'],
+    `schema-required fields drifted in generated TypeScript:\n${drift.join('\n')}`
+  );
 });

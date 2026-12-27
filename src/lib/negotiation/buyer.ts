@@ -1,6 +1,6 @@
 import { generateIdempotencyKey, isValidIdempotencyKey } from '../utils/idempotency';
 import type { TaskResult } from '../core/ConversationTypes';
-import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } from '../version';
 import type {
   ProposalRefinement,
   ProposalRefinementCapabilities,
@@ -448,7 +448,7 @@ function validateConstraints(refinement: Extract<ProposalRefinement, { action: '
 export function buildRefineProposalsRequest(
   input: RefineProposalsInput,
   capabilities?: ProposalRefinementCapabilities,
-  defaultAdcpVersion = ADCP_VERSION
+  defaultAdcpVersion = DEFAULT_ADCP_VERSION
 ): RefineProposalsRequest {
   if (!isRecord(input)) fail('request input must be an object');
   if (input.adcp_version !== undefined && !isProposalRefinementVersion(input.adcp_version)) {

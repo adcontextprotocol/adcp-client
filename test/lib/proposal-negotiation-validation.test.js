@@ -20,7 +20,7 @@ const {
   verifyRefineProposalsResponse,
 } = require('../../dist/lib/index.js');
 const { withExternalSchemaRoot } = require('../../dist/lib/validation/schema-loader.js');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
+const { ADCP_VERSION, DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 
 const KEY = 'refine-validation-0001';
 
@@ -615,7 +615,7 @@ test('builder pins the default wire envelope and returns an immutable deep snaps
   input.context.planning.attempt = 2;
   input.refinements[0].ask = 'Changed after construction';
 
-  assert.equal(built.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+  assert.equal(built.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
   assert.equal(built.adcp_major_version, 3);
   assert.equal(built.context.planning.attempt, 1);
   assert.equal(built.refinements[0].ask, 'Improve the terms');

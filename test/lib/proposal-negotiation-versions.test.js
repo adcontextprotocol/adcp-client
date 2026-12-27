@@ -11,16 +11,16 @@ const {
   verifyRefineProposalsResponse,
 } = require('../../dist/lib/index.js');
 const { withExternalSchemaRoot, withIdentity33SchemaScope } = require('../../dist/lib/validation/schema-loader.js');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 const verify = (req, payload, options = {}) =>
   verifyRefineProposalsResponse(req, payload, { adcpVersion: BUNDLE_VERSION, ...options });
 
-const VERSION = toReleasePrecisionVersion(ADCP_VERSION);
-const BUNDLE_VERSION = ADCP_VERSION;
+const VERSION = toReleasePrecisionVersion(DEFAULT_ADCP_VERSION);
+const BUNDLE_VERSION = DEFAULT_ADCP_VERSION;
 // Whether the SDK pin is a 3.3 prerelease. On a prerelease pin, the identity-only
 // `3.3` alias borrows that preview bundle and proposal verification must refuse
 // it; on the 3.3.0 GA pin `3.3` is the genuine bundle.
-const PRERELEASE_PIN = ADCP_VERSION.includes('-');
+const PRERELEASE_PIN = DEFAULT_ADCP_VERSION.includes('-');
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const refinement = { proposal_id: 'source-1', action: 'revise', ask: 'Improve the terms' };
 const request = (refinements = [refinement]) => buildRefineProposalsRequest({ adcp_version: VERSION, refinements });
@@ -65,7 +65,7 @@ const response = (child = proposal()) => ({
 async function withCandidateSchema(fn) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adcp-refinement-versions-'));
   try {
-    fs.cpSync(path.resolve(__dirname, '../../schemas/cache', ADCP_VERSION), root, {
+    fs.cpSync(path.resolve(__dirname, '../../schemas/cache', DEFAULT_ADCP_VERSION), root, {
       recursive: true,
       filter: source => !['bundled', 'mcp'].includes(path.basename(source)),
     });
@@ -74,7 +74,7 @@ async function withCandidateSchema(fn) {
       const filename = path.join(root, relative);
       fs.writeFileSync(
         filename,
-        fs.readFileSync(filename, 'utf8').replaceAll(`/schemas/${ADCP_VERSION}/`, '/schemas/latest/')
+        fs.readFileSync(filename, 'utf8').replaceAll(`/schemas/${DEFAULT_ADCP_VERSION}/`, '/schemas/latest/')
       );
     }
     for (const [relative, field, value] of [

@@ -1283,6 +1283,17 @@ export type {
   CompatibilityPurchaseCoordinatorInput,
 } from './types/core.generated';
 
+// Fields AdCP 4.0 removed that a 3.x peer still sends or needs.
+export type {
+  Adcp3AggregatedTotals,
+  Adcp3DeliveryTotals,
+  Adcp3FormatIds,
+  Adcp3MajorVersions,
+  Adcp3MaxResults,
+  Adcp3PurchaseContinuation,
+  Adcp3ValidActions,
+} from './types/adcp-3x-fields';
+
 // ====== WELL-KNOWN FILE TYPES ======
 // brand.json / adagents.json shapes inferred from the canonical Zod schemas.
 // Re-exported explicitly here (in addition to the transitive `export * from
@@ -2450,6 +2461,7 @@ export {
   getCompatibleVersions,
   parseAdcpMajorVersion,
   ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   ADCP_MAJOR_VERSION,
   LIBRARY_VERSION,
   COMPATIBLE_ADCP_VERSIONS,

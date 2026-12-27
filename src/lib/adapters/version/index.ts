@@ -19,7 +19,7 @@
  */
 
 import { shouldOmit31Fields } from '../../utils/adcp-version-config';
-import { ADCP_VERSION } from '../../version';
+import { ADCP_FINAL_MINOR_BY_MAJOR, ADCP_VERSION } from '../../version';
 import { compareAdcpMinorLines, parseAdcpRelease } from './negotiate';
 import { hasSchemaBundle } from '../../validation/schema-loader';
 import { isMutatingTask } from '../../utils/idempotency';
@@ -27,7 +27,12 @@ import type { VersionAdapter } from './types';
 import { v30Adapters } from './3.0/index';
 import { v31Adapters } from './3.1/index';
 import { v32Adapters } from './3.2/index';
+import { v33Adapters } from './3.3/index';
+import { isAdcp4OrLater } from './listing-renames-4-0';
+import { RELEASE_RENAMES_4_0 } from './release-renames-4-0';
+import { registerReleaseRenameMap } from './renames';
 import {
+  convertErrorFromRelease,
   convertRequestFromRelease,
   convertRequestToRelease,
   convertResponseFromRelease,
@@ -44,6 +49,7 @@ export {
   advertisesExactAdcpRelease,
   capabilityDiscoveryEnvelope,
   negotiateAdcpRelease,
+  negotiateDefaultAdcpRelease,
   isNegotiationFailure,
   parseAdcpRelease,
   adcpMinorLine,
@@ -81,7 +87,8 @@ export type {
   ListingVocabulary,
   ListingVocabularyOptions,
 } from './listing-renames-4-0';
-export type { ReleaseFieldRename, ReleaseRenameMap } from './renames';
+export type { ReleaseFieldRename, ReleaseRenameMap, ReleaseValueRename } from './renames';
+export { RELEASE_RENAMES_4_0 } from './release-renames-4-0';
 export type { ProjectionDrop, ProjectionResult } from './schema-projection';
 
 const REGISTRY = new Map<string, ReadonlyMap<string, VersionAdapter>>();
@@ -93,6 +100,8 @@ function register(version: string, adapters: ReadonlyArray<VersionAdapter>): voi
 register('3.0', v30Adapters);
 register('3.1', v31Adapters);
 register('3.2', v32Adapters);
+register('3.3', v33Adapters);
+registerReleaseRenameMap(RELEASE_RENAMES_4_0);
 
 /**
  * Look up the version adapter for a given (adapterKey, toolName) pair.
@@ -137,6 +146,8 @@ export function convertRequest<T>(
     accountIdentity?: AccountIdentityDowngrade;
     /** Defaults to `isMutatingTask(toolName)`. */
     mutating?: boolean;
+    /** Rename and reshape only: keep the fields the older release doesn't declare. */
+    keepUndeclared?: boolean;
   }
 ): RequestTranslation<T> {
   return convertRequestToRelease(toolName, params, {
@@ -144,20 +155,31 @@ export function convertRequest<T>(
     toVersion: options.toVersion,
     accountIdentity: options.accountIdentity ?? 'refuse',
     mutating: options.mutating ?? isMutatingTask(toolName),
+    ...(options.keepUndeclared !== undefined && { keepUndeclared: options.keepUndeclared }),
     adapters: getVersionAdapter,
   });
 }
 
 /**
  * Convert a response served at the wire release `fromVersion` up to the
- * client's release `toVersion`.
+ * client's release `toVersion`. `forValidation` marks a copy that is only shown
+ * to a schema: it may rewrite values a digest covers, which a result may not.
  */
 export function convertResponse<T>(
   toolName: string,
   data: T,
-  options: { fromVersion: string; toVersion: string }
+  options: { fromVersion: string; toVersion: string; forValidation?: boolean }
 ): ResponseTranslation<T> {
   return convertResponseFromRelease(toolName, data, { ...options, adapters: getVersionAdapter });
+}
+
+/** Convert an error a seller sent at the wire release `fromVersion` up to the client's release `toVersion`. */
+export function convertError<T>(
+  toolName: string,
+  error: T,
+  options: { fromVersion: string; toVersion: string }
+): ResponseTranslation<T> {
+  return convertErrorFromRelease(toolName, error, options);
 }
 
 /**
@@ -167,7 +189,7 @@ export function convertResponse<T>(
 export function upgradeRequest<T>(
   toolName: string,
   params: T,
-  options: { fromVersion: string; toVersion: string }
+  options: { fromVersion: string; toVersion: string; forValidation?: boolean }
 ): { params: T; drifts: import('./types').VersionDrift[] } {
   return convertRequestFromRelease(toolName, params, { ...options, adapters: getVersionAdapter });
 }
@@ -182,6 +204,26 @@ export function downgradeResponse<T>(
   options: { fromVersion: string; toVersion: string }
 ): { data: T; drifts: import('./types').VersionDrift[] } {
   return convertResponseToRelease(toolName, data, { ...options, adapters: getVersionAdapter });
+}
+
+/**
+ * Server side: a handler's response in the release it is served at. The handler
+ * may answer in the names and forms of the server's release or, on AdCP 4, in
+ * those of the last AdCP 3 release: an older caller needs the first converted
+ * down, and an AdCP 4 caller the second converted up.
+ */
+export function responseInServedRelease<T>(
+  toolName: string,
+  data: T,
+  options: { serverVersion: string; servedVersion: string }
+): { data: T; drifts: import('./types').VersionDrift[]; fromVersion: string } {
+  const { serverVersion, servedVersion } = options;
+  if (!isAdcp4OrLater(servedVersion)) {
+    const range = { fromVersion: serverVersion, toVersion: servedVersion };
+    return { ...downgradeResponse(toolName, data, range), fromVersion: serverVersion };
+  }
+  const fromVersion = `3.${ADCP_FINAL_MINOR_BY_MAJOR[3]}`;
+  return { ...convertResponse(toolName, data, { fromVersion, toVersion: servedVersion }), fromVersion };
 }
 
 /**

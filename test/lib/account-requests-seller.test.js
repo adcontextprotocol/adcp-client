@@ -7,7 +7,7 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
-const { AgentClient, ADCP_VERSION } = require('../../dist/lib/index.js');
+const { AgentClient, DEFAULT_ADCP_VERSION } = require('../../dist/lib/index.js');
 const { toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform.js');
@@ -15,7 +15,7 @@ const { PlatformConfigError } = require('../../dist/lib/server/decisioning/index
 const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/idempotency');
 const { getSchemaValidatorByRef } = require('../../dist/lib/validation/schema-loader.js');
 
-const WIRE = toReleasePrecisionVersion(ADCP_VERSION);
+const WIRE = toReleasePrecisionVersion(DEFAULT_ADCP_VERSION);
 const NOW = '2026-11-01T00:00:00Z';
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
 
@@ -139,7 +139,7 @@ function platformServer(world, extra = {}) {
     {
       name: 'account-requests-seller',
       version: '1.0.0',
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       logger: silent,
       idempotency: createIdempotencyStore({ backend: memoryBackend({ sweepIntervalMs: 0 }), ttlSeconds: 86400 }),
       validation: { requests: 'strict', responses: 'strict' },
@@ -208,7 +208,7 @@ describe('account.requests on the platform path', () => {
         sales: {},
         accounts: { resolve: world.store.resolve, list: world.store.list },
       },
-      { name: 'no-requests', version: '1.0.0', adcpVersion: ADCP_VERSION, logger: silent }
+      { name: 'no-requests', version: '1.0.0', adcpVersion: DEFAULT_ADCP_VERSION, logger: silent }
     );
     t.after(() => server.close());
     const caps = await capabilities(server);
@@ -434,7 +434,7 @@ describe('account requests never echo write-only account fields', () => {
     const server = createAdcpServer({
       name: 'raw-seller',
       version: '1.0.0',
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       logger: silent,
       validation: { requests: 'off', responses: 'off' },
       capabilities: { account: { supportedBilling: ['operator'] } },
@@ -489,7 +489,7 @@ describe('account.requests on createAdcpServer', () => {
         createAdcpServer({
           name: 'direct',
           version: '1.0.0',
-          adcpVersion: ADCP_VERSION,
+          adcpVersion: DEFAULT_ADCP_VERSION,
           logger: silent,
           capabilities: { supported_versions: ['3.2', WIRE], accountRequests: { changeableAttributes: ['timezone'] } },
           accounts: { requestAccount: sellerWorld().requestAccount },
@@ -502,7 +502,7 @@ describe('account.requests on createAdcpServer', () => {
     const server = createAdcpServer({
       name: 'direct',
       version: '1.0.0',
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       logger: silent,
       capabilities: {
         supported_versions: ['3.2', WIRE],
@@ -530,7 +530,7 @@ describe('account.requests on createAdcpServer', () => {
     const server = createAdcpServer({
       name: 'direct',
       version: '1.0.0',
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       logger: silent,
       capabilities: {
         account: { supportedBilling: ['operator'] },
@@ -575,7 +575,7 @@ describe('a TS buyer routes ensure through request_account against this server',
       await mcp.close();
       await server.close();
     });
-    return AgentClient.fromMCPClient(mcp, { adcpVersion: ADCP_VERSION });
+    return AgentClient.fromMCPClient(mcp, { adcpVersion: DEFAULT_ADCP_VERSION });
   }
 
   test('ready, then pending and refreshed to ready through list_accounts', async t => {

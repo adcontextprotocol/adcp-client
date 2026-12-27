@@ -29,7 +29,7 @@ const {
   withExternalSchemaRoot,
   _resetValidationLoader,
 } = require('../../dist/lib/validation/schema-loader.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { ADCP_VERSION, DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 const ADCP_RELEASE_PRECISION = ADCP_VERSION.replace(
   /^(\d+)\.(\d+)\.\d+(?:-(.+))?$/,
   (_match, major, minor, prerelease) => `${major}.${minor}${prerelease ? `-${prerelease}` : ''}`
@@ -120,7 +120,7 @@ after(() => {
 });
 
 describe('schema-loader per-version state', () => {
-  test('default version (no argument) uses ADCP_VERSION', () => {
+  test('default version (no argument) uses DEFAULT_ADCP_VERSION', () => {
     _resetValidationLoader();
     const keys = listValidatorKeys();
     assert.ok(keys.length > 0, 'default loader has validators');
@@ -187,10 +187,10 @@ describe('schema-loader per-version state', () => {
     );
   });
 
-  test('default version path aliases to ADCP_VERSION explicit path', () => {
+  test('default version path aliases to DEFAULT_ADCP_VERSION explicit path', () => {
     _resetValidationLoader();
     const fromDefault = getValidator('get_products', 'request');
-    const fromExplicit = getValidator('get_products', 'request', ADCP_VERSION);
+    const fromExplicit = getValidator('get_products', 'request', DEFAULT_ADCP_VERSION);
     assert.strictEqual(fromDefault, fromExplicit);
   });
 

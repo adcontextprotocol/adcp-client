@@ -14,16 +14,16 @@ const { InMemoryStateStore } = require('../../dist/lib/server/state-store.js');
 const { projectErrorsForRelease } = require('../../dist/lib/server/error-release-projection.js');
 const { projectToolPayload } = require('../../dist/lib/adapters/version/index.js');
 const { validateResponse } = require('../../dist/lib/validation/schema-validator.js');
-const { ADCP_VERSION, adcpError } = require('../../dist/lib/index.js');
+const { DEFAULT_ADCP_VERSION, adcpError } = require('../../dist/lib/index.js');
 const { toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 
 // A bare '3.3' pin is served at 3.2, so the 3.3 caller pins the served release.
-const SERVED = toReleasePrecisionVersion(ADCP_VERSION);
+const SERVED = toReleasePrecisionVersion(DEFAULT_ADCP_VERSION);
 const BUYER_REASON = { code: 'X', message: 'y' };
 
 /** Payload conforms to `release`: nothing the release lacks, and schema-valid. */
 function assertConformsToRelease(tool, payload, release) {
-  const { dropped } = projectToolPayload(tool, 'sync', payload, ADCP_VERSION, release);
+  const { dropped } = projectToolPayload(tool, 'sync', payload, DEFAULT_ADCP_VERSION, release);
   assert.deepEqual(dropped, [], `${tool} payload carries fields ${release} does not declare`);
   const result = validateResponse(tool, payload, release);
   assert.equal(result.valid, true, `${tool} payload invalid at ${release}: ${JSON.stringify(result.issues)}`);
@@ -283,7 +283,7 @@ describe('error payloads through createAdcpServer', () => {
       name: 'error projection',
       idempotency: createIdempotencyStore({ backend: memoryBackend({ sweepIntervalMs: 0 }), ttlSeconds: 86400 }),
       version: '1.0.0',
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       validation: { requests: 'off', responses: 'off' },
       onVersionTranslation: e => events.push(e),
       resolveIdempotencyPrincipal: () => 'principal-1',
@@ -312,7 +312,7 @@ describe('error payloads through createAdcpServer', () => {
     assert.equal(err.mutation_outcome, undefined);
     assert.deepEqual(err.buyer_reason, BUYER_REASON);
     assert.equal(events.length, 1);
-    assert.equal(events[0].fromVersion, ADCP_VERSION);
+    assert.equal(events[0].fromVersion, DEFAULT_ADCP_VERSION);
     assert.equal(events[0].toVersion, '3.2');
     assert.ok(events[0].drifts.every(d => d.type === 'version_downgrade_fields_dropped'));
     assert.ok(events[0].drifts.some(d => d.strippedFields.some(p => p.includes('mutation_outcome'))));
@@ -382,7 +382,7 @@ describe('error payloads through createAdcpServer', () => {
 });
 
 describe('projectErrorsForRelease', () => {
-  const options = { toolName: 'create_media_buy', fromVersion: ADCP_VERSION, toVersion: '3.2' };
+  const options = { toolName: 'create_media_buy', fromVersion: DEFAULT_ADCP_VERSION, toVersion: '3.2' };
   const newer = () => ({
     adcp_error: { code: 'X_CODE', message: 'm', mutation_outcome: 'not_applied', buyer_reason: BUYER_REASON },
     errors: [{ code: 'X_CODE', message: 'm', mutation_outcome: 'not_applied' }],
@@ -410,7 +410,7 @@ describe('projectErrorsForRelease', () => {
 
   it('returns the same reference when from and to are the same release', () => {
     const body = newer();
-    const { data, drifts } = projectErrorsForRelease(body, { ...options, toVersion: ADCP_VERSION });
+    const { data, drifts } = projectErrorsForRelease(body, { ...options, toVersion: DEFAULT_ADCP_VERSION });
     assert.equal(data, body);
     assert.deepEqual(drifts, []);
   });

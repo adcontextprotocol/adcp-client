@@ -10,7 +10,7 @@ import {
 } from './grader';
 import { parseRequestSigningStepId } from './synthesize';
 import { loadRequestSigningVectors, selectRequestSigningVectors, signingProfileForAdcpVersion } from './vector-loader';
-import { ADCP_VERSION } from '../../../version';
+import { DEFAULT_ADCP_VERSION } from '../../../version';
 import { redactCredentialPatterns } from '../../../utils/redact-credential-patterns';
 
 /**
@@ -315,7 +315,7 @@ function declaredContentDigestPolicy(
   if (declared.supported !== true) return undefined;
   const policy = declared.covers_content_digest;
   if (policy === undefined) {
-    const version = complianceLineOf(sourceDir) ?? options.adcpVersion ?? ADCP_VERSION;
+    const version = complianceLineOf(sourceDir) ?? options.adcpVersion ?? DEFAULT_ADCP_VERSION;
     const match = /^(\d+)\.(\d+)/.exec(version);
     if (!match) return undefined;
     const major = Number(match[1]);
@@ -423,7 +423,7 @@ function declaredProtocolMethodCoverage(
   if (declared.supported !== true) return undefined;
   const bucket = declaredProtocolMethods(
     declared.protocol_methods_required_for,
-    protocolMethodGrammarFor(complianceLineOf(sourceDir) ?? options.adcpVersion ?? ADCP_VERSION)
+    protocolMethodGrammarFor(complianceLineOf(sourceDir) ?? options.adcpVersion ?? DEFAULT_ADCP_VERSION)
   );
   if (!bucket.ok) return undefined;
   return { ...(bucket.value && { protocol_methods_required_for: bucket.value }) };

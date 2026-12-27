@@ -297,7 +297,7 @@ export const AuthorizationPayload_AuthorizationTypeValues = ["property_ids", "pr
 /** single | AuthorizationPayload.delegation_type */
 export const AuthorizationPayload_DelegationTypeValues = ["direct", "delegated", "ad_network"] as const;
 /** single | AuthorizationPayload.evidence */
-export const AuthorizationPayload_EvidenceValues = ["adagents_json", "agent_claim", "community", "override"] as const;
+export const AuthorizationPayload_EvidenceValues = ["adagents_json", "agent_claim", "community", "override", "adagents_authoritative"] as const;
 
 // ====== AuthorizationResult ======
 
@@ -318,6 +318,11 @@ export const BillingNotSupportedDetails_ScopeValues = ["capability", "account"] 
 
 /** single | BoxDecoration.kind */
 export const BoxDecoration_KindValues = ["box"] as const;
+
+// ====== BrandFontFile ======
+
+/** single | BrandFontFile.style */
+export const BrandFontFile_StyleValues = ["normal", "italic", "oblique"] as const;
 
 // ====== BriefAsset ======
 
@@ -381,6 +386,8 @@ export const CanonicalFormatAgentPlacementAISurfaceSponsoredPlacement_ReferenceM
 
 // ====== CanonicalFormatDisplayTag ======
 
+/** single | CanonicalFormatDisplayTag.asset_source */
+export const CanonicalFormatDisplayTag_AssetSourceValues = ["buyer_uploaded"] as const;
 /** array of | CanonicalFormatDisplayTag.supported_delivery_types */
 export const CanonicalFormatDisplayTag_SupportedDeliveryTypesValues = ["tag_url", "inline_markup", "paired_redirect"] as const;
 /** array of | CanonicalFormatDisplayTag.supported_tag_types */
@@ -852,7 +859,7 @@ export const DownstreamConnectionExecutionRequirement_KindValues = ["downstream_
 // ====== DownstreamConnectionRequirement ======
 
 /** single | DownstreamConnectionRequirement.connection_type */
-export const DownstreamConnectionRequirement_ConnectionTypeValues = ["advertiser_account", "publisher_identity", "post_authorization"] as const;
+export const DownstreamConnectionRequirement_ConnectionTypeValues = ["advertiser_account", "advertiser_identity", "post_authorization"] as const;
 /** single | DownstreamConnectionRequirement.scope */
 export const DownstreamConnectionRequirement_ScopeValues = ["account", "identity", "post", "unknown"] as const;
 /** single | DownstreamConnectionRequirement.status */
@@ -955,12 +962,7 @@ export const GetAccountFinancialsSuccess_PaymentStatusValues = ["current", "past
 // ====== GetAdCPCapabilitiesRequest ======
 
 /** array of | GetAdCPCapabilitiesRequest.protocols */
-export const GetAdCPCapabilitiesRequest_ProtocolsValues = ["media_buy", "signals", "governance", "sponsored_intelligence", "creative"] as const;
-
-// ====== GetAdCPCapabilitiesResponse ======
-
-/** array of | GetAdCPCapabilitiesResponse.supported_protocols */
-export const GetAdCPCapabilitiesResponse_SupportedProtocolsValues = ["media_buy", "signals", "governance", "sponsored_intelligence", "creative", "brand", "measurement"] as const;
+export const GetAdCPCapabilitiesRequest_ProtocolsValues = ["media_buy", "signals", "governance", "sponsored_intelligence", "creative", "brand", "measurement"] as const;
 
 // ====== GetBrandIdentityRequest ======
 
@@ -997,7 +999,7 @@ export const GetProductsCompletion_CacheScopeValues = ["public", "account"] as c
 /** single | GetProductsRequest.buying_mode */
 export const GetProductsRequest_BuyingModeValues = ["brief", "wholesale", "refine"] as const;
 /** array of | GetProductsRequest.fields */
-export const GetProductsRequest_FieldsValues = ["product_id", "name", "description", "publisher_properties", "channels", "video_placement_types", "audio_distribution_types", "sponsored_placement_types", "social_placement_surfaces", "format_options", "placements", "delivery_type", "exclusivity", "pricing_options", "forecast", "reporting_capabilities", "measurement_terms", "performance_standards", "catalog_types", "signal_targeting_allowed", "signal_targeting_rules", "demographic_targeting", "overlay_support", "collections", "collection_targeting_allowed", "installments", "media_buy_support", "audience_evidence", "audience_evidence_selections", "max_optimization_goals", "catalog_match", "list_applications", "brief_relevance", "targeting_resolution", "acceptance_policy_profile_ids", "identity", "execution_requirements", "expires_at", "allowed_actions", "creative_policy", "format_ids", "outcome_measurement", "delivery_measurement", "metric_optimization", "conversion_tracking", "data_provider_signals", "included_signals", "signal_targeting_options", "is_custom", "product_card", "product_card_detailed", "enforced_policies", "trusted_match"] as const;
+export const GetProductsRequest_FieldsValues = ["product_id", "name", "description", "publisher_properties", "channels", "video_placement_types", "audio_distribution_types", "sponsored_placement_types", "social_placement_surfaces", "format_options", "placements", "delivery_type", "exclusivity", "pricing_options", "forecast", "reporting_capabilities", "measurement_terms", "performance_standards", "catalog_types", "signal_targeting_allowed", "signal_targeting_rules", "demographic_targeting", "overlay_support", "collections", "collection_targeting_allowed", "installments", "media_buy_support", "audience_evidence", "audience_evidence_selections", "max_optimization_goals", "catalog_match", "list_applications", "brief_relevance", "targeting_resolution", "acceptance_policy_profile_ids", "identity", "execution_requirements", "expires_at", "allowed_actions", "creative_policy", "product_card", "product_card_detailed", "format_ids", "outcome_measurement", "delivery_measurement", "metric_optimization", "conversion_tracking", "data_provider_signals", "included_signals", "signal_targeting_options", "is_custom", "enforced_policies", "trusted_match"] as const;
 
 // ====== GetSignalsRequest ======
 
@@ -1169,12 +1171,12 @@ export const ListCreativeFormatsResponse_SourceValues = ["publisher", "aao_mirro
 /** single | ListCreativesRequest.assignment_projection */
 export const ListCreativesRequest_AssignmentProjectionValues = ["all", "matching"] as const;
 /** array of | ListCreativesRequest.fields */
-export const ListCreativesRequest_FieldsValues = ["creative_id", "name", "format_id", "format_kind", "format_option_ref", "assets", "status", "created_date", "updated_date", "tags", "provenance", "rights", "rights_attestation_evaluations", "localization", "localization_unavailable", "assignments", "snapshot", "items", "variables", "concept", "pricing_options", "staged_update"] as const;
+export const ListCreativesRequest_FieldsValues = ["creative_id", "name", "format_id", "format_kind", "format_option_ref", "assets", "status", "created_at", "updated_at", "tags", "provenance", "rights", "rights_attestation_evaluations", "localization", "localization_unavailable", "assignments", "snapshot", "items", "variables", "concept", "pricing_options", "staged_update"] as const;
 
 // ====== ListProductsRequest ======
 
 /** array of | ListProductsRequest.fields */
-export const ListProductsRequest_FieldsValues = ["product_id", "name", "description", "publisher_properties", "channels", "video_placement_types", "audio_distribution_types", "sponsored_placement_types", "social_placement_surfaces", "format_options", "placements", "delivery_type", "exclusivity", "pricing_options", "forecast", "reporting_capabilities", "measurement_terms", "performance_standards", "catalog_types", "signal_targeting_allowed", "signal_targeting_rules", "demographic_targeting", "overlay_support", "collections", "collection_targeting_allowed", "installments", "media_buy_support", "audience_evidence", "audience_evidence_selections", "max_optimization_goals", "catalog_match", "list_applications", "brief_relevance", "targeting_resolution", "acceptance_policy_profile_ids", "identity", "execution_requirements", "expires_at", "allowed_actions", "creative_policy"] as const;
+export const ListProductsRequest_FieldsValues = ["product_id", "name", "description", "publisher_properties", "channels", "video_placement_types", "audio_distribution_types", "sponsored_placement_types", "social_placement_surfaces", "format_options", "placements", "delivery_type", "exclusivity", "pricing_options", "forecast", "reporting_capabilities", "measurement_terms", "performance_standards", "catalog_types", "signal_targeting_allowed", "signal_targeting_rules", "demographic_targeting", "overlay_support", "collections", "collection_targeting_allowed", "installments", "media_buy_support", "audience_evidence", "audience_evidence_selections", "max_optimization_goals", "catalog_match", "list_applications", "brief_relevance", "targeting_resolution", "acceptance_policy_profile_ids", "identity", "execution_requirements", "expires_at", "allowed_actions", "creative_policy", "product_card", "product_card_detailed"] as const;
 
 // ====== ListProposalsResponse ======
 
@@ -1266,7 +1268,7 @@ export const OperationalFailure_FailureKindValues = ["operational"] as const;
 // ====== OpportunityContext ======
 
 /** single | OpportunityContext.close_reason */
-export const OpportunityContext_CloseReasonValues = ["accepted_with_seller", "purchased_elsewhere", "selected_alternative", "not_pursued", "budget_changed", "timing_changed", "other"] as const;
+export const OpportunityContext_CloseReasonValues = ["accepted_with_seller", "purchased_elsewhere", "selected_alternative", "not_pursued", "budget_changed", "timing_changed", "response_deadline_passed", "other"] as const;
 /** single | OpportunityContext.intent */
 export const OpportunityContext_IntentValues = ["test", "speculative", "planning", "live_rfp"] as const;
 /** single | OpportunityContext.phase */
@@ -1390,6 +1392,8 @@ export const PostalAreaSupport_FRValues = ["code_postal"] as const;
 export const PostalAreaSupport_GBValues = ["outward", "full"] as const;
 /** array of | PostalAreaSupport.IN */
 export const PostalAreaSupport_INValues = ["pin"] as const;
+/** array of | PostalAreaSupport.NL */
+export const PostalAreaSupport_NLValues = ["pc4", "full", "postal_code", "custom"] as const;
 /** array of | PostalAreaSupport.US */
 export const PostalAreaSupport_USValues = ["zip", "zip_plus_four"] as const;
 /** array of | PostalAreaSupport.ZA */
@@ -1542,7 +1546,7 @@ export const PublisherTagsSource_SelectionTypeValues = ["publisher_tags"] as con
 // ====== RateLimitedDetails ======
 
 /** single | RateLimitedDetails.scope */
-export const RateLimitedDetails_ScopeValues = ["account", "tool", "global", "all"] as const;
+export const RateLimitedDetails_ScopeValues = ["account", "tool", "all"] as const;
 
 // ====== RawAttestation ======
 
@@ -2385,6 +2389,9 @@ export const FileTransfer1_PatternValues = FileTransfer_PatternValues;
 // --- FileTransferDestination ---
 /** @deprecated use `FileTransfer_PatternValues` — same literal set, FileTransferDestination.pattern duplicates the canonical export. */
 export const FileTransferDestination_PatternValues = FileTransfer_PatternValues;
+// --- GetAdCPCapabilitiesResponse ---
+/** @deprecated use `GetAdCPCapabilitiesRequest_ProtocolsValues` — same literal set, GetAdCPCapabilitiesResponse.supported_protocols duplicates the canonical export. */
+export const GetAdCPCapabilitiesResponse_SupportedProtocolsValues = GetAdCPCapabilitiesRequest_ProtocolsValues;
 // --- GetBrandIdentitySuccess ---
 /** @deprecated use `GetBrandIdentityRequest_FieldsValues` — same literal set, GetBrandIdentitySuccess.available_fields duplicates the canonical export. */
 export const GetBrandIdentitySuccess_AvailableFieldsValues = GetBrandIdentityRequest_FieldsValues;

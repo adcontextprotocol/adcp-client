@@ -8,6 +8,9 @@ import { writeFileSync, readFileSync, existsSync, readdirSync } from 'fs';
 import path from 'path';
 import { isDeepStrictEqual } from 'util';
 import { relaxArrayCardinalityTypes } from './typescript-array-cardinality';
+import { codegenSchemaDocument, inlineSharedScalarRefs } from './lib/codegen-schema-document';
+import { retainedSchemaPath } from './lib/retained-schemas';
+import { schemaRefToCacheRelativePath } from './schema-cache-ref';
 
 /**
  * Generate Zod v4 schemas from TypeScript types
@@ -34,7 +37,8 @@ type SourceSchemaReader = (file: string, pointer?: string) => Record<string, unk
  * fails generation: the source moved and its mapping needs review.
  */
 function sourceSchemaAt(file: string, pointer = ''): Record<string, unknown> {
-  let node: unknown = JSON.parse(readFileSync(path.join(SOURCE_SCHEMA_CACHE_ROOT, file), 'utf8'));
+  const sourcePath = retainedSchemaPath(file, SOURCE_SCHEMA_CACHE_ROOT) ?? path.join(SOURCE_SCHEMA_CACHE_ROOT, file);
+  let node: unknown = JSON.parse(readFileSync(sourcePath, 'utf8'));
   for (const token of pointer.split('/').slice(1)) {
     const key = token.replaceAll('~1', '/').replaceAll('~0', '~');
     node = node && typeof node === 'object' ? (node as Record<string, unknown>)[key] : undefined;
@@ -1819,8 +1823,13 @@ function postProcessCompatibilityPurchaseCoordinatorInput(
   return `${content.slice(0, start)}${replacement}${content.slice(end)}`;
 }
 
-/** Restore beta.4 runtime-only membership constraints on projected legacy continuations. */
-function postProcessLegacyPurchaseContinuationResponse(content: string): string {
+/**
+ * Restore beta.4 runtime-only membership constraints on projected legacy
+ * continuations. AdCP 4.0 removed the continuation and its `products_available`
+ * outcome, so for a source without them only the remaining outcomes are
+ * constrained.
+ */
+function postProcessLegacyPurchaseContinuationResponse(content: string, hasContinuation = true): string {
   const source = ts.createSourceFile('adcp-generated-zod.ts', content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const fail = (reason: string): never => {
     throw new Error(`Could not locate the legacy_create purchase continuation response arm: ${reason}`);
@@ -1984,7 +1993,8 @@ function postProcessLegacyPurchaseContinuationResponse(content: string): string 
       targets.add(continuation);
     }
   }
-  if (targets.size === 0) return fail('missing source-owned continuation');
+  if (targets.size === 0 && hasContinuation) return fail('missing source-owned continuation');
+  if (targets.size > 0 && !hasContinuation) return fail('unexpected continuation');
   const refineArm = (arm: string) => `${arm}.superRefine((value, ctx) => {
             if (value?.kind !== "legacy_create") return;
             if (value.product_ids.length === 0) {
@@ -2015,6 +2025,7 @@ function postProcessLegacyPurchaseContinuationResponse(content: string): string 
   // ts-to-zod emits. The old lossy type produced union(...).and(object(...));
   // while the materialized discriminated type correctly produces union(...);
   // coupling this postprocessor to either suffix makes type generation fragile.
+  const continuationField = hasContinuation ? ' "purchase_continuation",' : '';
   const rootRefinement = `.superRefine((value: any, ctx) => {
     const present = (field: string): boolean => Object.prototype.hasOwnProperty.call(value, field);
     const requireNonEmptyArray = (field: "products" | "proposals"): void => {
@@ -2040,8 +2051,10 @@ function postProcessLegacyPurchaseContinuationResponse(content: string): string 
     if (value.outcome === "proposed") {
         requireNonEmptyArray("proposals");
         requireNonEmptyArray("products");
-        forbid(["reason", "suggestions", "purchase_continuation", "task_id"]);
-    } else if (value.outcome === "products_available") {
+        forbid(["reason", "suggestions",${continuationField} "task_id"]);
+    }${
+      hasContinuation
+        ? ` else if (value.outcome === "products_available") {
         requireNonEmptyArray("products");
         if (!present("purchase_continuation") || value.purchase_continuation === undefined) {
             ctx.addIssue({ code: "custom", path: ["purchase_continuation"], message: "purchase_continuation is required" });
@@ -2075,9 +2088,11 @@ function postProcessLegacyPurchaseContinuationResponse(content: string): string 
                 }
             }
         }
+    }`
+        : ''
     } else if (value.outcome === "rejected") {
         if (!present("reason")) ctx.addIssue({ code: "custom", path: ["reason"], message: "reason is required" });
-        forbid(["proposals", "products", "incomplete", "purchase_continuation", "task_id"]);
+        forbid(["proposals", "products", "incomplete",${continuationField} "task_id"]);
     }
 });`;
   const edits = [...targets].map(arm => ({
@@ -3031,7 +3046,7 @@ function sourceSchemaDocumentsById(cacheRoot: string): Record<string, unknown> {
 /** Dereference canonical schema URIs exclusively from the verified local cache. */
 async function dereferenceFromVerifiedSchemaCache(source: unknown, cacheRoot: string): Promise<any> {
   const documents = sourceSchemaDocumentsById(cacheRoot);
-  const clonedSource = structuredClone(source) as Record<string, unknown>;
+  const clonedSource = inlineSharedScalarRefs(structuredClone(source)) as Record<string, unknown>;
   if (typeof clonedSource.$id === 'string') documents[clonedSource.$id] = clonedSource;
   const cacheResolver = {
     order: 1,
@@ -3039,7 +3054,7 @@ async function dereferenceFromVerifiedSchemaCache(source: unknown, cacheRoot: st
     read: (file: { url: string }) => {
       const document = documents[file.url];
       if (!document) throw new Error(`Schema reference is absent from the verified cache: ${file.url}`);
-      return structuredClone(document);
+      return codegenSchemaDocument(schemaRefToCacheRelativePath(file.url) ?? '', structuredClone(document));
     },
   };
   return $RefParser.dereference(clonedSource, {
@@ -3704,7 +3719,8 @@ export function postProcessCanonicalPrimitiveConstraints(content: string): strin
   visitDirectory(cacheRoot);
 
   const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const constraintsFor = (schema: Record<string, unknown>): CanonicalPrimitiveConstraints => {
+  const constraintsFor = (source: Record<string, unknown>): CanonicalPrimitiveConstraints => {
+    const schema = inlineSharedScalarRefs(source) as Record<string, unknown>;
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
     const includes = (type: string): boolean => types.includes(type);
     const constraints: CanonicalPrimitiveConstraints = {};
@@ -6472,7 +6488,10 @@ async function generateZodSchemas() {
     zodSchemas = postProcessPostalCountrySystemSchema(zodSchemas);
     zodSchemas = postProcessPostalAreaValues(zodSchemas);
     zodSchemas = postProcessCompatibilityPurchaseCoordinatorInput(zodSchemas);
-    zodSchemas = postProcessLegacyPurchaseContinuationResponse(zodSchemas);
+    zodSchemas = postProcessLegacyPurchaseContinuationResponse(
+      zodSchemas,
+      Object.hasOwn(sourceSchemaAt('media-buy/request-proposals-response.json', '/properties'), 'purchase_continuation')
+    );
     const reportingStatusResponseSource = JSON.parse(
       readFileSync(
         path.join(__dirname, '../schemas/cache/latest/bundled/media-buy/get-reporting-status-response.json'),

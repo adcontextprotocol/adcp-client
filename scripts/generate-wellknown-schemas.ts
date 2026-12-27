@@ -11,7 +11,8 @@
 import { writeFileSync, readFileSync, existsSync, readdirSync, statSync } from 'fs';
 import { jsonSchemaToZod } from 'json-schema-to-zod';
 import path from 'path';
-import { resolveSchemaRefInCache } from './schema-cache-ref';
+import { resolveSchemaRefInCache, schemaRefToCacheRelativePath } from './schema-cache-ref';
+import { codegenSchemaDocument } from './lib/codegen-schema-document';
 import { removeMinItemsConstraints } from './schema-utils';
 
 const SCHEMA_CACHE_DIR = path.join(__dirname, '../schemas/cache');
@@ -73,7 +74,10 @@ function loadCachedSchema(schemaRef: string): any {
     console.warn(`  ⚠️  Schema not found: ${schemaPath}`);
     return null;
   }
-  return JSON.parse(readFileSync(schemaPath, 'utf8'));
+  return codegenSchemaDocument(
+    schemaRefToCacheRelativePath(schemaRef) ?? '',
+    JSON.parse(readFileSync(schemaPath, 'utf8'))
+  );
 }
 
 /**

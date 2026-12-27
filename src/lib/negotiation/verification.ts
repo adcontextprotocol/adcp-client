@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { MAX_JSON_DEPTH } from '../utils/json-depth';
 import { canonicalize } from '../utils/jcs';
 import { getSchemaDocumentByRef, getSchemaValidatorByRef } from '../validation/schema-loader';
-import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } from '../version';
 import { ConfigurationError } from '../errors';
 import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 import { compareProposalRefinementVersions, describeRefinementVersion, isProposalRefinementVersion } from './version';
@@ -145,7 +145,7 @@ export function verifyProposalCommercialTerms(
 
   let adcpVersion: string;
   try {
-    adcpVersion = options.adcpVersion ?? ADCP_VERSION;
+    adcpVersion = options.adcpVersion ?? DEFAULT_ADCP_VERSION;
   } catch {
     return schemaUnavailableResult();
   }
@@ -509,7 +509,7 @@ export function validateRefineProposalsResponseShape(
   validateResponseShape(
     response,
     issues,
-    options.adcpVersion ?? ADCP_VERSION,
+    options.adcpVersion ?? DEFAULT_ADCP_VERSION,
     options.adcpVersion && toReleasePrecisionVersion(options.adcpVersion)
   );
   return { ok: issues.length === 0, issues };
@@ -533,7 +533,7 @@ export function selectRefinementSchemaVersion(
   options: { adcpVersion?: string; servedAdcpVersion?: string },
   issues: ProposalVerificationIssue[]
 ): string | undefined {
-  const configured = options.adcpVersion ?? ADCP_VERSION;
+  const configured = options.adcpVersion ?? DEFAULT_ADCP_VERSION;
   const configuredWire = toReleasePrecisionVersion(configured);
   if (!isProposalRefinementVersion(configuredWire)) {
     shape(

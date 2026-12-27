@@ -7,7 +7,7 @@ const {
   MediaBuyDeliveryReportSchema,
   GetMediaBuyDeliveryResponseSchema,
 } = require('../../dist/lib/schemas');
-const { ADCP_VERSION } = require('../../dist/lib');
+const { ADCP_VERSION, DEFAULT_ADCP_VERSION } = require('../../dist/lib');
 const releases = ['3.0', '3.1', '3.2', ADCP_VERSION];
 
 function report(overrides = {}) {
@@ -361,9 +361,9 @@ test('artifact schema configuration failures also preserve the signed delivery n
   t.after(() => fs.rmSync(emptyRoot, { recursive: true, force: true }));
   fs.writeFileSync(
     path.join(emptyRoot, 'preflight.json'),
-    JSON.stringify({ $id: `/schemas/${ADCP_VERSION}/core/preflight.json`, type: 'object' })
+    JSON.stringify({ $id: `/schemas/${DEFAULT_ADCP_VERSION}/core/preflight.json`, type: 'object' })
   );
-  const failed = await withExternalSchemaRoot(ADCP_VERSION, emptyRoot, () =>
+  const failed = await withExternalSchemaRoot(DEFAULT_ADCP_VERSION, emptyRoot, () =>
     receiver.client.verifyAndParseWebhook(options)
   );
   assert.equal(failed.code, 'webhook_verification_unavailable');

@@ -44,7 +44,7 @@ import {
 } from './postgres-task-registry';
 import { sanitizeTaskResultForWire, type ScopedTaskRef, type TaskRegistry, type TaskStatus } from './task-registry';
 import { projectBoundTaskResultForRelease } from './task-result-release';
-import { ADCP_VERSION } from '../../../version';
+import { DEFAULT_ADCP_VERSION } from '../../../version';
 import {
   findPlatformIdMismatch,
   projectPlatformIdsForRelease,
@@ -609,7 +609,7 @@ export function createPostgresTaskSettlementCoordinator(
       // (AdCP 3.3 and later: both names; below 3.3: seller_id).
       webhookResult = projectPlatformIdsForRelease(
         result,
-        clonedPush.servedAdcpVersion ?? resultAdcpVersion ?? ADCP_VERSION
+        clonedPush.servedAdcpVersion ?? resultAdcpVersion ?? DEFAULT_ADCP_VERSION
       );
     }
 

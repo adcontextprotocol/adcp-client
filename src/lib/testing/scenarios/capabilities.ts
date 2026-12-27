@@ -23,6 +23,7 @@ import {
   type AdcpProtocol,
 } from '../../utils/capabilities';
 import type { GetAdCPCapabilitiesResponse } from '../../types/tools.generated';
+import type { Adcp3MajorVersions } from '../../types/adcp-3x-fields';
 
 /**
  * Test: Capability Discovery
@@ -144,7 +145,14 @@ function validateCapabilitiesResponse(
   const steps: TestStepResult[] = [];
 
   // Check for required fields
-  const hasAdcp = response.adcp && Array.isArray(response.adcp.major_versions);
+  // AdCP 3 requires `major_versions`; AdCP 4 removed it and requires `supported_versions`.
+  const majorVersions =
+    (response.adcp as (typeof response.adcp & Adcp3MajorVersions) | undefined)?.major_versions ??
+    parseCapabilitiesResponse(response).majorVersions;
+  const hasAdcp =
+    response.adcp !== undefined &&
+    (Array.isArray((response.adcp as Adcp3MajorVersions).major_versions) ||
+      Array.isArray(response.adcp.supported_versions));
   const hasProtocols = Array.isArray(response.supported_protocols);
 
   steps.push({
@@ -153,21 +161,20 @@ function validateCapabilitiesResponse(
     duration_ms: 0,
     details:
       hasAdcp && hasProtocols
-        ? 'Response has required fields (adcp.major_versions, supported_protocols)'
-        : `Missing fields: ${!hasAdcp ? 'adcp.major_versions' : ''} ${!hasProtocols ? 'supported_protocols' : ''}`,
+        ? 'Response has required fields (adcp version declaration, supported_protocols)'
+        : `Missing fields: ${!hasAdcp ? 'adcp.supported_versions (adcp.major_versions in AdCP 3)' : ''} ${!hasProtocols ? 'supported_protocols' : ''}`,
   });
 
   // Check for v3 version
   if (hasAdcp) {
-    const majorVersions = response.adcp.major_versions;
-    const hasV3 = majorVersions.includes(3);
+    const hasV3 = majorVersions.some(major => major >= 3);
 
     steps.push({
       step: 'Check v3 support',
       passed: true, // Not a failure if v2 only, just informational
       duration_ms: 0,
       details: hasV3
-        ? `Agent supports v3 (versions: ${majorVersions.join(', ')})`
+        ? `Agent supports v3 or later (versions: ${majorVersions.join(', ')})`
         : `Agent is v2 only (versions: ${majorVersions.join(', ')})`,
     });
   }

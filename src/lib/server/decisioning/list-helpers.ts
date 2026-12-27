@@ -19,6 +19,7 @@
 
 import type { ListCreativesRequest, ListCreativesResponse, PaginationResponse } from '../../types/tools.generated';
 import type { ServerPayload } from '../../types/server-payload';
+import type { Adcp3FormatIds } from '../../types/adcp-3x-fields';
 import type {
   CanonicalListCreativesRequest,
   CanonicalListCreativesResponse,
@@ -106,9 +107,8 @@ function buildListCreativesResponseBase(
     if (Array.isArray(filters.concept_ids) && filters.concept_ids.length) filtersApplied.push('concept_ids');
     if (
       includeLegacyFormatFilter &&
-      'format_ids' in filters &&
-      Array.isArray(filters.format_ids) &&
-      filters.format_ids.length > 0
+      Array.isArray((filters as Adcp3FormatIds).format_ids) &&
+      (filters as Adcp3FormatIds).format_ids!.length > 0
     ) {
       filtersApplied.push('format_ids');
     }

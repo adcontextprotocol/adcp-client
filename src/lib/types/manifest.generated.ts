@@ -1,8 +1,8 @@
-// AUTO-GENERATED FROM schemas/cache/3.3.0/manifest.json — DO NOT EDIT.
+// AUTO-GENERATED FROM schemas/cache/4.0.0-beta.1/manifest.json — DO NOT EDIT.
 // Run `npm run generate-manifest-derived` to regenerate.
 
 /**
- * Manifest-derived constants for AdCP 3.3.0.
+ * Manifest-derived constants for AdCP 4.0.0-beta.1.
  *
  * Single source of truth for tool↔protocol grouping, error-code metadata
  * (description + recovery + suggestion), and specialism→required-tools
@@ -12,8 +12,8 @@
  * previously lived in `src/lib/utils/capabilities.ts` and
  * `src/lib/types/error-codes.ts`.
  *
- * Source: `schemas/cache/3.3.0/manifest.json` (adcp_version: 3.3.0, generated_at:
- * 2026-12-03T16:47:02.349Z). Re-run `npm run sync-schemas` then
+ * Source: `schemas/cache/4.0.0-beta.1/manifest.json` (adcp_version: 4.0.0-beta.1, generated_at:
+ * 2026-12-25T18:41:03.758Z). Re-run `npm run sync-schemas` then
  * `npm run generate-manifest-derived` to refresh after a spec bump.
  */
 

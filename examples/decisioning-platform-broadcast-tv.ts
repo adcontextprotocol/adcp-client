@@ -37,7 +37,7 @@ import {
   type GetProductsHandlerResult,
   type SyncCreativesRow,
 } from '@adcp/sdk/server';
-import type { CreateMediaBuyRequest, GetProductsRequest, UpdateMediaBuyRequest } from '@adcp/sdk';
+import type { Adcp3DeliveryTotals, CreateMediaBuyRequest, GetProductsRequest, UpdateMediaBuyRequest } from '@adcp/sdk';
 import type {
   CreateMediaBuySuccess,
   UpdateMediaBuySuccess,
@@ -267,9 +267,12 @@ export class BroadcastTvSeller implements DecisioningPlatform<BroadcastTvConfig,
         })
       ),
 
-    getMediaBuyDelivery: async (filter: GetMediaBuyDeliveryRequest): Promise<GetMediaBuyDeliveryResponse> => {
+    getMediaBuyDelivery: async (
+      filter: GetMediaBuyDeliveryRequest
+    ): Promise<GetMediaBuyDeliveryResponse & Adcp3DeliveryTotals> => {
       return {
         status: 'completed' as const,
+        // AdCP 3.0 and 3.1 callers require the response-wide currency.
         currency: 'USD',
         reporting_period: {
           start: filter.start_date ?? '2026-04-01',

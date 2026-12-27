@@ -8,7 +8,7 @@ import {
   getSchemaValidatorByRef,
   withServedValidationVersion,
 } from '../../validation/schema-loader';
-import { ADCP_VERSION } from '../../version';
+import { DEFAULT_ADCP_VERSION } from '../../version';
 import { SECRET_KEY_PATTERN } from '../../utils/redact-secrets';
 import { MAX_JSON_DEPTH } from '../../utils/json-depth';
 import { canonicalizeAgentUrl } from '../../discovery/resolve-agent-properties';
@@ -204,7 +204,7 @@ export function resolveCreativeBuildProbe(
   );
 }
 
-function captureRequestSchemas(adcpVersion?: string) {
+function captureRequestSchemas(adcpVersion: string = DEFAULT_ADCP_VERSION) {
   return {
     request: getSchemaDocumentByRef('media-buy/build-creative-request.json', adcpVersion)?.schema,
     validateManifest: getSchemaValidatorByRef('core/creative-manifest.json', adcpVersion),
@@ -221,7 +221,7 @@ export function prepareCreativeBuildProbe(
   adcpVersion?: string
 ): CreativeBuildProbeResolution {
   const requestSchemas = captureRequestSchemas(adcpVersion);
-  return withServedValidationVersion(capabilities, adcpVersion ?? ADCP_VERSION, catalogVersion =>
+  return withServedValidationVersion(capabilities, adcpVersion ?? DEFAULT_ADCP_VERSION, catalogVersion =>
     resolveCreativeBuildProbeWithSchemas(
       at(capabilities, 'creative'),
       spec,

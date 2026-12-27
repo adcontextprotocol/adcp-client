@@ -17,6 +17,9 @@ const compatibleMatch = versionSource.match(/export const COMPATIBLE_ADCP_VERSIO
 if (!compatibleMatch) throw new Error('Unable to read COMPATIBLE_ADCP_VERSIONS from src/lib/version.ts');
 const compatibleVersions = [...compatibleMatch[1].matchAll(/'([^']+)'/g)].map(match => match[1]);
 
+const defaultVersion = versionSource.match(/export const DEFAULT_ADCP_VERSION: string = '([^']+)';/)?.[1];
+if (!defaultVersion) throw new Error('Unable to read DEFAULT_ADCP_VERSION from src/lib/version.ts');
+
 const integrity = `registry-derived after publication; run \`npm view ${pkg.name}@${pkg.version} dist.integrity\``;
 
 const requiredPeers = Object.entries(pkg.peerDependencies ?? {})
@@ -46,7 +49,8 @@ pin using \`ADCP_VERSION\` inside that tarball.
 | Checkout \`package.json\` version | \`${pkg.name}@${pkg.version}\` |
 | npm integrity | ${integrity} |
 | Node.js runtime | \`${pkg.engines?.node ?? 'not declared'}\` |
-| Default AdCP wire release | \`${pkg.adcp_version}\` |
+| Default AdCP wire release | \`${defaultVersion}\` |
+| AdCP release the types are generated from | \`${pkg.adcp_version}\` |
 | Maintained wire releases | ${compatibleVersions.map(version => `\`${version}\``).join(', ')} |
 | Canonical migration notes | [SDK 15 OAuth](./migration-oauth-issuer-bindings.md), [issuer-binding and storage](./guides/OAUTH-ISSUER-BINDING.md); historical [13.x → 14](./migration-13-to-14.md) |
 
@@ -85,11 +89,11 @@ the authored tool schema.
 ESM example:
 
 \`\`\`ts
-import { ADCP_VERSION } from '@adcp/sdk';
+import { DEFAULT_ADCP_VERSION } from '@adcp/sdk';
 import { getCanonicalToolValidator } from '@adcp/sdk/schemas';
 
 const validate = getCanonicalToolValidator('get_reporting_status', 'sync', {
-  adcpVersion: ADCP_VERSION,
+  adcpVersion: DEFAULT_ADCP_VERSION,
 });
 if (!validate) throw new Error('Requested protocol schema is unavailable');
 
@@ -110,10 +114,10 @@ console.error(validate.errors); // all collected normative violations
 CommonJS uses the same packed-artifact export:
 
 \`\`\`js
-const { ADCP_VERSION } = require('@adcp/sdk');
+const { DEFAULT_ADCP_VERSION } = require('@adcp/sdk');
 const { getCanonicalToolValidator } = require('@adcp/sdk/schemas');
 const validate = getCanonicalToolValidator('get_reporting_status', 'sync', {
-  adcpVersion: ADCP_VERSION,
+  adcpVersion: DEFAULT_ADCP_VERSION,
 });
 if (!validate) throw new Error('Requested protocol schema is unavailable');
 if (validate({ status: 'completed', view: 'summary' })) {

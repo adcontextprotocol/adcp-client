@@ -5,7 +5,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 
-import { ADCP_VERSION, AgentClient, type AgentConfig } from '@adcp/sdk';
+import { DEFAULT_ADCP_VERSION, AgentClient, type AgentConfig } from '@adcp/sdk';
 import {
   WholesaleFeedSync,
   WholesaleFeedWebhookNotificationError,
@@ -148,7 +148,7 @@ async function main(): Promise<void> {
       protocol: optionalProtocol(process.env.ADCP_SELLER_PROTOCOL),
       auth_token: process.env.ADCP_AUTH_TOKEN,
     },
-    { adcpVersion: ADCP_VERSION }
+    { adcpVersion: DEFAULT_ADCP_VERSION }
   );
 
   const mirror = new WholesaleFeedSync({

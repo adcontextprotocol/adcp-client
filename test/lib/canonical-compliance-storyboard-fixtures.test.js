@@ -3,7 +3,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
-const { ADCP_VERSION } = require('@adcp/sdk');
+const { DEFAULT_ADCP_VERSION } = require('@adcp/sdk');
 
 const {
   loadCanonicalPrincipalStoryboard,
@@ -66,12 +66,12 @@ function assertCanonicalPackagedFixture({
   assert.equal(Object.isFrozen(fixtureSetProvenance.files[fixtureName]), true);
   assert.equal(
     fixtureSetProvenance.protocol_version,
-    ADCP_VERSION,
-    'canonical fixture provenance must select the primary compliance cache shipped with this SDK'
+    DEFAULT_ADCP_VERSION,
+    'canonical fixture provenance must select the compliance cache this SDK grades against by default'
   );
-  assert.equal(fixtureSetProvenance.protocol_version, '3.3.0');
-  assert.equal(fixtureSetProvenance.source_commit, '77d5bcd58053111abd44e5911a1222bd677c0d9b');
-  assert.equal(fixtureSetProvenance.bundle_sha256, '4592b26a4467ea7609aee29f4fd6427b6072db49f57accc87db13c386296aa89');
+  assert.equal(fixtureSetProvenance.protocol_version, '3.3.7');
+  assert.equal(fixtureSetProvenance.source_commit, 'd84c335409645435673729604128385bc3051a2e');
+  assert.equal(fixtureSetProvenance.bundle_sha256, '33ae73c3fa3d8b4ca6534cd5809edbd33c77006ebdae31106fe750fd2cef40f1');
 }
 
 test('packaged consumers receive the exact canonical universal/principal storyboard', () => {

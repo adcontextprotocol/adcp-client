@@ -297,11 +297,13 @@ Check library and protocol versions:
 import {
   LIBRARY_VERSION,
   ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   isCompatibleWith
 } from '@adcp/sdk';
 
 console.log(`Library: ${LIBRARY_VERSION}`);
-console.log(`AdCP Protocol: ${ADCP_VERSION}`);
+console.log(`AdCP release the types describe: ${ADCP_VERSION}`);
+console.log(`AdCP release spoken by default: ${DEFAULT_ADCP_VERSION}`);
 
 if (isCompatibleWith('2.4.0')) {
   console.log('Compatible with AdCP 2.4.0');

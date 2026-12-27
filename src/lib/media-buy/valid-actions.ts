@@ -6,14 +6,13 @@
  * builders get the right shape by default.
  */
 
-import type { MediaBuyStatus, CanceledBy, Package } from '../types/core.generated';
-import type { CreateMediaBuySuccess } from '../types/tools.generated';
+import type { MediaBuyStatus, MediaBuyValidAction, CanceledBy, Package } from '../types/core.generated';
 
 /**
  * Actions a buyer can perform on a media buy.
  * Derived from the generated schema to stay in sync automatically.
  */
-export type ValidAction = NonNullable<CreateMediaBuySuccess['valid_actions']>[number];
+export type ValidAction = MediaBuyValidAction;
 
 /**
  * Returns the default set of valid buyer actions for a given media buy status.

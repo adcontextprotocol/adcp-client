@@ -13,7 +13,7 @@ const { TOOL_INPUT_SHAPE, toMcpResponse } = require('../../dist/lib/server/test-
 const { getComplianceStoryboardById } = require('../../dist/lib/testing/storyboard/index.js');
 const { runStoryboard } = require('../../dist/lib/testing/storyboard/runner.js');
 
-const ADCP_VERSION = '3.3.0';
+const ADCP_VERSION = '3.3.7';
 const WIRE_VERSION = '3.3';
 const STORYBOARD_ID = 'media_buy_seller/compact_product_lifecycle';
 const ACCOUNT = {

@@ -26,7 +26,7 @@ import {
   CreateMediaBuyRequestSchema,
   GetMediaBuyDeliveryRequestSchema,
 } from '@adcp/sdk/schemas';
-import type { LegacyProduct } from '@adcp/sdk';
+import type { Adcp3MajorVersions, LegacyProduct } from '@adcp/sdk';
 import type { ServerPayload } from '@adcp/sdk/server';
 import type { GetAdCPCapabilitiesResponse } from '@adcp/sdk/types';
 
@@ -131,7 +131,7 @@ function createAgentServer() {
     const limited = checkRateLimit();
     if (limited) return limited;
 
-    const capabilities: ServerPayload<GetAdCPCapabilitiesResponse> = {
+    const capabilities: ServerPayload<GetAdCPCapabilitiesResponse> & { adcp: Adcp3MajorVersions } = {
       adcp: { major_versions: [3], idempotency: { supported: true, replay_ttl_seconds: 86400 } },
       supported_protocols: ['media_buy'],
       media_buy: {

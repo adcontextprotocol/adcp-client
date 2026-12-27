@@ -15,7 +15,7 @@ import {
 } from '../../../signing';
 import { ssrfSafeFetch } from '../../../net/ssrf-fetch';
 import { requestSigningEncodingForVersion } from '../../../signing/content-digest';
-import { ADCP_VERSION } from '../../../version';
+import { DEFAULT_ADCP_VERSION } from '../../../version';
 import type { SignerGradeReport, SignerGradeStep } from './types';
 
 export interface GradeSignerOptions {
@@ -76,7 +76,7 @@ export interface GradeSignerOptions {
 export async function gradeSigner(options: GradeSignerOptions): Promise<SignerGradeReport> {
   const start = Date.now();
   const operation = options.operation ?? 'create_media_buy';
-  const adcpVersion = options.adcpVersion ?? ADCP_VERSION;
+  const adcpVersion = options.adcpVersion ?? DEFAULT_ADCP_VERSION;
   const coversContentDigest = options.coversContentDigest ?? 'required';
   const sampleUrl = new URL(`/adcp/${operation}`, options.agentUrl).toString();
   const sampleBody = JSON.stringify({ probe: 'adcp-signer-grade', operation });

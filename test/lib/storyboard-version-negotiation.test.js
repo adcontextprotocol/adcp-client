@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
+const { ADCP_VERSION, DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 
 const CURRENT_PRERELEASE_VERSION = ADCP_VERSION;
 const CURRENT_IS_PRERELEASE = CURRENT_PRERELEASE_VERSION.includes('-');
@@ -509,7 +509,8 @@ describe('storyboard runner AdCP version negotiation', () => {
       },
       'get_adcp_capabilities',
       {},
-      { adcpVersion: CURRENT_PRERELEASE_VERSION, versionEnvelope: 'major-only' }
+      // `adcp_major_version` is an AdCP 3 field; a 4.x envelope never carries it.
+      { adcpVersion: DEFAULT_ADCP_VERSION, versionEnvelope: 'major-only' }
     );
 
     assert.strictEqual(captured.adcp_major_version, 3);
@@ -691,7 +692,7 @@ describe('storyboard runner AdCP version negotiation', () => {
       err => {
         assert.ok(err instanceof CapabilityResolutionError);
         assert.strictEqual(err.code, 'unsupported_adcp_version');
-        assert.strictEqual(err.complianceVersion, ADCP_VERSION);
+        assert.strictEqual(err.complianceVersion, DEFAULT_ADCP_VERSION);
         assert.deepStrictEqual(err.supportedVersions, ['3.0']);
         assert.ok(Object.isFrozen(err.supportedVersions));
         sellerSupportedVersions.push('9.9');

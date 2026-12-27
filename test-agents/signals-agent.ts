@@ -4,7 +4,7 @@
  */
 
 import { createAdcpServer, serve, adcpError } from '@adcp/sdk/server/legacy/v5';
-import type { GetSignalsResponse } from '@adcp/sdk';
+import type { Adcp3MaxResults, GetSignalsResponse } from '@adcp/sdk';
 
 type Signal = NonNullable<GetSignalsResponse['signals']>[number];
 type CatalogSignal = Signal & { pricing_options: NonNullable<Signal['pricing_options']> };
@@ -95,8 +95,10 @@ serve(() =>
         }
 
         // Limit
-        if (params.max_results) {
-          results = results.slice(0, params.max_results);
+        // AdCP 3 buyers may send the top-level form, which 4.0 removed.
+        const maxResults = params.pagination?.max_results ?? (params as Adcp3MaxResults).max_results;
+        if (maxResults) {
+          results = results.slice(0, maxResults);
         }
 
         return { status: 'completed' as const, signals: results, sandbox: true };

@@ -11,7 +11,7 @@ const path = require('path');
 
 const { comply, formatComplianceResultsJSON } = require('../../dist/lib/testing/compliance/index.js');
 const { registerAssertion } = require('../../dist/lib/testing/storyboard/assertions.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 
 function writeTimeoutComplianceCache() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'adcp-comply-timeout-'));
@@ -20,7 +20,7 @@ function writeTimeoutComplianceCache() {
     path.join(dir, 'index.json'),
     JSON.stringify(
       {
-        adcp_version: ADCP_VERSION,
+        adcp_version: DEFAULT_ADCP_VERSION,
         generated_at: new Date().toISOString(),
         universal: ['slow-timeout-one', 'slow-timeout-two'],
         protocols: [],
@@ -66,7 +66,7 @@ function writeAssertionFailureComplianceCache() {
   fs.writeFileSync(
     path.join(dir, 'index.json'),
     JSON.stringify({
-      adcp_version: ADCP_VERSION,
+      adcp_version: DEFAULT_ADCP_VERSION,
       generated_at: new Date().toISOString(),
       universal: ['assertion-only-failure'],
       protocols: [],
@@ -114,7 +114,7 @@ function writeSpecialismDependencyComplianceCache(options = {}) {
   fs.writeFileSync(
     path.join(dir, 'index.json'),
     JSON.stringify({
-      adcp_version: ADCP_VERSION,
+      adcp_version: DEFAULT_ADCP_VERSION,
       generated_at: new Date().toISOString(),
       universal: [],
       protocols: [{ id: 'media-buy', title: 'Media buy', has_baseline: true, path: 'protocols/media-buy' }],
@@ -217,8 +217,8 @@ async function startTimeoutAgent(options = {}) {
         options.capabilitiesResponse ?? {
           adcp: {
             major_versions: [3],
-            supported_versions: [ADCP_VERSION],
-            build_version: ADCP_VERSION,
+            supported_versions: [DEFAULT_ADCP_VERSION],
+            build_version: DEFAULT_ADCP_VERSION,
             idempotency: { supported: false },
           },
           supported_protocols: ['brand'],
@@ -408,8 +408,8 @@ describe('comply() timeout_ms option', () => {
       capabilitiesResponse: {
         adcp: {
           major_versions: [3],
-          supported_versions: [ADCP_VERSION],
-          build_version: ADCP_VERSION,
+          supported_versions: [DEFAULT_ADCP_VERSION],
+          build_version: DEFAULT_ADCP_VERSION,
           idempotency: { supported: false },
         },
         supported_protocols: [],
@@ -446,8 +446,8 @@ describe('comply() timeout_ms option', () => {
       capabilitiesResponse: {
         adcp: {
           major_versions: [3],
-          supported_versions: [ADCP_VERSION],
-          build_version: ADCP_VERSION,
+          supported_versions: [DEFAULT_ADCP_VERSION],
+          build_version: DEFAULT_ADCP_VERSION,
           idempotency: { supported: false },
         },
         supported_protocols: ['media_buy'],
@@ -481,8 +481,8 @@ describe('comply() timeout_ms option', () => {
       capabilitiesResponse: {
         adcp: {
           major_versions: [3],
-          supported_versions: [ADCP_VERSION],
-          build_version: ADCP_VERSION,
+          supported_versions: [DEFAULT_ADCP_VERSION],
+          build_version: DEFAULT_ADCP_VERSION,
           idempotency: { supported: false },
         },
         supported_protocols: ['media_buy'],
@@ -512,8 +512,8 @@ describe('comply() timeout_ms option', () => {
       capabilitiesResponse: {
         adcp: {
           major_versions: [3],
-          supported_versions: [ADCP_VERSION],
-          build_version: ADCP_VERSION,
+          supported_versions: [DEFAULT_ADCP_VERSION],
+          build_version: DEFAULT_ADCP_VERSION,
           idempotency: { supported: false },
         },
         supported_protocols: ['media_buy'],
@@ -547,8 +547,8 @@ describe('comply() timeout_ms option', () => {
       capabilitiesResponse: {
         adcp: {
           major_versions: [3],
-          supported_versions: [ADCP_VERSION],
-          build_version: ADCP_VERSION,
+          supported_versions: [DEFAULT_ADCP_VERSION],
+          build_version: DEFAULT_ADCP_VERSION,
           idempotency: { supported: false },
         },
         supported_protocols: ['media_buy'],

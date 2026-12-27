@@ -6,6 +6,8 @@ import path from 'path';
 import ts from 'typescript';
 import { injectJsdocConstraints, removeArrayLengthConstraints } from './schema-utils';
 import { resolveSchemaRefInCache, schemaRefToCacheRelativePath } from './schema-cache-ref';
+import { assertSharedScalarsMatch, codegenSchemaDocument } from './lib/codegen-schema-document';
+import { retainedSchemaPath, retainedSchemas } from './lib/retained-schemas';
 import { relaxArrayCardinalityTypes } from './typescript-array-cardinality';
 
 // Write file only if content differs (excluding timestamp)
@@ -401,7 +403,7 @@ function loadCachedSchema(schemaRef: string): any {
       throw new Error(`Schema not found in cache for ref: ${schemaRef}`);
     }
 
-    let schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
+    let schema = codegenSchemaDocument(relativePath, JSON.parse(readFileSync(schemaPath, 'utf8')));
 
     // Apply deprecated field/enum removal based on schema name
     // Extract schema name from path: core/format.json -> Format
@@ -449,7 +451,10 @@ function loadRawCachedSchema(cacheDir: string, schemaRef: string): any {
     if (!schemaPath || !existsSync(schemaPath)) {
       throw new Error(`Schema not found in verified cache for ref: ${schemaRef}`);
     }
-    return JSON.parse(readFileSync(schemaPath, 'utf8'));
+    return codegenSchemaDocument(
+      schemaRefToCacheRelativePath(schemaRef) ?? '',
+      JSON.parse(readFileSync(schemaPath, 'utf8'))
+    );
   } catch (error) {
     unresolvedVerifiedSchemaRefs.add(schemaRef);
     throw error;
@@ -1219,9 +1224,12 @@ export function codegenRefResolvers(refResolver: any, readTargetingInput = loadC
         // referenced document just as we normalize direct compilation roots.
         // Keep minItems here so the accepted constraints remain non-empty.
         // Runtime validation still reads the untouched verified schema.
-        return schemaRefToCacheRelativePath(file.url) === 'core/demographic-targeting-intent.json'
-          ? enforceStrictSchema(schema)
-          : schema;
+        const relativePath = schemaRefToCacheRelativePath(file.url);
+        if (relativePath === 'core/demographic-targeting-intent.json') return enforceStrictSchema(schema);
+        // Responses reach the product by reference, so relax it here too.
+        if (relativePath === 'core/product.json')
+          return makeFieldsOptional(schema, BACKWARD_COMPAT_OPTIONAL_FIELDS.Product!);
+        return schema;
       },
     },
     targetingInput: {
@@ -1976,6 +1984,11 @@ const BACKWARD_COMPAT_OPTIONAL_FIELDS: Record<string, string[]> = {
     'total_budget', // media_buys[].total_budget - new in v3
     'approval_status', // media_buys[].packages[].creative_approvals[].approval_status - new in v3
   ],
+  // AdCP 4.0 requires these; a 3.x seller may send named formats only, and
+  // declares `major_versions` instead of `supported_versions`. The client still
+  // reads 3.x sellers through these types.
+  Product: ['format_options'],
+  GetAdcpCapabilitiesResponse: ['supported_versions'],
 };
 
 // Deprecated schemas that should be excluded entirely
@@ -3272,7 +3285,7 @@ function widenReportedOutcomeErrorIndexSignature(typeDefinitions: string): strin
 }
 
 const POSTAL_AREA_SUPPORT_INDEX_TYPE =
-  "('zip' | 'zip_plus_four' | 'outward' | 'full' | 'fsa' | 'plz' | 'code_postal' | 'postcode' | 'cep' | 'pin' | 'postal_code' | 'custom')[]";
+  "('zip' | 'zip_plus_four' | 'outward' | 'full' | 'fsa' | 'plz' | 'code_postal' | 'postcode' | 'cep' | 'pin' | 'pc4' | 'postal_code' | 'custom')[]";
 
 /**
  * AdCP 3.1.0-rc.10 models PostalAreaSupport with explicit country keys and
@@ -4568,7 +4581,8 @@ async function compileGapSchemas(
   // Preparation is deliberately synchronous and ordered. Each schema is read exactly
   // once so title-based dedupe and compile preprocessing share the same document.
   const compileInputs: GapSchemaCompileInput[] = [];
-  for (const relPath of discoverSchemaFiles(schemaDirectory).sort()) {
+  const retained = dependencies.discoverSchemaFiles === undefined ? retainedSchemas(schemaDirectory) : [];
+  for (const relPath of [...discoverSchemaFiles(schemaDirectory), ...retained].sort()) {
     // Skip top-level aggregation files
     if (!relPath.includes('/') && skipFiles.has(relPath)) continue;
 
@@ -4596,7 +4610,10 @@ async function compileGapSchemas(
     // duplicate. Tracked: adcp-client#1271.
     try {
       // Read once: title-based filtering and preprocessing use this same document.
-      let schema = readSchema(path.join(schemaDirectory, relPath));
+      let schema = codegenSchemaDocument(
+        relPath,
+        readSchema(retainedSchemaPath(relPath, schemaDirectory) ?? path.join(schemaDirectory, relPath))
+      );
       const titleDerivedTypeName = typeof schema.title === 'string' ? schema.title.replace(/[^A-Za-z0-9]/g, '') : '';
       const typeName = titleDerivedTypeName || pathDerivedTypeName;
 
@@ -4685,6 +4702,10 @@ async function compileGapSchemas(
 
 async function generateTypes() {
   unresolvedVerifiedSchemaRefs.clear();
+  assertSharedScalarsMatch(relativePath => {
+    const schemaPath = path.join(LATEST_CACHE_DIR, relativePath);
+    return existsSync(schemaPath) ? JSON.parse(readFileSync(schemaPath, 'utf8')) : undefined;
+  });
   console.log('🔄 Generating AdCP types and fluent API...');
 
   // Check if schemas are cached

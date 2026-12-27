@@ -10,7 +10,7 @@ const { createAdcpServerFromPlatform } = require('../dist/lib/server/decisioning
 const { createInMemoryTaskRegistry } = require('../dist/lib/server/decisioning/runtime/task-registry');
 const { createIdempotencyStore, memoryBackend } = require('../dist/lib/server/idempotency');
 const { downgradeResponse, projectResponseForRelease } = require('../dist/lib/adapters/version/index.js');
-const { ADCP_VERSION } = require('../dist/lib/version');
+const { DEFAULT_ADCP_VERSION } = require('../dist/lib/version');
 const {
   projectTaskResultForRelease,
   projectBoundTaskResultForRelease,
@@ -198,7 +198,7 @@ describe('sync rows through createAdcpServerFromPlatform', () => {
       const server = platformServer({
         audiences: () => [audienceRow(handlerIds)],
         eventSources: () => [eventRow(handlerIds)],
-        supportedVersions: ['3.2', ADCP_VERSION],
+        supportedVersions: ['3.2', DEFAULT_ADCP_VERSION],
       });
       const aud = await call(server, 'sync_audiences', audienceArgs());
       assertOk(aud);
@@ -295,14 +295,14 @@ describe('version adapter and stored task results', () => {
     const { data } = downgradeResponse(
       'sync_audiences',
       { audiences: [{ audience_id: 'a', action: 'created', platform_id: 'p' }] },
-      { fromVersion: ADCP_VERSION, toVersion: '3.2' }
+      { fromVersion: DEFAULT_ADCP_VERSION, toVersion: '3.2' }
     );
     assert.strictEqual(data.audiences[0].seller_id, 'p');
     assert.strictEqual('platform_id' in data.audiences[0], false);
     const { data: ev } = downgradeResponse(
       'sync_event_sources',
       { event_sources: [{ event_source_id: 'e', action: 'created', platform_id: 'p', seller_id: 'p' }] },
-      { fromVersion: ADCP_VERSION, toVersion: '3.2' }
+      { fromVersion: DEFAULT_ADCP_VERSION, toVersion: '3.2' }
     );
     assert.deepStrictEqual(ev.event_sources[0], { event_source_id: 'e', action: 'created', seller_id: 'p' });
   });
@@ -311,8 +311,8 @@ describe('version adapter and stored task results', () => {
     const out = projectResponseForRelease(
       'sync_audiences',
       { audiences: [{ audience_id: 'a', action: 'created', platform_id: 'p', seller_id: 'p' }] },
-      ADCP_VERSION,
-      ADCP_VERSION
+      DEFAULT_ADCP_VERSION,
+      DEFAULT_ADCP_VERSION
     );
     assert.strictEqual(out.audiences[0].platform_id, 'p');
     assert.strictEqual(out.audiences[0].seller_id, 'p');
@@ -325,7 +325,7 @@ describe('version adapter and stored task results', () => {
     const server = platformServer({
       audiences: () => [],
       eventSources: () => [],
-      supportedVersions: ['3.2', ADCP_VERSION],
+      supportedVersions: ['3.2', DEFAULT_ADCP_VERSION],
       taskRegistry: registry,
     });
     return { server, taskId: ref.taskId };
@@ -353,15 +353,15 @@ describe('egress projection of stored and cached results', () => {
 
   it('projectTaskResultForRelease: both names at the pin, seller_id only at 3.2', () => {
     const atPin = projectTaskResultForRelease('sync_audiences', single, {
-      fromVersion: ADCP_VERSION,
-      toVersion: ADCP_VERSION,
+      fromVersion: DEFAULT_ADCP_VERSION,
+      toVersion: DEFAULT_ADCP_VERSION,
     });
     assert.strictEqual(atPin.data.audiences[0].platform_id, 'p');
     assert.strictEqual(atPin.data.audiences[0].seller_id, 'p');
     const platformOnly = projectTaskResultForRelease(
       'sync_event_sources',
       { event_sources: [{ event_source_id: 'e', action: 'created', platform_id: 'p' }] },
-      { fromVersion: ADCP_VERSION, toVersion: '3.2' }
+      { fromVersion: DEFAULT_ADCP_VERSION, toVersion: '3.2' }
     );
     assert.deepStrictEqual(platformOnly.data.event_sources[0], {
       event_source_id: 'e',
@@ -372,15 +372,20 @@ describe('egress projection of stored and cached results', () => {
       'create_media_buy',
       { audiences: [{ platform_id: 'x' }] },
       {
-        fromVersion: ADCP_VERSION,
-        toVersion: ADCP_VERSION,
+        fromVersion: DEFAULT_ADCP_VERSION,
+        toVersion: DEFAULT_ADCP_VERSION,
       }
     );
     assert.deepStrictEqual(other.data, { audiences: [{ platform_id: 'x' }] });
   });
 
   it('projectBoundTaskResultForRelease: projects names even when versions are equal', () => {
-    const atPin = projectBoundTaskResultForRelease('sync_audiences', single, ADCP_VERSION, ADCP_VERSION);
+    const atPin = projectBoundTaskResultForRelease(
+      'sync_audiences',
+      single,
+      DEFAULT_ADCP_VERSION,
+      DEFAULT_ADCP_VERSION
+    );
     assert.deepStrictEqual(atPin.audiences[0], {
       audience_id: 'a',
       action: 'created',
@@ -395,7 +400,10 @@ describe('egress projection of stored and cached results', () => {
     );
     assert.deepStrictEqual(at32.audiences[0], { audience_id: 'a', action: 'created', seller_id: 'p' });
     const other = { audiences: [{ platform_id: 'x' }] };
-    assert.strictEqual(projectBoundTaskResultForRelease('get_products', other, ADCP_VERSION, ADCP_VERSION), other);
+    assert.strictEqual(
+      projectBoundTaskResultForRelease('get_products', other, DEFAULT_ADCP_VERSION, DEFAULT_ADCP_VERSION),
+      other
+    );
   });
 
   async function storedServer(stored) {
@@ -405,7 +413,7 @@ describe('egress projection of stored and cached results', () => {
     const server = platformServer({
       audiences: () => [],
       eventSources: () => [],
-      supportedVersions: ['3.2', ADCP_VERSION],
+      supportedVersions: ['3.2', DEFAULT_ADCP_VERSION],
       taskRegistry: registry,
     });
     return { server, taskId: ref.taskId, registry, ref };

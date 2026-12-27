@@ -80,7 +80,13 @@ import {
   type SyncAccountsResultRow,
 } from '@adcp/sdk/server';
 import { buildGAMLikeRecipe, type GAMLikeRecipe } from '@adcp/sdk/mock-server';
-import type { CanonicalProduct, CreateMediaBuyRequest, GetProductsRequest, UpdateMediaBuyRequest } from '@adcp/sdk';
+import type {
+  Adcp3DeliveryTotals,
+  CanonicalProduct,
+  CreateMediaBuyRequest,
+  GetProductsRequest,
+  UpdateMediaBuyRequest,
+} from '@adcp/sdk';
 import { toCanonicalFormatOptionsWithRoutes, type V2ProductFormatDeclaration } from '@adcp/sdk/v2/projection';
 import type {
   CreateMediaBuySuccess,
@@ -1231,7 +1237,10 @@ class SalesGuaranteedAdapter implements DecisioningPlatform<Record<string, never
       return rows;
     },
 
-    getMediaBuyDelivery: async (req: GetMediaBuyDeliveryRequest, ctx): Promise<GetMediaBuyDeliveryPayload> => {
+    getMediaBuyDelivery: async (
+      req: GetMediaBuyDeliveryRequest,
+      ctx
+    ): Promise<GetMediaBuyDeliveryPayload & Adcp3DeliveryTotals> => {
       const networkCode = ctx.account.ctx_metadata.network_code;
       const ids = req.media_buy_ids ?? [];
       const deliveries = await Promise.all(ids.map(id => upstream.getDelivery(networkCode, id)));
@@ -1264,6 +1273,7 @@ class SalesGuaranteedAdapter implements DecisioningPlatform<Record<string, never
 
       return {
         reporting_period: { start: earliest, end: latest },
+        // AdCP 3 only: 3.0 and 3.1 callers require `currency`.
         currency,
         aggregated_totals: {
           impressions: aggregateImpressions,

@@ -97,6 +97,7 @@ import type {
   GetRightsResponse,
   GetRightsSuccess,
 } from '../types/core.generated';
+import type { Adcp3AggregatedTotals } from '../types/adcp-3x-fields';
 import { mergeSeedProduct } from '../testing/seed-merge';
 
 /**
@@ -185,11 +186,11 @@ export type SeededRight = GetRightsSuccess['rights'][number];
 export type SeededSiOffering = SIGetOfferingResponse;
 
 /**
- * The shape of `GetMediaBuyDeliveryResponse.aggregated_totals` (optional on the
- * wire — recomputed by the bridge from the merged delivery array per the
- * documented policy).
+ * The shape of the AdCP 3 `get_media_buy_delivery` `aggregated_totals`
+ * (optional on the wire — recomputed by the bridge from the merged delivery
+ * array per the documented policy). AdCP 4.0 removed the block.
  */
-type AggregatedTotals = NonNullable<GetMediaBuyDeliveryResponse['aggregated_totals']>;
+type AggregatedTotals = Adcp3AggregatedTotals;
 
 /**
  * Context passed to {@link TestControllerBridge.getSeededProducts}.
@@ -1074,10 +1075,13 @@ export function mergeSeededMediaBuyDeliveryIntoResponse(
   const retained = handlerDeliveries.filter(d => !seededIds.has(d?.media_buy_id));
   const final = [...retained, ...seeded];
 
-  const merged: GetMediaBuyDeliveryResponse = {
+  const merged: GetMediaBuyDeliveryResponse & { aggregated_totals: AggregatedTotals } = {
     ...response,
     media_buy_deliveries: final,
-    aggregated_totals: recomputeAggregatedTotals(final, response.aggregated_totals),
+    aggregated_totals: recomputeAggregatedTotals(
+      final,
+      (response as { aggregated_totals?: AggregatedTotals }).aggregated_totals
+    ),
   };
   if ((response as { sandbox?: unknown }).sandbox !== false) {
     (merged as { sandbox?: boolean }).sandbox = true;

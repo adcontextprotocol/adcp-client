@@ -10,7 +10,7 @@ const { executeWebhookAssertionStep } = require(path.join(dist, 'lib/testing/sto
 const { createWebhookReceiver } = require(path.join(dist, 'lib/testing/storyboard/webhook-receiver.js'));
 const { createRunnerVariables } = require(path.join(dist, 'lib/testing/storyboard/context.js'));
 const { getSchemaDocumentByRef, withExternalSchemaRoot } = require(path.join(dist, 'lib/validation/schema-loader.js'));
-const { ADCP_VERSION } = require(path.join(dist, 'lib/version.js'));
+const { ADCP_VERSION, DEFAULT_ADCP_VERSION } = require(path.join(dist, 'lib/version.js'));
 
 const schemaRef = 'core/mcp-webhook-payload.json';
 const envelope = (task_type, result) => ({
@@ -166,7 +166,11 @@ test('a same-version external fixture cannot share the bundled validator cache o
 test('no selected version preserves the SDK default and sequential runs do not change it', async () => {
   assert.equal((await grade(legacy(), { adcpVersion: '3.0' })).passed, true);
   assert.equal((await grade(legacy(), { adcpVersion: ADCP_VERSION })).passed, false);
+  assert.equal((await grade(legacy(), { adcpVersion: DEFAULT_ADCP_VERSION })).passed, false);
   const result = await grade(current());
   assert.equal(result.passed, true, JSON.stringify(result.validations));
-  assert.equal(result.validations.find(check => check.schema_id).schema_id, `/schemas/${ADCP_VERSION}/${schemaRef}`);
+  assert.equal(
+    result.validations.find(check => check.schema_id).schema_id,
+    `/schemas/${DEFAULT_ADCP_VERSION}/${schemaRef}`
+  );
 });

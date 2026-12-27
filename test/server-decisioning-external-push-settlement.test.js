@@ -430,10 +430,10 @@ describe('external push settlement with PostgreSQL', { skip: !DATABASE_URL && 'D
   });
 
   describe('release projection of bound settlement webhooks (DR-0024)', () => {
-    const { ADCP_VERSION, toReleasePrecisionVersion } = require('../dist/lib/version');
+    const { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../dist/lib/version');
     const { projectToolPayload } = require('../dist/lib/adapters/version');
     const { validateResponse } = require('../dist/lib/validation/schema-validator');
-    const SERVED = toReleasePrecisionVersion(ADCP_VERSION);
+    const SERVED = toReleasePrecisionVersion(DEFAULT_ADCP_VERSION);
     const BUYER_REASON = { code: 'X', message: 'y' };
     const COLLECTION_LISTS = [{ agent_url: 'https://g.example', list_id: 'l' }];
     const COMPLETED = () => ({
@@ -458,7 +458,7 @@ describe('external push settlement with PostgreSQL', { skip: !DATABASE_URL && 'D
       const [post] = await deliverPending(coordinator);
       assert.strictEqual(post.body.status, 'completed');
       assert.strictEqual(post.body.result.packages[0].targeting_overlay?.collection_lists, undefined);
-      const { dropped } = projectToolPayload('create_media_buy', 'sync', post.body.result, ADCP_VERSION, '3.2');
+      const { dropped } = projectToolPayload('create_media_buy', 'sync', post.body.result, DEFAULT_ADCP_VERSION, '3.2');
       assert.deepStrictEqual(dropped, []);
       const validated = validateResponse('create_media_buy', post.body.result, '3.2');
       assert.strictEqual(validated.valid, true, JSON.stringify(validated.issues));

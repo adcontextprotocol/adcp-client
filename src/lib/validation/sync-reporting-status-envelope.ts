@@ -1,4 +1,4 @@
-import { ADCP_VERSION } from '../version';
+import { DEFAULT_ADCP_VERSION } from '../version';
 import { MAX_JSON_DEPTH } from '../utils/json-depth';
 import {
   REPORTING_CONSUMER_STATUS_BATCH_MAX_BYTES,
@@ -17,7 +17,7 @@ const MAX_JSON_NODES = 10_000;
  */
 export function validateSyncReportingStatusEnvelope(
   payload: unknown,
-  version: Parameters<typeof validateRequest>[2] = ADCP_VERSION
+  version: Parameters<typeof validateRequest>[2] = DEFAULT_ADCP_VERSION
 ): ReturnType<typeof validateRequest> {
   const validateEnvelope = (value: unknown): ReturnType<typeof validateRequest> => {
     const outcome = validateRequest('sync_reporting_status', value, version);

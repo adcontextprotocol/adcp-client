@@ -8,6 +8,7 @@ const assert = require('node:assert');
 
 const {
   ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   ADCP_MAJOR_VERSION,
   SingleAgentClient,
   AgentClient,
@@ -33,9 +34,9 @@ const TEST_AGENT = {
 
 describe('adcpVersion constructor option', () => {
   describe('SingleAgentClient', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const client = new SingleAgentClient(TEST_AGENT);
-      assert.strictEqual(client.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(client.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -45,9 +46,9 @@ describe('adcpVersion constructor option', () => {
   });
 
   describe('AgentClient', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const client = new AgentClient(TEST_AGENT);
-      assert.strictEqual(client.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(client.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -57,9 +58,9 @@ describe('adcpVersion constructor option', () => {
   });
 
   describe('ADCPMultiAgentClient', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const client = new ADCPMultiAgentClient([TEST_AGENT]);
-      assert.strictEqual(client.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(client.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -69,9 +70,9 @@ describe('adcpVersion constructor option', () => {
   });
 
   describe('createAdcpServer', () => {
-    test('defaults to ADCP_VERSION when not provided', () => {
+    test('defaults to DEFAULT_ADCP_VERSION when not provided', () => {
       const server = createAdcpServer({ name: 'test-server', version: '1.0.0' });
-      assert.strictEqual(server.getAdcpVersion(), ADCP_VERSION);
+      assert.strictEqual(server.getAdcpVersion(), DEFAULT_ADCP_VERSION);
     });
 
     test('returns the configured value when provided', () => {
@@ -95,7 +96,7 @@ describe('adcpVersion constructor option', () => {
 
   describe('parseAdcpMajorVersion', () => {
     test('extracts major from semver', () => {
-      assert.strictEqual(parseAdcpMajorVersion(ADCP_VERSION), 3);
+      assert.strictEqual(parseAdcpMajorVersion(ADCP_VERSION), 4);
       assert.strictEqual(parseAdcpMajorVersion('3.0.0'), 3);
       assert.strictEqual(parseAdcpMajorVersion('4.0.0'), 4);
     });
@@ -113,7 +114,7 @@ describe('adcpVersion constructor option', () => {
 
   describe('resolveAdcpVersion validation', () => {
     test('returns the default when undefined', () => {
-      assert.strictEqual(resolveAdcpVersion(undefined), ADCP_VERSION);
+      assert.strictEqual(resolveAdcpVersion(undefined), DEFAULT_ADCP_VERSION);
     });
 
     test('accepts pins that resolve to a bundled version', () => {
@@ -122,7 +123,7 @@ describe('adcpVersion constructor option', () => {
       // deliberately rejects its moving prerelease-family alias.
       assert.strictEqual(resolveAdcpVersion(ADCP_VERSION), ADCP_VERSION);
       assert.strictEqual(resolveAdcpVersion(ADCP_RELEASE_PRECISION), ADCP_RELEASE_PRECISION);
-      if (/^3\.(?:2|3)\.0-/.test(ADCP_VERSION)) {
+      if (/^(?:3\.(?:2|3)|4\.0)\.0-/.test(ADCP_VERSION)) {
         assert.throws(() => resolveAdcpVersion(ADCP_PRERELEASE_FAMILY), /moving prerelease-family alias/);
       } else {
         assert.strictEqual(resolveAdcpVersion(ADCP_PRERELEASE_FAMILY), ADCP_PRERELEASE_FAMILY);
@@ -135,7 +136,7 @@ describe('adcpVersion constructor option', () => {
 
       assert.ok(getCompatibleVersions().includes(ADCP_RELEASE_PRECISION));
       assert.strictEqual(isCompatibleWith(ADCP_RELEASE_PRECISION), true);
-      if (/^3\.(?:2|3)\.0-/.test(ADCP_VERSION)) {
+      if (/^(?:3\.(?:2|3)|4\.0)\.0-/.test(ADCP_VERSION)) {
         assert.ok(!getCompatibleVersions().includes(ADCP_PRERELEASE_FAMILY));
         assert.strictEqual(isCompatibleWith(ADCP_PRERELEASE_FAMILY), false);
         assert.strictEqual(isAdcpVersionSupported(ADCP_VERSION, [ADCP_PRERELEASE_FAMILY]), false);
@@ -146,7 +147,7 @@ describe('adcpVersion constructor option', () => {
     });
 
     test('server capabilities reject the moving prerelease-family alias', () => {
-      if (!/^3\.(?:2|3)\.0-/.test(ADCP_VERSION)) return;
+      if (!/^(?:3\.(?:2|3)|4\.0)\.0-/.test(ADCP_VERSION)) return;
       assert.throws(
         () =>
           createAdcpServer({

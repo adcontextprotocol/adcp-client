@@ -7,11 +7,11 @@ type AssignedPackage = NonNullable<Assignments['assigned_packages']>[number];
 declare const assignment: AssignedPackage;
 
 const packageId: string = assignment.package_id;
-const assignedDate: string = assignment.assigned_date;
+const assignedAt: string = assignment.assigned_at;
 const mediaBuyId: string | undefined = assignment.media_buy_id;
 const approvalStatus: CreativeApprovalStatus | undefined = assignment.approval_status;
 const rejectionReason: string | undefined = assignment.rejection_reason;
 const approvalScopes: AssignedPackage['approval_scopes'] = assignment.approval_scopes;
 const indicators: AssignedPackage['indicators'] = assignment.indicators;
 
-void [packageId, assignedDate, mediaBuyId, approvalStatus, rejectionReason, approvalScopes, indicators];
+void [packageId, assignedAt, mediaBuyId, approvalStatus, rejectionReason, approvalScopes, indicators];

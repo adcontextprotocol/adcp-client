@@ -59,11 +59,17 @@ export const SLOW_NODE_TESTS = new Set([
   // reason; this one was simply missed.
   'test/lib/conformance-integration.test.js',
   'test/lib/conformance-seeder.test.js',
+  // Grades answers sampled from the response schemas of every maintained 3.x
+  // release. ~33s standing alone, most of it compiling four schema bundles.
+  'test/lib/grader-release-schema.test.js',
   // Loads the complete handler/schema surface across several live agent flows.
   // It can exceed the default 4 GiB heap when co-hosted with another schema-
   // heavy file, while remaining stable in the single-concurrency slow lane.
   'test/lib/handler-controlled-flow.test.js',
   'test/lib/media-buy-lifecycle-release-gate.test.js',
+  // Runs 1,904 payloads through the SDK for each of four releases. ~25s
+  // standing alone.
+  'test/lib/peer-wire.test.js',
   // Full-day PT5M seller coverage and 300-period pagination exceed the fast
   // lane's 60s file limit when run alongside other schema-heavy tests.
   'test/lib/reliable-reporting-service.test.js',

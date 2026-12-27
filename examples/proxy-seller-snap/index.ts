@@ -36,6 +36,7 @@ import {
   type TestControllerBridge,
 } from '@adcp/sdk/server';
 import { createComplyController } from '@adcp/sdk/testing';
+import type { Adcp3FormatIds } from '@adcp/sdk';
 import type { AccountReference, GetProductsResponse, PropertyList } from '@adcp/sdk/types';
 
 type ValidationMode = 'strict' | 'warn' | 'off';
@@ -193,7 +194,7 @@ function makeSnapBridge(sessionStore: InMemorySnapSessionStore): TestControllerB
         available_metrics: ['impressions', 'clicks', 'spend'],
         date_range_support: 'date_range',
       },
-    },
+    } as Partial<Product> & Adcp3FormatIds,
   });
 }
 
@@ -291,8 +292,8 @@ export function createProxySellerSnapServer(options: CreateProxySellerSnapServer
               name: typeof fixture['name'] === 'string' ? fixture['name'] : `Seeded Snap creative ${creative_id}`,
               format_id: { agent_url: PUBLIC_AGENT_URL, id: 'snap-single-image' },
               status: readCreativeStatus(fixture['status']),
-              created_date: new Date().toISOString(),
-              updated_date: new Date().toISOString(),
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
             } as SeededCreative,
           ];
         },

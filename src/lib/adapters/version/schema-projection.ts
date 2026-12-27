@@ -38,6 +38,13 @@ export interface ProjectionDrop {
 export interface ProjectionResult<T = unknown> {
   value: T;
   dropped: ProjectionDrop[];
+  /** Values replaced by the older one they supersede, as `path=value`. */
+  renamed?: Array<{ from: string; to: string }>;
+}
+
+interface ProjectionReport {
+  dropped: ProjectionDrop[];
+  renamed: Array<{ from: string; to: string }>;
 }
 
 const OMIT = Symbol('omit');
@@ -271,7 +278,7 @@ function project(
   source: SchemaNode[],
   target: SchemaNode[],
   path: string,
-  dropped: ProjectionDrop[],
+  report: ProjectionReport,
   depth: number,
   protectedKeys: ReadonlySet<string> = NO_PROTECTED_KEYS
 ): unknown {
@@ -287,7 +294,7 @@ function project(
     !sourceExpansions.some(e => e.unmatchedVariant) &&
     path !== ''
   ) {
-    dropped.push({ path, kind: 'variant' });
+    report.dropped.push({ path, kind: 'variant' });
     return OMIT;
   }
 
@@ -302,8 +309,11 @@ function project(
       // A replacement for a deprecated value goes to an older release as the
       // original it supersedes (`pass` for `passed`, adcontextprotocol/adcp#8915).
       const original = supersededOriginal(sourceNodes, value);
-      if (original !== undefined && targetAllowed.some(allowed => Object.is(allowed, original))) return original;
-      dropped.push({ path, kind: 'enum_value' });
+      if (original !== undefined && targetAllowed.some(allowed => Object.is(allowed, original))) {
+        report.renamed.push({ from: `${path}=${String(value)}`, to: `${path}=${original}` });
+        return original;
+      }
+      report.dropped.push({ path, kind: 'enum_value' });
       return OMIT;
     }
     return value;
@@ -316,7 +326,7 @@ function project(
     let changed = false;
     const items: unknown[] = [];
     value.forEach((item, index) => {
-      const projected = project(item, sourceItems, targetItems, `${path}[${index}]`, dropped, depth + 1);
+      const projected = project(item, sourceItems, targetItems, `${path}[${index}]`, report, depth + 1);
       if (projected !== item) changed = true;
       if (projected !== OMIT) items.push(projected);
     });
@@ -344,7 +354,7 @@ function project(
       continue;
     }
     if (sourceIndex.declares && targetIndex.declares && schemasForKey(sourceIndex, key) && !targetSchemas) {
-      dropped.push({ path: entryPath, kind: 'field' });
+      report.dropped.push({ path: entryPath, kind: 'field' });
       changed = true;
       continue;
     }
@@ -352,7 +362,7 @@ function project(
       out[key] = entry;
       continue;
     }
-    const projected = project(entry, sourceSchemas, targetSchemas, entryPath, dropped, depth + 1);
+    const projected = project(entry, sourceSchemas, targetSchemas, entryPath, report, depth + 1);
     if (projected === OMIT) {
       changed = true;
       continue;
@@ -390,9 +400,86 @@ export function projectToolPayload<T>(
   const source = toolRoot(toolName, direction, fromVersion);
   const target = toolRoot(toolName, direction, toVersion);
   if (!source || !target || !isObject(payload)) return { value: payload, dropped: [] };
-  const dropped: ProjectionDrop[] = [];
-  const projected = project(payload, [source], [target], '', dropped, 0, envelopeKeys(toVersion));
-  return { value: (projected === OMIT ? payload : projected) as T, dropped };
+  const report: ProjectionReport = { dropped: [], renamed: [] };
+  const projected = project(payload, [source], [target], '', report, 0, envelopeKeys(toVersion));
+  return { value: (projected === OMIT ? payload : projected) as T, ...report };
+}
+
+interface StringMapping {
+  /** Cheap test for the strings of interest, so most payloads never touch a schema. */
+  matches(value: string): boolean;
+  /** Whether a schema that applies to the string declares it. */
+  declared(schema: Record<string, unknown>): boolean;
+  map(path: string, value: string): string;
+}
+
+/**
+ * Copy-on-write: replace the strings of a tool payload that the release's
+ * schema declares a certain way. Returns the original reference when nothing
+ * changes.
+ */
+export function mapPayloadStrings<T>(
+  toolName: string,
+  direction: Direction,
+  payload: T,
+  version: string,
+  mapping: StringMapping
+): T {
+  if (!isObject(payload) || !containsString(payload, mapping.matches)) return payload;
+  const root = toolRoot(toolName, direction, version);
+  return root ? (mapStrings(payload, [root], '', mapping, 0) as T) : payload;
+}
+
+function containsString(value: unknown, matches: (value: string) => boolean, seen = new WeakSet<object>()): boolean {
+  if (typeof value === 'string') return matches(value);
+  if (value === null || typeof value !== 'object' || seen.has(value)) return false;
+  seen.add(value);
+  return ownEntries(value).some(([, entry]) => containsString(entry, matches, seen));
+}
+
+/** Own enumerable data properties, read without running a getter or an iterator. */
+function ownEntries(value: object): Array<[string, unknown]> {
+  const entries: Array<[string, unknown]> = [];
+  for (const key of Object.keys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor && 'value' in descriptor) entries.push([key, descriptor.value]);
+  }
+  return entries;
+}
+
+function mapStrings(
+  value: unknown,
+  schemas: SchemaNode[],
+  path: string,
+  mapping: StringMapping,
+  depth: number
+): unknown {
+  if (depth > MAX_DEPTH || schemas.length === 0) return value;
+  if (typeof value === 'string' && !mapping.matches(value)) return value;
+  if (value === null || (typeof value !== 'object' && typeof value !== 'string')) return value;
+  const nodes = schemas.flatMap(node => expand(node, value, depth).nodes);
+  if (typeof value === 'string') {
+    return nodes.some(node => mapping.declared(node.schema)) ? mapping.map(path, value) : value;
+  }
+  if (Array.isArray(value)) {
+    const items = nodes.map(node => child(node, node.schema.items)).filter((n): n is SchemaNode => !!n);
+    let changed = false;
+    const mapped = ownEntries(value).map(([index, item]) => {
+      const next = mapStrings(item, items, `${path}[${index}]`, mapping, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    // An array with a getter or a hole is left as is.
+    return changed && mapped.length === value.length ? mapped : value;
+  }
+  const index = indexProperties(nodes);
+  let out = value as Record<string, unknown>;
+  for (const [key, entry] of ownEntries(value)) {
+    const entrySchemas = schemasForKey(index, key) ?? index.additional;
+    const mapped = mapStrings(entry, entrySchemas, joinPath(path, key), mapping, depth + 1);
+    if (mapped !== entry) out = { ...out, [key]: mapped };
+  }
+  return out;
 }
 
 function refRoot(schemaRef: string, version: string): SchemaNode | undefined {
@@ -423,9 +510,9 @@ export function projectSchemaPayload<T>(
   const source = refRoot(schemaRef, fromVersion);
   const target = refRoot(schemaRef, toVersion);
   if (!source || !target || !isObject(payload)) return { value: payload, dropped: [] };
-  const dropped: ProjectionDrop[] = [];
-  const projected = project(payload, [source], [target], '', dropped, 0);
-  return { value: (projected === OMIT ? payload : projected) as T, dropped };
+  const report: ProjectionReport = { dropped: [], renamed: [] };
+  const projected = project(payload, [source], [target], '', report, 0);
+  return { value: (projected === OMIT ? payload : projected) as T, ...report };
 }
 
 function typesObject(schema: Schema): boolean {

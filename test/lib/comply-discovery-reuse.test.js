@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { generateKeyPairSync } = require('node:crypto');
 const { comply } = require('../../dist/lib/testing/compliance');
-const { ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version');
+const { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version');
 const {
   createTestClient,
   getOrCreateClientResolution,
@@ -23,7 +23,7 @@ function writeCache() {
   fs.writeFileSync(
     path.join(dir, 'index.json'),
     JSON.stringify({
-      adcp_version: ADCP_VERSION,
+      adcp_version: DEFAULT_ADCP_VERSION,
       universal: ['first', 'second', 'third'],
       protocols: [],
       specialisms: [],
@@ -146,11 +146,11 @@ async function startAgent(name) {
             // does not echo it is re-probed at the pin (#3765). An echoed
             // response composes the envelope, so it carries `status` too.
             status: 'completed',
-            adcp_version: toReleasePrecisionVersion(ADCP_VERSION),
+            adcp_version: toReleasePrecisionVersion(DEFAULT_ADCP_VERSION),
             adcp: {
               major_versions: [3],
-              supported_versions: [toReleasePrecisionVersion(ADCP_VERSION)],
-              build_version: ADCP_VERSION,
+              supported_versions: [toReleasePrecisionVersion(DEFAULT_ADCP_VERSION)],
+              build_version: DEFAULT_ADCP_VERSION,
               idempotency: { supported: state.idempotency, ...(state.idempotency && { replay_ttl_seconds: 3600 }) },
             },
             supported_protocols: rpc.params.arguments?.protocols ?? ['media_buy'],
@@ -243,7 +243,7 @@ describe('comply() discovery reuse', () => {
   });
 
   test('release-precision versions reuse discovery across storyboards', async () => {
-    assertPassed(await run({ adcpVersion: toReleasePrecisionVersion(ADCP_VERSION) }));
+    assertPassed(await run({ adcpVersion: toReleasePrecisionVersion(DEFAULT_ADCP_VERSION) }));
     assertDiscovery(agent, 1);
   });
 
@@ -287,7 +287,7 @@ describe('comply() discovery reuse', () => {
           if (sb.id === 'second') {
             const { client, reusedShared } = getOrCreateClientResolution(agent.url, {
               protocol: 'mcp',
-              adcpVersion: ADCP_VERSION,
+              adcpVersion: DEFAULT_ADCP_VERSION,
               versionEnvelope: 'auto',
               auth: { type: 'bearer', token: 'owner' },
               test_session_id: 'invalidation-run',
@@ -312,7 +312,7 @@ describe('comply() discovery reuse', () => {
   test('version and header changes each discover their own client context', async () => {
     const options = {
       protocol: 'mcp',
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       versionEnvelope: 'auto',
       auth: { type: 'bearer', token: 'owner' },
       test_session_id: 'scope-boundaries',
@@ -403,7 +403,7 @@ describe('comply() discovery reuse', () => {
             agent.state.idempotency = true;
             const { client } = getOrCreateClientResolution(agent.url, {
               protocol: 'mcp',
-              adcpVersion: ADCP_VERSION,
+              adcpVersion: DEFAULT_ADCP_VERSION,
               versionEnvelope: 'auto',
               auth: { type: 'bearer', token: 'owner' },
               test_session_id: 'refresh-profile',
@@ -478,7 +478,7 @@ describe('comply() discovery reuse', () => {
             agent.state.idempotency = true;
             const { client } = getOrCreateClientResolution(agent.url, {
               protocol: 'mcp',
-              adcpVersion: ADCP_VERSION,
+              adcpVersion: DEFAULT_ADCP_VERSION,
               versionEnvelope: 'auto',
               auth: { type: 'bearer', token: 'owner' },
               test_session_id: 'root-refresh',
@@ -636,14 +636,14 @@ describe('comply() discovery reuse', () => {
           const client = createTestClient(agent.url);
           const discovered = await getOrDiscoverProfile(client, {});
           assert.equal(discovered.step.passed, false);
-          seedAuthRejectedTestClientProfile(client, discovered.profile, ADCP_VERSION);
+          seedAuthRejectedTestClientProfile(client, discovered.profile, DEFAULT_ADCP_VERSION);
           const complianceRoot = path.resolve('compliance/cache/latest');
           const storyboard = loadStoryboardFile(path.join(complianceRoot, 'universal/security.yaml'));
           const result = await runStoryboard(agent.url, storyboard, {
             allow_http: true,
             complianceDir: complianceRoot,
             protocol: 'mcp',
-            adcpVersion: ADCP_VERSION,
+            adcpVersion: DEFAULT_ADCP_VERSION,
             _client: client,
             _profile: discovered.profile,
             agentTools: [],
@@ -655,7 +655,7 @@ describe('comply() discovery reuse', () => {
           assert.ok(result.phases.flatMap(phase => phase.steps).every(step => step.step_id !== 'discovery_failed'));
           const kitClient = getOrCreateClientResolution(agent.url, {
             protocol: 'mcp',
-            adcpVersion: ADCP_VERSION,
+            adcpVersion: DEFAULT_ADCP_VERSION,
             versionEnvelope: 'auto',
             auth: { type: 'bearer', token: 'demo-acme-outdoor-v1' },
           });
@@ -774,7 +774,7 @@ describe('comply() discovery reuse', () => {
                     data: {
                       adcp: {
                         major_versions: [3],
-                        supported_versions: [toReleasePrecisionVersion(ADCP_VERSION)],
+                        supported_versions: [toReleasePrecisionVersion(DEFAULT_ADCP_VERSION)],
                         idempotency: { supported: false },
                       },
                       supported_protocols: ['media_buy'],

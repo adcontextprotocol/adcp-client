@@ -5,6 +5,7 @@ const path = require('node:path');
 
 const {
   ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   COMPATIBLE_ADCP_VERSIONS,
   LIBRARY_VERSION,
   VERSION_INFO,
@@ -24,9 +25,12 @@ test('AdCP semver pins normalize to release-precision wire values', () => {
   assert.equal(toReleasePrecisionVersion('3.1-beta.7'), '3.1-beta.7');
 });
 
-test('3.3 GA pin retains stable 3.2 aliases and advertises no prerelease', () => {
-  assert.equal(ADCP_VERSION, '3.3.0');
-  assert.equal(toReleasePrecisionVersion(ADCP_VERSION), '3.3');
+test('the 4.0 beta pin retains every stable 3.x alias and advertises only its own prerelease', () => {
+  assert.equal(ADCP_VERSION, '4.0.0-beta.1');
+  assert.equal(toReleasePrecisionVersion(ADCP_VERSION), '4.0-beta.1');
+  // A client or server that chose no release falls back to the last 3.3 GA.
+  assert.equal(DEFAULT_ADCP_VERSION, '3.3.7');
+  assert.ok(COMPATIBLE_ADCP_VERSIONS.includes(DEFAULT_ADCP_VERSION));
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.0.25'));
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.1.18'));
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.1.24'));
@@ -47,7 +51,7 @@ test('3.3 GA pin retains stable 3.2 aliases and advertises no prerelease', () =>
   assert.ok(!COMPATIBLE_ADCP_VERSIONS.includes('3.2-beta'));
   assert.deepEqual(
     COMPATIBLE_ADCP_VERSIONS.filter(version => /-(?:beta|rc)/.test(version)),
-    []
+    ['4.0.0-beta.1', '4.0-beta.1']
   );
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.3.0'));
   assert.ok(COMPATIBLE_ADCP_VERSIONS.includes('3.3'));

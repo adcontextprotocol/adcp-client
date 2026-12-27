@@ -1,4 +1,4 @@
-const { ADCP_VERSION, COMPATIBLE_ADCP_VERSIONS, toReleasePrecisionVersion } = require('../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION, COMPATIBLE_ADCP_VERSIONS, toReleasePrecisionVersion } = require('../dist/lib/version.js');
 const {
   responseSchemaComposesEnvelope,
   registerExternalSchemaRoot,
@@ -2631,7 +2631,7 @@ describe('createAdcpServer', () => {
     // The served release's published schema decides. A release that composes
     // `core/protocol-envelope.json` (3.3 once the pinned bundle carries it)
     // requires `status`; 3.2.x publishes these arms without it.
-    const pinComposesEnvelope = responseSchemaComposesEnvelope('list_products', ADCP_VERSION);
+    const pinComposesEnvelope = responseSchemaComposesEnvelope('list_products', DEFAULT_ADCP_VERSION);
 
     it('emits decline_proposals status exactly when the pinned release composes the envelope (#3481)', async () => {
       const response = await callToolRaw(declineServer(), 'decline_proposals', declineParams, declineExtras);
@@ -4076,7 +4076,7 @@ describe('createAdcpServer', () => {
       assert.strictEqual(status.task_type, 'sync_creatives');
       assert.strictEqual(status.protocol, 'media-buy');
       assert.strictEqual(status.has_webhook, true);
-      assert.strictEqual(status.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(status.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
       assert.deepStrictEqual(status.result, { creatives: [{ creative_id: 'cr_1' }] });
       assert.deepStrictEqual(status.context, { trace_id: 'trace_1' });
 
@@ -4126,7 +4126,7 @@ describe('createAdcpServer', () => {
       assert.strictEqual(listed.tasks[0].task_type, 'sync_creatives');
       assert.strictEqual(listed.tasks[0].has_webhook, true);
       assert.strictEqual(listed.pagination.total_count, 1);
-      assert.strictEqual(listed.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(listed.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
 
       const buyerTwoList = await callTool(
         server,
@@ -4140,7 +4140,7 @@ describe('createAdcpServer', () => {
       const badCursor = await callToolRaw(server, 'list_tasks', { pagination: { cursor: 'not-a-number' } }, buyerOne);
       assert.strictEqual(badCursor.isError, true);
       assert.strictEqual(badCursor.structuredContent.adcp_error.code, 'INVALID_REQUEST');
-      assert.strictEqual(badCursor.structuredContent.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(badCursor.structuredContent.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
 
       const opaqueTaskId = 'opaque_' + 'x'.repeat(160);
       const opaque = await taskRegistry.create({
@@ -4649,12 +4649,12 @@ describe('createAdcpServer', () => {
       const status = await callToolRaw(server, 'get_task_status', { task_id: owned.taskId }, extra);
       assert.strictEqual(status.isError, true);
       assert.strictEqual(status.structuredContent.adcp_error.code, 'PERMISSION_DENIED');
-      assert.strictEqual(status.structuredContent.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(status.structuredContent.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
 
       const listed = await callToolRaw(server, 'list_tasks', {}, extra);
       assert.strictEqual(listed.isError, true);
       assert.strictEqual(listed.structuredContent.adcp_error.code, 'PERMISSION_DENIED');
-      assert.strictEqual(listed.structuredContent.adcp_version, toReleasePrecisionVersion(ADCP_VERSION));
+      assert.strictEqual(listed.structuredContent.adcp_version, toReleasePrecisionVersion(DEFAULT_ADCP_VERSION));
 
       const contextLeak = await callToolRaw(
         server,

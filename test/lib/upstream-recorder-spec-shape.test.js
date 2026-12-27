@@ -35,6 +35,7 @@ const COMPLY_RESPONSE_SCHEMA = require(
 );
 const CONTEXT_SCHEMA = require(path.resolve(__dirname, '../../schemas/cache', ADCP_VERSION, 'core/context.json'));
 const EXT_SCHEMA = require(path.resolve(__dirname, '../../schemas/cache', ADCP_VERSION, 'core/ext.json'));
+const TIMESTAMP_SCHEMA = require(path.resolve(__dirname, '../../schemas/cache', ADCP_VERSION, 'core/timestamp.json'));
 const UPSTREAM_TRAFFIC_SUCCESS_SCHEMA = COMPLY_RESPONSE_SCHEMA.oneOf.find(
   branch => branch.title === 'UpstreamTrafficSuccess'
 );
@@ -48,6 +49,7 @@ const ajv = new Ajv({ strict: false, allErrors: true });
 addFormats(ajv);
 ajv.addSchema(CONTEXT_SCHEMA);
 ajv.addSchema(EXT_SCHEMA);
+ajv.addSchema(TIMESTAMP_SCHEMA);
 const validateRecordedCall = ajv.compile(RECORDED_CALL_SCHEMA);
 const validateUpstreamTrafficSuccess = ajv.compile(UPSTREAM_TRAFFIC_SUCCESS_SCHEMA);
 

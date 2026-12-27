@@ -4,7 +4,7 @@ const { toWireSyncAccountRow } = require('../../dist/lib/server/decisioning/acco
 const { syncAccountsResponse } = require('../../dist/lib/server/responses.js');
 const { getSchemaValidatorByRef } = require('../../dist/lib/schemas');
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { ADCP_VERSION, DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
 const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/idempotency');
 
@@ -105,7 +105,7 @@ test('projector and raw response builder strip all destination staging data and 
   assert.deepEqual(row, before, 'projection must not modify the stored account or its write-only data');
 });
 
-for (const version of ['3.2', ADCP_VERSION.replace(/^(\d+\.\d+)\.\d+/, '$1')]) {
+for (const version of ['3.2', ...[DEFAULT_ADCP_VERSION, ADCP_VERSION].map(toReleasePrecisionVersion)]) {
   for (const preview of [false, true]) {
     for (const kind of ['platform', 'direct']) {
       test(`${version}: ${kind} sync_accounts preserves identity on initial response and replay (preview: ${preview})`, async t => {
@@ -121,6 +121,8 @@ for (const version of ['3.2', ADCP_VERSION.replace(/^(\d+\.\d+)\.\d+/, '$1')]) {
           idempotency: createIdempotencyStore({ backend: memoryBackend({ sweepIntervalMs: 0 }), ttlSeconds: 86400 }),
           resolveIdempotencyPrincipal: () => 'trusted-test-buyer',
           validation: { requests: 'strict', responses: 'strict' },
+          // A prerelease is served only to a host that opts in.
+          ...(version === toReleasePrecisionVersion(ADCP_VERSION) && { adcpVersion: ADCP_VERSION }),
         };
         const server =
           kind === 'direct'

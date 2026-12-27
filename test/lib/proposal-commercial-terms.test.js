@@ -6,7 +6,7 @@ const os = require('node:os');
 const { build } = require('esbuild');
 const { verifyProposalCommercialTerms: verify, proposalTermsDigest } = require('@adcp/sdk/negotiation/verification');
 const { withExternalSchemaRoot, toReleasePrecisionWire } = require('../../dist/lib/validation/schema-loader.js');
-const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { DEFAULT_ADCP_VERSION } = require('../../dist/lib/version.js');
 const current = require('../fixtures/proposal-commercial-terms/current.json');
 const beta8 = require('../fixtures/proposal-commercial-terms/beta8.json');
 const candidate = terms => ({ commercial_terms: terms, terms_digest: proposalTermsDigest(terms) });
@@ -18,7 +18,11 @@ test('public CommonJS and ESM verifier entries work without constructing a clien
     for (const file of Object.values(condition)) assert.ok(fs.existsSync(path.resolve(__dirname, '../..', file)), file);
   }
   const esm = await import('@adcp/sdk/negotiation/verification');
-  assert.deepEqual(verify(candidate(current), current), { ok: true, schemaVersion: ADCP_VERSION, mismatches: [] });
+  assert.deepEqual(verify(candidate(current), current), {
+    ok: true,
+    schemaVersion: DEFAULT_ADCP_VERSION,
+    mismatches: [],
+  });
   assert.deepEqual(esm.verifyProposalCommercialTerms(candidate(current), current), verify(candidate(current), current));
   const bundled = await build({
     stdin: {
@@ -278,7 +282,7 @@ test('an older 3.2 bundle admits its own envelope and rejects projected change r
 function withChangedSchema(change, run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'proposal-schema-'));
   try {
-    fs.cpSync(path.resolve(__dirname, '../../schemas/cache', ADCP_VERSION), root, {
+    fs.cpSync(path.resolve(__dirname, '../../schemas/cache', DEFAULT_ADCP_VERSION), root, {
       recursive: true,
       filter: source => !['bundled', 'mcp'].includes(path.basename(source)),
     });
@@ -286,7 +290,7 @@ function withChangedSchema(change, run) {
     const schema = JSON.parse(fs.readFileSync(path.join(root, ref), 'utf8'));
     change(schema, root);
     fs.writeFileSync(path.join(root, ref), JSON.stringify(schema));
-    return withExternalSchemaRoot(ADCP_VERSION, root, () => run(root));
+    return withExternalSchemaRoot(DEFAULT_ADCP_VERSION, root, () => run(root));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -317,12 +321,12 @@ test('release-precision external roots can use schema identity without an index'
   withChangedSchema(
     (schema, root) => fs.rmSync(path.join(root, 'index.json')),
     root => {
-      const release = toReleasePrecisionWire(ADCP_VERSION);
+      const release = toReleasePrecisionWire(DEFAULT_ADCP_VERSION);
       const result = withExternalSchemaRoot(release, root, () =>
         verify(candidate(current), current, { adcpVersion: release })
       );
       assert.equal(result.ok, true);
-      assert.equal(result.schemaVersion, ADCP_VERSION);
+      assert.equal(result.schemaVersion, DEFAULT_ADCP_VERSION);
     }
   );
 });
@@ -333,7 +337,7 @@ for (const kind of ['release-pinned latest', 'root-relative']) {
       if (typeof value === 'string') {
         return kind === 'root-relative'
           ? value.replace('https://adcontextprotocol.org/schemas/', '/schemas/')
-          : value.replace(`/schemas/${ADCP_VERSION}/`, '/schemas/latest/');
+          : value.replace(`/schemas/${DEFAULT_ADCP_VERSION}/`, '/schemas/latest/');
       }
       if (Array.isArray(value)) return value.map(rewrite);
       if (value && typeof value === 'object')
@@ -350,7 +354,11 @@ for (const kind of ['release-pinned latest', 'root-relative']) {
         Object.assign(schema, rewrite(schema));
       },
       () =>
-        assert.deepEqual(verify(candidate(current), current), { ok: true, schemaVersion: ADCP_VERSION, mismatches: [] })
+        assert.deepEqual(verify(candidate(current), current), {
+          ok: true,
+          schemaVersion: DEFAULT_ADCP_VERSION,
+          mismatches: [],
+        })
     );
   });
 }
@@ -376,7 +384,7 @@ test('schema audit caches use immutable documents and refresh with loader state'
       const changed = JSON.parse(fs.readFileSync(path.join(root, ref), 'utf8'));
       changed.properties.total_budget.futureBindingRule = true;
       fs.writeFileSync(path.join(root, ref), JSON.stringify(changed));
-      _resetValidationLoader(ADCP_VERSION);
+      _resetValidationLoader(DEFAULT_ADCP_VERSION);
       assert.notEqual(getSchemaDocumentByRef(ref).schema, before);
       assert.equal(verify(candidate(current), current).mismatches[0].kind, 'unsupported_schema');
     }
@@ -394,7 +402,7 @@ test('loader reset recompiles ordinary and keyword validators after a supported 
       const schema = JSON.parse(fs.readFileSync(path.join(root, ref), 'utf8'));
       schema.properties.purchase_order_ref.maxLength = 1;
       fs.writeFileSync(path.join(root, ref), JSON.stringify(schema));
-      _resetValidationLoader(ADCP_VERSION);
+      _resetValidationLoader(DEFAULT_ADCP_VERSION);
       assert.equal(getSchemaValidatorByRef(ref)(current), false);
       const result = verify(candidate(current), current);
       assert.equal(result.mismatches[0].kind, 'invalid_terms');
@@ -541,7 +549,7 @@ for (const [name, change] of [
   [
     'cross-version reference',
     schema => {
-      schema.properties.brand.$ref = schema.properties.brand.$ref.replace(ADCP_VERSION, '3.1.18');
+      schema.properties.brand.$ref = schema.properties.brand.$ref.replace(DEFAULT_ADCP_VERSION, '3.1.18');
     },
   ],
 ]) {
@@ -638,7 +646,7 @@ test('3.3 beta.2 withdrew definition pins: a pin is an unknown term and publishe
   ];
   assert.deepEqual(verify(candidate(referenced), referenced), {
     ok: true,
-    schemaVersion: ADCP_VERSION,
+    schemaVersion: DEFAULT_ADCP_VERSION,
     mismatches: [],
   });
 });
@@ -667,5 +675,9 @@ test('3.3 snapshot verification rejects withdrawn installment selections and SLA
 
   const window = structuredClone(current);
   window.change_terms[0].processing_sla = { response_max: 'PT5M', completion_max: 'PT1H' };
-  assert.deepEqual(verify(candidate(window), window), { ok: true, schemaVersion: ADCP_VERSION, mismatches: [] });
+  assert.deepEqual(verify(candidate(window), window), {
+    ok: true,
+    schemaVersion: DEFAULT_ADCP_VERSION,
+    mismatches: [],
+  });
 });
