@@ -15,7 +15,12 @@ import { parseStoryboardYaml } from './yaml-cache';
 import { ADCP_VERSION, DEFAULT_ADCP_VERSION } from '../../version';
 import { ADCPError } from '../../errors';
 import { isAdcpVersionSupported } from '../../utils/adcp-version-config';
-import { hasSchemaBundle, resolveBundleKey } from '../../validation/schema-loader';
+import {
+  findVersionDirectory,
+  hasSchemaBundle,
+  resolveBundleKey,
+  toReleasePrecisionWire,
+} from '../../validation/schema-loader';
 import { synthesizeRequestSigningSteps } from './request-signing/synthesize';
 import { invalidateRequestSigningVectorCache } from './request-signing/vector-loader';
 import { markStoryboardComplianceRoot, trustedStoryboardComplianceRoot } from './provenance';
@@ -178,7 +183,12 @@ export interface NotApplicableStoryboard {
 }
 
 export interface ResolveOptions {
-  /** Explicit version override; defaults to the client's pinned ADCP_VERSION. */
+  /**
+   * AdCP version whose storyboards to use; defaults to `DEFAULT_ADCP_VERSION`.
+   * Resolved like a schema version: `'3.3'` and any 3.3 patch the package
+   * doesn't ship select the 3.3 bundle it does ship, `'4.0-beta.1'` selects
+   * `4.0.0-beta.1`.
+   */
   version?: string;
   /** Override the compliance cache root (tests use this to point at fixtures). */
   complianceDir?: string;
@@ -232,13 +242,77 @@ function getRepoRoot(): string {
  * Priority:
  *   1. `options.complianceDir` (explicit override, used by tests)
  *   2. `ADCP_COMPLIANCE_DIR` env var (full path including version dir, for packaged consumers)
- *   3. `{package-root}/compliance/cache/{version}` (default, ships with the npm package)
+ *   3. `{package-root}/compliance/cache/{version}` (default, ships with the npm package),
+ *      where `version` is resolved as described on `ResolveOptions.version`. A version the
+ *      package has nothing for names a directory that doesn't exist.
  */
 export function getComplianceCacheDir(options: ResolveOptions = {}): string {
   const configured = getConfiguredComplianceDir(options);
   if (configured) return configured;
   const version = options.version || readAdcpVersion();
-  return join(getRepoRoot(), 'compliance', 'cache', version);
+  return findPackagedComplianceDir(version) ?? join(packagedComplianceRoot(), version);
+}
+
+function packagedComplianceRoot(): string {
+  return join(getRepoRoot(), 'compliance', 'cache');
+}
+
+function findPackagedComplianceDir(version: string): string | undefined {
+  // `sync-schemas` links the newest bundle here; it is not a version.
+  if (version === 'latest') return undefined;
+  try {
+    return findVersionDirectory(packagedComplianceRoot(), version);
+  } catch {
+    return undefined; // Not an AdCP version.
+  }
+}
+
+/** Every version the package ships storyboards for, oldest first. */
+function packagedComplianceVersions(): string[] {
+  const root = packagedComplianceRoot();
+  if (!existsSync(root)) return [];
+  return readdirSync(root)
+    .filter(name => /^\d/.test(name) && existsSync(join(root, name, 'index.json')) && !name.endsWith('.previous'))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+/**
+ * The concrete version that `requested` selects: the packaged bundle's, or, for
+ * an explicit compliance directory, the one that directory declares when
+ * `requested` names its release line. `requested` itself when nothing matches,
+ * so the caller can report what was asked for.
+ *
+ * @internal Used by the CLI.
+ */
+export function resolveComplianceVersion(requested: string, options: Omit<ResolveOptions, 'version'> = {}): string {
+  if (getConfiguredComplianceDir(options)) {
+    try {
+      const declared = loadComplianceIndex(options).adcp_version;
+      return namesReleaseOf(requested, declared) ? declared : requested;
+    } catch {
+      return requested; // The run reports an unreadable directory.
+    }
+  }
+  const dir = findPackagedComplianceDir(requested);
+  return dir ? basename(dir) : requested;
+}
+
+/**
+ * Whether `requested` is `declared`, or a release line (`'3.3'`) or prerelease
+ * alias (`'4.0-beta'`, `'4.0-beta.1'`) that `declared` belongs to. Two different
+ * exact versions never match.
+ *
+ * @internal Used by the CLI.
+ */
+export function namesReleaseOf(requested: string, declared: string): boolean {
+  if (requested === declared) return true;
+  if (!/^\d+\.\d+(?:-|$)/.test(requested)) return false;
+  try {
+    const release = toReleasePrecisionWire(declared);
+    return release === requested || (requested.includes('-') && release.startsWith(`${requested}.`));
+  } catch {
+    return false;
+  }
 }
 
 function readAdcpVersion(): string {
@@ -261,7 +335,14 @@ export function loadComplianceIndex(options: ResolveOptions = {}): ComplianceInd
   const dir = getComplianceCacheDir(options);
   const indexPath = join(dir, 'index.json');
   if (!existsSync(indexPath)) {
-    throw new Error(complianceMissingMessage('Compliance cache', dir));
+    const available = getConfiguredComplianceDir(options) ? [] : packagedComplianceVersions();
+    throw new Error(
+      available.length > 0
+        ? `Compliance cache not found for AdCP ${JSON.stringify(options.version ?? readAdcpVersion())}. ` +
+            `This @adcp/sdk ships storyboards for ${available.join(', ')}. ` +
+            `Pass one of these, or its release line, such as "3.3" or "4.0-beta.1".`
+        : complianceMissingMessage('Compliance cache', dir)
+    );
   }
   const index = JSON.parse(readFileSync(indexPath, 'utf-8')) as ComplianceIndex;
   return normalizeComplianceIndex(index, options, indexPath);
