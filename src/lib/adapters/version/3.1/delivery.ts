@@ -53,7 +53,7 @@ export const getMediaBuyDeliveryAdapter: VersionAdapter = {
       data: { ...data, media_buy_deliveries: deliveries },
       drift: {
         type: 'delivery_currency_per_media_buy',
-        message: 'Root currency copied onto each media_buy_deliveries[] entry for the AdCP 3.2 response shape.',
+        message: 'Root currency copied onto each media_buy_deliveries[] entry that names none.',
         movedFields: moved,
       },
     };

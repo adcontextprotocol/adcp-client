@@ -61,7 +61,9 @@ export type AdcpNegotiationSource =
    * No evidence of the seller's release, and the client configured none:
    * speak {@link DEFAULT_ADCP_VERSION}.
    */
-  | 'default';
+  | 'default'
+  /** Not negotiated: the caller named the release with `wireAdcpVersion`, or sent a governed payload in it. */
+  | 'pinned';
 
 export interface NegotiatedAdcpRelease {
   /**

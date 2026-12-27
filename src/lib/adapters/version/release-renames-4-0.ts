@@ -56,9 +56,34 @@ const CONNECTION_TYPES: ReleaseValueRename[] = (['request', 'response'] as const
   older: 'publisher_identity',
 }));
 
+/** 3.3 added these beside the value they replace; 4.0 removed the old one. */
+const PASSED_VERDICTS: ReleaseValueRename[] = (
+  [
+    ['calibrate_content', 'verdict'],
+    ['validate_content_delivery', 'results[].verdict'],
+    ['get_media_buy_artifacts', 'artifacts[].local_verdict'],
+  ] as const
+).map(([tool, path]) => ({
+  tool,
+  direction: 'response',
+  path,
+  newer: 'passed',
+  older: 'pass',
+  olderAcceptsNewer: true,
+}));
+
+const MATCH_KEYS: ReleaseValueRename = {
+  tool: '*',
+  direction: 'response',
+  path: '**.onboarder.match_keys[]',
+  newer: 'full_name',
+  older: 'name',
+  olderAcceptsNewer: true,
+};
+
 export const RELEASE_RENAMES_4_0: ReleaseRenameMap = {
   newer: '4.0',
   older: '3.3',
   renames: [...EFFECTIVE_AT, ...CREATIVE_TIMESTAMPS, ...POSTING_DATES],
-  values: [...CREATIVE_FIELD_VALUES, ...CONNECTION_TYPES],
+  values: [...CREATIVE_FIELD_VALUES, ...CONNECTION_TYPES, ...PASSED_VERDICTS, MATCH_KEYS],
 };

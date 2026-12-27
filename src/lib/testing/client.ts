@@ -19,6 +19,7 @@ import type {
 } from '../types/tools.generated';
 import type { TestOptions, TestStepResult, AgentProfile, TaskResult, Logger } from './types';
 import { prepareResponseForSchemaValidation, TOOL_RESPONSE_SCHEMAS } from '../utils/response-schemas';
+import { acceptsResponse } from '../utils/release-response-verdict';
 import { injectLegacyEnvelopeStatus } from '../utils/envelope-status-compat';
 import { parseCapabilitiesResponse, looksLikeV3Capabilities } from '../utils/capabilities';
 import { classifyProbeUrl } from '../utils/probe-policy';
@@ -1428,7 +1429,7 @@ export function validateResponseSchema(toolName: string, data: unknown, response
       ? injectLegacyEnvelopeStatus(data as Record<string, unknown>, { toolName, adcpVersion: responseAdcpVersion })
       : data;
   const result = schema.safeParse(prepareResponseForSchemaValidation(toolName, compatData, responseAdcpVersion));
-  if (result.success) {
+  if (acceptsResponse(toolName, compatData, responseAdcpVersion, result.success)) {
     return {
       step: `Schema validation: ${toolName}`,
       passed: true,
@@ -1437,10 +1438,19 @@ export function validateResponseSchema(toolName: string, data: unknown, response
     };
   }
 
-  let violations: SchemaViolation[] = result.error.issues.map(i => {
+  let violations: SchemaViolation[] = (result.error?.issues ?? []).map(i => {
     const path = i.path.length > 0 ? i.path.join('.') : '(root)';
     return { path, message: i.message, code: i.code };
   });
+  // Only the response's own release rejected it: the Zod schemas are another release's.
+  if (result.success) {
+    return {
+      step: `Schema validation: ${toolName}`,
+      passed: false,
+      duration_ms: 0,
+      error: `Response does not match the ${toolName} schema of the AdCP release it was served under`,
+    };
+  }
 
   // Union schemas produce "(root): Invalid input" when no variant matches.
   // Try each variant individually and report the closest match's errors.

@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 
 import {
-  ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   AgentClient,
   CapabilityPreflightError,
   type AgentConfig,
@@ -156,7 +156,7 @@ export function createExistingPlatformIntegration(store: ExistingStore): Existin
       auth_token: process.env['ADCP_AUTH_TOKEN'],
     },
     {
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       webhookRegistrationStore: store,
       handlers: {
         onTaskStatusChange: async (_response, metadata) => {
@@ -239,7 +239,7 @@ export async function runExistingPlatformSmoke(): Promise<void> {
   try {
     const agent = AgentClient.fromMCPClient(mcpClient, {
       agentId: 'existing-platform-smoke',
-      adcpVersion: ADCP_VERSION,
+      adcpVersion: DEFAULT_ADCP_VERSION,
       validation: { requests: 'off', responses: 'off' },
       validateFeatures: false,
     });
@@ -249,8 +249,8 @@ export async function runExistingPlatformSmoke(): Promise<void> {
     const capabilities: CapabilityEvidenceSnapshot['capabilities'] = {
       version: 'v3',
       majorVersions: [3],
-      supportedVersions: [ADCP_VERSION],
-      servedVersion: ADCP_VERSION,
+      supportedVersions: [DEFAULT_ADCP_VERSION],
+      servedVersion: DEFAULT_ADCP_VERSION,
       protocols: ['media_buy'],
       features: {
         inlineCreativeManagement: false,

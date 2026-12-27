@@ -50,8 +50,11 @@ export function responseInSchemaMajor<T extends object>(
   const finalMinor = ADCP_FINAL_MINOR_BY_MAJOR[servedMajor];
   if (finalMinor === undefined || servedMajor !== parseAdcpMajorVersion(schemaVersion) - 1) return data;
   const { convertResponse } = require('../adapters/version') as typeof import('../adapters/version');
-  return convertResponse(toolName, data, { fromVersion: `${servedMajor}.${finalMinor}`, toVersion: schemaVersion })
-    .data;
+  return convertResponse(toolName, data, {
+    fromVersion: `${servedMajor}.${finalMinor}`,
+    toVersion: schemaVersion,
+    forValidation: true,
+  }).data;
 }
 
 /**

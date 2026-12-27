@@ -3501,7 +3501,8 @@ function getToolInputShapes(): ToolInputShapeMap {
  * The `all`-profile `tools/list` input schema of a framework tool, limited to
  * the request fields the listing's release defines (#3598). Input hints come
  * from the SDK's newest release, so without this a listing served at 3.2
- * would advertise 3.3 fields that the 3.2 request schema rejects. Returns
+ * would advertise 3.3 fields that the 3.2 request schema rejects, and one
+ * served at 3.3 would leave out the fields 4.0 removed. Returns
  * `undefined`, leaving the listed schema as it is, when the schema has no
  * properties to project or the release's request fields cannot be resolved
  * (for example a release the SDK does not bundle).
@@ -3523,12 +3524,17 @@ function releaseProjectedInputHints(
     return rename === undefined ? field : field === rename.legacy ? rename.listed : rename.legacy;
   };
   const listed = Object.keys(inputSchema.properties);
-  if (listed.every(field => fields.has(field))) return undefined;
-  const properties = Object.fromEntries(
-    Object.entries(inputSchema.properties)
+  const newest = getToolRequestTopLevelFields(toolName, ADCP_VERSION);
+  const names = new Set(listed.map(nameAt));
+  const removedSince = newest ? [...fields].filter(field => !newest.has(field) && !names.has(field)) : [];
+  if (removedSince.length === 0 && listed.every(field => fields.has(field))) return undefined;
+  const properties = Object.fromEntries([
+    ...Object.entries(inputSchema.properties)
       .map(([field, schema]): [string, unknown] => [nameAt(field), schema])
-      .filter(([field]) => fields.has(field))
-  );
+      .filter(([field]) => fields.has(field)),
+    // A hint names the field and leaves its form to the request schema.
+    ...removedSince.map((field): [string, unknown] => [field, {}]),
+  ]);
   const required = Array.isArray(inputSchema.required)
     ? inputSchema.required
         .filter((field): field is string => typeof field === 'string')

@@ -26,8 +26,10 @@ import {
   listingVocabularyForRelease,
   renameListingVocabulary,
   toArrayAssetSlots,
+  toSingleAssetSlots,
 } from './listing-renames-4-0';
 import { applyReleaseRenames } from './renames';
+import { expandShorthands, renameRateLimitScope, timestampsInUtc } from './forms-4-0';
 import { projectSchemaPayload, projectToolPayload, type ProjectionDrop } from './schema-projection';
 import type { VersionAdapter, VersionDrift } from './types';
 
@@ -190,6 +192,36 @@ function identityDrift(toolName: string, drops: ProjectionDrop[], step: Translat
   };
 }
 
+/** `RATE_LIMITED` scope names change at 3.2 on the way down and at 4.0 on the way up; 3.3 accepts both. */
+function rateLimitScopeStep<T>(
+  value: T,
+  step: TranslationStep,
+  mode: 'down' | 'up'
+): { value: T; moved: Array<{ from: string; to: string }> } {
+  if (mode === 'up' && isAdcp4OrLater(step.upper) && !isAdcp4OrLater(step.lower)) {
+    return renameRateLimitScope(value, 'all');
+  }
+  if (mode === 'down' && adcpMinorLine(step.upper) === '3.3') return renameRateLimitScope(value, 'global');
+  return { value, moved: [] };
+}
+
+function renamedDrift(
+  toolName: string,
+  moved: Array<{ from: string; to: string }>,
+  fromVersion: string,
+  toVersion: string
+): VersionDrift {
+  return {
+    type: 'version_fields_renamed',
+    message:
+      `${toolName}: renamed ${moved.length} field(s) between AdCP ${adcpMinorLine(fromVersion) ?? fromVersion} ` +
+      `and ${adcpMinorLine(toVersion) ?? toVersion}: ${moved.map(move => `${move.from} -> ${move.to}`).join(', ')}.`,
+    movedFields: moved,
+    fromVersion,
+    toVersion,
+  };
+}
+
 /**
  * Apply a step's registered field renames and report what moved. Downward
  * moves newer names to older ones; upward moves them back.
@@ -200,7 +232,8 @@ function renameStep(
   current: unknown,
   step: TranslationStep,
   mode: 'down' | 'up',
-  drifts: VersionDrift[]
+  drifts: VersionDrift[],
+  options: { forValidation?: boolean; singleAssetSlots?: boolean } = {}
 ): unknown {
   const [fromVersion, toVersion] = mode === 'down' ? [step.upper, step.lower] : [step.lower, step.upper];
   const renamed = applyReleaseRenames(toolName, direction, current, step, mode);
@@ -227,17 +260,36 @@ function renameStep(
         toVersion,
       });
     }
+    const expanded = expandShorthands(renamed.value);
+    renamed.value = expanded.value;
+    renamed.moved.push(...expanded.moved);
+    const timestamps = timestampsInUtc(
+      toolName,
+      direction === 'request' ? 'request' : 'sync',
+      renamed.value,
+      toVersion,
+      options
+    );
+    renamed.value = timestamps.value;
+    if (timestamps.drift) drifts.push({ ...timestamps.drift, fromVersion, toVersion });
   }
+  if (mode === 'down' && options.singleAssetSlots && adcpMinorLine(toVersion) === '3.0') {
+    const single = toSingleAssetSlots(renamed.value);
+    if (single !== renamed.value) {
+      renamed.value = single;
+      drifts.push({
+        type: 'single_value_unwrapped',
+        message: `${toolName}: AdCP 3.0 defines a creative asset slot as one asset; lists of one were unwrapped.`,
+        fromVersion,
+        toVersion,
+      });
+    }
+  }
+  const scope = rateLimitScopeStep(renamed.value, step, mode);
+  renamed.value = scope.value;
+  renamed.moved.push(...scope.moved);
   if (renamed.moved.length === 0) return renamed.value;
-  drifts.push({
-    type: 'version_fields_renamed',
-    message:
-      `${toolName}: renamed ${renamed.moved.length} field(s) between AdCP ${adcpMinorLine(fromVersion) ?? fromVersion} ` +
-      `and ${adcpMinorLine(toVersion) ?? toVersion}: ${renamed.moved.map(move => `${move.from} -> ${move.to}`).join(', ')}.`,
-    movedFields: renamed.moved,
-    fromVersion,
-    toVersion,
-  });
+  drifts.push(renamedDrift(toolName, renamed.moved, fromVersion, toVersion));
   return renamed.value;
 }
 
@@ -259,12 +311,15 @@ export function convertRequestToRelease<T>(
     adapters: AdapterLookup;
     /** Whether the request changes seller state (`isMutatingTask`). */
     mutating: boolean;
+    /** Rename and reshape only: send what the older release doesn't declare, too. */
+    keepUndeclared?: boolean;
   }
 ): RequestTranslation<T> {
   const drifts: VersionDrift[] = [];
   const identityFields: RequestTranslation['identityFields'] = [];
   const refusedFields: RequestTranslation['refusedFields'] = [];
   let current: unknown = params;
+  const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   for (const step of translationSteps(options.fromVersion, options.toVersion)) {
     const adapter = options.adapters(step.key, toolName);
     if (adapter?.adaptRequest) {
@@ -272,8 +327,13 @@ export function convertRequestToRelease<T>(
       current = adapted.params;
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
-    current = renameStep(toolName, 'request', current, step, 'down', drifts);
+    current = renameStep(toolName, 'request', current, step, 'down', drifts, { singleAssetSlots });
+    if (options.keepUndeclared) continue;
     const projected = projectToolPayload(toolName, 'request', current, step.upper, step.lower);
+    if (projected.renamed?.length) {
+      current = projected.value;
+      drifts.push(renamedDrift(toolName, projected.renamed, step.upper, step.lower));
+    }
     // Reporting webhook schemas on 3.1 and 3.2 explicitly permit extensions.
     // Preserve the 3.3 operation ID there: sellers need it to echo the ID in
     // delivery envelopes even though the older schema did not name it.
@@ -319,12 +379,12 @@ export function convertRequestToRelease<T>(
 export function convertResponseFromRelease<T>(
   toolName: string,
   data: T,
-  options: { fromVersion: string; toVersion: string; adapters: AdapterLookup }
+  options: { fromVersion: string; toVersion: string; adapters: AdapterLookup; forValidation?: boolean }
 ): ResponseTranslation<T> {
   const drifts: VersionDrift[] = [];
   let current: unknown = data;
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
-    current = renameStep(toolName, 'response', current, step, 'up', drifts);
+    current = renameStep(toolName, 'response', current, step, 'up', drifts, options);
     const adapter = options.adapters(step.key, toolName);
     if (!adapter?.adaptResponse) continue;
     const adapted = adapter.adaptResponse(current);
@@ -342,12 +402,12 @@ export function convertResponseFromRelease<T>(
 export function convertRequestFromRelease<T>(
   toolName: string,
   params: T,
-  options: { fromVersion: string; toVersion: string; adapters: AdapterLookup }
+  options: { fromVersion: string; toVersion: string; adapters: AdapterLookup; forValidation?: boolean }
 ): { params: T; drifts: VersionDrift[] } {
   const drifts: VersionDrift[] = [];
   let current: unknown = params;
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
-    current = renameStep(toolName, 'request', current, step, 'up', drifts);
+    current = renameStep(toolName, 'request', current, step, 'up', drifts, options);
     const adapter = options.adapters(step.key, toolName);
     if (!adapter?.upgradeRequest) continue;
     const adapted = adapter.upgradeRequest(current);
@@ -370,6 +430,7 @@ export function convertResponseToRelease<T>(
 ): { data: T; drifts: VersionDrift[] } {
   const drifts: VersionDrift[] = [];
   let current: unknown = data;
+  const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   for (const step of translationSteps(options.fromVersion, options.toVersion)) {
     const adapter = options.adapters(step.key, toolName);
     if (adapter?.downgradeResponse) {
@@ -377,10 +438,11 @@ export function convertResponseToRelease<T>(
       current = adapted.data;
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
-    current = renameStep(toolName, 'response', current, step, 'down', drifts);
+    current = renameStep(toolName, 'response', current, step, 'down', drifts, { singleAssetSlots });
     const projected = projectToolPayload(toolName, 'sync', current, step.upper, step.lower);
-    if (projected.dropped.length === 0) continue;
     current = projected.value;
+    if (projected.renamed?.length) drifts.push(renamedDrift(toolName, projected.renamed, step.upper, step.lower));
+    if (projected.dropped.length === 0) continue;
     drifts.push({
       ...droppedDrift(toolName, projected.dropped, step),
       message:
@@ -394,8 +456,9 @@ export function convertResponseToRelease<T>(
 /**
  * Server side: convert one AdCP error object (`core/error.json`: an envelope
  * `adcp_error`, or an `errors[]` item) from the server's release down to the
- * served release, removing and reporting what each older release's error
- * schema does not declare. `toolName` only labels the drift.
+ * served release: rename what the older release names differently, then remove
+ * and report what its error schema does not declare. `toolName` only labels the
+ * drift.
  */
 export function convertErrorToRelease<T>(
   toolName: string,
@@ -405,9 +468,11 @@ export function convertErrorToRelease<T>(
   const drifts: VersionDrift[] = [];
   let current: unknown = error;
   for (const step of translationSteps(options.fromVersion, options.toVersion)) {
+    current = renameErrorStep(toolName, current, step, 'down', drifts);
     const projected = projectSchemaPayload('core/error.json', current, step.upper, step.lower);
-    if (projected.dropped.length === 0) continue;
     current = projected.value;
+    if (projected.renamed?.length) drifts.push(renamedDrift(toolName, projected.renamed, step.upper, step.lower));
+    if (projected.dropped.length === 0) continue;
     drifts.push({
       ...droppedDrift(toolName, projected.dropped, step),
       message:
@@ -417,3 +482,43 @@ export function convertErrorToRelease<T>(
   }
   return { data: current as T, drifts };
 }
+
+/**
+ * Client side: convert one AdCP error object from the wire release up to the
+ * client's release.
+ */
+export function convertErrorFromRelease<T>(
+  toolName: string,
+  error: T,
+  options: { fromVersion: string; toVersion: string }
+): { data: T; drifts: VersionDrift[] } {
+  const drifts: VersionDrift[] = [];
+  let current: unknown = error;
+  for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
+    current = renameErrorStep(toolName, current, step, 'up', drifts);
+  }
+  return { data: current as T, drifts };
+}
+
+/** The renames that apply to an error on its own: those registered for every tool, and the error-detail forms. */
+function renameErrorStep(
+  toolName: string,
+  error: unknown,
+  step: TranslationStep,
+  mode: 'down' | 'up',
+  drifts: VersionDrift[]
+): unknown {
+  const [fromVersion, toVersion] = mode === 'down' ? [step.upper, step.lower] : [step.lower, step.upper];
+  const renamed = applyReleaseRenames(ANY_TOOL, 'response', error, step, mode);
+  if (mode === 'up' && isAdcp4OrLater(toVersion) && !isAdcp4OrLater(fromVersion)) {
+    const expanded = expandShorthands(renamed.value);
+    renamed.value = expanded.value;
+    renamed.moved.push(...expanded.moved);
+  }
+  const scope = rateLimitScopeStep(renamed.value, step, mode);
+  const moved = [...renamed.moved, ...scope.moved];
+  if (moved.length > 0) drifts.push(renamedDrift(toolName, moved, fromVersion, toVersion));
+  return scope.value;
+}
+
+const ANY_TOOL = '*';

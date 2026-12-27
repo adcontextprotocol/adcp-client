@@ -31,6 +31,7 @@ import { v33Adapters } from './3.3/index';
 import { RELEASE_RENAMES_4_0 } from './release-renames-4-0';
 import { registerReleaseRenameMap } from './renames';
 import {
+  convertErrorFromRelease,
   convertRequestFromRelease,
   convertRequestToRelease,
   convertResponseFromRelease,
@@ -144,6 +145,8 @@ export function convertRequest<T>(
     accountIdentity?: AccountIdentityDowngrade;
     /** Defaults to `isMutatingTask(toolName)`. */
     mutating?: boolean;
+    /** Rename and reshape only: keep the fields the older release doesn't declare. */
+    keepUndeclared?: boolean;
   }
 ): RequestTranslation<T> {
   return convertRequestToRelease(toolName, params, {
@@ -151,20 +154,31 @@ export function convertRequest<T>(
     toVersion: options.toVersion,
     accountIdentity: options.accountIdentity ?? 'refuse',
     mutating: options.mutating ?? isMutatingTask(toolName),
+    ...(options.keepUndeclared !== undefined && { keepUndeclared: options.keepUndeclared }),
     adapters: getVersionAdapter,
   });
 }
 
 /**
  * Convert a response served at the wire release `fromVersion` up to the
- * client's release `toVersion`.
+ * client's release `toVersion`. `forValidation` marks a copy that is only shown
+ * to a schema: it may rewrite values a digest covers, which a result may not.
  */
 export function convertResponse<T>(
   toolName: string,
   data: T,
-  options: { fromVersion: string; toVersion: string }
+  options: { fromVersion: string; toVersion: string; forValidation?: boolean }
 ): ResponseTranslation<T> {
   return convertResponseFromRelease(toolName, data, { ...options, adapters: getVersionAdapter });
+}
+
+/** Convert an error a seller sent at the wire release `fromVersion` up to the client's release `toVersion`. */
+export function convertError<T>(
+  toolName: string,
+  error: T,
+  options: { fromVersion: string; toVersion: string }
+): ResponseTranslation<T> {
+  return convertErrorFromRelease(toolName, error, options);
 }
 
 /**
@@ -174,7 +188,7 @@ export function convertResponse<T>(
 export function upgradeRequest<T>(
   toolName: string,
   params: T,
-  options: { fromVersion: string; toVersion: string }
+  options: { fromVersion: string; toVersion: string; forValidation?: boolean }
 ): { params: T; drifts: import('./types').VersionDrift[] } {
   return convertRequestFromRelease(toolName, params, { ...options, adapters: getVersionAdapter });
 }

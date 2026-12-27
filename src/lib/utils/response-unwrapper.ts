@@ -407,11 +407,22 @@ export function unwrapProtocolResponse(
       // release's names is returned in the names the seller used.
       const renamedForSchema = responseInSchemaMajor(toolName, compatible, options?.responseAdcpVersion) !== compatible;
       const result = schema.safeParse(dataToValidate);
-      if (!result.success) {
+      const acceptedByItsRelease =
+        !result.success &&
+        loadReleaseVerdict().acceptsResponse(toolName, compatible, options?.responseAdcpVersion, false);
+      if (!result.success && !acceptedByItsRelease) {
         // When filterInvalidArrayItems is enabled and this is a get_products response,
         // try filtering invalid products individually rather than rejecting the entire response.
         if (options?.filterInvalidProducts && toolName === 'get_products') {
-          const filtered = filterInvalidProducts(schema, dataToValidate);
+          const { acceptsResponse } = loadReleaseVerdict();
+          const filtered = filterInvalidProducts(schema, dataToValidate, (kept, zodAccepted) =>
+            acceptsResponse(
+              toolName,
+              { ...compatible, products: (compatible.products as unknown[]).filter((_, index) => kept.has(index)) },
+              options.responseAdcpVersion,
+              zodAccepted
+            )
+          );
           if (filtered) {
             let validated = (renamedForSchema
               ? {
@@ -437,6 +448,9 @@ export function unwrapProtocolResponse(
           }
         }
 
+        // The error carries the payload for re-grading, so it holds the seller's names.
+        const payloadForError = renamedForSchema ? compatible : dataToValidate;
+
         // Union schemas produce a generic "Invalid input" at (root).
         // Try each variant to surface the actual missing/invalid fields.
         const firstIssue = result.error.issues[0];
@@ -446,11 +460,11 @@ export function unwrapProtocolResponse(
           const betterErrors = getBestUnionErrors(schema, dataToValidate);
           if (betterErrors && betterErrors.length > 0) {
             const bestMessage = betterErrors.map(e => `${e.path}: ${e.message}`).join('; ');
-            throw new ResponseSchemaValidationError(toolName, result.error.issues, dataToValidate, bestMessage);
+            throw new ResponseSchemaValidationError(toolName, result.error.issues, payloadForError, bestMessage);
           }
         }
 
-        throw new ResponseSchemaValidationError(toolName, result.error.issues, dataToValidate, result.error.message);
+        throw new ResponseSchemaValidationError(toolName, result.error.issues, payloadForError, result.error.message);
       }
 
       // Re-attach _message after validation so it's available for text summaries.
@@ -459,7 +473,9 @@ export function unwrapProtocolResponse(
       // it into taskResult.data causes storyboard field_value_or_absent checks
       // on the deprecated legacy `status` field to fail with a false positive
       // (sees injected "completed" instead of absent). See adcp-client#1961.
-      let validated = (renamedForSchema ? { ...compatible } : result.data) as AdCPResponse & { _message?: string };
+      let validated = (renamedForSchema || !result.success ? { ...compatible } : result.data) as AdCPResponse & {
+        _message?: string;
+      };
       if (!('status' in stripped)) {
         const { status: _s, ...rest } = validated as unknown as Record<string, unknown>;
         validated = rest as unknown as typeof validated;
@@ -529,7 +545,8 @@ function restoreLegacyMediaBuyStatusForReturn<T extends AdCPResponse & { _messag
  */
 function filterInvalidProducts(
   schema: z.ZodType,
-  data: Record<string, unknown>
+  data: Record<string, unknown>,
+  accepts: (kept: ReadonlySet<number>, zodAccepted: boolean) => boolean
 ): { data: Record<string, unknown>; kept: ReadonlySet<number> } | null {
   const { z } = require('zod') as typeof import('zod');
   const products = data.products;
@@ -550,7 +567,7 @@ function filterInvalidProducts(
   const elementSchema = (ProductSchema as z.ZodArray<any>).element;
   const kept = new Set<number>();
   products.forEach((product, index) => {
-    if (elementSchema.safeParse(product).success) kept.add(index);
+    if (accepts(new Set([index]), elementSchema.safeParse(product).success)) kept.add(index);
   });
   const validProducts: unknown[] = products.filter((_, index) => kept.has(index));
 
@@ -561,12 +578,12 @@ function filterInvalidProducts(
 
   const filtered = { ...data, products: validProducts };
   const revalidated = schema.safeParse(filtered);
-  if (revalidated.success) {
+  if (accepts(kept, revalidated.success)) {
     const droppedCount = products.length - validProducts.length;
     console.warn(
       `[adcp-client] Filtered ${droppedCount} invalid product(s) from get_products response (${validProducts.length} valid, ${products.length} total)`
     );
-    return { data: revalidated.data as Record<string, unknown>, kept };
+    return { data: (revalidated.success ? revalidated.data : filtered) as Record<string, unknown>, kept };
   }
 
   return null;
@@ -894,13 +911,12 @@ export function isAdcpSuccess(response: any, taskName: string, responseAdcpVersi
     const { _message: _, ...stripped } = (response ?? {}) as Record<string, unknown>;
     // Apply the same 3.0.x envelope-status leniency as unwrapProtocolResponse
     // so success detection stays consistent across the two entry points.
-    const dataToValidate = prepareResponseForSchemaValidation(
-      taskName,
-      injectLegacyEnvelopeStatus(stripped, { toolName: taskName, adcpVersion: responseAdcpVersion }),
-      responseAdcpVersion
+    const compatible = injectLegacyEnvelopeStatus(stripped, { toolName: taskName, adcpVersion: responseAdcpVersion });
+    const dataToValidate = prepareResponseForSchemaValidation(taskName, compatible, responseAdcpVersion);
+    return (
+      schema.safeParse(dataToValidate).success ||
+      loadReleaseVerdict().acceptsResponse(taskName, compatible, responseAdcpVersion, false)
     );
-    const result = schema.safeParse(dataToValidate);
-    return result.success;
   }
 
   // Unknown task - can't validate, assume success if no errors
@@ -913,4 +929,9 @@ function loadResponseSchemas(): ResponseSchemasModule {
   responseSchemasModule ??=
     getCachedResponseSchemas() ?? (require('./response-schemas') as typeof import('./response-schemas'));
   return responseSchemasModule;
+}
+
+/** Loaded on demand: it brings in the JSON Schema validator, which this module's eager graph leaves out. */
+function loadReleaseVerdict(): typeof import('./release-response-verdict') {
+  return require('./release-response-verdict') as typeof import('./release-response-verdict');
 }

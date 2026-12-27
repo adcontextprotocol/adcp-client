@@ -507,39 +507,56 @@ export function renameListingVocabularyForRelease<T>(payload: T, release: string
  * submits.
  */
 export function toArrayAssetSlots<T>(payload: T, options?: { keepSubmittedCreatives?: boolean }): T {
-  return wrapAssets(payload, new WeakSet(), options?.keepSubmittedCreatives === true) as T;
+  return mapAssetSlots(payload, new WeakSet(), wrapSlot, options?.keepSubmittedCreatives === true) as T;
 }
 
-function wrapAssets(value: unknown, ancestors: Ancestors, keepSubmitted: boolean, submitted = false): unknown {
+/**
+ * The reverse of {@link toArrayAssetSlots}, for AdCP 3.0, where a slot holds
+ * exactly one asset: a list of one becomes that asset. A longer list has no 3.0
+ * form and is left for validation to report.
+ */
+export function toSingleAssetSlots<T>(payload: T): T {
+  return mapAssetSlots(payload, new WeakSet(), unwrapSlot, false) as T;
+}
+
+type SlotMapping = (slot: unknown) => unknown;
+
+const isAsset = (value: unknown): boolean =>
+  isPlainRecord(value) && typeof Object.getOwnPropertyDescriptor(value, 'asset_type')?.value === 'string';
+
+const wrapSlot: SlotMapping = slot => (isAsset(slot) ? [slot] : slot);
+
+const unwrapSlot: SlotMapping = slot => {
+  if (!Array.isArray(slot) || slot.length !== 1) return slot;
+  const only: unknown = Object.getOwnPropertyDescriptor(slot, 0)?.value;
+  return isAsset(only) ? only : slot;
+};
+
+function mapAssetSlots(
+  value: unknown,
+  ancestors: Ancestors,
+  mapSlot: SlotMapping,
+  keepSubmitted: boolean,
+  submitted = false
+): unknown {
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
   if (!Array.isArray(value) && !isPlainRecord(value)) return value;
+  const mapSlots = (slots: Record<string, unknown>) => mapRecordEntries(slots, (key, slot) => [key, mapSlot(slot)]);
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      return mapArrayItems(value, undefined, item => wrapAssets(item, ancestors, keepSubmitted, submitted));
+      return mapArrayItems(value, undefined, item => mapAssetSlots(item, ancestors, mapSlot, keepSubmitted, submitted));
     }
     return mapRecordEntries(value, (key, entry) => {
       if (OPAQUE_KEYS.has(key) || (key === 'assets' && submitted)) return [key, entry];
-      if (key === 'assets' && isPlainRecord(entry)) return [key, wrapManifestSlots(entry)];
+      if (key === 'assets' && isPlainRecord(entry)) return [key, mapSlots(entry)];
       // `component_assets` holds one set of slots per component.
       if (key === 'component_assets' && isPlainRecord(entry)) {
-        return [
-          key,
-          mapRecordEntries(entry, (name, slots) => [name, isPlainRecord(slots) ? wrapManifestSlots(slots) : slots]),
-        ];
+        return [key, mapRecordEntries(entry, (name, slots) => [name, isPlainRecord(slots) ? mapSlots(slots) : slots])];
       }
-      return [key, wrapAssets(entry, ancestors, keepSubmitted, keepSubmitted && key === 'creatives')];
+      return [key, mapAssetSlots(entry, ancestors, mapSlot, keepSubmitted, keepSubmitted && key === 'creatives')];
     });
   } finally {
     ancestors.delete(value);
   }
-}
-
-function wrapManifestSlots(assets: Record<string, unknown>): Record<string, unknown> {
-  return mapRecordEntries(assets, (key, slot) => [
-    key,
-    isPlainRecord(slot) && typeof Object.getOwnPropertyDescriptor(slot, 'asset_type')?.value === 'string'
-      ? [slot]
-      : slot,
-  ]);
 }

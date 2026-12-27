@@ -6,6 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 import type { IdempotencyBackend, IdempotencyCacheEntry } from '../server/idempotency/store';
+import type { VersionDrift } from '../adapters/version/types';
 import { canonicalize } from '../utils/jcs';
 import type {
   ListCreativeFormatsResponse,
@@ -122,6 +123,11 @@ export interface WebhookMetadata {
    * usable `pricing_options[]` array before dispatching to handlers.
    */
   productPricingPolicy?: TaskResultMetadata['productPricingPolicy'];
+  /**
+   * What the client converted in the result, when the seller answered in an
+   * older AdCP release than the one the client's results are read in.
+   */
+  versionTranslations?: readonly VersionDrift[];
 }
 
 /** Sender-controlled webhook input that must map to a stable 4xx response. */

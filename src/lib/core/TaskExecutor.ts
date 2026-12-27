@@ -59,6 +59,7 @@ import {
 import { formatIssues } from '../validation/schema-validator';
 import { hasSchemaBundle, withServedValidationVersion } from '../validation/schema-loader';
 import {
+  ADCP_FINAL_MINOR_BY_MAJOR,
   ADCP_MAJOR_VERSION,
   ADCP_VERSION,
   DEFAULT_ADCP_VERSION,
@@ -1010,6 +1011,14 @@ function authenticationErrorInstance(error: unknown, agentUrl: string): ADCPErro
   return error instanceof AuthenticationRequiredError ? error : undefined;
 }
 
+/** The major an answer to `get_adcp_capabilities` is written in, as far as it says. */
+function capabilitiesAnswerMajor(response: unknown): number | undefined {
+  const answer = response as { adcp_version?: unknown; adcp?: { major_versions?: unknown } } | null | undefined;
+  if (typeof answer?.adcp_version === 'string') return parseAdcpMajorVersion(answer.adcp_version);
+  // AdCP 4.0 removed `major_versions`.
+  return Array.isArray(answer?.adcp?.major_versions) ? 3 : undefined;
+}
+
 /**
  * Core task execution engine that handles the conversation loop with agents
  */
@@ -1373,8 +1382,11 @@ export class TaskExecutor {
     const spoken = this.config.defaultWireAdcpVersion;
     if (spoken === undefined || params === null || typeof params !== 'object') return params;
     const { upgradeRequest } = require('../adapters/version') as typeof import('../adapters/version');
-    return upgradeRequest(taskName, params, { fromVersion: spoken, toVersion: this.config.adcpVersion ?? ADCP_VERSION })
-      .params;
+    return upgradeRequest(taskName, params, {
+      fromVersion: spoken,
+      toVersion: this.config.adcpVersion ?? ADCP_VERSION,
+      forValidation: true,
+    }).params;
   }
 
   /**
@@ -6847,16 +6859,22 @@ export class TaskExecutor {
       // root is active for the pin. Only the validator's version changes; the
       // unwrapper keeps `effectiveResponseAdcpVersion()`.
       if (taskName === 'get_adcp_capabilities') {
-        // A client that chose no release judges an answer on the SDK's own
-        // prerelease major by that pin, and any other answer by the stable release.
+        // An answer on another major than the client's is judged by a release of
+        // its own major: a client on the SDK's prerelease major still discovers
+        // 3.x sellers, and a client that chose no release may be answered in
+        // that prerelease.
         const stableDefault = this.config.defaultWireAdcpVersion;
-        const echoed: unknown = response?.adcp_version;
+        const answeredMajor = capabilitiesAnswerMajor(response);
+        const olderFinalMinor =
+          answeredMajor !== undefined && answeredMajor < parseAdcpMajorVersion(pinnedValidationVersion)
+            ? ADCP_FINAL_MINOR_BY_MAJOR[answeredMajor]
+            : undefined;
         const capabilitiesPin =
-          stableDefault !== undefined &&
-          negotiatedAdcpVersion === undefined &&
-          !(typeof echoed === 'string' && parseAdcpMajorVersion(echoed) === ADCP_MAJOR_VERSION)
+          stableDefault !== undefined && negotiatedAdcpVersion === undefined && answeredMajor !== ADCP_MAJOR_VERSION
             ? stableDefault
-            : this.forwardWirePin(pinnedValidationVersion);
+            : olderFinalMinor !== undefined
+              ? `${answeredMajor}.${olderFinalMinor}`
+              : this.forwardWirePin(pinnedValidationVersion);
         return withServedValidationVersion(response, capabilitiesPin, validationVersion =>
           this.validateResponseSchemaAgainst(response, taskName, debugLogs, mode, logViolations, validationVersion)
         );

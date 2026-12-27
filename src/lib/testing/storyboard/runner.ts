@@ -76,6 +76,7 @@ import {
   runValidations,
   decorateValidationResult,
   isExternalResponseSchemaAuthoritative,
+  zodJudgesGradedRelease,
   validationFailsStep,
   RUNNER_CAPABILITY_VERSION,
   type ValidationContext,
@@ -10511,16 +10512,18 @@ async function executeStepUnclassified(
       request: requestRecord,
       ...(responseRecord && { response: responseRecord }),
     };
-    if (isExternalResponseSchemaAuthoritative(schemaValidationContext)) {
+    let regradedSchemaResults: ValidationResult[] | undefined;
+    const schemaIsExternal = isExternalResponseSchemaAuthoritative(schemaValidationContext);
+    if (schemaIsExternal || !zodJudgesGradedRelease(effectiveStep.task, schemaValidationContext)) {
       // The installed SDK's generated Zod snapshot can reject a response that
-      // the caller's current-source schemaRoot accepts. Re-grade the raw
-      // payload preserved on ResponseSchemaValidationError through that
-      // authoritative bundle instead of replacing its verdict with the stale
-      // packaged rejection.
-      const authoredExternalResults = validations.filter(result => result.check === 'response_schema');
-      const externalSchemaResults =
-        authoredExternalResults.length > 0
-          ? authoredExternalResults
+      // the caller's current-source schemaRoot, or the graded release's own
+      // JSON Schema, accepts. Re-grade the raw payload preserved on
+      // ResponseSchemaValidationError through that authoritative bundle
+      // instead of replacing its verdict with another release's rejection.
+      const authoredResults = validations.filter(result => result.check === 'response_schema');
+      regradedSchemaResults =
+        authoredResults.length > 0
+          ? authoredResults
           : runValidations(
               [
                 {
@@ -10530,6 +10533,12 @@ async function executeStepUnclassified(
               ],
               schemaValidationContext
             );
+      // A rejection both make keeps the unwrapper's report, which names the
+      // field it stopped at.
+      if (!schemaIsExternal && !regradedSchemaResults.every(result => result.passed)) regradedSchemaResults = undefined;
+    }
+    if (regradedSchemaResults) {
+      const externalSchemaResults = regradedSchemaResults;
       const externalPayloadAccepted =
         externalSchemaResults.length > 0 && externalSchemaResults.every(result => result.passed);
       schemaRejectionIsAdvisory = externalSchemaResults.every(result => !validationFailsStep(result));

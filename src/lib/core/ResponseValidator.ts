@@ -7,6 +7,7 @@
 
 import { z } from 'zod';
 import { getBestUnionErrors } from '../utils/union-errors';
+import { acceptsResponse } from '../utils/release-response-verdict';
 import { prepareResponseForSchemaValidation, TOOL_RESPONSE_SCHEMAS } from '../utils/response-schemas';
 import { injectLegacyEnvelopeStatus } from '../utils/envelope-status-compat';
 import { getLatestA2ADataPartFromResponse } from '../utils/a2a-artifacts';
@@ -343,7 +344,9 @@ export class ResponseValidator {
 
     // Validate
     const result = schema.safeParse(prepareResponseForSchemaValidation(toolName, validatePayload, responseAdcpVersion));
-    return result.success ? null : result.error;
+    return result.success || acceptsResponse(toolName, validatePayload, responseAdcpVersion, false)
+      ? null
+      : result.error;
   }
 
   /**

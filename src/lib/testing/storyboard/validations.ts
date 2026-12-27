@@ -10,6 +10,7 @@
 
 import { validateOwedPeriodsMatch, type OwedPeriodsComputation } from './owed-periods-match';
 import { prepareResponseForSchemaValidation, TOOL_RESPONSE_SCHEMAS } from '../../utils/response-schemas';
+import { lenientlyAccepts, zodJudgesRelease } from '../../utils/release-response-verdict';
 import { injectLegacyEnvelopeStatus } from '../../utils/envelope-status-compat';
 import { TRANSPORT_SUFFIX_REGEX } from '../../utils/a2a-discovery';
 import { validateResponse, type ValidationIssue } from '../../validation/schema-validator';
@@ -619,8 +620,20 @@ function validateResponseSchemaForVersion(
     prepareResponseForSchemaValidation(taskName, dataForValidation, responseAdcpVersion)
   );
   const computedStrict = computeStrictVerdict(taskName, dataWithoutMessage, ctx.adcpVersion, ctx.responseAdcpVersion);
-  const strict = computedStrict ? { ...computedStrict, lenient_valid: parseResult?.success ?? null } : undefined;
   const externalSchemaIsAuthoritative = isExternalResponseSchemaAuthoritative(ctx);
+  // The packaged Zod schemas are one release's. For a response from any other,
+  // that release's JSON Schema decides: a Zod rejection alone never fails it.
+  const releaseSchemaIsAuthoritative =
+    schema !== undefined && !externalSchemaIsAuthoritative && !zodJudgesGradedRelease(taskName, ctx);
+  const lenientValid =
+    releaseSchemaIsAuthoritative && computedStrict
+      ? computedStrict.valid ||
+        lenientlyAccepts(
+          (computedStrict.issues ?? []).map(issue => ({ keyword: issue.keyword, schemaPath: issue.schema_path })),
+          parseResult?.success === true
+        )
+      : (parseResult?.success ?? null);
+  const strict = computedStrict ? { ...computedStrict, lenient_valid: lenientValid } : undefined;
 
   // An explicit schemaRoot represents current source that may be newer than
   // this SDK package's generated Zod snapshot. In that mode the external JSON
@@ -668,6 +681,16 @@ function validateResponseSchemaForVersion(
   if (!schema) {
     return noResponseSchemaResult(validation, taskName, schema_id, schema_url, strict);
   }
+  if (releaseSchemaIsAuthoritative && !strict) {
+    return {
+      check: 'response_schema',
+      passed: true,
+      description: validation.description,
+      schema_id,
+      schema_url,
+      warning: `AdCP ${gradedRelease(ctx)} publishes no response schema for ${taskName}, so its shape was not checked`,
+    };
+  }
   // `schema` is present, so optional chaining above necessarily produced a
   // packaged verdict.
   if (!parseResult) return noResponseSchemaResult(validation, taskName, schema_id, schema_url, strict);
@@ -683,7 +706,9 @@ function validateResponseSchemaForVersion(
   // `detectShapeDriftHints` directly; this layer focuses on the strict /
   // variant-fallback signal that doesn't yet have a hint kind.
 
-  if (parseResult.success) {
+  if (
+    releaseSchemaIsAuthoritative ? ctx.strictResponseSchemaValidation === true || lenientValid : parseResult.success
+  ) {
     const base: ValidationResult = {
       check: 'response_schema',
       passed: true,
@@ -692,23 +717,7 @@ function validateResponseSchemaForVersion(
       schema_url,
     };
     if (strict && !strict.valid && ctx.strictResponseSchemaValidation === true) {
-      const issues = strict.issues ?? [];
-      const firstIssue = issues[0];
-      return {
-        ...base,
-        passed: false,
-        error:
-          issues.length > 0
-            ? issues
-                .slice(0, 5)
-                .map(issue => `${issue.instance_path || '/'}: ${issue.message}`)
-                .join('; ')
-            : `Strict JSON Schema rejected the ${taskName} response`,
-        json_pointer: firstIssue?.instance_path || null,
-        expected: schema_id ?? `response schema for ${taskName}`,
-        actual: issues,
-        strict,
-      };
+      return { ...base, passed: false, ...strictRejectionDetails(taskName, strict.issues ?? [], schema_id), strict };
     }
     // Surface strict-only / variant-fallback signal via `warning` so step-
     // level output (and LLM-driven self-correction that scans `error`/
@@ -719,6 +728,18 @@ function validateResponseSchemaForVersion(
     return warning ? { ...base, strict, warning } : { ...base, strict };
   }
 
+  if (releaseSchemaIsAuthoritative || parseResult.success) {
+    // Lenient grading of another release's response: report what its own schema rejected.
+    return {
+      check: 'response_schema',
+      passed: false,
+      description: validation.description,
+      ...strictRejectionDetails(taskName, strict?.issues ?? [], schema_id),
+      schema_id,
+      schema_url,
+      ...(strict && { strict }),
+    };
+  }
   const schemaErrors = zodIssuesToSchemaErrors(parseResult.error.issues);
   const firstIssue = parseResult.error.issues[0];
   const jsonPointer = firstIssue ? zodIssuePathToJsonPointer(firstIssue.path) : null;
@@ -739,6 +760,41 @@ function validateResponseSchemaForVersion(
     schema_url,
   };
   return strict ? { ...failed, strict } : failed;
+}
+
+function strictRejectionDetails(
+  taskName: string,
+  issues: SchemaValidationError[],
+  schemaId: string | null
+): Pick<ValidationResult, 'error' | 'json_pointer' | 'expected' | 'actual'> {
+  return {
+    error:
+      issues.length > 0
+        ? issues
+            .slice(0, 5)
+            .map(issue => `${issue.instance_path || '/'}: ${issue.message}`)
+            .join('; ')
+        : `Strict JSON Schema rejected the ${taskName} response`,
+    json_pointer: issues[0]?.instance_path || null,
+    expected: schemaId ?? `response schema for ${taskName}`,
+    actual: issues,
+  };
+}
+
+function gradedRelease(ctx: Pick<ValidationContext, 'adcpVersion' | 'responseAdcpVersion'>): string {
+  return responseSchemaValidationVersion(ctx.adcpVersion, ctx.responseAdcpVersion) ?? DEFAULT_ADCP_VERSION;
+}
+
+/**
+ * Whether the packaged Zod schemas are the graded release's own.
+ *
+ * @internal Shared with the storyboard runner's Zod-rejection recovery path.
+ */
+export function zodJudgesGradedRelease(
+  taskName: string,
+  ctx: Pick<ValidationContext, 'adcpVersion' | 'responseAdcpVersion'>
+): boolean {
+  return zodJudgesRelease(taskName, gradedRelease(ctx));
 }
 
 /** @internal Shared with the storyboard runner's Zod-rejection recovery path. */

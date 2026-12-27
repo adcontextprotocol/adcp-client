@@ -8,15 +8,23 @@ process.env.NODE_ENV = 'test';
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { z } = require('zod');
 
-const { ADCP_VERSION, AgentClient, DEFAULT_ADCP_VERSION } = require('../../dist/lib/index.js');
+const {
+  ADCP_VERSION,
+  AgentClient,
+  DEFAULT_ADCP_VERSION,
+  LegacyContentStandardsAdapter,
+} = require('../../dist/lib/index.js');
 const { toReleasePrecisionVersion } = require('../../dist/lib/version.js');
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
 const { getValidator } = require('../../dist/lib/validation/schema-loader.js');
+const { validateResponse } = require('../../dist/lib/validation/schema-validator.js');
 const { createTestProduct } = require('./test-fixtures');
 
 const PRERELEASE = toReleasePrecisionVersion(ADCP_VERSION);
@@ -25,6 +33,33 @@ const DEFAULT = toReleasePrecisionVersion(DEFAULT_ADCP_VERSION);
 test('the default release is the last AdCP 3.3 patch until AdCP 4.0 is GA', () => {
   assert.equal(ADCP_VERSION, '4.0.0-beta.1');
   assert.equal(DEFAULT_ADCP_VERSION, '3.3.7');
+});
+
+test('examples and the release worksheet name the default release, not the prerelease', () => {
+  const root = path.join(__dirname, '../..');
+  const examples = fs
+    .readdirSync(path.join(root, 'examples'), { recursive: true })
+    .filter(file => /\.[cm]?[jt]s$/.test(file));
+  assert.ok(examples.length > 5);
+  for (const file of examples) {
+    const source = fs.readFileSync(path.join(root, 'examples', file), 'utf8');
+    assert.doesNotMatch(source, /adcpVersion:\s*ADCP_VERSION\b/, `${file} opts into the prerelease`);
+  }
+  const worksheet = fs.readFileSync(path.join(root, 'docs/migration-14.x-rc-worksheet.md'), 'utf8');
+  assert.ok(worksheet.includes(`| Default AdCP wire release | \`${DEFAULT_ADCP_VERSION}\` |`));
+});
+
+test('LegacyContentStandardsAdapter answers with a verdict every 3.x release accepts', async () => {
+  const adapter = new (class extends LegacyContentStandardsAdapter {
+    isSupported() {
+      return true;
+    }
+  })();
+  const answer = await adapter.validateContentDelivery({ standards_id: 's', records: [{ record_id: 'r1' }] });
+  for (const release of ['3.0', '3.1', '3.2', '3.3']) {
+    const outcome = validateResponse('validate_content_delivery', JSON.parse(JSON.stringify(answer)), release);
+    assert.equal(outcome.valid, true, `${release}: ${JSON.stringify(outcome.issues)}`);
+  }
 });
 
 function server(config = {}) {

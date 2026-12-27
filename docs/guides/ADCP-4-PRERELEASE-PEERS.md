@@ -51,8 +51,10 @@ peer is what 18.0.0-beta.6 sent.
 
 Your own code works with the shapes of the generated types, so an answer from a
 3.x seller is read as AdCP 4.0 (`implementation_date` as `effective_at`, a
-creative asset slot as an array), and a server's handlers receive requests the
-same way. Set `adcpVersion: '3.3'` to work with the 3.3 shapes instead. For a
+creative asset slot as an array, `verdict: 'pass'` as `'passed'`), and a server's
+handlers receive requests the same way. Errors and webhook results are converted
+too. Each conversion is reported: in `result.debug_logs`, through
+`onVersionTranslation`, or in a webhook's `metadata.versionTranslations`. Set `adcpVersion: '3.3'` to work with the 3.3 shapes instead. For a
 field 4.0 removed that a 3.x peer still uses, intersect the type with the
 exported helper, such as `Product & Adcp3FormatIds`.
 
@@ -145,6 +147,8 @@ The declared release comes from the existing negotiation:
 
 1. An explicit `wireAdcpVersion` (client config or per call) wins. Pin it to
    the exact 4.x release a seller lists to reach that seller in that release.
+   Pinned to a 3.x release, a client whose shapes are 4.0 converts to and from
+   that release, and checks answers against it.
 2. A client that sets no `adcpVersion` speaks the newest AdCP 3 release a seller
    lists. A seller that lists both (`['3.3', '4.0-beta.2']`) is spoken to in 3.3.
    A client that sets `adcpVersion` to a prerelease speaks it to a seller that

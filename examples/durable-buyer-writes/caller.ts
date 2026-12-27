@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 
 import {
-  ADCP_VERSION,
+  DEFAULT_ADCP_VERSION,
   AgentClient,
   canonicalJsonSha256,
   getWebhookRegistrationMigration,
@@ -691,7 +691,7 @@ export async function createDurableAgent(
     auth_token: session.authToken,
   };
   const client = new AgentClient(agent, {
-    adcpVersion: ADCP_VERSION,
+    adcpVersion: DEFAULT_ADCP_VERSION,
     webhookUrlTemplate: { template: dependencies.callbackUrlTemplate, tools: ['buy_products'] },
     webhookRegistrationStore: registrationStore,
     webhookRegistrationTtlSeconds: RECEIVER_RETENTION_SECONDS,

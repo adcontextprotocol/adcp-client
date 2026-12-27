@@ -44,6 +44,8 @@ export interface ReleaseValueRename {
   newer: string;
   /** Value in the older release. */
   older: string;
+  /** The older release accepts the newer value too, so it is not renamed on the way down. */
+  olderAcceptsNewer?: boolean;
 }
 
 /** The renames between two consecutive AdCP lines. */
@@ -173,7 +175,7 @@ export function unregisterReleaseRenameMap(newer: string, older: string): void {
   REGISTRY.delete(stepKey(newer, older));
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -232,7 +234,11 @@ function mapItems(value: unknown[], mapItem: (item: unknown) => unknown): unknow
  * Payloads are untrusted: a value that refers back to an ancestor is left as is
  * at the repeat, and accessor properties are never read.
  */
-function atAnyDepth(value: unknown, edit: (node: unknown) => unknown, ancestors = new WeakSet<object>()): unknown {
+export function atAnyDepth(
+  value: unknown,
+  edit: (node: unknown) => unknown,
+  ancestors = new WeakSet<object>()
+): unknown {
   if (value === null || typeof value !== 'object' || ancestors.has(value)) return value;
   ancestors.add(value);
   try {
@@ -261,7 +267,10 @@ function replaceValue(value: unknown, path: string[], from: string, to: string, 
   }
   if (head === ANY_DEPTH) return atAnyDepth(value, node => replaceValue(node, rest, from, to, moved));
   if (head === '[]') {
-    return Array.isArray(value) ? mapItems(value, item => replaceValue(item, rest, from, to, moved)) : value;
+    if (!Array.isArray(value)) return value;
+    const items = mapItems(value, item => replaceValue(item, rest, from, to, moved));
+    // A list that held both names of one value now holds it twice.
+    return items === value || rest.length > 0 ? items : items.filter((item, index) => items.indexOf(item) === index);
   }
   if (!isRecord(value) || !Object.hasOwn(value, head)) return value;
   const next = replaceValue(value[head], rest, from, to, moved);
@@ -321,7 +330,7 @@ export function applyReleaseRenames<T>(
     }
   }
   for (const rename of renames.values) {
-    if (!applies(rename)) continue;
+    if (!applies(rename) || (mode === 'down' && rename.olderAcceptsNewer)) continue;
     const counter = { count: 0 };
     const [from, to] = mode === 'down' ? [rename.newer, rename.older] : [rename.older, rename.newer];
     current = replaceValue(current, rename.segments, from, to, counter);

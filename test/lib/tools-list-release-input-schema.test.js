@@ -114,6 +114,38 @@ describe('tools/list input schemas follow the listing release (legacy MCP transp
     assert.ok(!getProducts.includes('acceptance_context'), 'acceptance_context is not a 3.1 request field');
   });
 
+  test('all profile: a 3.x listing keeps the request fields AdCP 4.0 removed, and a 4.0 one leaves them out', async () => {
+    const server = createAdcpServer({
+      name: 'removed-in-4-0',
+      version: '1.0.0',
+      idempotency: 'disabled',
+      capabilities: { supported_versions: ['3.0', '3.1', '3.2', '3.3', '4.0-beta.1'] },
+      exposeToolSchemas: true,
+      mcpToolProfile: 'all',
+      mediaBuy: {
+        getProducts: async () => ({ products: [] }),
+        createMediaBuy: async () => ({}),
+        listCreativeFormats: async () => ({ formats: [] }),
+      },
+      signals: { getSignals: async () => ({ signals: [] }) },
+    });
+    for (const [tool, field] of [
+      ['create_media_buy', 'plan_id'],
+      ['get_signals', 'max_results'],
+      ['list_creative_formats', 'format_ids'],
+    ]) {
+      for (const release of ['3.0', '3.1', '3.2', '3.3']) {
+        const listed = toolNamed(await listTools(server, release), tool);
+        assert.ok(properties(listed).includes(field), `${tool} ${field} at ${release}`);
+        assert.ok(properties(listed).includes('adcp_version') || release === '3.0', 'keeps the shared fields');
+      }
+      const listed = toolNamed(await listTools(server, '4.0-beta.1'), tool);
+      assert.ok(!properties(listed).includes(field), `${tool} ${field} at 4.0-beta.1`);
+    }
+    // A listing that names no release is served at the default one.
+    assert.ok(properties(toolNamed(await listTools(server), 'get_signals')).includes('max_results'));
+  });
+
   test('all profile: the 3.2 listing keeps every field the 3.2 schema defines', async () => {
     const server = buildServer();
     const listed = await listTools(server, '3.2');

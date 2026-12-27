@@ -59,6 +59,9 @@ export const SLOW_NODE_TESTS = new Set([
   // reason; this one was simply missed.
   'test/lib/conformance-integration.test.js',
   'test/lib/conformance-seeder.test.js',
+  // Grades answers sampled from the response schemas of every maintained 3.x
+  // release. ~33s standing alone, most of it compiling four schema bundles.
+  'test/lib/grader-release-schema.test.js',
   // Loads the complete handler/schema surface across several live agent flows.
   // It can exceed the default 4 GiB heap when co-hosted with another schema-
   // heavy file, while remaining stable in the single-concurrency slow lane.

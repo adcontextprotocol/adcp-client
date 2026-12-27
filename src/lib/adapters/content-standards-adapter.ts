@@ -252,6 +252,8 @@ export class LegacyContentStandardsAdapter implements LegacyIContentStandardsAda
 
     // Override in subclass to implement validation logic
     // Stub returns all records as passed (no filtering)
+    // `pass` is the one spelling every 3.x release accepts: `passed` is new in
+    // 3.3, and a server pinned to an older release answers as its handler wrote.
     return {
       status: 'completed',
       summary: {
@@ -261,7 +263,7 @@ export class LegacyContentStandardsAdapter implements LegacyIContentStandardsAda
       },
       results: request.records.map(record => ({
         record_id: record.record_id,
-        verdict: 'passed' as const,
+        verdict: 'pass' as 'passed',
       })),
       context: request.context,
     };
