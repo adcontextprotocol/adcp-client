@@ -868,6 +868,124 @@ describe('reporting consumer status validation', () => {
     }
   });
 
+  test('planning end accepts stored debt by id or period and rejects an absent grid period', async () => {
+    const configuration = {
+      configurationId: 'planning-end-configuration',
+      account: { account_id: 'account-1' },
+      delivery_config_id: 'delivery_config_0001',
+      delivery_config_version: 1,
+      report_definition_id: 'report_definition_0001',
+      sourceTimezone: 'UTC',
+      requiredFinality: 'snapshot',
+      installedAt: '2026-09-01T00:00:00Z',
+      planningEnd: '2026-09-02T00:00:00Z',
+      schedule: {
+        anchor: '2026-09-01T00:00:00Z',
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+      },
+    };
+    const obligation = {
+      reporting_obligation_id: 'reporting-obligation-beyond-planning-end',
+      configurationId: configuration.configurationId,
+      account: configuration.account,
+      delivery_config_id: configuration.delivery_config_id,
+      delivery_config_version: configuration.delivery_config_version,
+      report_definition_id: configuration.report_definition_id,
+      period: {
+        start: '2026-09-02T00:00:00Z',
+        end: '2026-09-03T00:00:00Z',
+        sourceTimezone: 'UTC',
+      },
+    };
+    let pointLookupCalls = 0;
+    let listObligationsCalls = 0;
+    const handler = createSyncReportingStatusHandler(
+      {
+        getConsumerStatusBatchReplay: async () => undefined,
+        listConfigurations: async () => [configuration],
+        getObligation: async id => (id === obligation.reporting_obligation_id ? obligation : null),
+        findObligationByOrdinal: async ({ periodOrdinal }) => {
+          pointLookupCalls += 1;
+          return periodOrdinal === 1 ? obligation : null;
+        },
+        listObligations: async () => {
+          listObligationsCalls += 1;
+          return [obligation];
+        },
+        getRevisionMetadata: async () => null,
+        syncConsumerStatusBatch: async ({ entries }) =>
+          entries.map(entry =>
+            entry.validationError
+              ? {
+                  inserted: false,
+                  reporting_status_id: entry.reporting_status_id,
+                  errorCode: 'VALIDATION_ERROR',
+                  safeMessage: entry.validationError,
+                }
+              : { inserted: true, value: { ...entry.status, recorded_at: '2026-09-04T00:00:00Z' } }
+          ),
+      },
+      { resolveConsumerId: () => 'consumer-1', now: () => new Date('2026-09-04T00:00:00Z') }
+    );
+
+    const result = await handler(
+      {
+        account: { account_id: 'account-1' },
+        idempotency_key: 'planning-end-status-boundary',
+        statuses: [
+          consumerStatus({
+            reporting_status_id: 'planning-end-existing-obligation',
+            reporting_obligation_id: obligation.reporting_obligation_id,
+            consumer_status: 'revision_missing',
+            period: {
+              start: obligation.period.start,
+              end: obligation.period.end,
+              source_timezone: obligation.period.sourceTimezone,
+            },
+            status_as_of: '2026-09-04T00:00:00Z',
+          }),
+          consumerStatus({
+            reporting_status_id: 'planning-end-ordinary-grid',
+            period: {
+              start: '2026-09-01T00:00:00Z',
+              end: '2026-09-02T00:00:00Z',
+              source_timezone: obligation.period.sourceTimezone,
+            },
+            status_as_of: '2026-09-04T00:00:00Z',
+          }),
+          consumerStatus({
+            reporting_status_id: 'planning-end-stored-period',
+            period: {
+              start: obligation.period.start,
+              end: obligation.period.end,
+              source_timezone: obligation.period.sourceTimezone,
+            },
+            status_as_of: '2026-09-04T00:00:00Z',
+          }),
+          consumerStatus({
+            reporting_status_id: 'planning-end-absent-period',
+            period: {
+              start: '2026-09-03T00:00:00Z',
+              end: '2026-09-04T00:00:00Z',
+              source_timezone: obligation.period.sourceTimezone,
+            },
+            status_as_of: '2026-09-04T00:00:00Z',
+          }),
+        ],
+      },
+      { account: { id: 'account-1' } }
+    );
+
+    assert.equal(result.results[0].result, 'recorded');
+    assert.equal(result.results[1].result, 'recorded');
+    assert.equal(result.results[2].result, 'recorded');
+    assert.equal(result.results[3].result, 'failed');
+    assert.equal(result.results[3].errors[0].code, 'VALIDATION_ERROR');
+    assert.equal(pointLookupCalls, 2);
+    assert.equal(listObligationsCalls, 0);
+  });
+
   test('passes account scope to obligation reads and treats an omitted snapshot reader as unavailable', async () => {
     const configuration = {
       configurationId: 'narrow-port-configuration',

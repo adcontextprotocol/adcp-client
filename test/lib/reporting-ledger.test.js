@@ -87,6 +87,67 @@ test('history extension preserves an existing daily-to-hourly straddling handoff
   assert.deepEqual(await store.listObligations(), []);
 });
 
+test('planning bounds do not release retained debt to successor history', async () => {
+  const store = new MemoryLedgerStore();
+  const predecessor = {
+    configurationId: 'bounded-history-predecessor',
+    account: { account_id: 'bounded-history-account' },
+    delivery_config_id: 'bounded-history-family',
+    delivery_config_version: 1,
+    sourceTimezone: 'UTC',
+    installedAt: '2026-01-01T00:00:00.000Z',
+    semanticFingerprint: `sha256:${'c'.repeat(64)}`,
+    schedule: { anchor: '2026-01-01T00:00:00.000Z', periodMilliseconds: 300_000 },
+  };
+  const successor = {
+    ...predecessor,
+    configurationId: 'bounded-history-successor',
+    delivery_config_version: 2,
+    installedAt: '2026-01-01T00:30:00.000Z',
+    semanticFingerprint: `sha256:${'d'.repeat(64)}`,
+  };
+  await store.putConfiguration(predecessor);
+  await store.putObligation({
+    ...healthObligation(),
+    reporting_obligation_id: 'bounded-history-retained-debt',
+    configurationId: predecessor.configurationId,
+    account: predecessor.account,
+    delivery_config_id: predecessor.delivery_config_id,
+    delivery_config_version: predecessor.delivery_config_version,
+    periodOrdinal: 3,
+    period: {
+      start: '2026-01-01T00:15:00.000Z',
+      end: '2026-01-01T00:20:00.000Z',
+      sourceTimezone: 'UTC',
+    },
+    semanticFingerprint: `sha256:${'e'.repeat(64)}`,
+  });
+  await store.endConfigurationPlanning({
+    account_id: predecessor.account.account_id,
+    configurationId: predecessor.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+
+  await assert.rejects(
+    store.putConfiguration({
+      ...successor,
+      historyStart: '2026-01-01T00:10:00.000Z',
+      historyStartOrdinal: 2,
+    }),
+    /overlaps/
+  );
+  await store.putConfiguration(successor);
+  await assert.rejects(
+    store.extendConfigurationHistory({
+      configurationId: successor.configurationId,
+      historyStart: '2026-01-01T00:10:00.000Z',
+      historyStartOrdinal: 2,
+    }),
+    /overlaps/
+  );
+  assert.equal((await store.listObligations()).at(-1).reporting_obligation_id, 'bounded-history-retained-debt');
+});
+
 test('reserves every fifth claim for overdue history across single-iteration worker passes', async () => {
   const store = new MemoryLedgerStore();
   const producer = createReportingProducer({
@@ -3882,13 +3943,13 @@ function subdayProducerFixture({
     offerings: [offering],
     contact: { name: 'Reporting operations' },
   });
-  const install = async ({ historyStart, restatementMilliseconds } = {}) => {
+  const install = async ({ historyStart, restatementMilliseconds, deliveryConfigVersion = 1 } = {}) => {
     const configuration = await producer.installConfiguration(
       {
         account: request.account,
         sourceScope: request.sourceScope,
         delivery_config_id: `subday-${periodMilliseconds}`,
-        delivery_config_version: 1,
+        delivery_config_version: deliveryConfigVersion,
         offeringId: offering.offeringId,
         report_definition_id: request.report_definition_id,
         feedPurpose: 'analytics',
@@ -3911,10 +3972,274 @@ function subdayProducerFixture({
       historyStart ? { historyStart } : undefined
     );
     store.configurations.get(configuration.configurationId).installedAt = anchor;
+    configuration.installedAt = anchor;
     return configuration;
   };
-  return { calls, install, producer, store };
+  return { calls, install, offering, producer, request, store };
 }
+
+test('planning end records once and distinguishes generation and integrity conflicts', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const input = {
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  };
+
+  const recorded = await fixture.producer.endConfigurationPlanning(input);
+  assert.equal(recorded.outcome, 'recorded');
+  assert.equal(recorded.configuration.planningEnd, input.planningEnd);
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...input, planningEnd: '2026-01-01T00:10:00.001Z' }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT'
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...input, planningEnd: '2026-01-01T00:05:00.0000Z' }),
+    /millisecond precision/
+  );
+  await assert.rejects(
+    fixture.store.endConfigurationPlanning({ ...input, planningEnd: '2026-01-01T00:05:00.0000Z' }),
+    /millisecond precision/
+  );
+
+  await fixture.install({ deliveryConfigVersion: 2 });
+  const unchanged = await fixture.producer.endConfigurationPlanning(input);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal(unchanged.configuration.configurationId, configuration.configurationId);
+
+  const changed = subdayProducerFixture();
+  const predecessor = await changed.install();
+  await changed.install({ deliveryConfigVersion: 2 });
+  await assert.rejects(
+    changed.producer.endConfigurationPlanning({
+      account_id: predecessor.account.account_id,
+      configurationId: predecessor.configurationId,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+  );
+});
+
+test('planning end is trusted metadata and ordinary configuration replay preserves immutable identity', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  await fixture.producer.endConfigurationPlanning({
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+
+  const replay = await fixture.install();
+  assert.equal(replay.configurationId, configuration.configurationId);
+  assert.equal(replay.installedAt, configuration.installedAt);
+  assert.equal(replay.semanticFingerprint, configuration.semanticFingerprint);
+  assert.equal(replay.planningEnd, '2026-01-01T00:05:00.000Z');
+  await assert.rejects(
+    fixture.producer.installConfiguration({
+      ...configuration,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    /trusted operations/
+  );
+});
+
+test('planning end allows zero new periods and rejects unaligned or pre-coverage bounds', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const base = { account_id: configuration.account.account_id, configurationId: configuration.configurationId };
+
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2025-12-31T23:55:00.000Z' }),
+    /precedes owned coverage/
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:05:00.001Z' }),
+    /frozen schedule boundary/
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:05:00.0001Z' }),
+    /millisecond precision/
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:04:59.000Z' }),
+    /frozen schedule boundary/
+  );
+  assert.equal(
+    (await fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:00:00.000Z' })).outcome,
+    'recorded'
+  );
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-03T00:00:00.000Z'), []);
+});
+
+test('planning end bounds extended history without removing valid earlier periods', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const stored = fixture.store.configurations.get(configuration.configurationId);
+  stored.historyStart = '2025-12-31T23:50:00.000Z';
+  stored.historyStartOrdinal = -2;
+  await fixture.producer.endConfigurationPlanning({
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+
+  const planned = await fixture.producer.planObligations('2026-01-03T00:00:00.000Z');
+  assert.deepEqual(planned.map(value => value.period.start).sort(), [
+    '2025-12-31T23:50:00.000Z',
+    '2025-12-31T23:55:00.000Z',
+    '2026-01-01T00:00:00.000Z',
+  ]);
+});
+
+test('the store fence suppresses an obligation from a stale planner snapshot', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const putObligation = fixture.store.putObligation.bind(fixture.store);
+  let fenced = false;
+  fixture.store.putObligation = async obligation => {
+    if (!fenced) {
+      fenced = true;
+      await fixture.store.endConfigurationPlanning({
+        account_id: configuration.account.account_id,
+        configurationId: configuration.configurationId,
+        planningEnd: '2026-01-01T00:00:00.000Z',
+      });
+    }
+    return putObligation(obligation);
+  };
+
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:10:00.000Z'), []);
+  assert.deepEqual(await fixture.store.listObligations(), []);
+});
+
+test('planning end re-evaluates the generation after a concurrent successor install', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const endConfigurationPlanning = fixture.store.endConfigurationPlanning.bind(fixture.store);
+  fixture.store.endConfigurationPlanning = async input => {
+    const successor = await fixture.install({ deliveryConfigVersion: 2 });
+    fixture.store.configurations.get(successor.configurationId).installedAt = '2025-12-31T23:55:00.000Z';
+    return endConfigurationPlanning(input);
+  };
+
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({
+      account_id: configuration.account.account_id,
+      configurationId: configuration.configurationId,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+  );
+  assert.equal(fixture.store.configurations.get(configuration.configurationId).planningEnd, undefined);
+});
+
+test('planning end suppresses only future inserts and preserves existing debt beyond it', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install({ restatementMilliseconds: [60_000] });
+  const [beyond] = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z', { maxObligations: 1 });
+  assert.equal(beyond.period.start, '2026-01-01T00:15:00.000Z');
+  const publicationOffsets = [...beyond.publicationOffsets];
+
+  await fixture.producer.endConfigurationPlanning({
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+  const planned = await fixture.producer.planObligations('2026-01-04T00:00:00.000Z');
+  assert.deepEqual(
+    planned.map(value => value.period.start),
+    ['2026-01-01T00:00:00.000Z']
+  );
+  assert.deepEqual(
+    (await fixture.store.getObligation(beyond.reporting_obligation_id)).publicationOffsets,
+    publicationOffsets
+  );
+  fixture.store.ledgerAsOf = '2026-01-04T00:00:00.000Z';
+  const statusHandler = createReportingStatusHandler(fixture.store);
+  const overdue = await statusHandler(
+    {
+      account: configuration.account,
+      view: 'periods',
+      period: { start: '2026-01-01T00:00:00.000Z', end: '2026-01-01T00:20:00.000Z' },
+    },
+    { account: configuration.account }
+  );
+  assert.equal(
+    overdue.periods.find(value => value.reporting_obligation_id === beyond.reporting_obligation_id).health,
+    'action_required'
+  );
+
+  const recovered = await fixture.producer.runWorker({
+    now: () => new Date('2026-01-04T00:00:00.000Z'),
+    maxIterations: 10,
+  });
+  assert.equal(recovered.failed, 0);
+  assert.equal((await fixture.store.listRevisions(beyond.reporting_obligation_id)).length, 1);
+  const status = await statusHandler(
+    {
+      account: configuration.account,
+      view: 'periods',
+      period: { start: '2026-01-01T00:00:00.000Z', end: '2026-01-01T00:20:00.000Z' },
+    },
+    { account: configuration.account }
+  );
+  assert.deepEqual(status.periods.map(value => value.period.start).sort(), [
+    '2026-01-01T00:00:00.000Z',
+    '2026-01-01T00:15:00.000Z',
+  ]);
+  assert.equal(status.scope.coverage_complete, true);
+});
+
+test('unsupported stores refuse the trusted planning operation explicitly', async () => {
+  const store = new MemoryLedgerStore();
+  store.endConfigurationPlanning = undefined;
+  const producer = createReportingProducer({
+    store,
+    source: createInlineReportingSourceExecutor(() => [], redactedReportingSourceOfferingV1),
+    offerings: [redactedReportingSourceOfferingV1],
+    contact: { name: 'Reporting operations' },
+  });
+  await assert.rejects(
+    producer.endConfigurationPlanning({
+      account_id: 'unsupported-account',
+      configurationId: 'unsupported-configuration',
+      planningEnd: '2026-01-01T00:00:00.000Z',
+    }),
+    /does not support planning end updates/
+  );
+});
+
+test('memory store refuses planning bounds for subscription generations', async () => {
+  const store = new MemoryLedgerStore();
+  const configuration = {
+    configurationId: 'subscription-planning-target',
+    account: { account_id: 'subscription-planning-account' },
+    delivery_config_id: 'subscription-planning-family',
+    delivery_config_version: 1,
+    offeringId: 'subscription-planning-offering',
+    sourceTimezone: 'UTC',
+    installedAt: '2026-01-01T00:00:00.000Z',
+    semanticFingerprint: `sha256:${'f'.repeat(64)}`,
+    schedule: { anchor: '2026-01-01T00:00:00.000Z', periodMilliseconds: 300_000 },
+    subscription: {
+      tenantId: 'subscription-planning-tenant',
+      principalId: 'subscription-planning-principal',
+      subscriptionId: 'subscription-planning-family',
+      offeringId: 'subscription-planning-offering',
+      ownership: 'owed_set',
+    },
+  };
+  await store.putConfiguration(configuration);
+  await assert.rejects(
+    store.endConfigurationPlanning({
+      account_id: configuration.account.account_id,
+      configurationId: configuration.configurationId,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+  );
+});
 
 test('planning before a PT5M boundary keeps the periods view continuous after close', async () => {
   const fixture = subdayProducerFixture();
@@ -3958,6 +4283,48 @@ test('scheduled planning reserves the open PT5M period before an elapsed backlog
 });
 
 describe('latest closed sub-day production', () => {
+  test('publishes stored post-cutoff debt without inventing absent periods', async () => {
+    for (const mode of ['latest', 'exact']) {
+      const fixture = subdayProducerFixture();
+      const configuration = await fixture.install();
+      const [stored] = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z', {
+        maxObligations: 1,
+      });
+      await fixture.producer.endConfigurationPlanning({
+        account_id: configuration.account.account_id,
+        configurationId: configuration.configurationId,
+        planningEnd: '2026-01-01T00:05:00.000Z',
+      });
+
+      const published =
+        mode === 'latest'
+          ? await fixture.producer.runLatestClosedPeriod({
+              configurationId: configuration.configurationId,
+              now: new Date('2026-01-01T00:20:00.000Z'),
+            })
+          : await fixture.producer.runSubdayPeriod({
+              configurationId: configuration.configurationId,
+              periodContaining: new Date('2026-01-01T00:16:00.000Z'),
+              now: new Date('2026-01-01T00:20:00.000Z'),
+            });
+      assert.equal(published.planned, 0);
+      assert.equal(published.revisionsCommitted, 1);
+      assert.equal((await fixture.store.listRevisions(stored.reporting_obligation_id)).length, 1);
+
+      const absent = await fixture.producer.runSubdayPeriod({
+        configurationId: configuration.configurationId,
+        periodContaining: new Date('2026-01-01T00:11:00.000Z'),
+        now: new Date('2026-01-01T00:20:00.000Z'),
+      });
+      assert.equal(absent.planned, 0);
+      assert.equal(absent.revisionsCommitted, 0);
+      assert.equal(
+        (await fixture.store.listObligations()).some(value => value.period.start === '2026-01-01T00:10:00.000Z'),
+        false
+      );
+    }
+  });
+
   test('publishes the period containing an observation only when its 20-minute SLA is due', async () => {
     const fixture = subdayProducerFixture({ deliverySlaMilliseconds: 1_200_000 });
     const configuration = await fixture.install();

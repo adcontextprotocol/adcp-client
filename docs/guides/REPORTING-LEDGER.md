@@ -6,6 +6,16 @@ Two packages make it up. `@adcp/sdk` holds the protocol layer: the `ReportingLed
 
 > **Stability:** `@adcp/reporting-storage` is pre-1.0 and every export of it is experimental: breaking changes ship in its minor releases. Pin it with `~`. The store, transaction, lease and row-read interfaces in `@adcp/sdk/reporting/ledger` that it implements are `@experimental` too. See the [Reliable Reporting stability policy](REPORTING-STABILITY.md).
 
+## Trusted configuration planning end
+
+`reporting.endConfigurationPlanning({ account_id, configurationId, planningEnd })` records an exclusive planning end for one exact installed configuration generation. The production PostgreSQL composition forwards the same operation as `service.endConfigurationPlanning` and `service.core.endConfigurationPlanning`. It is a trusted lifecycle operation, not a configuration field accepted by `installConfiguration`. The caller must derive `planningEnd` from authoritative positive-end evidence and pass a boundary from the generation's frozen schedule. A boundary equal to the generation's first owned boundary is valid and records zero new periods; a boundary before owned coverage or between frozen boundaries is refused.
+
+The result is `recorded` on the first write and `unchanged` for an exact retry. A different value for the same generation throws `ReportingConfigurationPlanningEndConflictError` with code `REPORTING_CONFIGURATION_PLANNING_END_CONFLICT`. A missing, superseded, or no-longer-current target throws `ReportingConfigurationGenerationChangedError` with code `REPORTING_CONFIGURATION_GENERATION_CHANGED`. An exact retry remains `unchanged` after a successor is installed and never changes that successor. A store that does not implement the optional trusted operation is rejected explicitly.
+
+Planning stops before the exclusive boundary, including stale planner inserts that reach storage after the cutoff commits. Existing obligations at or beyond it are not removed or hidden: exact replay, revisions, scheduled restatements, receipts, snapshots, checkpoints, status, overdue projection, retention tombstones, and recovery continue normally. Installation identity, `installedAt`, semantic fingerprints, and replay data remain immutable; `planningEnd` is separate lifecycle metadata.
+
+The PostgreSQL implementation requires `@adcp/reporting-storage` migration `0018 reporting_configuration_planning_end`. This source change is based on storage 0.7.0 and ships through its paired SDK/storage changesets. Storage 0.3.7 has neither the operation nor the column and is not compatible with this capability. Upgrade to the paired release and run the versioned migrator through every pending version in order. A 0.3.7 schema recorded through 0012 must apply 0013, 0014, 0015, 0016, 0017, and then 0018; applying 0018 alone is not an upgrade from 0.3.7. Follow the documented concurrent-index and older-worker rules for the intervening migrations, and enable the application call only after the paired binaries and the full schema path are ready.
+
 ## Recommended: install the lifecycle service
 
 `createReliableReportingService` is the adapter-first Core path. A

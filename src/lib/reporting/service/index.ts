@@ -232,6 +232,7 @@ type LedgerInstallInput = Omit<
   | 'calendarRules'
   | 'historyStart'
   | 'historyStartOrdinal'
+  | 'planningEnd'
   | 'subscription'
   | 'owedSet'
   | 'account'
@@ -597,6 +598,11 @@ export interface ReliableReportingServiceV1<TCtxMeta = Record<string, unknown>> 
     configurationId: string;
     historyStart: string;
   }): Promise<ReportingLedgerConfigurationV1>;
+  endConfigurationPlanning(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): ReturnType<ReportingProducerV1['endConfigurationPlanning']>;
   /**
    * Returns the same platform object, narrowed to also carry `reporting`.
    * The input type is preserved: widening to `DecisioningPlatform` would erase
@@ -1541,6 +1547,10 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
 
     extendConfigurationHistory(input) {
       return producer.extendConfigurationHistory(input);
+    },
+
+    endConfigurationPlanning(input) {
+      return producer.endConfigurationPlanning(input);
     },
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2685,6 +2695,7 @@ function assertNoUntrustedLineageFields(configuration: Record<string, unknown>):
     'account',
     'historyStart',
     'historyStartOrdinal',
+    'planningEnd',
     'sourceScope',
     'sourceTimezone',
     'contract',

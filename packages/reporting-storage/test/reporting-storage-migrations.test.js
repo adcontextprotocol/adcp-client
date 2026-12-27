@@ -67,7 +67,12 @@ describe('versioned migrations', () => {
     assert.deepEqual(sql('reporting_obligation_tombstone_period_scope'), [
       lib.REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION,
     ]);
-    assert.equal(all.at(-1).version, '0017');
+    assert.deepEqual(sql('reporting_configuration_planning_end'), [lib.REPORTING_CONFIGURATION_PLANNING_END_MIGRATION]);
+    assert.match(
+      all.find(item => item.name === 'reporting_configuration_planning_end').description,
+      /holds table locks/
+    );
+    assert.equal(all.at(-1).version, '0018');
     assert.deepEqual(sql('reporting_consumer'), [
       require('@adcp/sdk/reporting/consumer').REPORTING_CONSUMER_POSTGRES_MIGRATION,
     ]);

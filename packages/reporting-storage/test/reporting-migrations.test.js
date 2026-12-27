@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { describe, test } = require('node:test');
 
 const {
+  REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
@@ -30,6 +31,10 @@ describe('Reliable Reporting migrations', () => {
       REPORTING_NOTIFICATION_ACTIVITY_MIGRATION,
       /CREATE TABLE IF NOT EXISTS "adcp_reporting_notification_activity"/
     );
+    for (const sql of [REPORTING_LEDGER_MIGRATION, REPORTING_CONFIGURATION_PLANNING_END_MIGRATION]) {
+      assert.match(sql, /jsonb_typeof\(data->'planningEnd'\) = 'string'/);
+      assert.match(sql, /\) IS TRUE/);
+    }
   });
 
   test('the store lists its ledger migrations for service.setup.migrations', () => {
@@ -41,6 +46,7 @@ describe('Reliable Reporting migrations', () => {
     );
     assert.deepEqual(store.migrations, [
       REPORTING_LEDGER_MIGRATION,
+      REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
       REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
       REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
       REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,

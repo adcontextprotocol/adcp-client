@@ -11,6 +11,7 @@ import {
   normalizeReportingUnreadableMarkWriteV1,
   evaluateReportingLedgerCoverageV1,
   assertReportingLedgerHistoryDoesNotOverlap,
+  reportingLedgerConfigurationPlanningEnd,
   reportingLedgerEffectivePeriod,
   reportingLedgerScopeClosed,
   reportingLedgerCoverageClosedV1,
@@ -32,9 +33,12 @@ import {
   ReportingLedgerCapacityError,
   isReportingLedgerCapacityError,
   ReportingConsumerStatusConflictError,
+  ReportingConfigurationGenerationChangedError,
+  ReportingConfigurationPlanningEndConflictError,
   ReportingLedgerContinuityError,
   ReportingLedgerLeaseLostError,
   ReportingLedgerPeriodRetiredError,
+  ReportingLedgerPlanningEndedError,
   ReportingRowStoreError,
   isReportingRowStoreError,
   moreSevereReportingHealthV1,
@@ -79,6 +83,7 @@ import type {
   ReportingManagedLifecycleProjectionV1,
   ReportingLedgerAuthorityV1,
   ReportingConsumerMismatchEscalationV1,
+  ReportingConfigurationPlanningEndResultV1,
   ReportingIssueEventLeaseV1,
   ReportingIssueEventStoreV1,
 } from '@adcp/sdk/reporting/ledger';
@@ -143,10 +148,11 @@ export interface ReportingPgPool {
 
 export type ConfigurationInsertV1 = Omit<
   ReportingLedgerConfigurationV1,
-  'historyStart' | 'historyStartOrdinal' | 'subscription' | 'owedSet'
+  'historyStart' | 'historyStartOrdinal' | 'planningEnd' | 'subscription' | 'owedSet'
 > & {
   historyStart?: never;
   historyStartOrdinal?: never;
+  planningEnd?: never;
   subscription?: never;
   owedSet?: never;
 };
@@ -166,6 +172,7 @@ export interface ConfigurationRecordV1 {
   subscription_key: string;
   semantic_fingerprint: string;
   history_start: string | null;
+  planning_end: string | null;
   created_at: string;
   data: ReportingLedgerConfigurationV1;
 }
@@ -223,7 +230,17 @@ CREATE TABLE IF NOT EXISTS adcp_reporting_configurations (
   semantic_fingerprint TEXT NOT NULL,
   data JSONB NOT NULL,
   created_at TIMESTAMPTZ NOT NULL,
-  subscription_key TEXT NOT NULL DEFAULT ''
+  planning_end TIMESTAMPTZ,
+  subscription_key TEXT NOT NULL DEFAULT '',
+  CONSTRAINT adcp_reporting_configurations_planning_end_consistent CHECK (
+    CASE
+      WHEN planning_end IS NULL THEN NOT (data ? 'planningEnd')
+      ELSE (
+        jsonb_typeof(data->'planningEnd') = 'string'
+        AND planning_end = (data->>'planningEnd')::timestamptz
+      ) IS TRUE
+    END
+  )
 );
 
 -- History ownership is independent of the immutable generation and real install time.
@@ -561,6 +578,31 @@ $tombstone_retry$;
 `.trim();
 
 export const REPORTING_REVISION_SLICE_HISTORY_MIGRATION = 'SELECT 1';
+export const REPORTING_CONFIGURATION_PLANNING_END_MIGRATION = `
+ALTER TABLE adcp_reporting_configurations ADD COLUMN IF NOT EXISTS planning_end TIMESTAMPTZ;
+DO $planning_end_constraint$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'adcp_reporting_configurations'::regclass
+       AND conname = 'adcp_reporting_configurations_planning_end_consistent'
+  ) THEN
+    ALTER TABLE adcp_reporting_configurations
+      ADD CONSTRAINT adcp_reporting_configurations_planning_end_consistent CHECK (
+        CASE
+          WHEN planning_end IS NULL THEN NOT (data ? 'planningEnd')
+          ELSE (
+            jsonb_typeof(data->'planningEnd') = 'string'
+            AND planning_end = (data->>'planningEnd')::timestamptz
+          ) IS TRUE
+        END
+      ) NOT VALID;
+  END IF;
+END
+$planning_end_constraint$;
+ALTER TABLE adcp_reporting_configurations
+  VALIDATE CONSTRAINT adcp_reporting_configurations_planning_end_consistent;
+`.trim();
 
 export const REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION = `
 DO $slice_history_trigger$
@@ -933,6 +975,7 @@ export class PostgresReportingLedgerStore
    */
   readonly migrations: readonly string[] = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
+    REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
     REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
@@ -1294,6 +1337,107 @@ export class PostgresReportingLedgerStore
     );
   }
 
+  async endConfigurationPlanning(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): Promise<ReportingConfigurationPlanningEndResultV1> {
+    const planningEnd = new Date(ReportingInstantV1Schema.parse(input.planningEnd)).toISOString();
+    return this.transaction(
+      async client => {
+        const found = await client.query<JsonRow<ReportingLedgerConfigurationV1> & { planning_end: string | null }>(
+          `SELECT ${rfc3339Microseconds('planning_end')} AS planning_end, data
+             FROM adcp_reporting_configurations
+            WHERE account_id = $1 AND configuration_id = $2 AND subscription_key = ''
+            FOR UPDATE`,
+          [input.account_id, input.configurationId]
+        );
+        const initial = found.rows[0]?.data;
+        if (!initial) {
+          throw new ReportingConfigurationGenerationChangedError({
+            accountId: input.account_id,
+            configurationId: input.configurationId,
+          });
+        }
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+          `adcp-reporting-config:${input.account_id}:${initial.delivery_config_id}`,
+        ]);
+        const family = await client.query<JsonRow<ReportingLedgerConfigurationV1> & { planning_end: string | null }>(
+          `SELECT ${rfc3339Microseconds('planning_end')} AS planning_end, data
+             FROM adcp_reporting_configurations
+            WHERE account_id = $1 AND delivery_config_id = $2 AND subscription_key = ''
+            ORDER BY delivery_config_version, configuration_id
+            FOR UPDATE`,
+          [input.account_id, initial.delivery_config_id]
+        );
+        const configurations = family.rows.map(row => row.data);
+        const storedRow = family.rows.find(row => row.data.configurationId === input.configurationId);
+        const stored = storedRow?.data;
+        if (!stored || !storedRow) {
+          throw new ReportingConfigurationGenerationChangedError({
+            accountId: input.account_id,
+            configurationId: input.configurationId,
+          });
+        }
+        const planningEndConsistent =
+          stored.planningEnd === undefined
+            ? storedRow.planning_end === null
+            : storedRow.planning_end !== null &&
+              compareReportingInstants(stored.planningEnd, storedRow.planning_end) === 0;
+        if (!planningEndConsistent) {
+          throw new Error('Reporting configuration planning end storage is inconsistent');
+        }
+        if (stored.planningEnd !== undefined) {
+          if (stored.planningEnd !== planningEnd) {
+            throw new ReportingConfigurationPlanningEndConflictError({
+              accountId: input.account_id,
+              configurationId: input.configurationId,
+            });
+          }
+          return { outcome: 'unchanged' as const, configuration: clone(stored) };
+        }
+        const newerGeneration = configurations.some(
+          value =>
+            value.configurationId !== stored.configurationId &&
+            value.delivery_config_version > stored.delivery_config_version
+        );
+        if (
+          newerGeneration ||
+          reportingLedgerConfigurationPlanningEnd(stored, configurations) < Number.POSITIVE_INFINITY
+        ) {
+          throw new ReportingConfigurationGenerationChangedError({
+            accountId: input.account_id,
+            configurationId: input.configurationId,
+          });
+        }
+        const schedule = reportingPeriodSchedule(stored);
+        const planningEndOrdinal = schedule.ceil(Date.parse(planningEnd));
+        const firstOwnedOrdinal =
+          stored.historyStartOrdinal ??
+          Math.max(0, schedule.ceil(Math.max(Date.parse(stored.schedule.anchor), Date.parse(stored.installedAt))));
+        if (schedule.boundary(planningEndOrdinal) !== Date.parse(planningEnd)) {
+          throw new RangeError('Reporting planningEnd must match a frozen schedule boundary');
+        }
+        if (planningEndOrdinal < firstOwnedOrdinal) {
+          throw new RangeError('Reporting planningEnd precedes owned coverage');
+        }
+        const configuration = { ...stored, planningEnd };
+        const updated = await client.query(
+          `UPDATE adcp_reporting_configurations
+              SET planning_end = $2, data = $3::jsonb
+            WHERE configuration_id = $1 AND planning_end IS NULL`,
+          [input.configurationId, planningEnd, JSON.stringify(configuration)]
+        );
+        if (updated.rowCount !== 1) throw new Error('Reporting configuration planning end update was not applied');
+        return { outcome: 'recorded' as const, configuration: clone(configuration) };
+      },
+      {
+        preBeginAdvisoryLock: accountLock(input.account_id),
+        lockWaitMilliseconds: this.producerLockTimeoutMilliseconds,
+      }
+    );
+  }
+
   async recordOwedSetProgress(input: ReportingLedgerOwedSetProgressV1): Promise<ReportingLedgerConfigurationV1> {
     const { configurationId, account_id, ...progress } = input;
     return this.transaction(
@@ -1359,7 +1503,10 @@ export class PostgresReportingLedgerStore
          (obligation_id, configuration_id, account_id, period_ordinal, period_start, period_end,
           next_attempt_at, state, semantic_fingerprint, data, created_at)
        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, clock_timestamp()
-        WHERE NOT EXISTS (
+         FROM adcp_reporting_configurations configuration
+        WHERE configuration.configuration_id = $2
+          AND (configuration.planning_end IS NULL OR $5::timestamptz < configuration.planning_end)
+          AND NOT EXISTS (
           SELECT 1 FROM adcp_reporting_obligation_tombstones
            WHERE configuration_id = $2 AND period_ordinal = $4
         )
@@ -1394,7 +1541,8 @@ export class PostgresReportingLedgerStore
               obligation.reporting_obligation_id
             )
         : undefined,
-      true
+      true,
+      () => new ReportingLedgerPlanningEndedError()
     );
   }
 
@@ -6994,7 +7142,8 @@ ${managedDueArm}       )
      */
     legacyReplayEquivalent?: (stored: T, proposed: T) => boolean,
     onInserted?: (transaction: ReportingLedgerTransactionV1, value: T) => Promise<void>,
-    producerLockWait = false
+    producerLockWait = false,
+    missingError?: () => Error
   ): Promise<{ inserted: boolean; value: T }> {
     return this.transaction(
       async client => {
@@ -7011,7 +7160,7 @@ ${managedDueArm}       )
             if (lease.rowCount === 1) throw new ReportingLedgerContinuityError();
             throw new ReportingLedgerLeaseLostError();
           }
-          throw new Error('Immutable reporting ledger replay could not be resolved');
+          throw missingError?.() ?? new Error('Immutable reporting ledger replay could not be resolved');
         }
         if (fingerprint(value) !== fingerprint(proposed) && !legacyReplayEquivalent?.(value, proposed)) {
           throw new Error('Immutable reporting ledger identity names different content');
@@ -7122,7 +7271,10 @@ ${managedDueArm}       )
         error instanceof ReportingLedgerContinuityError ||
         error instanceof ReportingLedgerIssueIntegrityError ||
         error instanceof ReportingLedgerPeriodRetiredError ||
+        error instanceof ReportingLedgerPlanningEndedError ||
         error instanceof ReportingLedgerSnapshotUnavailableError ||
+        error instanceof ReportingConfigurationGenerationChangedError ||
+        error instanceof ReportingConfigurationPlanningEndConflictError ||
         isReportingLedgerCapacityError(error) ||
         error instanceof ReportingConsumerStatusConflictError ||
         isReportingRowStoreError(error)
@@ -7184,7 +7336,13 @@ ${managedDueArm}       )
 
 const configurationScopeContext = new AsyncLocalStorage<ConfigurationScopeSession>();
 const CONFIGURATION_TIMEOUT_MAX_MILLISECONDS = 2_147_483_647;
-const CONFIGURATION_EXCLUDED_FIELDS = ['historyStart', 'historyStartOrdinal', 'subscription', 'owedSet'] as const;
+const CONFIGURATION_EXCLUDED_FIELDS = [
+  'historyStart',
+  'historyStartOrdinal',
+  'planningEnd',
+  'subscription',
+  'owedSet',
+] as const;
 
 function rejectedConfigurationOperation<Value>(cause: unknown): Promise<Value> {
   const rejected = Promise.reject<Value>(cause);
@@ -7219,6 +7377,7 @@ function configurationColumns(): string {
   return `configuration_id, account_id, delivery_config_id, delivery_config_version,
           subscription_key, semantic_fingerprint,
           ${rfc3339Microseconds('history_start')} AS history_start,
+          ${rfc3339Microseconds('planning_end')} AS planning_end,
           ${rfc3339Microseconds('created_at')} AS created_at, data`;
 }
 
@@ -7233,8 +7392,8 @@ async function insertConfiguration<Row extends QueryResultRow>(
   return client.query<Row>(
     `INSERT INTO adcp_reporting_configurations
            (configuration_id, account_id, delivery_config_id, delivery_config_version,
-            semantic_fingerprint, data, created_at, history_start, subscription_key)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), $7, $8)
+            semantic_fingerprint, data, created_at, history_start, planning_end, subscription_key)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), $7, $8, $9)
          ON CONFLICT DO NOTHING RETURNING ${columns}`,
     [
       configuration.configurationId,
@@ -7244,6 +7403,7 @@ async function insertConfiguration<Row extends QueryResultRow>(
       configuration.semanticFingerprint,
       JSON.stringify(configuration),
       configuration.historyStart ?? null,
+      configuration.planningEnd ?? null,
       subscriptionKey,
     ]
   );
@@ -7532,7 +7692,7 @@ class ConfigurationScopeSession {
 
   private capture(input: ConfigurationInsertV1): ConfigurationInsertV1 {
     if (!isRecord(input) || CONFIGURATION_EXCLUDED_FIELDS.some(field => field in input)) {
-      throw new TypeError('Configuration scope excludes history, subscription and owed-set fields');
+      throw new TypeError('Configuration scope excludes lifecycle, subscription and owed-set fields');
     }
     const captured = JSON.parse(JSON.stringify(clone(input))) as ConfigurationInsertV1;
     if (
@@ -7589,11 +7749,20 @@ class ConfigurationScopeSession {
           true
         );
     const record = found.rows[0];
+    const { planningEnd: recordedPlanningEnd, ...recordedImmutableData } =
+      record?.data ?? ({} as Partial<ReportingLedgerConfigurationV1>);
+    const planningEndMatches =
+      record?.planning_end === null
+        ? recordedPlanningEnd === undefined
+        : typeof recordedPlanningEnd === 'string' &&
+          compareReportingInstants(recordedPlanningEnd, record?.planning_end ?? '') === 0;
     if (
       found.rows.length !== 1 ||
       !record ||
       typeof record.created_at !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(record.created_at) ||
+      !planningEndMatches ||
+      !isDeepStrictEqual(recordedImmutableData, configuration) ||
       !isDeepStrictEqual(record, {
         configuration_id: configuration.configurationId,
         account_id: this.accountId,
@@ -7602,8 +7771,9 @@ class ConfigurationScopeSession {
         subscription_key: '',
         semantic_fingerprint: configuration.semanticFingerprint,
         history_start: null,
+        planning_end: record.planning_end,
         created_at: record.created_at,
-        data: configuration,
+        data: record.data,
       })
     ) {
       throw new Error('Immutable reporting configuration identity names different complete content');
@@ -7752,6 +7922,9 @@ class ConfigurationScopeSession {
 }
 
 function normalizeConfiguration(configuration: ReportingLedgerConfigurationV1): ReportingLedgerConfigurationV1 {
+  if (configuration.planningEnd !== undefined) {
+    throw new TypeError('Reporting planningEnd must be supplied through endConfigurationPlanning');
+  }
   if (configuration.historyStart !== undefined) {
     const historyStart = new Date(ReportingInstantV1Schema.parse(configuration.historyStart)).toISOString();
     const schedule = reportingPeriodSchedule(configuration);
