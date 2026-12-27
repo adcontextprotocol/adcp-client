@@ -29,6 +29,7 @@ async function main() {
   );
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   try {
+    let authorizationCalls = 0;
     const namespace = 'reverse-reporting-activity';
     const recipientCheckpoint =
       mode === 'activity'
@@ -52,13 +53,17 @@ async function main() {
       supportedAccountEventTypes: ['reporting.ledger_changed'],
       proofAdapter: { prove: async () => ({ proved: true }) },
       validateDestination: async ({ url }) => ({ allowed: url === input.target }),
-      authorizeDelivery: async () => ({ authorized: true }),
+      authorizeDelivery: async () => {
+        authorizationCalls++;
+        if (phase === 'emit' && authorizationCalls > 1) throw new Error('resume delivery after process restart');
+        return { authorized: true };
+      },
       checkpointDeliveryAttempt: checkpoint,
       webhooks: {
         deliveries: { acknowledgeIsolatedDatabase: true },
         outbox: { acknowledgeIsolatedDatabase: true },
         signerKey: input.signer,
-        retries: { maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+        retries: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0, jitter: 0 },
         ...webhookActivity?.emitterObservers,
         fetch: async (url, init) => {
           assert.equal(url, input.target);

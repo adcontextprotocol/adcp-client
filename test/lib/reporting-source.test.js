@@ -706,6 +706,47 @@ describe('reporting source contract V1', () => {
     assert.equal(BasicSourceBatchManifestV1Schema.safeParse(manifest).success, true);
   });
 
+  test('validates not-owed manifests without treating them as explicit zero', () => {
+    const manifest = structuredClone(redactedReportingSourceResultV1('basic').manifest);
+    manifest.objects[0].rowCount = 0;
+    manifest.rowCount = 0;
+    manifest.objectSetSha256 = sourceBatchObjectSetFingerprintV1(manifest.objects);
+    delete manifest.eventTimeRange;
+    manifest.explicitZero = false;
+    for (const item of manifest.coverage.constituents) {
+      item.status = 'not_owed';
+      item.reason = 'outside_flight';
+      delete item.dataThrough;
+    }
+    for (const item of manifest.metricAvailability) {
+      item.status = 'not_owed';
+      item.reason = 'outside_flight';
+      delete item.dataThrough;
+    }
+    manifest.coverage.coverageFingerprint = sourceBatchCoverageFingerprintV1(manifest.coverage.constituents);
+    manifest.publication.contentFingerprint = sourceBatchPublicationContentFingerprintV1(manifest);
+    assert.equal(BasicSourceBatchManifestV1Schema.safeParse(manifest).success, true);
+    const wrongReason = structuredClone(manifest);
+    wrongReason.metricAvailability[0].reason = 'source_missing';
+    assert.equal(BasicSourceBatchManifestV1Schema.safeParse(wrongReason).success, false);
+    const measuredWatermark = structuredClone(manifest);
+    measuredWatermark.coverage.constituents[0].dataThrough = manifest.period.end;
+    assert.equal(BasicSourceBatchManifestV1Schema.safeParse(measuredWatermark).success, false);
+    const claimedZero = structuredClone(manifest);
+    claimedZero.explicitZero = true;
+    assert.equal(BasicSourceBatchManifestV1Schema.safeParse(claimedZero).success, false);
+    const inventedRow = structuredClone(manifest);
+    inventedRow.objects[0].rowCount = 1;
+    inventedRow.rowCount = 1;
+    inventedRow.objectSetSha256 = sourceBatchObjectSetFingerprintV1(inventedRow.objects);
+    inventedRow.eventTimeRange = { start: manifest.period.start, end: manifest.period.end };
+    assert.equal(BasicSourceBatchManifestV1Schema.safeParse(inventedRow).success, false);
+    const inventedTotal = structuredClone(manifest);
+    inventedTotal.controlTotals.push({ name: 'impressions', value: '0', valueType: 'integer', unit: 'count' });
+    inventedTotal.publication.contentFingerprint = sourceBatchPublicationContentFingerprintV1(inventedTotal);
+    assert.equal(BasicSourceBatchManifestV1Schema.safeParse(inventedTotal).success, false);
+  });
+
   test('rejects non-terminal or incomplete evidenced source reads', () => {
     const fixture = redactedReportingSourceResultV1('evidenced');
     const wrongCount = structuredClone(fixture.manifest);

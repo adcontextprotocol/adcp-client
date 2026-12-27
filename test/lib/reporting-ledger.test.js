@@ -87,6 +87,45 @@ test('history extension preserves an existing daily-to-hourly straddling handoff
   assert.deepEqual(await store.listObligations(), []);
 });
 
+test('reserves every fifth claim for overdue history across single-iteration worker passes', async () => {
+  const store = new MemoryLedgerStore();
+  const producer = createReportingProducer({
+    store,
+    source: createInlineReportingSourceExecutor(() => [], redactedReportingSourceOfferingV1),
+    offerings: [redactedReportingSourceOfferingV1],
+    contact: { name: 'Reporting operations' },
+  });
+  const now = new Date('2026-12-15T12:00:00.000Z');
+  const base = healthObligation();
+  await store.putObligation({
+    ...base,
+    reporting_obligation_id: 'obligation-starved-history',
+    history: true,
+    semanticFingerprint: 'sha256:starved-history',
+  });
+  for (let index = 0; index < 5; index += 1) {
+    await store.putObligation({
+      ...base,
+      reporting_obligation_id: `obligation-continuous-live-${index}`,
+      periodOrdinal: index + 1,
+      semanticFingerprint: `sha256:continuous-live-${index}`,
+    });
+  }
+
+  for (let pass = 0; pass < 5; pass += 1) {
+    const result = await producer.runWorker({ now: () => now, maxIterations: 1, omitLifecycleSweeps: true });
+    assert.equal(result.claimed, 1);
+  }
+
+  const history = await store.getObligation('obligation-starved-history');
+  assert.equal(history.state, 'terminal', 'the reserved claim must drain history despite continuing live work');
+  assert.equal(
+    (await store.listObligations()).filter(obligation => !obligation.history && obligation.state === 'pending').length,
+    1,
+    'fresh work retains the other four claims'
+  );
+});
+
 function sha(value) {
   return createHash('sha256').update(canonicalJsonV1(value)).digest('hex');
 }
@@ -2114,14 +2153,19 @@ describe('seller reporting ledger', () => {
     assert.equal(revisions[0].binding.rowCount, 2);
     assert.equal(revisions[0].rows[0].impressions, 3);
     assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').value, '1.25');
-    assert.equal(
-      Object.hasOwn(
-        revisions[0].wireRevision.control_totals.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').unit, 'USD');
     assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'impressions').unit, undefined);
+    const legacyContent = canonicalJsonV1({
+      reporting_revision_id: revisions[0].reporting_revision_id,
+      row_count: revisions[0].rows.length,
+      control_totals: [
+        { name: 'impressions', value: '3', value_type: 'integer' },
+        { name: 'spend', value: '1.25', value_type: 'decimal', unit: 'USD' },
+      ],
+      reporting_rows: revisions[0].rows,
+    });
+    const legacyDigest = createHash('sha256').update(legacyContent).digest('hex');
+    assert.equal(revisions[0].binding.sha256, legacyDigest);
     assert.equal(completeNotificationAttempts, 2);
     assert.equal((await store.listPendingTransitions()).length, 0);
 
@@ -2130,6 +2174,7 @@ describe('seller reporting ledger', () => {
     replayObligation.state = 'pending';
     replayObligation.nextAttemptAt = new Date(anchor + 86_400_000).toISOString();
     await producer.runWorker({ now: () => new Date(anchor + 86_400_000 + 120_000), maxIterations: 1 });
+    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id))[0].binding.sha256, legacyDigest);
     assert.equal(
       (await store.listTransitions(planned[0].reporting_obligation_id)).at(-1).health,
       'complete',
@@ -2368,9 +2413,106 @@ describe('seller reporting ledger', () => {
     assert.equal(malformedCursor.failure_kind, 'lookup_unavailable');
     assert.equal(validateResponse('get_reporting_status', malformedCursor, '3.2.1').valid, true);
     const restatement = await producer.runWorker({ now: () => new Date(anchor + 3 * 86_400_000), maxIterations: 1 });
-    assert.equal(restatement.revisionsCommitted, 1);
-    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id)).length, 2);
+    assert.equal(restatement.failed, 0);
+    assert.equal(restatement.claimed, 1);
+    assert.equal(restatement.revisionsCommitted, 0);
+    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id)).length, 1);
   });
+
+  const residual = (spend, impressions = 0) => [{ media_buy_id: 'fixture-media-buy', impressions, spend }];
+  for (const { name, reads, commits } of [
+    {
+      name: 'records an unchanged day-nine check once',
+      reads: [residual('1.65', 135), residual('1.65', 135)],
+      commits: [1, 0],
+    },
+    { name: 'publishes the first empty day only', reads: [[], []], commits: [1, 0] },
+    {
+      name: 'publishes a negative residual after a late movement',
+      reads: [residual('1.65', 135), residual('-0.003048')],
+      commits: [1, 1],
+    },
+    {
+      name: 'publishes a spend-only correction with zero impressions',
+      reads: [residual('0.00'), residual('0.0489792')],
+      commits: [1, 1],
+    },
+    {
+      name: 'compares against the latest content after an unchanged read and a restart',
+      reads: [residual('0.01'), residual('0.01'), residual('-0.01'), residual('-0.01'), residual('0.01')],
+      commits: [1, 0, 1, 0, 1],
+    },
+  ]) {
+    test(`P1D snapshot ${name}`, async () => {
+      const day = 86_400_000;
+      const store = new MemoryLedgerStore();
+      const request = redactedReportingSourceRequestV1();
+      const offering = redactedReportingSourceOfferingV1;
+      const producerFor = rows =>
+        createReportingProducer({
+          store,
+          source: createInlineReportingSourceExecutor(() => rows, offering),
+          offerings: [offering],
+          contact: { name: 'Reporting operations' },
+        });
+      const producer = producerFor(reads[0]);
+      await producer.installConfiguration({
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: request.delivery_config_id,
+        delivery_config_version: request.delivery_config_version,
+        offeringId: request.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'pacing',
+        requiredFinality: 'snapshot',
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: {
+          anchor: request.period.start,
+          periodMilliseconds: day,
+          periodDuration: 'P1D',
+          alignment: 'source_timezone',
+          periodTimezone: 'UTC',
+          deliverySlaDuration: 'P8D',
+          deliverySlaMilliseconds: 8 * day,
+          recoveryWindowMilliseconds: day,
+          restatementMilliseconds: reads.slice(1).map((_, index) => (9 + index) * day),
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      });
+      [...store.configurations.values()][0].installedAt = request.period.start;
+      const [period] = await producer.planObligations(request.period.end);
+      const id = period.reporting_obligation_id;
+      const expected = [];
+      let lastPublication;
+      for (const [index, rows] of reads.entries()) {
+        const now = () => new Date(Date.parse(period.period.end) + (8 + index) * day);
+        const worker = producerFor(rows);
+        const check = await worker.runWorker({ now, maxIterations: 1 });
+        assert.equal(check.failed, 0);
+        assert.equal(check.claimed, 1);
+        assert.equal(check.revisionsCommitted, commits[index]);
+        if (commits[index]) expected.push(rows.map(row => row.spend));
+        const revisions = await store.listRevisions(id);
+        assert.deepEqual(
+          revisions.map(r => r.rows.map(row => row.spend)),
+          expected
+        );
+        const saved = await store.getObligation(id);
+        assert.equal(saved.publicationReadCount, index + 1);
+        assert.equal(saved.committedPublicationCountAtLastRead, expected.length);
+        assert.equal(saved.state, index + 1 === reads.length ? 'terminal' : 'pending');
+        assert.notEqual(saved.lastSourceRead.sourcePublicationId, lastPublication);
+        lastPublication = saved.lastSourceRead.sourcePublicationId;
+        assert.equal(saved.lastSourceRead.sourceContentFingerprint, revisions.at(-1).sourceContentFingerprint);
+        assert.equal((await worker.runWorker({ now, maxIterations: 1 })).claimed, 0);
+      }
+    });
+  }
 
   test('publishes only changed PT5M re-reads and recovers a committed revision without duplication', async () => {
     const store = new MemoryLedgerStore();
@@ -2431,7 +2573,7 @@ describe('seller reporting ledger', () => {
       contract: request.contract,
     });
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
-    const [obligation] = await producer.planObligations(new Date(anchor + period).toISOString());
+    const [obligation] = await producer.planObligations(new Date(anchor + period - 1).toISOString());
 
     const initial = await producer.runWorker({ now: () => new Date(anchor + period + 1), maxIterations: 1 });
     assert.equal(initial.revisionsCommitted, 1, 'the first zero-row snapshot is a committed revision');
@@ -2544,7 +2686,7 @@ describe('seller reporting ledger', () => {
       contract: request.contract,
     });
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
-    const [obligation] = await producer.planObligations(new Date(anchor + period).toISOString());
+    const [obligation] = await producer.planObligations(new Date(anchor + period - 1).toISOString());
     await producer.runWorker({ now: () => new Date(anchor + period + 1), maxIterations: 1 });
 
     const commitRevision = store.commitRevision.bind(store);
@@ -2634,7 +2776,7 @@ describe('seller reporting ledger', () => {
       contract: request.contract,
     });
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
-    const [obligation] = await producer.planObligations(new Date(anchor + hour).toISOString());
+    const [obligation] = await producer.planObligations(new Date(anchor + hour - 1).toISOString());
     const obligationId = obligation.reporting_obligation_id;
 
     const initial = await producer.runWorker({ now: () => new Date(anchor + hour + 1), maxIterations: 1 });
@@ -3145,13 +3287,7 @@ describe('seller reporting ledger', () => {
     const adjustments = await store.listAdjustments(obligation.reporting_obligation_id);
     assert.equal(revisions.length, 1);
     assert.equal(revisions[0].finality, 'official');
-    assert.equal(
-      Object.hasOwn(
-        revisions[0].wireRevision.control_totals.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').unit, 'USD');
     assert.equal(revisions[0].supersedes_reporting_revision_id, undefined);
     const canonicalRowsDigest = createHash('sha256').update(canonicalJsonV1(revisions[0].rows)).digest('hex');
     assert.equal(revisions[0].wireRevision.canonical_content_digest.value, canonicalRowsDigest);
@@ -3159,13 +3295,7 @@ describe('seller reporting ledger', () => {
     assert.equal(adjustments.length, 1);
     assert.equal(adjustments[0].adjusts_reporting_revision_id, revisions[0].reporting_revision_id);
     assert.equal(adjustments[0].binding.rowCount, 1);
-    assert.equal(
-      Object.hasOwn(
-        adjustments[0].wireAdjustment.control_total_deltas.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(adjustments[0].wireAdjustment.control_total_deltas.find(value => value.name === 'spend').unit, 'USD');
     const { canonical_adjustment_sha256: adjustmentDigest, ...unsignedAdjustment } = adjustments[0].wireAdjustment;
     assert.equal(adjustmentDigest, sha(unsignedAdjustment));
     assert.equal(
@@ -3402,42 +3532,23 @@ describe('seller reporting ledger', () => {
     assert.equal(replay.revisionsCommitted, 0);
   });
 
-  test('correction deltas retain the unit of an immutable earlier official revision', async () => {
+  test('control totals use declared currency units rather than metric names', async () => {
     const store = new MemoryLedgerStore();
-    const request = redactedReportingSourceRequestV1();
-    const { cadence, ...base } = redactedReportingSourceOfferingV1;
+    const baseRequest = redactedReportingSourceRequestV1();
+    const spend = redactedReportingSourceOfferingV1.metrics.find(metric => metric.name === 'spend');
     const offering = {
-      ...base,
-      publicationClass: 'AUTHORITATIVE',
-      revisionSemantics: 'official_with_declared_correction_policy',
-      finalization: {
-        schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
-        expectedAvailabilityLag: 'PT0S',
-        worstCaseAvailabilityLag: 'P1D',
-        triggerSupport: cadence.triggerSupport,
-        correctionWindow: 'P3D',
-        correctionPolicy: 'immutable_correction',
-      },
+      ...redactedReportingSourceOfferingV1,
+      metrics: [
+        { ...spend, name: 'media_cost', unit: 'currency' },
+        { ...spend, name: 'spend', unit: 'events' },
+        { ...spend, name: 'spend_events', unit: 'events' },
+      ],
     };
-    const anchor = Date.parse(request.period.start);
-    let publication = 0;
-    const source = createInlineReportingSourceExecutor(input => {
-      publication += 1;
-      return {
-        reporting_period: { start: input.start_date, end: input.end_date },
-        currency: 'USD',
-        media_buy_deliveries: [
-          {
-            media_buy_id: request.coverage.mediaBuyIds[0],
-            totals: { impressions: publication, spend: `0.${publication}0` },
-          },
-        ],
-        data_through: input.end_date,
-        observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
-        is_final: true,
-        notification_type: publication === 1 ? 'final' : 'adjusted',
-      };
-    }, offering);
+    const request = { ...baseRequest, requestedMetrics: ['media_cost', 'spend', 'spend_events'] };
+    const source = createInlineReportingSourceExecutor(
+      () => [{ media_buy_id: 'fixture-media-buy', media_cost: '1.25', spend: 2, spend_events: 3 }],
+      offering
+    );
     const producer = createReportingProducer({
       store,
       source,
@@ -3449,21 +3560,10 @@ describe('seller reporting ledger', () => {
       sourceScope: request.sourceScope,
       delivery_config_id: request.delivery_config_id,
       delivery_config_version: request.delivery_config_version,
-      offeringId: offering.offeringId,
+      offeringId: request.offeringId,
       report_definition_id: request.report_definition_id,
-      feedPurpose: 'billing',
-      requiredFinality: 'official',
-      finalityPolicy: {
-        policyId: 'fixture-source-final-v1',
-        basis: 'source_final',
-        sourceSignal: 'get_media_buy_delivery.is_final',
-      },
-      canonicalization: {
-        id: 'fixture-jcs-v1',
-        uri: request.contract.schemaUri,
-        sha256: request.contract.schemaSha256,
-        primaryKeys: ['media_buy_id'],
-      },
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
       requestedMetrics: request.requestedMetrics,
       requestedDimensions: request.requestedDimensions,
       constituents: request.coverage.constituents,
@@ -3473,40 +3573,134 @@ describe('seller reporting ledger', () => {
         anchor: request.period.start,
         periodMilliseconds: 86_400_000,
         deliverySlaMilliseconds: 0,
-        recoveryWindowMilliseconds: 3 * 86_400_000,
-        officialAfterMilliseconds: 0,
-        restatementMilliseconds: [2 * 86_400_000],
+        recoveryWindowMilliseconds: 86_400_000,
       },
       sourceSettings: request.sourceSettings,
       contract: request.contract,
     });
+    const anchor = Date.parse(request.period.start);
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
     const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
-    const officialOutcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
-    assert.equal(officialOutcome.revisionsCommitted, 1);
+    const outcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+    assert.equal(outcome.revisionsCommitted, 1);
+    const [revision] = await store.listRevisions(obligation.reporting_obligation_id);
+    const totals = Object.fromEntries(revision.wireRevision.control_totals.map(total => [total.name, total]));
+    assert.equal(totals.media_cost.unit, 'USD');
+    assert.equal(totals.spend.unit, undefined);
+    assert.equal(totals.spend_events.unit, undefined);
+  });
 
-    // The persisted official revision defines the correction unit. Its EUR
-    // value also proves the source's USD currency is not substituted.
-    const official = [...store.revisions.values()][0];
-    official.wireRevision.control_totals.find(total => total.name === 'spend').unit = 'EUR';
-    const content = canonicalJsonV1({
-      reporting_revision_id: official.reporting_revision_id,
-      row_count: official.rows.length,
-      control_totals: official.wireRevision.control_totals,
-      reporting_rows: official.rows,
-    });
-    const digest = createHash('sha256').update(content).digest('hex');
-    official.binding.sha256 = digest;
-    official.binding.byteCount = Buffer.byteLength(content);
-    official.wireRevision.revision_content_sha256 = digest;
+  test('correction deltas retain both unitless and currency-stamped official revisions', async () => {
+    for (const priorUnit of ['EUR', undefined]) {
+      const store = new MemoryLedgerStore();
+      const request = redactedReportingSourceRequestV1();
+      const { cadence, ...base } = redactedReportingSourceOfferingV1;
+      const offering = {
+        ...base,
+        publicationClass: 'AUTHORITATIVE',
+        revisionSemantics: 'official_with_declared_correction_policy',
+        finalization: {
+          schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
+          expectedAvailabilityLag: 'PT0S',
+          worstCaseAvailabilityLag: 'P1D',
+          triggerSupport: cadence.triggerSupport,
+          correctionWindow: 'P3D',
+          correctionPolicy: 'immutable_correction',
+        },
+      };
+      const anchor = Date.parse(request.period.start);
+      let publication = 0;
+      const source = createInlineReportingSourceExecutor(input => {
+        publication += 1;
+        return {
+          reporting_period: { start: input.start_date, end: input.end_date },
+          currency: 'USD',
+          media_buy_deliveries: [
+            {
+              media_buy_id: request.coverage.mediaBuyIds[0],
+              totals: { impressions: publication, spend: `0.${publication}0` },
+            },
+          ],
+          data_through: input.end_date,
+          observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
+          is_final: true,
+          notification_type: publication === 1 ? 'final' : 'adjusted',
+        };
+      }, offering);
+      const producer = createReportingProducer({
+        store,
+        source,
+        offerings: [offering],
+        contact: { name: 'Reporting operations' },
+      });
+      await producer.installConfiguration({
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: request.delivery_config_id,
+        delivery_config_version: request.delivery_config_version,
+        offeringId: offering.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'billing',
+        requiredFinality: 'official',
+        finalityPolicy: {
+          policyId: 'fixture-source-final-v1',
+          basis: 'source_final',
+          sourceSignal: 'get_media_buy_delivery.is_final',
+        },
+        canonicalization: {
+          id: 'fixture-jcs-v1',
+          uri: request.contract.schemaUri,
+          sha256: request.contract.schemaSha256,
+          primaryKeys: ['media_buy_id'],
+        },
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: {
+          anchor: request.period.start,
+          periodMilliseconds: 86_400_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 3 * 86_400_000,
+          officialAfterMilliseconds: 0,
+          restatementMilliseconds: [2 * 86_400_000],
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      });
+      [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+      const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
+      const officialOutcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+      assert.equal(officialOutcome.revisionsCommitted, 1);
 
-    const correctionOutcome = await producer.runWorker({
-      now: () => new Date(anchor + 3 * 86_400_000),
-      maxIterations: 2,
-    });
-    assert.equal(correctionOutcome.revisionsCommitted, 1);
-    const [adjustment] = await store.listAdjustments(obligation.reporting_obligation_id);
-    assert.equal(adjustment.wireAdjustment.control_total_deltas.find(total => total.name === 'spend').unit, 'EUR');
+      const official = [...store.revisions.values()][0];
+      const spendTotal = official.wireRevision.control_totals.find(total => total.name === 'spend');
+      if (priorUnit === undefined) delete spendTotal.unit;
+      else spendTotal.unit = priorUnit;
+      const content = canonicalJsonV1({
+        reporting_revision_id: official.reporting_revision_id,
+        row_count: official.rows.length,
+        control_totals: official.wireRevision.control_totals,
+        reporting_rows: official.rows,
+      });
+      const digest = createHash('sha256').update(content).digest('hex');
+      official.binding.sha256 = digest;
+      official.binding.byteCount = Buffer.byteLength(content);
+      official.wireRevision.revision_content_sha256 = digest;
+
+      const correctionOutcome = await producer.runWorker({
+        now: () => new Date(anchor + 3 * 86_400_000),
+        maxIterations: 2,
+      });
+      assert.equal(correctionOutcome.revisionsCommitted, 1);
+      const [adjustment] = await store.listAdjustments(obligation.reporting_obligation_id);
+      assert.equal(
+        adjustment.wireAdjustment.control_total_deltas.find(total => total.name === 'spend').unit,
+        priorUnit
+      );
+      assert.equal((await store.listRevisions(obligation.reporting_obligation_id))[0].binding.sha256, digest);
+    }
   });
 });
 test('obligation claims can isolate and exclude a contended configuration generation', async () => {
@@ -3604,6 +3798,7 @@ test('lock contention defers only its generation while another generation publis
 function subdayProducerFixture({
   anchor = '2026-01-01T00:00:00.000Z',
   periodMilliseconds = 300_000,
+  deliverySlaMilliseconds = 0,
   sourceTimezone = 'UTC',
   beforeExecute,
 } = {}) {
@@ -3611,7 +3806,8 @@ function subdayProducerFixture({
   const request = redactedReportingSourceRequestV1();
   const offering = structuredClone(redactedReportingSourceOfferingV1);
   offering.offeringId = `fixture-subday-${periodMilliseconds}`;
-  offering.windowing.minimumWindow = periodMilliseconds === 300_000 ? 'PT5M' : 'PT1H';
+  offering.windowing.minimumWindow =
+    periodMilliseconds === 300_000 ? 'PT5M' : periodMilliseconds === 86_400_000 ? 'P1D' : 'PT1H';
   offering.windowing.maximumWindow = offering.windowing.minimumWindow;
   offering.cadence.fastestSafeCadence = offering.windowing.minimumWindow;
   offering.sourceTimezone.ianaTimezone = sourceTimezone;
@@ -3705,7 +3901,7 @@ function subdayProducerFixture({
         schedule: {
           anchor,
           periodMilliseconds,
-          deliverySlaMilliseconds: 0,
+          deliverySlaMilliseconds,
           recoveryWindowMilliseconds: 86_400_000,
           ...(restatementMilliseconds ? { restatementMilliseconds } : {}),
         },
@@ -3720,7 +3916,144 @@ function subdayProducerFixture({
   return { calls, install, producer, store };
 }
 
+test('planning before a PT5M boundary keeps the periods view continuous after close', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+
+  await fixture.producer.planObligations('2026-01-01T00:04:59.000Z');
+  assert.equal(fixture.calls.length, 0, 'the source is not executed before the period closes');
+  const obligations = await fixture.store.listObligations();
+  assert.equal(obligations.length, 1);
+  assert.equal(obligations[0].period.end, '2026-01-01T00:05:00.000Z');
+  assert.equal(obligations[0].nextAttemptAt, '2026-01-01T00:05:00.000Z');
+
+  fixture.store.ledgerAsOf = '2026-01-01T00:05:00.001Z';
+  const response = await createReportingStatusHandler(fixture.store)(
+    {
+      account: configuration.account,
+      view: 'periods',
+      period: {
+        start: '2026-01-01T00:00:00.000Z',
+        end: '2026-01-01T00:05:00.000Z',
+      },
+    },
+    { account: configuration.account }
+  );
+  assert.equal(response.status, 'completed');
+});
+
+test('scheduled planning reserves the open PT5M period before an elapsed backlog', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+
+  const planned = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z', {
+    maxObligations: 1,
+  });
+
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].configurationId, configuration.configurationId);
+  assert.equal(planned[0].period.start, '2026-01-01T00:15:00.000Z');
+  assert.equal(planned[0].period.end, '2026-01-01T00:20:00.000Z');
+  assert.equal(fixture.calls.length, 0);
+});
+
 describe('latest closed sub-day production', () => {
+  test('publishes the period containing an observation only when its 20-minute SLA is due', async () => {
+    const fixture = subdayProducerFixture({ deliverySlaMilliseconds: 1_200_000 });
+    const configuration = await fixture.install();
+    const older = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:02:00.000Z'),
+      now: new Date('2026-01-01T00:24:59.999Z'),
+    });
+    assert.equal(older.planned, 1);
+    assert.equal(older.claimed, 0);
+
+    const early = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:07:00.000Z'),
+      now: new Date('2026-01-01T00:29:59.999Z'),
+    });
+
+    assert.deepEqual(
+      { planned: early.planned, claimed: early.claimed, revisionsCommitted: early.revisionsCommitted },
+      { planned: 1, claimed: 0, revisionsCommitted: 0 }
+    );
+    assert.equal(fixture.calls.length, 0, 'the source remains untouched before period_end plus delivery_sla');
+    const obligation = (await fixture.store.listObligations()).find(
+      value => value.period.start === '2026-01-01T00:05:00.000Z'
+    );
+    assert.deepEqual(obligation.period, {
+      start: '2026-01-01T00:05:00.000Z',
+      end: '2026-01-01T00:10:00.000Z',
+      sourceTimezone: 'UTC',
+    });
+    assert.equal(obligation.nextAttemptAt, '2026-01-01T00:30:00.000Z');
+
+    const due = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:07:00.000Z'),
+      now: new Date('2026-01-01T00:30:00.000Z'),
+    });
+
+    assert.equal(due.claimed, 1);
+    assert.equal(due.revisionsCommitted, 1);
+    assert.deepEqual(
+      fixture.calls.map(call => [call.period.start, call.period.end]),
+      [['2026-01-01T00:05:00.000Z', '2026-01-01T00:10:00.000Z']]
+    );
+    assert.equal(
+      (await fixture.store.listObligations()).length,
+      2,
+      'the older due obligation remains pending while the selected period publishes'
+    );
+  });
+
+  test('does not run daily configurations through the exact sub-day path', async () => {
+    const fixture = subdayProducerFixture({ periodMilliseconds: 86_400_000 });
+    const configuration = await fixture.install();
+
+    await assert.rejects(
+      fixture.producer.runSubdayPeriod({
+        configurationId: configuration.configurationId,
+        periodContaining: new Date('2026-01-01T12:00:00.000Z'),
+        now: new Date('2026-01-02T00:00:00.000Z'),
+      }),
+      /requires a sub-day reporting configuration/
+    );
+    assert.equal(fixture.calls.length, 0);
+  });
+
+  test('makes the current obligation durable before its period closes', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+
+    const beforeBoundary = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:04:59.000Z'),
+    });
+
+    assert.equal(beforeBoundary.planned, 1);
+    assert.equal(beforeBoundary.claimed, 0);
+    assert.equal(fixture.calls.length, 0, 'the source is not executed before the period boundary');
+    const [obligation] = await fixture.store.listObligations();
+    assert.equal(obligation.period.end, '2026-01-01T00:05:00.000Z');
+    fixture.store.ledgerAsOf = '2026-01-01T00:05:00.001Z';
+    const response = await createReportingStatusHandler(fixture.store)(
+      {
+        account: configuration.account,
+        view: 'summary',
+        period: {
+          start: '2026-01-01T00:00:00.000Z',
+          end: '2026-01-01T00:05:00.000Z',
+        },
+      },
+      { account: configuration.account }
+    );
+
+    assert.equal(response.failure_kind, undefined, 'the just-closed period has continuous obligation coverage');
+  });
+
   test('reads only the target period instead of obligation or tombstone history', async () => {
     const fixture = subdayProducerFixture();
     const configuration = await fixture.install();
@@ -3754,9 +4087,11 @@ describe('latest closed sub-day production', () => {
     });
     assert.deepEqual(
       { planned: first.planned, claimed: first.claimed, revisionsCommitted: first.revisionsCommitted },
-      { planned: 1, claimed: 1, revisionsCommitted: 1 }
+      { planned: 2, claimed: 1, revisionsCommitted: 1 }
     );
-    const [obligation] = await fixture.store.listObligations();
+    const obligations = await fixture.store.listObligations();
+    assert.equal(obligations.length, 2, 'the current period is durable without being published');
+    const obligation = obligations.find(value => value.period.end === '2026-01-01T03:15:00.000Z');
     assert.deepEqual(obligation.period, {
       start: '2026-01-01T03:10:00.000Z',
       end: '2026-01-01T03:15:00.000Z',
@@ -3771,7 +4106,7 @@ describe('latest closed sub-day production', () => {
     });
     assert.equal(replay.revisionsCommitted, 0, 'the latest-period runner never publishes a correction');
     assert.equal(fixture.calls.length, 1);
-    assert.equal((await fixture.store.listObligations()).length, 1);
+    assert.equal((await fixture.store.listObligations()).length, 2);
   });
 
   test('selects the period immediately before an exact UTC boundary', async () => {
@@ -3837,12 +4172,12 @@ describe('latest closed sub-day production', () => {
       now: nextNow,
     });
     assert.equal(failed.failed, 1);
-    assert.equal((await fixture.store.listObligations()).length, 2);
+    assert.equal((await fixture.store.listObligations()).length, 3);
     const retry = await fixture.producer.runLatestClosedPeriod({
       configurationId: configuration.configurationId,
       now: new Date('2026-01-01T00:10:31.000Z'),
     });
     assert.equal(retry.revisionsCommitted, 1);
-    assert.equal((await fixture.store.listObligations()).length, 2, 'a failed attempt retries the same period');
+    assert.equal((await fixture.store.listObligations()).length, 3, 'a failed attempt retries the same period');
   });
 });

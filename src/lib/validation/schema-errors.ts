@@ -1,6 +1,7 @@
 /**
- * Convert schema validation failures into the AdCP L3 `VALIDATION_ERROR`
- * envelope and the `ValidationError` thrown type.
+ * Convert schema validation failures into the AdCP L3 error envelope
+ * (`INVALID_REQUEST` for a request, `VALIDATION_ERROR` for a response)
+ * and the `ValidationError` thrown type.
  */
 
 import { RequestValidationError, ValidationError } from '../errors';
@@ -82,8 +83,8 @@ export function buildRequestValidationError(tool: string, issues: ValidationIssu
 }
 
 /**
- * Shape of `adcp_error.details` inside a server-side `VALIDATION_ERROR`
- * envelope. The issue list is ALSO promoted to the top level
+ * Shape of `adcp_error.details` inside a server-side schema-validation
+ * envelope (`INVALID_REQUEST` or `VALIDATION_ERROR`). The issue list is ALSO promoted to the top level
  * (`adcp_error.issues`) so operators see JSON Pointers on the first
  * render; `details.issues` is kept as a spec-convention mirror for
  * buyers that index into `details`. `schemaPath` is optional per-issue
@@ -98,7 +99,9 @@ export interface AdcpValidationErrorDetails {
 }
 
 /**
- * Serialize issues for the server-side `adcpError('VALIDATION_ERROR', ...)` call.
+ * Serialize issues for a server-side schema-validation `adcpError(...)` call.
+ * Callers pick the code: `INVALID_REQUEST` when the request fails its
+ * schema, `VALIDATION_ERROR` when a handler's response does.
  *
  * Issues appear at BOTH `adcp_error.issues` (top level, so operators
  * and debuggers see them on first render) AND `adcp_error.details.issues`

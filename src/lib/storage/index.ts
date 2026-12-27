@@ -28,6 +28,7 @@ import type {
   ReportingConsumerNotificationStoreV1,
   ReportingConsumerWorkLeaseStoreV1,
   ReportingConsumerWorkLeaseV1,
+  ReportingRevisionReadStateV1,
 } from '../reporting/consumer-postgres';
 import type { ReportingLedgerStore } from '../reporting/ledger/types';
 import type {
@@ -182,7 +183,7 @@ function createMemoryConsumerPersistence(now: () => Date): ReliableReportingCons
   const cursors = new Map<string, { checkpoint: string; generation: number }>();
   const leases = new Map<string, { ownerToken: string; generation: number; expiresAt: number }>();
   const processed = new Map<string, { payloadSha256: string; processedAt: number }>();
-  const revisionReads = new Map<string, { revisionReadAfter?: string; retryRevisionId?: string }>();
+  const revisionReads = new Map<string, ReportingRevisionReadStateV1>();
   const scopeOf = (key: { consumerScope: string; accountId: string }) => digest([key.consumerScope, key.accountId]);
 
   function leaseCurrent(scope: string, lease: ReportingPersistenceLeaseFenceV1 | undefined): boolean {

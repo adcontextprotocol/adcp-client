@@ -3090,7 +3090,7 @@ import {
   createReportingStatusHandler,
   createSyncReportingStatusHandler,
 } from '@adcp/sdk/reporting/ledger';
-import { PostgresReportingLedgerStore, REPORTING_LEDGER_MIGRATION } from '@adcp/reporting-storage';
+import { PostgresReportingLedgerStore } from '@adcp/reporting-storage';
 import {
   createPostgresReportingNotificationActivityRuntime,
   createPostgresReportingNotificationAttemptCheckpoint,
@@ -3124,7 +3124,7 @@ const store = new PostgresReportingLedgerStore(pool, {
 });
 
 // Every migration this wiring needs, before probing.
-await pool.query(REPORTING_LEDGER_MIGRATION);
+for (const sql of store.migrations) await pool.query(sql);
 for (const sql of notifications.migrations.all) await pool.query(sql);
 for (const sql of reportingActivity.migrations.all) await pool.query(sql);
 

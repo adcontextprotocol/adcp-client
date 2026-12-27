@@ -627,10 +627,14 @@ describe('reporting consumer status validation', () => {
     assert.equal(invalidChainIdentity, undefined);
   });
 
-  test('rejects date-time extensions unsupported by reporting instant arithmetic', () => {
+  test('accepts conformant date-time offsets in reporting instant arithmetic', () => {
     assert.equal(
       ReportingConsumerStatusV1Schema.safeParse(consumerStatus({ status_as_of: '2026-09-03T00:00:00+0530' })).success,
-      false
+      true
+    );
+    assert.equal(
+      ReportingConsumerStatusV1Schema.safeParse(consumerStatus({ status_as_of: '2026-09-03T00:00:00+00' })).success,
+      true
     );
   });
 

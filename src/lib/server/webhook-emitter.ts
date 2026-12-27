@@ -115,16 +115,25 @@ export interface WebhookDeliverySnapshot {
  * the first exact snapshot for `key`, reject a conflicting snapshot, encrypt
  * authentication material at rest, and arrange replay of unsettled snapshots
  * after restart. `settle` removes/terminalizes that snapshot only after a 2xx
- * delivery or a non-retryable outcome. A retryable exhausted result remains
- * pending for the outbox worker.
+ * delivery, a non-retryable outcome, or exhaustion of the durable post budget.
  */
 export interface WebhookDeliveryRecovery {
   readonly durability: 'durable';
   checkpoint(
     key: Readonly<WebhookDeliveryKey>,
     snapshot: Readonly<WebhookDeliverySnapshot>
-  ): Promise<void | WebhookDeliveryRecoveryClaim> | void | WebhookDeliveryRecoveryClaim;
+  ):
+    | Promise<void | WebhookDeliveryRecoveryClaim | WebhookDeliveryRecoverySettlement>
+    | void
+    | WebhookDeliveryRecoveryClaim
+    | WebhookDeliveryRecoverySettlement;
   settle(key: Readonly<WebhookDeliveryKey>, disposition: 'delivered' | 'terminal'): Promise<void> | void;
+}
+
+/** Stored outcome returned when a delivery identity has already settled. */
+interface WebhookDeliveryRecoverySettlement {
+  readonly settled: true;
+  readonly disposition: 'delivered' | 'terminal';
 }
 
 /** Fenced ownership returned by SDK durable recovery implementations. */
@@ -132,8 +141,12 @@ export interface WebhookDeliveryRecoveryClaim {
   readonly leaseExpiresAtMs: number;
   /** Monotone durable recovery-run ordinal when the backend exposes one. */
   readonly attemptCount?: number;
+  /** Number of HTTP posts durably reserved for this delivery. */
+  readonly postCount?: number;
   /** Backend-independent renewal cadence. SDK claims set this from the configured lease duration. */
   readonly heartbeatIntervalMs?: number;
+  /** Atomically reserve the next HTTP post, or return null when unavailable or exhausted. */
+  reservePost?(maxAttempts: number): Promise<number | null>;
   renew(): Promise<boolean>;
   release(retryAfterMs?: number): Promise<boolean>;
   settle(disposition: 'delivered' | 'terminal'): Promise<boolean>;
@@ -487,7 +500,7 @@ export interface WebhookEmitResult {
   /** Number of external HTTP attempts; authorization suppression before network access reports zero. */
   attempts: number;
   delivered: boolean;
-  /** True only when the final outcome is known to be non-retryable. */
+  /** True when the outcome is non-retryable or the durable delivery attempt budget is exhausted. */
   terminal?: boolean;
   final_status?: number;
   /** Sanitized per-attempt failure classifications; nested provider/backend messages are never copied here. */
@@ -621,7 +634,7 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
       const deliveryKey = { publisherScope, tenantScope: boundTenantScope, deliveryId };
       const recoveredClaim = (params as WebhookEmitParams & { __recoveryClaim?: WebhookDeliveryRecoveryClaim })
         .__recoveryClaim;
-      const recoveryClaim =
+      const checkpoint =
         recoveredClaim ??
         (await options.deliveryRecovery?.checkpoint(deliveryKey, {
           url,
@@ -633,6 +646,10 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
             ? {}
             : { attemptAuthorizationContext: structuredClone(attemptAuthorizationContext) }),
         }));
+      let priorSettlement: WebhookDeliveryRecoverySettlement | undefined;
+      let recoveryClaim: WebhookDeliveryRecoveryClaim | undefined;
+      if (isWebhookDeliveryRecoverySettlement(checkpoint)) priorSettlement = checkpoint;
+      else recoveryClaim = checkpoint ?? undefined;
       const recoveryHeartbeat = recoveryClaim ? startRecoveryClaimHeartbeat(recoveryClaim) : undefined;
       try {
         let binding;
@@ -658,6 +675,17 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
         }
         const idempotency_key = binding.idempotencyKey;
 
+        if (priorSettlement) {
+          return {
+            delivery_id: deliveryId,
+            idempotency_key,
+            attempts: 0,
+            delivered: priorSettlement.disposition === 'delivered',
+            terminal: priorSettlement.disposition === 'terminal',
+            errors: [],
+          };
+        }
+
         // Serialize ONCE with compact separators — the same bytes feed both
         // the content-digest input and the HTTP body on every attempt. This
         // is the load-bearing rule from adcp#2478.
@@ -675,10 +703,15 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
             binding = await refreshDeliveryBinding(store, deliveryKey, binding, retryHorizonSeconds);
           }
           assertWithinRetryHorizon(binding, deliveryId, now(), retryHorizonSeconds);
+          const durablePostOrdinal = recoveryClaim?.postCount === undefined ? undefined : recoveryClaim.postCount + 1;
+          if (durablePostOrdinal !== undefined && durablePostOrdinal > retries.maxAttempts) {
+            finalTerminal = true;
+            break;
+          }
           const candidate: WebhookEmitAttempt = {
             delivery_id: deliveryId,
             idempotency_key,
-            attempt,
+            attempt: durablePostOrdinal ?? attempt,
             url,
             payload_size_bytes: Buffer.byteLength(bodyBytes, 'utf8'),
             ...(attemptAuthorizationContext === undefined
@@ -692,8 +725,8 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
                 deliveryTimeoutMs,
                 'webhook attempt ordinal resolution timed out'
               )
-            : attempt;
-          assertPositiveInteger(resolvedAttempt, 'resolved webhook attempt ordinal', 1_000_000);
+            : candidate.attempt;
+          assertPositiveInteger(resolvedAttempt, 'resolved webhook attempt ordinal', MAX_WEBHOOK_ATTEMPTS);
           let attemptInfo: WebhookEmitAttempt = { ...candidate, attempt: resolvedAttempt };
 
           let attemptAuthentication = authentication;
@@ -752,11 +785,9 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
           }
           if (attemptSigningProfile === 'web-bot-auth' && attemptAuthentication !== null)
             throw new TypeError('Web Bot Auth cannot be combined with legacy webhook authentication');
-          attempts = attempt;
           await observeAttempt(options, 'attempt', attemptInfo);
-          // Observers are awaited and may outlive a recovery lease. Fence the
-          // final transport boundary after they finish, before any POST.
-          await recoveryHeartbeat?.renewNow();
+          const reservePost = recoveryClaim?.reservePost?.bind(recoveryClaim);
+          let reservedPostOrdinal: number | undefined;
 
           const started = Date.now();
           let status: number | undefined;
@@ -779,6 +810,35 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
                 fetch: fetchImpl,
                 signal: controller.signal,
                 suppressLegacyWarnings: options.suppressLegacyWarnings,
+                beforeFetch: async () => {
+                  try {
+                    // Header construction may outlive the lease. The final
+                    // fence and atomic reservation sit immediately before POST.
+                    await recoveryHeartbeat?.renewNow();
+                    controller.signal.throwIfAborted();
+                    const reservation = reservePost ? await reservePost(retries.maxAttempts) : undefined;
+                    if (reservation === null) {
+                      if ((recoveryClaim?.postCount ?? retries.maxAttempts) >= retries.maxAttempts) {
+                        throw new WebhookPostBudgetExhaustedError();
+                      }
+                      throw new Error('Webhook delivery recovery lease was lost before reserving an HTTP post');
+                    }
+                    reservedPostOrdinal = reservation;
+                  } catch (error) {
+                    if (error instanceof WebhookPostBudgetExhaustedError) throw error;
+                    throw new WebhookRecoveryReservationError(error);
+                  }
+                  if (
+                    typeof reservedPostOrdinal === 'number' &&
+                    !options.resolveAttemptOrdinal &&
+                    !options.authorizeAttempt
+                  ) {
+                    attemptInfo = { ...attemptInfo, attempt: reservedPostOrdinal };
+                  }
+                },
+                onFetch: () => {
+                  attempts++;
+                },
               }),
               deliveryTimeoutMs,
               'webhook delivery timed out',
@@ -806,7 +866,7 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
               return {
                 delivery_id: deliveryId,
                 idempotency_key,
-                attempts: attempt,
+                attempts,
                 delivered: true,
                 terminal: false,
                 final_status: status,
@@ -822,6 +882,11 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
                   `would not verify at the redirect target. Re-register the webhook with the final URL.`
                 : `HTTP ${status}`;
           } catch (err) {
+            if (err instanceof WebhookPostBudgetExhaustedError) {
+              finalTerminal = true;
+              break;
+            }
+            if (err instanceof WebhookRecoveryReservationError) throw err;
             error = formatTransportError(err);
             // Network / transport errors are retryable — the delivery didn't
             // reach the receiver, so no risk of double-processing.
@@ -832,10 +897,11 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
             }
           }
 
-          if (error) errors.push(`attempt ${attempt}: ${error}`);
+          if (error) errors.push(`attempt ${attemptInfo.attempt}: ${error}`);
 
-          const willRetry = !terminal && attempt < retries.maxAttempts;
-          finalTerminal = terminal;
+          const retryOrdinal = reservedPostOrdinal ?? attempt;
+          const willRetry = !terminal && retryOrdinal < retries.maxAttempts;
+          finalTerminal = terminal || (reservedPostOrdinal !== undefined && retryOrdinal >= retries.maxAttempts);
           await observeAttempt(options, 'result', {
             ...attemptInfo,
             ...(status !== undefined && { status }),
@@ -846,7 +912,7 @@ export function createWebhookEmitter(options: WebhookEmitterOptions): Recoverabl
 
           if (!willRetry) break;
 
-          await sleep(backoffDelay(attempt, retries));
+          await sleep(backoffDelay(retryOrdinal, retries));
         }
 
         await recoveryHeartbeat?.stop();
@@ -909,6 +975,12 @@ async function observeAttempt(
       }
     }
   }
+}
+
+function isWebhookDeliveryRecoverySettlement(
+  value: void | WebhookDeliveryRecoveryClaim | WebhookDeliveryRecoverySettlement
+): value is WebhookDeliveryRecoverySettlement {
+  return typeof value === 'object' && value !== null && 'settled' in value && value.settled === true;
 }
 
 function assertAttemptAuthorizationDecision(value: unknown): asserts value is WebhookAttemptAuthorizationDecision {
@@ -1081,8 +1153,14 @@ async function deliverOnce(args: {
   fetch: typeof fetch;
   signal: AbortSignal;
   suppressLegacyWarnings?: boolean;
+  beforeFetch?: () => Promise<void>;
+  onFetch?: () => void;
 }): Promise<DeliveryResponse> {
   const headers = await buildHeaders(args);
+  args.signal.throwIfAborted();
+  await args.beforeFetch?.();
+  args.signal.throwIfAborted();
+  args.onFetch?.();
   const response = await args.fetch(args.url, {
     method: 'POST',
     headers,
@@ -1094,6 +1172,18 @@ async function deliverOnce(args: {
     ...(response.headers.get('www-authenticate') && { wwwAuthenticate: response.headers.get('www-authenticate')! }),
     ...(response.headers.get('location') && { location: response.headers.get('location')! }),
   };
+}
+
+class WebhookPostBudgetExhaustedError extends Error {}
+
+class WebhookRecoveryReservationError extends Error {
+  constructor(cause: unknown) {
+    const message =
+      cause instanceof Error && cause.message.startsWith('Webhook delivery recovery')
+        ? cause.message
+        : 'Webhook delivery recovery could not reserve an HTTP post';
+    super(message, { cause });
+  }
 }
 
 async function buildHeaders(args: {
@@ -1376,6 +1466,7 @@ function clampRetryAfterMs(value: number): number {
 
 const MAX_RETRY_AFTER_MS = 604_800_000;
 const DEFAULT_MAX_ATTEMPTS = 5;
+const MAX_WEBHOOK_ATTEMPTS = 1_000_000;
 
 function resolveRetries(opts?: WebhookRetryOptions): Required<WebhookRetryOptions> {
   // Delays are normalized to whole milliseconds on the way in as well, so the
@@ -1391,7 +1482,7 @@ function resolveRetries(opts?: WebhookRetryOptions): Required<WebhookRetryOption
   const configuredMaxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   return {
     maxAttempts: Number.isFinite(configuredMaxAttempts)
-      ? Math.max(1, Math.floor(configuredMaxAttempts))
+      ? Math.min(MAX_WEBHOOK_ATTEMPTS, Math.max(1, Math.floor(configuredMaxAttempts)))
       : DEFAULT_MAX_ATTEMPTS,
     initialDelayMs: clampRetryAfterMs(opts?.initialDelayMs ?? 1000),
     maxDelayMs: clampRetryAfterMs(opts?.maxDelayMs ?? 60_000),

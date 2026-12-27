@@ -114,6 +114,304 @@
 
 - c3c3f37: Carry the AdCP 3.3 bundle beside an AdCP 4.x pin. The maintained side bundles (3.0.25, 3.1.31, 3.2.8 and 3.3.0) now live in one list, `scripts/lib/maintained-protocol-bundles.mjs`. The schema cache guard, `sync-schemas:all` and the publish-artifact check carry every entry on an older line than `ADCP_VERSION`, so moving the pin to `4.0.0-beta.N` keeps 3.3 schemas and compliance in the package with no other list to update. On a 3.3 pin nothing changes. Under a 4.x pin, the identity 3.3 schema scope reads the maintained 3.3 bundle instead of the 4.x pin.
 
+## 17.6.0
+
+### Minor Changes
+
+- 4015580: Reporting buyers now alternate reads between the newest revision still waiting to be consumed and a fixed cycle of older work, so a fresh report is read in the next bounded run instead of waiting behind the backlog. The older side takes turns in this order: backlog, backlog, unreadable retry, backlog, overdue backlog, integrity re-check. Unreadable retries, integrity re-checks and overdue reports therefore keep getting turns while new reports arrive. This is the default for every feed and replaces the jump that only the newest pacing report had. See "Read order" in `docs/guides/REPORTING-RECONCILIATION.md`.
+
+  `reconcileReporting` now returns `revisionReadAfter`, `revisionReadNewest` and `revisionReadRotation`, and accepts the last two as options. Pass all three into the next call. `ReportingRevisionReadStateV1` gains the two optional fields.
+
+  If you supply your own `revisionReadStateStore`, it must save and return the whole state object. A store that keeps only the fields it knows starts every run on the same backlog turn, so a run with time for only one read never reaches the newest revision, an unreadable retry or a re-check.
+
+- a74ef3c: Expose optional run and page log context to reliable reporting consumer hosts, including per-run keyed cursor identities for correlation across reads and durable progress logs.
+- 88b9d6e: Add an Official package reporting offering, durable storage option, and sales handlers to the reference reporting seller kit. Stamp currency control totals from contract-selected offering metric declarations. Currency metrics must declare `unit: 'currency'` or the selected currency code; offerings without a unit declaration produce unitless future totals. Previously committed revision digests and replay remain unchanged.
+- 0625098: Name the fitting and non-fitting packages when `sync_creatives` projection refuses a creative whose explicit assignments span packages of different sizes. Explicit assignments stay all-or-nothing, so the creative is still refused, but `CreativeFormatProjectionError.details` now carries `fitting_package_ids` and `non_fitting_package_ids` and the message repeats them, so a caller can re-sync with only the packages the creative fits. `fitCreativeToPackages` reports the same lists in `refusal.conflicts`. `CreativeFormatProjectionError` also exposes its `reason` without the operation prefix. Library syncs (no assignments) are unchanged.
+- 3f500ff: Read reporting revisions, adjustments, and consumer statuses in bounded snapshot batches, build the consumer status index concurrently with invalid-index recovery, and shard their persisted evidence beyond 10,000 entries while retaining the expanded snapshot byte ceiling. Classify snapshot capacity failures across storage, seller responses, and SDK reconciliation, and support fresh scoped verification reads.
+- 367b717: Framework tools now reject a request that fails its AdCP JSON Schema with `adcp_error.code: 'INVALID_REQUEST'` instead of `VALIDATION_ERROR` (#3674). The spec defines `INVALID_REQUEST` for a request that is malformed, misses a required field or violates a schema constraint, and reserves `VALIDATION_ERROR` for failures beyond schema validation. Custom tools, `tasks_get` and `comply_test_controller` already answer `INVALID_REQUEST` (#3670), so a server now gives one code for one mistake.
+
+  **Wire change.** Sellers send a different code for the same rejection. Both codes are in the spec's error enum and both are `recovery: 'correctable'`.
+
+  These now answer `INVALID_REQUEST`:
+  - `sync_reporting_status` envelope rejections, **in every validation mode, production included**: the framework always validates this envelope strictly, whatever `validation.requests` says.
+  - With `validation.requests: 'strict'`, which is the default when `NODE_ENV` is not `production`:
+    - spec tools such as `create_media_buy` and `get_products`, including a missing `idempotency_key` and the identity 3.3 request overlays
+    - `get_task_status` and `list_tasks`
+    - `get_adcp_capabilities`
+    - `sync_accounts` per-account rows (`accounts[].errors[].code`) for a notification event type the schema does not allow
+  - In every mode:
+    - the `get_task_status` / `list_tasks` `account` check
+    - the `pagination` checks of the reporting ledger handlers (`createReportingDeliveryHandler`, `createReportingStatusHandler`). They mirror the schema, so a request gets the same code with or without framework validation.
+
+  The rest of the envelope is unchanged: `recovery: 'correctable'`, `field`, `issues`, `details.issues` (`side: 'request'`), `context` and `adcp_version`.
+
+  These keep `VALIDATION_ERROR`:
+  - a handler response that fails its schema (`details.side: 'response'`), which is a seller defect, not a buyer error
+  - `refine_proposals` request checks, which run the SDK's refinement validator (it mixes shape checks with business rules), including a missing `idempotency_key` under strict validation
+  - errors your handlers raise, and the `sync_accounts` row that refuses `delete_missing` while event types are invalid
+
+  **Migration.**
+  - **Buyers:** if you match `VALIDATION_ERROR` to detect a schema rejection, also match `INVALID_REQUEST`, and read `adcp_error.issues` the same way for both. The SDK's buyer retry policy already treats both as `mutate-and-retry`.
+  - **Sellers:** tests that assert `VALIDATION_ERROR` for a malformed request need `INVALID_REQUEST`.
+  - **Storyboards:** the compliance steps for a missing `idempotency_key`, error compliance and notification event scope already accept either code.
+
+- 442f40b: fix(runner): grade anonymous auth refusals as not graded (`needs_credentials`)
+
+  An agent that answers anonymous discovery (`get_adcp_capabilities`) but refuses every other tool with HTTP 401/403 used to come out of an anonymous compliance run as authoritatively failing: run-level `auth_required` only fires when discovery itself is refused, so each refusal was graded as a step failure, or as `controller_seeding_failed` for `comply_test_controller` seed calls.
+
+  On a run that carries no credentials (no `auth`, no per-agent `auth`, no credential header), a call to a non-discovery tool that the agent refuses as unauthenticated (HTTP 401 or 403, or an `AUTH_REQUIRED`, `AUTH_MISSING` or `AUTH_INVALID` error) is now skipped with the detailed reason `needs_credentials`. It maps to the canonical `requirement_unmet` with `skip.requirement: 'credentials'`, so it never reads as a pass or as not applicable. Refused seed calls cascade the gated phases with `needs_credentials` instead of `controller_seeding_failed`, and steps that depended on a refused call skip the same way. Any other status, a 500 or a 429 for example, is still a failure, and a run that does carry credentials still fails on a 401/403. The classifier matches the hosted registry's (adcontextprotocol/adcp#9701).
+
+  When any step was skipped this way, the result carries a `needs_credentials` notice. When no protected call was served at all and no step genuinely failed, `comply()` reports `overall_status: 'auth_required'` with the new `not_graded_reason: 'needs_credentials'` and a "Not graded: the agent refused N call(s) made without credentials" headline. When the agent served some protected calls, the run keeps its grade and the headline ends with "; N step(s) not graded (needs credentials)".
+
+  Step results now record the transport's HTTP status as `http_status` (and `response_record.status`) when the transport reports one, including on the `TestStepResult` projection under `tracks[].scenarios[].steps[]`. A failed `TaskResult` gains `httpStatus`, read from `StreamableHTTPError.code` on MCP and the A2A SDK's `Status: <n>` error. All new fields are optional and additive.
+
+### Patch Changes
+
+- 122695f: Store reporting status snapshots gzip-compressed again, so large accounts can read them repeatedly. `reporting-storage` 0.3.6 and 0.3.7 compressed snapshots; 0.4.0 and later did not.
+  - The 128 MiB per-account cap on active snapshots now counts stored (compressed) bytes.
+  - One snapshot may expand to 256 MiB, up from 128 MiB, and hold 16,777,216 JSON values. Both limits are checked before a stored row is parsed, and the writer refuses what a reader would refuse. A larger snapshot returns `REPORTING_LEDGER_CAPACITY_EXCEEDED` with a message that asks for a shorter period or a narrower scope.
+  - Snapshots that fit one 8 MiB row use the `0.3.7` stored format, so `0.3.7` and this release read each other's rows. Larger ones use gzip-compressed shards, and older releases answer `NOT_FOUND` so the reader starts again.
+  - A process holds recently paged snapshots in memory (at most 192 MiB, or one larger snapshot on its own, for 60 idle seconds), so later pages no longer re-read and expand the stored snapshot.
+  - A process builds or loads one snapshot at a time, to bound concurrent snapshot work; the host must still reserve memory for snapshots alongside its other work. `setReportingSnapshotConcurrency(n)` allows more. Another request waits up to 10 seconds and then gets `SERVICE_UNAVAILABLE` with `recovery: transient` and `retry_after: 5`, and a request whose `signal` aborts leaves the queue at once. Upgrade `@adcp/sdk` with this release for that answer and for the signal.
+
+  Migration note: values that repeat across a snapshot's records are now held once, so records returned by `createSnapshot` and `readSnapshotPage` are read-only. Arrays on the snapshot and page are still copies you can change. To change a record, copy it first with `structuredClone`. No database migration is needed.
+
+- 6b2d5e3: Keep `details`, `field`, `suggestion`, `issues` and `retry_after` on `TaskResult.adcpError` when the seller returns the error in the response body's `errors[]` array. `extractAdcpErrorInfo` now projects the first `errors[]` entry exactly like the `adcp_error` envelope, so the same error gives the same `AdcpErrorInfo` in both forms. As a result, an `errors[]` `ACTION_NOT_ALLOWED` with valid `details` now gets an `ActionNotAllowedError` on `errorInstance`, and `getRetryDelay` honours the seller's `errors[0].retry_after` instead of the default delay.
+
+  In both forms, `retry_after` is kept when it is a finite, non-negative number or a numeric string such as `"30"` (converted to a number); other values such as `"soon"` or `-5` are dropped instead of giving a NaN or negative delay. A message-less `errors[]` entry now gets its `code` as `message`, as the envelope already did; the typed errors (`IdempotencyConflictError`, `IdempotencyExpiredError`, the account errors and `ActionNotAllowedError`) then keep the SDK's own guidance message rather than the bare code.
+
+  Behaviour change on `adcp_error`: a non-string `message`, `field` or `suggestion`, and `details` that are not a non-array object, are no longer copied onto `adcpError`. They remain in `result.data`.
+
+- 007242c: Internal dependency security maintenance; no API or behavior change and no change to the published package. The lockfile moves `es-toolkit` from 1.51.0 to 1.54.0 (in range of the `^1.46.0` its parents declare) for GHSA-mc5p-3gj7-h877, a high advisory against `es-toolkit >=1.26.0 <1.53.1` (`compat` `template` compiles attacker-controlled options into executable source) that was failing the CI Security Audit lane on every pull request. `es-toolkit` is a devDependency reached only through `@commitlint/cli` (`@commitlint/load`, `@commitlint/resolve-extends`, `@commitlint/ensure`); `npm ls es-toolkit --omit=dev` is empty, so `@adcp/sdk` neither ships nor depends on it and adopters are unaffected.
+- a5d5b40: Confirm seller-recorded pending reporting statuses when their status and period timestamps represent the same full-precision instants, including six-digit fractions and UTC offsets. Validate calendar dates in the shared reporting instant comparator, accept conformant bare and compact offsets, and retain retries when timestamps are invalid or differ at microsecond precision.
+- 0e092bc: Keep reporting obligation planning responsive when many accounts and configurations are due by indexing generation and obligation lookups and yielding between configurations.
+- b0910a0: Sync the registry OpenAPI schema and generated types so callers can read the optional `compliance.not_graded_reason` (`needs_credentials`) that `refreshAgent` returns when a run could not grade the agent.
+- 7f92a5f: Restart a paged reporting status read, within `maxSnapshotRestarts`, when the seller refuses a cursor from that read with `CURSOR_SNAPSHOT_MISMATCH` and sends no `status`, as a Python seller does during a rolling deploy. `client.reporting.reconcile()` now restarts too, with or without a `status`, and reports `SNAPSHOT_CHANGED` instead of `TASK_FAILED` as the account error code when the ledger never settles.
+- 122695f: The reporting reader restarts its ledger walk when a later page reports that the saved snapshot is not found, as it can while instances on two versions serve one account. It previously kept the cursor until the snapshot expired and every server refused it.
+- 6868602: fix(runner): report sandbox skips as `sandbox_unsupported` and count skipped tracks in the summary
+
+  Storyboards and phases the runner grades not applicable because the agent declares `account.sandbox: false` now carry the detailed skip reason `sandbox_unsupported` instead of `capability_unsupported` (root gate) or `not_applicable` (phase gate). It maps to the canonical `not_applicable`, exactly like `capability_unsupported`, and bundle rollups and verdict explanations treat it the same way. The human detail text is unchanged, and authored capability predicates keep `capability_unsupported`.
+
+  The compliance summary headline now also counts the tracks that did not run, with the reason when one dominates: `1 passing, 1 partial, 6 not applicable (the agent declares no sandbox accounts)` instead of `1 passing, 1 partial`. The summary gains `tracks_not_applicable` and `tracks_skipped_by_reason` when any track was skipped, and `skipped_tracks[]` entries gain `skip_reason` and name the cause in `reason`. Existing fields are unchanged.
+
+- 8a3bfd3: Decide whether a first empty snapshot needs a notification from the persisted revisions and retirement tombstones, so rolling writers cannot lose notifications and fresh installs need no slice-history table or backfill. The lookup matches at most 101 live and 101 retired candidates, notifies when more than 100 live obligations of the account, counting the current one, start at the same instant or more than 100 retired ones share the period, and does not run without a notification port.
+
+  The production service's `setup.migrations` and `applyMigrations` list now includes the snapshot shard table (`0014`), without which a ledger status read larger than 8 MiB failed on a schema built from that list.
+
+  Migration: run `npx adcp-reporting-storage migrate` before starting the new workers. No worker has to stop.
+  - `0013` is now a version marker only.
+  - `0016` adds a trigger where `adcp_reporting_revision_slice_history` already exists, so 0.4.0 to 0.5.3 workers keep notifying. The trigger protects revisions written after it is installed, and does not repair history from an earlier unsupported overlap.
+  - `0017` concurrently indexes retirement tombstones by account and period.
+  - Running 0.4.0 to 0.5.3 against a database that has only the `0013` marker, including as a rollback, is not supported. 0.3.7 is unaffected.
+  - The old table and trigger can be dropped once no 0.4.0 to 0.5.3 worker can run again.
+
+- 339ed6d: Pass a reporting account's selected generation token to its work-lease claim so queued runs retain their originating roster generation.
+- a793c3b: Continue durable reporting ledger walks within a consumer lease for every source by default, while preserving an explicit opt-out for callers that need one.
+- 06aa197: Clear durable pending consumer statuses when the seller ledger confirms the same stable statement ID and exact content. Require recorded and unchanged acknowledgements to echo the submitted content and a valid recording time. Report content conflicts while retaining the pending retry.
+- d68b4c8: Restore whole-millisecond transport diagnostic durations while retaining monotonic timing.
+
+## 17.5.29
+
+### Patch Changes
+
+- 9bbcdf9: Reserve 15 seconds of the reporting revision budget for batched empty-revision commits so validated reads can complete and advance the changes checkpoint. Measure transport diagnostic durations with a monotonic clock so streamed response timing remains accurate across wall-clock adjustments.
+
+## 17.5.28
+
+### Patch Changes
+
+- 80b8bab: Reporting consumers can opt into `commitEmptyRevisions` to persist up to 16 independent, validated zero-row revisions together. Honor `deferEmptyCommit` on exact reads and return commit results keyed by revision ID. Only committed or already committed revisions are acknowledged. Nonempty revisions and predecessor chains keep their serial path.
+
+## 17.5.27
+
+### Patch Changes
+
+- 3a34617: Fix a failure when saving or resuming a reporting ledger walk with application callbacks attached to expected periods. The consumer now uses only declared reporting period fields to validate the saved walk, so local callbacks no longer cause a JSON canonicalization error.
+
+## 17.5.26
+
+### Patch Changes
+
+- 86b4e69: Expose the registry's optional `adcp3_0_only` field so callers can identify runs that update only the AdCP 3.0 badge.
+- 7d9548d: Keep the last resumable reporting ledger page until the consumer confirms its changes cursor. A worker interrupted during revision processing can retry the final page under a new lease when the request, coverage and prior cursor still match.
+
+## 17.5.25
+
+### Patch Changes
+
+- bc43845: Give overdue never-posted pacing intervals an early and recurring share of revision reads while replacement and integrity work continues to advance.
+- 84cd00f: fix(runner): grade sandbox-provisioning storyboards not applicable when the agent declares `account.sandbox: false`
+
+  A seller that declares `account.sandbox: false` in `get_adcp_capabilities` has no sandbox accounts and correctly refuses sandbox provisioning. The storyboard runner still ran storyboards that need one and graded the refusal as a failure (for example `notification_config_lifecycle`, `notification_config_event_scope`, `notification_config_rejections`, `read_tool_idempotency`, `stale_response_advisory`, and the media-buy `invalid_transitions`, `creative_fate_after_cancellation` and `measurement_terms_rejected` scenarios).
+
+  For such an agent the runner now grades them `not_applicable` with a reason naming the declaration and the step or fixture that needs a sandbox account, and never sends the request. A storyboard needs a sandbox account when its `fixtures.accounts[]` declare `sandbox: true` (the whole storyboard), or when a phase has a step whose authored request carries `sandbox: true` (`sync_accounts.accounts[]`, `account`, the `list_accounts` / `request_account` filter) or calls `comply_test_controller`; that phase and every later phase are skipped, and when every phase is skipped the storyboard is. Compliance bundle rollups count these as not applicable rather than missing coverage, on the same AdCP versions as other capability gates.
+
+  Agents that declare `account.sandbox: true`, or do not declare it, run exactly as before.
+
+## 17.5.24
+
+### Patch Changes
+
+- e10cb20: Reliable Reporting: accept period-bound `not_owed` evidence with `outside_flight` for frozen media-buy and package constituents. A not-owed constituent settles coverage without a row, measured zero, control total, or data-through watermark; full all-not-owed batches remain distinct from explicit zero. Revision coverage and buyer reconciliation preserve the classification while Official revisions remain immutable. This implements option A of adcp-client#3911 and does not repair days already Official before a flight extension.
+
+## 17.5.23
+
+### Patch Changes
+
+- 08a215a: Retry a timed-out reporting changes check once from the last confirmed checkpoint so a temporary failure does not restart the full ledger read or acknowledge an unverified notification.
+
+## 17.5.22
+
+### Patch Changes
+
+- 5535c24: Keep planning storefront reporting obligations while a deployment-wide worker publishes earlier reports. Slow publication can otherwise leave a just-closed period missing and make status reads temporarily unavailable.
+
+## 17.5.21
+
+### Patch Changes
+
+- 352aa09: When account slots are full, the reporting consumer alternates saved ledger walks with ordinary work. Accounts using `continueLedgerWithinLease` get a turn after saving progress at a deadline without raising the concurrency limit.
+- 84ada59: Sync the registry OpenAPI schema and generated types so callers can read the optional retry delay and diagnostic ID on 503 responses from `refreshAgent`.
+
+## 17.5.20
+
+### Patch Changes
+
+- 9e9e89e: When a startup or scheduled poll joins a reporting notification, wait for the notification's bounded retries before reporting a ledger deadline. This prevents a temporary deadline from blocking the next saved page.
+
+  Set `continueLedgerWithinLease: true` on a consumer account to keep its execution slot and renewing lease through up to two additional ledger loads with saved progress. This applies to notifications and manual reads that resume a saved walk. Other accounts retain the existing scheduling behavior.
+
+## 17.5.19
+
+### Patch Changes
+
+- ec2a849: Keep each continuously registered account's polling turn when the reporting roster refreshes. Share bounded first reads between subdaily pacing and other reports, and resume after the newest pacing revision when it took the last turn. Overdue reports can catch up without increasing the read budget.
+- 9685aee: Save the last validated reporting status page when a request times out. A consumer can resume at the interrupted page while the seller's snapshot remains valid.
+
+## 17.5.18
+
+### Patch Changes
+
+- f2e33c6: Record successful daily reporting checks without publishing a duplicate revision when a provisional snapshot is unchanged. Corrections, including negative spend adjustments, still publish.
+
+## 17.5.17
+
+### Patch Changes
+
+- 2a60f5e: Resume a notification's saved reporting ledger after a load deadline before returning it to the queue. Each of up to two continuations takes a fresh lease and reads from the saved page without repeating the change probe. Hard limits and failures without progress still stop the walk.
+- fdc76f2: Fix concurrent webhook verification failures when a cached JWKS expires or a signing key rotates. Verifiers that need fresh keys now wait for the same refresh. With `failClosed` enabled, a failed refresh still rejects verification.
+
+## 17.5.16
+
+### Patch Changes
+
+- 07d0c98: Give fresh daily reports priority over previously read reports awaiting seller confirmation. Keep retrying older reports and verifying their contents.
+
+## 17.5.15
+
+### Patch Changes
+
+- 8ee0341: Resume a scheduled Reliable Reporting ledger walk promptly when it saves progress before a deadline. Up to two follow-up turns help finish the snapshot before the seller rejects its cursor. Each turn reacquires the account lease and keeps the configured limits.
+- 71a2014: Run one host-selected sub-day reporting period through its exact obligation lease while preserving the configured delivery SLA.
+- 32b666f: Validate installment spend and publication evidence in the exported Zod schemas for individual rows and full delivery responses. Zero spend remains valid.
+- fd31d8a: `canonicalJsonSha256`, `hashPayload` and signed-body verification now take time and memory proportional to the payload when it holds one long string. They used to build strings one character at a time, which V8 stores as a chain with one link per character. A 40-million-character `data:` URL took about 1.3 GB to hash with `canonicalJsonSha256` and 2.7 GB with `hashPayload`, and could crash the process. It now takes about 120 MB. Every canonical form and hash is byte-identical to before, including for strings with lone surrogates.
+- af016ec: Give newly advertised daily reports priority over retries of revisions already reported as unreadable. Retry those revisions alongside integrity rechecks, and give a replacement revision its own first read.
+- 4d9777a: Reliable Reporting reconciliation indexes logical slices and their related records once per ledger walk, preventing large account histories from blocking the event loop while preserving the selected reporting evidence.
+- b6a7086: Reliable Reporting consumers reuse MCP discovery across status pages in a single account's ledger walk. This leaves more of the load deadline for reading pages. Each walk starts a fresh connection scope.
+- 8308eaa: The deployment-wide Reliable Reporting scheduler plans each account before starting source work. A slow source on one account can no longer delay the same pass's five-minute period reservations for other accounts.
+- 4435be3: Expose the seed scenario that blocked a fixture batch as `unsupported_seed_scenario` on the storyboard skip and projected compliance steps. This lets graders identify the cause even when the batch includes several fixture types.
+
+## 17.5.14
+
+### Patch Changes
+
+- 6410d8d: Reliable Reporting consumers now save the last validated ledger page when the status read reaches its deadline. The next run resumes at the interrupted page without repeating completed pages or acknowledging an incomplete snapshot.
+
+## 17.5.13
+
+### Patch Changes
+
+- 913b233: Report a fenced Reliable Reporting state-save conflict as lost work ownership so the next worker resumes from the durable checkpoint.
+
+## 17.5.12
+
+### Patch Changes
+
+- d98efd6: Storyboard runner: a step skipped with `prerequisite_failed` inside a moot `any_of` branch now regrades to `peer_branch_taken` with the rest of that branch. When a peer branch contributes the branch-set flag, the non-taken branch's failed head step was already regraded, but the later steps it cascade-skipped kept `prerequisite_failed`, so `comply` counted them as a coverage gap and graded the storyboard `partial` (for example `account_requests` on a seller that resolves `request_account` directly). Only skips cascaded from a failed stateful step of the same moot phase regrade; a cascade from an earlier phase, or after a failure that still counts, keeps its grade. Fixes #3942.
+- d9b4490: Give unconsumed Reliable Reporting revisions two read turns for each routine integrity recheck while both are waiting. This keeps incoming reports moving when seller acknowledgements are missing.
+
+## 17.5.11
+
+### Patch Changes
+
+- 3f435bd: Give unread daily reports a turn after retries and current pacing reads so routine integrity checks cannot use up the entire Reliable Reporting read budget.
+
+## 17.5.10
+
+### Patch Changes
+
+- 95b77c2: Resume a bounded reporting ledger walk across account generations so advancing reporting windows cannot starve published revisions.
+
+## 17.5.9
+
+### Patch Changes
+
+- 5895f01: Poll completed buyer reporting ledgers through their changes checkpoint and avoid a full status walk when no seller records changed.
+
+## 17.5.8
+
+### Patch Changes
+
+- bd4e6c9: Reserve a bounded share of reporting producer claims for overdue history so continuous live pacing work cannot starve backfills.
+
+## 17.5.7
+
+### Patch Changes
+
+- adc12e4: Honor calendar-day delivery SLAs in the reporting producer so deadlines retain their local wall time across daylight-saving transitions.
+- 02a5649: Resume bounded buyer ledger walks across runs and distinguish deferred revision reads from exhausted budgets.
+
+## 17.5.6
+
+### Patch Changes
+
+- 180cc15: Persist open sub-day reporting obligations during scheduled planning so elapsed periods have a complete obligation history at the next boundary.
+
+## 17.5.5
+
+### Patch Changes
+
+- a6fde2c: The reporting manifest inspector accepts report definitions whose `calendar.timezone_basis` is `schedule_timezone`, as AdCP 3.3 allows. Before, it refused them, and every manifest pinning one, with `REPORT_DEFINITION_INVALID`. A `timezone` beside `schedule_timezone` is still refused.
+- dbd25e2: Persist sub-day reporting obligations before their periods close so status reads remain continuous at period boundaries.
+- 0643d7b: Preserve Reliable Reporting exact-read rotation across account generation replacement so bounded later passes retry deferred revisions without replaying consumed ledger checkpoints.
+
+## 17.5.4
+
+### Patch Changes
+
+- 28d82d8: Keep current sub-day pacing reports moving while Reliable Reporting consumers drain historical revisions.
+
+## 17.5.3
+
+### Patch Changes
+
+- 1df2e04: Index reporting consumer-status chains once per reconciliation so large ledgers do not rescan every status for every expected period.
+- d376632: Preserve reporting status failure kind and structured errors on reconciliation errors so buyers can distinguish retryable operational and lookup failures.
+
+## 17.5.2
+
+### Patch Changes
+
+- be9bd33: Index reporting obligations and materialisations before matching expected periods, keeping large ledger reconciliation from blocking the Node.js event loop.
+- 53eb501: Cap Reliable Reporting summary issues at the protocol's 100-item response limit, retaining the most severe and most recent issues deterministically.
+- 000bbc5: Keep completed Reliable Reporting reconciliations successful when revision-read state persistence fails, while reporting the storage error and advancing the changes checkpoint.
+
+## 17.5.1
+
+### Patch Changes
+
+- 9cd5600: Cap durable webhook HTTP posts at `maxAttempts` across recovery passes and process restarts.
+
 ## 17.5.0
 
 ### Minor Changes
