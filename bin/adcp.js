@@ -341,11 +341,22 @@ function readFlagValue(args, flag) {
 }
 
 function parseComplianceSelection(args) {
-  const complianceVersion = readFlagValue(args, '--compliance-version');
+  const requestedComplianceVersion = readFlagValue(args, '--compliance-version');
   const complianceDir = readFlagValue(args, '--compliance-dir');
   const schemaRoot = readFlagValue(args, '--schema-root') || readFlagValue(args, '--validator-source');
   const hostedStableLineAlias = readFlagValue(args, '--hosted-stable-line-alias');
+  // A release line ('3.3') stands for the bundle it selects, so that a run is
+  // the same as with that bundle's exact version.
+  let complianceVersion = requestedComplianceVersion;
+  if (requestedComplianceVersion) {
+    const { resolveComplianceVersion } = require('../dist/lib/testing/storyboard/compliance.js');
+    complianceVersion = resolveComplianceVersion(requestedComplianceVersion, {
+      ...(complianceDir && { complianceDir }),
+      ...(schemaRoot && { schemaRoot }),
+    });
+  }
   return {
+    requestedComplianceVersion,
     complianceVersion,
     complianceDir,
     schemaRoot,
@@ -1006,7 +1017,8 @@ function parseAgentOptions(args) {
     storyboardsValue = args[storyboardsIndex + 1];
   }
 
-  const { complianceVersion, complianceDir, schemaRoot, hostedStableLineAlias } = parseComplianceSelection(args);
+  const { requestedComplianceVersion, complianceVersion, complianceDir, schemaRoot, hostedStableLineAlias } =
+    parseComplianceSelection(args);
 
   const platformTypeIndex = args.indexOf('--platform-type');
   let platformTypeValue = null;
@@ -1244,7 +1256,7 @@ function parseAgentOptions(args) {
     requestValue,
     tracksValue,
     storyboardsValue,
-    complianceVersion,
+    requestedComplianceVersion,
     complianceDir,
     schemaRoot,
     hostedStableLineAlias,
@@ -1298,6 +1310,7 @@ function parseAgentOptions(args) {
     summaryFile,
     summaryFileExplicit,
     softFail,
+    requestedComplianceVersion,
     complianceVersion,
     complianceDir,
     schemaRoot,
@@ -1662,17 +1675,23 @@ function prepareTestKitComplianceSelection(args, opts) {
   const testKitMetadata = findTestKitComplianceMetadata(resolvedTestKitPath, opts);
   if (!testKitMetadata) return { args, opts: { ...opts, loadedTestKit } };
 
-  const explicitVersion = opts.complianceVersion;
+  const { namesReleaseOf } = require('../dist/lib/testing/storyboard/compliance.js');
+  const requestedVersion = opts.requestedComplianceVersion;
+  // A release line accepts the test kit of any of its releases.
+  const explicitVersion =
+    requestedVersion && namesReleaseOf(requestedVersion, testKitMetadata.version)
+      ? testKitMetadata.version
+      : opts.complianceVersion;
   if (explicitVersion && explicitVersion !== testKitMetadata.version) {
     throw new TestKitComplianceSelectionError(
       `--test-kit at ${resolvedTestKitPath} targets AdCP ${testKitMetadata.version} ` +
-        `(metadata: ${testKitMetadata.indexPath}), but --compliance-version ${explicitVersion} was specified. ` +
+        `(metadata: ${testKitMetadata.indexPath}), but --compliance-version ${requestedVersion} was specified. ` +
         `Drop --compliance-version to auto-select the test-kit line, or select matching inputs.`,
       {
         test_kit_path: resolvedTestKitPath,
         test_kit_index: testKitMetadata.indexPath,
         test_kit_version: testKitMetadata.version,
-        compliance_version: explicitVersion,
+        compliance_version: requestedVersion,
         compliance_version_source: '--compliance-version',
       }
     );
@@ -2081,8 +2100,9 @@ RUN OPTIONS (full assessment):
   --tracks TRACKS     Comma-separated tracks to include in the report
   --storyboards IDS   Comma-separated storyboard/bundle IDs to run
   --compliance-version VERSION
-                      Select a compliance cache version, e.g. 3.1.31 or
-                      3.3.0. The runner uses this cache for
+                      Select a compliance cache version: a release line, e.g.
+                      3.1 or 4.0-beta.1, for the bundle this package ships
+                      for it, or an exact version. The runner uses it for
                       storyboard resolution and wire-version defaults. When
                       --test-kit points into a compliance cache, its version is
                       selected automatically; an explicit mismatch is rejected.
@@ -2598,7 +2618,7 @@ async function handleStoryboardShow(args) {
     PROTOCOL_TO_PATH,
   } = await import('../dist/lib/testing/storyboard/index.js');
   const jsonOutput = args.includes('--json');
-  const { complianceVersion, complianceDir, schemaRoot, hostedStableLineAlias, resolveOptions } =
+  const { requestedComplianceVersion, complianceDir, schemaRoot, hostedStableLineAlias, resolveOptions } =
     parseComplianceSelection(args);
 
   // --specialism <slug>: resolve which storyboards are graded for a given specialism claim.
@@ -2614,7 +2634,7 @@ async function handleStoryboardShow(args) {
   const positionalArgs = args.filter(
     (a, i) =>
       !a.startsWith('--') &&
-      a !== complianceVersion &&
+      a !== requestedComplianceVersion &&
       a !== complianceDir &&
       a !== schemaRoot &&
       a !== hostedStableLineAlias &&
@@ -2807,7 +2827,7 @@ async function resolveFileComplianceRunOptions(args, opts) {
     const index = loadComplianceIndex(resolveOptions);
     if (opts.complianceVersion && index.adcp_version !== opts.complianceVersion) {
       throw new Error(
-        `--compliance-version ${opts.complianceVersion} selected a compliance cache that declares ` +
+        `--compliance-version ${opts.requestedComplianceVersion} selected a compliance cache that declares ` +
           `AdCP ${index.adcp_version}. Check --compliance-dir or ADCP_COMPLIANCE_DIR and select a matching cache.`
       );
     }

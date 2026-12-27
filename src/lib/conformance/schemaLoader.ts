@@ -1,7 +1,7 @@
 import * as path from 'path';
 import type { ConformanceToolName } from './types';
 import { DEFAULT_ADCP_VERSION } from '../version';
-import { resolveBundleKey } from '../validation/schema-loader';
+import { findVersionDirectory, resolveBundleKey } from '../validation/schema-loader';
 import { hasBundledSchemaStore, loadBundledSchemaFile } from '../validation/bundled-schema-store';
 
 type JsonSchema = Record<string, unknown>;
@@ -64,8 +64,8 @@ const TOOL_SCHEMA_LOCATIONS: Record<ConformanceToolName, ToolSchemaLocation> = {
  * - Built:  <pkg>/dist/lib/schemas-data/<bundle-key>/bundled    (e.g. `3.0/bundled`)
  * - Source: <pkg>/schemas/cache/<exact-version>/bundled          (e.g. `3.0.1/bundled`)
  *
- * The cache fallback uses the exact `ADCP_VERSION` string because cache
- * directories preserve their spec-tag lineage (only the dist layout collapses).
+ * A prerelease alias (`4.0-beta.1`) and, in the cache, a release line are looked
+ * up as the validator does ({@link findVersionDirectory}).
  */
 function findBundledDir(options: ConformanceSchemaOptions = {}): string {
   if (options.schemaRoot) {
@@ -79,10 +79,14 @@ function findBundledDir(options: ConformanceSchemaOptions = {}): string {
 
   const version = options.version ?? DEFAULT_ADCP_VERSION;
   const bundleKey = resolveBundleKey(version);
-  const distCandidate = path.resolve(__dirname, '..', 'schemas-data', bundleKey, 'bundled');
+  const distRoot = path.resolve(__dirname, '..', 'schemas-data');
+  const cacheRoot = path.resolve(__dirname, '..', '..', '..', 'schemas', 'cache');
+  const bundledIn = (root: string, name: string) =>
+    path.join(findVersionDirectory(root, name) ?? path.join(root, name), 'bundled');
+  const distCandidate = bundledIn(distRoot, bundleKey);
   if (hasBundledSchemaStore(distCandidate)) return distCandidate;
 
-  const srcCandidate = path.resolve(__dirname, '..', '..', '..', 'schemas', 'cache', version, 'bundled');
+  const srcCandidate = bundledIn(cacheRoot, version);
   if (hasBundledSchemaStore(srcCandidate)) return srcCandidate;
 
   throw new Error(

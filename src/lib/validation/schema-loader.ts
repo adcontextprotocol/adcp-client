@@ -318,57 +318,51 @@ export function resolveSchemaRoot(version: string): string {
     if (distPrereleaseCandidate) return distPrereleaseCandidate;
   }
 
-  // Source-tree fallback: cache stays exact-version-named, so map the key
-  // back to the highest-patch cache directory in the same minor for stable
-  // pins. Prereleases need an exact match.
+  // Source-tree fallback: cache stays exact-version-named.
   const cacheRoot = path.join(__dirname, '..', '..', '..', 'schemas', 'cache');
-  const exactCandidate = path.join(cacheRoot, version);
-  if (existsSync(exactCandidate)) return exactCandidate;
-
-  // For minor-only or stable-patch pins, find the highest stable patch in
-  // the cache that matches the resolved minor. Skip `*.previous` snapshots
-  // — `sync-schemas` writes those as transient backups during replaceTree;
-  // a partially-written snapshot whose patch number happens to be highest
-  // would otherwise win the sort.
-  const minorMatch = key.match(/^(\d+)\.(\d+)$/);
-  if (minorMatch && existsSync(cacheRoot)) {
-    const [, major, minor] = minorMatch;
-    const prefix = `${major}.${minor}.`;
-    const cached = readdirSync(cacheRoot, { withFileTypes: true })
-      .filter(
-        e =>
-          e.isDirectory() &&
-          e.name.startsWith(prefix) &&
-          !e.name.endsWith('.previous') &&
-          /^\d+\.\d+\.\d+$/.test(e.name)
-      )
-      .map(e => ({
-        name: e.name,
-        patch: parseInt(e.name.slice(prefix.length), 10),
-      }))
-      .filter(c => Number.isFinite(c.patch))
-      .sort((a, b) => b.patch - a.patch);
-    if (cached.length > 0) return path.join(cacheRoot, cached[0]!.name);
-  }
-
-  // For release-precision prerelease pins (`'3.1-beta'`, `'3.1-beta.0'`),
-  // find the highest cached prerelease directory whose own release-precision
-  // form starts with the requested key. A pin of `'3.1-beta'` matches any
-  // directory whose `toReleasePrecisionWire` form is `'3.1-beta'` or
-  // `'3.1-beta.*'`. A pin of `'3.1-beta.0'` matches `'3.1-beta.0'` or
-  // `'3.1-beta.0.*'`. Sort newest-first by directory name with numeric
-  // collation so rc.10 wins over rc.9.
-  if (releasePrecisionMatch) {
-    const cachePrereleaseCandidate = findPrereleaseBundle(cacheRoot, key);
-    if (cachePrereleaseCandidate) return cachePrereleaseCandidate;
-  }
+  const cached = findVersionDirectory(cacheRoot, version);
+  if (cached) return cached;
 
   throw new Error(
     `AdCP schema data for version "${version}" not found. ` +
-      `Looked for bundle key "${key}" in ${distCandidate}, exact path ${exactCandidate}, ` +
+      `Looked for bundle key "${key}" in ${distCandidate}, exact path ${path.join(cacheRoot, version)}, ` +
       `and the latest-patch fallback in ${cacheRoot}. ` +
       `Run \`npm run sync-schemas\` and \`npm run build:lib\` to populate the bundle.`
   );
+}
+
+/**
+ * The directory under `root`, a cache whose directories are named by exact
+ * version, that serves `version`: the version itself, or the one its bundle key
+ * names (see {@link resolveBundleKey}). A stable release line or patch
+ * (`'3.3'`, `'3.3.0'`) is served by the highest cached patch of the line. A
+ * prerelease at release precision (`'3.1-beta'`, `'3.1-beta.0'`) is served by
+ * the newest directory whose own release-precision form starts with it. A full
+ * prerelease (`'3.1.0-beta.1'`) needs an exact match.
+ *
+ * Throws `ConfigurationError` for a string that is not an AdCP version.
+ *
+ * @internal Shared with the compliance cache, so both resolve a version alike.
+ */
+export function findVersionDirectory(root: string, version: string): string | undefined {
+  const key = resolveBundleKey(version);
+  const exact = path.join(root, version);
+  if (existsSync(exact)) return exact;
+  if (!existsSync(root)) return undefined;
+
+  // Skip `*.previous` snapshots: `sync-schemas` writes those as transient
+  // backups during replaceTree, and a partially-written snapshot whose patch
+  // number happens to be highest would otherwise win the sort.
+  const minorMatch = key.match(/^(\d+)\.(\d+)$/);
+  if (minorMatch) {
+    const prefix = `${key}.`;
+    const [newest] = readdirSync(root, { withFileTypes: true })
+      .filter(e => e.isDirectory() && e.name.startsWith(prefix) && /^\d+\.\d+\.\d+$/.test(e.name))
+      .map(e => ({ name: e.name, patch: parseInt(e.name.slice(prefix.length), 10) }))
+      .sort((a, b) => b.patch - a.patch);
+    return newest && path.join(root, newest.name);
+  }
+  return /^\d+\.\d+-/.test(key) ? findPrereleaseBundle(root, key) : undefined;
 }
 
 function findPrereleaseBundle(root: string, key: string): string | undefined {
