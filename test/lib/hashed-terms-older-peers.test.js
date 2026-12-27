@@ -12,12 +12,14 @@ const assert = require('node:assert/strict');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 
-const { ADCP_VERSION, convertRequest, downgradeResponse, projectResponseForRelease } = {
+const { ADCP_VERSION, convertRequest, downgradeResponse, projectResponseForRelease, withStandIns } = {
   ...require('../../dist/lib/version.js'),
   ...require('../../dist/lib/adapters/version/index.js'),
 };
 const { projectTaskResultForRelease } = require('../../dist/lib/server/decisioning/runtime/task-result-release.js');
+const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5');
+const { verifyRefineProposalsResponse } = require('../../dist/lib/negotiation/verification.js');
 const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/index.js');
 const { validateRequest, validateResponse } = require('../../dist/lib/validation/schema-validator.js');
 const { additions } = require('../helpers/schema-additions.js');
@@ -770,9 +772,580 @@ test('webhooks and results of tasks that finish later follow the same rule', () 
   }
 });
 
-// ---------------------------------------------------------------- waiting for a decision
+// ---------------------------------------------------------------- calls that changed something
 
-describe('state-changing answers whose older shape requires the part', { todo: 'pending on #4111' }, () => {
-  test('commitments: accept_proposal, buy_products, finalized refine_proposals, acquire_rights, update_rights');
-  test('drafts: request_proposals and revised refine_proposals');
+const product = { product_id: 'product-1', name: 'Product' };
+/** Terms that only a 3.3 buyer can read, each with its own budget so that alternatives differ. */
+const unreadableTerms = amount => ({ ...daypart, total_budget: { amount, currency: 'USD' } });
+const draft = (proposal_id, terms, members) => objects.proposal(terms, { proposal_id, ...members });
+const successor = (source, proposal_id, terms, members) =>
+  draft(proposal_id, terms, { parent_proposal_id: source, ...members });
+const inThreeThreeOnly = manifest({ main: [brief] });
+const unreadableGrant = rightsGrant({}, { attestation: { verify_agent: { agent_url: AGENT_URL } } });
+
+const commitment = terms => ({
+  status: 'completed',
+  media_buy_id: 'buy-1',
+  revision: 1,
+  accepted_proposal: objects.accepted(terms),
+  purchase_bindings: [{ purchase_index: 0, product_id: 'product-1', package_id: 'package-1' }],
+  available_actions: [],
+});
+const finalized = (...terms) => ({
+  status: 'completed',
+  results: terms.map((entry, index) => ({
+    source_proposal_id: `draft-${index}`,
+    outcome: 'finalized',
+    proposal: successor(`draft-${index}`, `committed-${index}`, entry, { proposal_status: 'committed' }),
+  })),
+  products: [product],
+});
+const updatedRights = grant => {
+  const { rights_status: _status, brand_id: _brand, ...answer } = objects.acquiredRights(grant);
+  return answer;
+};
+
+/** Every kind of commitment with a part 3.2 cannot carry: where it is, and what its digest covers. */
+const COMMITMENTS = {
+  accept_proposal: {
+    answer: commitment(daypart),
+    part: 'accepted_proposal.commercial_terms',
+    holds: data => DIGESTS.terms(data.accepted_proposal),
+    ids: { media_buy_id: 'buy-1', revision: 1 },
+  },
+  buy_products: {
+    answer: commitment(daypart),
+    part: 'accepted_proposal.commercial_terms',
+    holds: data => DIGESTS.terms(data.accepted_proposal),
+    ids: { media_buy_id: 'buy-1', revision: 1 },
+  },
+  refine_proposals: {
+    answer: finalized(plainTerms, daypart),
+    part: 'results[1].proposal.commercial_terms',
+    holds: data => data.results.every(result => DIGESTS.terms(result.proposal)),
+    ids: {},
+  },
+  acquire_rights: {
+    answer: objects.acquiredRights(unreadableGrant),
+    part: 'rights_constraint',
+    holds: data => DIGESTS.rights(data.rights_constraint),
+    ids: { rights_id: 'rights-1', rights_status: 'acquired' },
+  },
+  update_rights: {
+    answer: updatedRights(unreadableGrant),
+    part: 'rights_constraint',
+    holds: data => DIGESTS.rights(data.rights_constraint),
+    ids: { rights_id: 'rights-1' },
+  },
+  build_creative: {
+    answer: { status: 'completed', creative_manifest: inThreeThreeOnly, build_variant_id: 'build-1' },
+    part: 'creative_manifest',
+    holds: data => DIGESTS.manifest(data.creative_manifest),
+    ids: { build_variant_id: 'build-1' },
+  },
+};
+
+const pathText = path => path.reduce((text, at) => (typeof at === 'number' ? `${text}[${at}]` : `${text}.${at}`));
+
+for (const from of SERVERS) {
+  describe(`what an AdCP ${from} seller agreed to, answered to a 3.2 buyer that cannot read it`, () => {
+    for (const [tool, { answer, part, holds, ids }] of Object.entries(COMMITMENTS)) {
+      test(`${tool}: the terms arrive as they were hashed, in a success with its ids`, () => {
+        assertReadable(tool, answer, '3.3');
+        const { data, refused, unaccepted, drifts } = answerTo(tool, answer, '3.2', from);
+        assert.equal(refused, undefined);
+        assert.deepEqual(data, answer, 'nothing was changed, removed or added');
+        assert.ok(holds(data));
+        for (const [name, value] of Object.entries(ids)) assert.deepEqual(data[name], value);
+        // A 3.2 buyer that validates strictly sees an error, in that one place.
+        assert.equal(validateResponse(tool, data, '3.2').valid, false);
+        assert.deepEqual(unaccepted.map(pathText), [part]);
+        assertReadable(tool, withStandIns(data, unaccepted), '3.2');
+        const [drift] = drifts.filter(entry => entry.type === 'version_hashed_terms_sent_unaccepted');
+        assert.deepEqual(drift.undeclaredFields, [part]);
+        assert.ok(!drifts.some(entry => entry.strippedFields), 'the seller is not told that anything was removed');
+      });
+    }
+
+    test('terms 3.2 accepts need no exemption', () => {
+      const { data, unaccepted, drifts } = answerTo('accept_proposal', commitment(exclusion), '3.2', from);
+      assertReadable('accept_proposal', data, '3.2');
+      assert.deepEqual(data, commitment(exclusion));
+      assert.equal(unaccepted, undefined);
+      assert.ok(!drifts.some(entry => entry.type === 'version_hashed_terms_sent_unaccepted'));
+    });
+
+    test('built manifests are sent as they were hashed in every form of the answer', () => {
+      const readable = manifest({ main: [{ asset_type: 'html', content: '<p>' }] });
+      const grants = { format_kind: 'image', assets: {}, rights: [rightsGrant(), unreadableGrant] };
+      const variants = entries =>
+        entries.map((creative_manifest, index) => ({ build_variant_id: `build-${index}`, creative_manifest }));
+      for (const [answer, expected] of [
+        [{ creative_manifests: [readable, inThreeThreeOnly] }, ['creative_manifests[1]']],
+        [
+          { creatives: [{ variants: variants([inThreeThreeOnly, readable, inThreeThreeOnly]) }] },
+          ['creatives[0].variants[0].creative_manifest', 'creatives[0].variants[2].creative_manifest'],
+        ],
+        [{ creative_manifest: grants }, ['creative_manifest.rights[1]']],
+      ]) {
+        const whole = { status: 'completed', ...answer };
+        assertReadable('build_creative', whole, '3.3');
+        const { data, unaccepted } = answerTo('build_creative', whole, '3.2', from);
+        assert.deepEqual(data, whole);
+        assert.deepEqual(unaccepted.map(pathText), expected);
+        assertReadable('build_creative', withStandIns(data, unaccepted), '3.2');
+      }
+    });
+
+    test('the terms of a cancellation can be exempted too', () => {
+      const terms = { ...daypart, cancellation_terms: { effective_at: '2027-01-15T00:00:00Z' } };
+      const answer = commitment(terms);
+      Object.assign(answer.accepted_proposal, {
+        proposal_kind: 'media_buy_cancellation',
+        parent_proposal_id: 'proposal-0',
+        base_media_buy_revision: 1,
+      });
+      assertReadable('accept_proposal', answer, '3.3');
+      const { data, unaccepted } = answerTo('accept_proposal', answer, '3.2', from);
+      assertReadable('accept_proposal', withStandIns(data, unaccepted), '3.2');
+    });
+
+    test('nothing around the terms is exempt, nor are terms that break their own release', () => {
+      const { purchase_bindings: _bindings, ...incomplete } = commitment(daypart);
+      const elsewhere = answerTo('accept_proposal', incomplete, '3.2', from);
+      const outcome = validateResponse('accept_proposal', withStandIns(elsewhere.data, elsewhere.unaccepted), '3.2');
+      assert.equal(outcome.valid, false);
+      assert.match(JSON.stringify(outcome.issues), /purchase_bindings/);
+
+      const proposal = commitment(daypart);
+      delete proposal.accepted_proposal.name;
+      const beside = answerTo('accept_proposal', proposal, '3.2', from);
+      assert.equal(
+        validateResponse('accept_proposal', withStandIns(beside.data, beside.unaccepted), '3.2').valid,
+        false
+      );
+
+      const broken = answerTo('accept_proposal', commitment({ ...daypart, start_time: 'soon' }), '3.2', from);
+      assert.equal(broken.unaccepted, undefined);
+      assert.equal(broken.data.accepted_proposal.commercial_terms.start_time, 'soon');
+    });
+  });
+
+  describe(`drafts of an AdCP ${from} seller, answered to a 3.2 buyer`, () => {
+    const proposed = (...proposals) => ({
+      status: 'completed',
+      outcome: 'proposed',
+      proposals,
+      products: [product],
+    });
+    const refined = (...results) => ({ status: 'completed', results, products: [product] });
+    const revised = (source_proposal_id, ...proposals) => ({ source_proposal_id, outcome: 'revised', proposals });
+    const request = refinements => ({ adcp_version: '3.2', refinements });
+    const revise = (proposal_id, count) => ({
+      proposal_id,
+      action: 'revise',
+      ask: 'More reach',
+      ...(count && { alternatives: { count } }),
+    });
+    /** What a buyer's SDK on 3.2 checks: the shape, the lineage, the count and the digests. */
+    const assertVerifies = (refinements, data) =>
+      assert.deepEqual(verifyRefineProposalsResponse(request(refinements), data, { adcpVersion: '3.2' }).issues, []);
+
+    test('request_proposals sends the readable drafts and names each one left out', () => {
+      const readable = draft('readable', exclusion);
+      const answer = proposed(draft('one', unreadableTerms(1)), readable, draft('two', unreadableTerms(2)));
+      assertReadable('request_proposals', answer, '3.3');
+      const { data, refused, drifts } = answerTo('request_proposals', answer, '3.2', from);
+      assert.equal(refused, undefined);
+      assertReadable('request_proposals', data, '3.2');
+      assert.deepEqual(data.proposals, [readable]);
+      assert.deepEqual(data.products, [product]);
+      assert.equal(data.status, 'completed');
+      assert.equal(data.message, undefined);
+      assert.deepEqual(
+        data.errors.map(({ message, ...error }) => error),
+        ['one', 'two'].map(proposal_id => ({
+          code: 'VERSION_UNSUPPORTED',
+          field: 'proposals',
+          details: { proposal_id, readable_in: '3.3' },
+        }))
+      );
+      assert.match(data.errors[0].message, /^Draft proposal one was left out of proposals\..* AdCP 3\.3 is needed/);
+      const [drift] = drifts.filter(entry => entry.type === 'version_hashed_terms_withheld');
+      assert.deepEqual(drift.strippedFields, ['proposals[0].commercial_terms', 'proposals[2].commercial_terms']);
+    });
+
+    test('request_proposals keeps the errors the seller reported itself', () => {
+      const own = { code: 'PARTIAL_COVERAGE', message: 'Two of three regions.' };
+      const answer = { ...proposed(draft('a', plainTerms), draft('b', daypart)), errors: [own] };
+      const { data } = answerTo('request_proposals', answer, '3.2', from);
+      assert.deepEqual(data.errors[0], own);
+      assert.equal(data.errors[1].details.proposal_id, 'b');
+    });
+
+    test('request_proposals with no readable draft is an error that names them all', () => {
+      const answer = proposed(draft('one', unreadableTerms(1)), draft('two', unreadableTerms(2)));
+      const { data, refused, unaccepted } = answerTo('request_proposals', answer, '3.2', from);
+      assert.equal(unaccepted, undefined);
+      assert.deepEqual(data, { errors: refused });
+      const [{ message, ...error }, ...others] = refused;
+      assert.deepEqual(others, []);
+      assert.deepEqual(error, {
+        code: 'VERSION_UNSUPPORTED',
+        field: 'proposals',
+        details: { proposal_ids: ['one', 'two'], readable_in: '3.3' },
+      });
+      assert.match(message, /\(one, two\).* Retry at AdCP 3\.3 with a new idempotency_key\.$/);
+    });
+
+    test('a revision with one alternative left out is partial, and says why', () => {
+      const answer = refined(
+        revised('source', successor('source', 'a', plainTerms), successor('source', 'b', unreadableTerms(1)))
+      );
+      const { data, refused } = answerTo('refine_proposals', answer, '3.2', from);
+      assert.equal(refused, undefined);
+      assertReadable('refine_proposals', data, '3.2');
+      const [{ reason, ...result }] = data.results;
+      assert.deepEqual(result, {
+        source_proposal_id: 'source',
+        outcome: 'partial',
+        proposals: [successor('source', 'a', plainTerms)],
+        reason_code: 'alternatives_unavailable',
+      });
+      assert.match(
+        reason,
+        /^The seller did revise this proposal, but a draft \(b\) .* AdCP 3\.3 is needed to read it\.$/
+      );
+      assert.deepEqual(data.errors[0].details, { proposal_id: 'b', readable_in: '3.3' });
+      assert.equal(data.errors[0].field, 'results[0].proposals');
+      assertVerifies([revise('source', 2)], data);
+    });
+
+    test('a batch keeps the readable results and marks each other source unable', () => {
+      const answer = refined(
+        revised('x', successor('x', 'x-1', unreadableTerms(1)), successor('x', 'x-2', unreadableTerms(2))),
+        revised('y', successor('y', 'y-1', exclusion)),
+        revised('z', successor('z', 'z-1', unreadableTerms(3)))
+      );
+      assertReadable('refine_proposals', answer, '3.3');
+      const { data, refused } = answerTo('refine_proposals', answer, '3.2', from);
+      assert.equal(refused, undefined);
+      assertReadable('refine_proposals', data, '3.2');
+      const [x, y, z] = data.results;
+      assert.deepEqual(y, answer.results[1]);
+      for (const [result, source, ids] of [
+        [x, 'x', 'x-1, x-2'],
+        [z, 'z', 'z-1'],
+      ]) {
+        const { reason, ...rest } = result;
+        assert.deepEqual(rest, {
+          source_proposal_id: source,
+          outcome: 'unable',
+          reason_code: 'unsupported_dimension',
+        });
+        assert.ok(reason.startsWith('The seller did revise this proposal, but '));
+        assert.ok(reason.includes(`(${ids})`));
+        assert.match(reason, /AdCP 3\.3 is needed to read (?:it|them)\.$/);
+      }
+      assert.deepEqual(
+        data.errors.map(error => [error.code, error.field, error.details.proposal_id]),
+        [
+          ['VERSION_UNSUPPORTED', 'results[0].proposals', 'x-1'],
+          ['VERSION_UNSUPPORTED', 'results[0].proposals', 'x-2'],
+          ['VERSION_UNSUPPORTED', 'results[2].proposals', 'z-1'],
+        ]
+      );
+      assertVerifies([revise('x', 2), revise('y'), revise('z')], data);
+    });
+
+    test('a constraint the seller did not meet stays the reason', () => {
+      const unmet = {
+        outcome: 'partial',
+        reason_code: 'constraint_unsatisfiable',
+        reason: 'The budget is too low.',
+        unsatisfied_constraints: ['total_budget'],
+      };
+      const partial = (...proposals) => ({ source_proposal_id: 'source', proposals, ...unmet });
+      const other = revised('other', successor('other', 'o', plainTerms));
+      const some = answerTo(
+        'refine_proposals',
+        refined(partial(successor('source', 'a', plainTerms), successor('source', 'b', daypart)), other),
+        '3.2',
+        from
+      ).data;
+      const none = answerTo(
+        'refine_proposals',
+        refined(partial(successor('source', 'b', daypart)), other),
+        '3.2',
+        from
+      ).data;
+      for (const [data, outcome] of [
+        [some, 'partial'],
+        [none, 'unable'],
+      ]) {
+        assertReadable('refine_proposals', data, '3.2');
+        const [result] = data.results;
+        assert.equal(result.outcome, outcome);
+        assert.equal(result.reason_code, 'constraint_unsatisfiable');
+        assert.deepEqual(result.unsatisfied_constraints, ['total_budget']);
+        assert.match(result.reason, /^The budget is too low\. The seller did revise this proposal/);
+      }
+    });
+
+    test('a refusal of the seller’s own beside an unreadable revision still arrives', () => {
+      const declined = {
+        source_proposal_id: 'y',
+        outcome: 'unable',
+        reason_code: 'commercially_declined',
+        reason: 'Not at this price.',
+      };
+      const answer = refined(revised('x', successor('x', 'x-1', daypart)), declined);
+      const { data, refused } = answerTo('refine_proposals', answer, '3.2', from);
+      assert.equal(refused, undefined);
+      assertReadable('refine_proposals', data, '3.2');
+      assert.deepEqual(data.results[1], declined);
+      assert.equal(data.results[0].outcome, 'unable');
+    });
+
+    test('refine_proposals with no readable draft is an error that names them all', () => {
+      const answer = refined(
+        revised('x', successor('x', 'x-1', unreadableTerms(1)), successor('x', 'x-2', unreadableTerms(2))),
+        revised('y', successor('y', 'y-1', unreadableTerms(3)))
+      );
+      const { refused } = answerTo('refine_proposals', answer, '3.2', from);
+      assert.deepEqual(refused[0].details, { proposal_ids: ['x-1', 'x-2', 'y-1'], readable_in: '3.3' });
+      assert.equal(refused[0].field, 'results');
+    });
+
+    test('a buyer on 3.3 gets every draft, and the input is never changed', () => {
+      const answer = refined(
+        revised('x', successor('x', 'x-1', unreadableTerms(1))),
+        revised('y', successor('y', 'y-1', plainTerms), successor('y', 'y-2', unreadableTerms(2)))
+      );
+      const before = structuredClone(answer);
+      answerTo('refine_proposals', answer, '3.2', from);
+      assert.deepEqual(answer, before);
+      assert.deepEqual(answerTo('refine_proposals', answer, '3.3', from).data.results, before.results);
+    });
+  });
+}
+
+describe('calls that changed something, over MCP, from a seller that validates its answers', () => {
+  const once = (runs, answer) => async () => {
+    runs.count = (runs.count ?? 0) + 1;
+    const { status: _status, ...body } = answer;
+    return structuredClone(body);
+  };
+  const handlers = (tool, handler) =>
+    ({
+      accept_proposal: { mediaBuy: { acceptProposal: handler } },
+      buy_products: { mediaBuy: { buyProducts: handler } },
+      request_proposals: { mediaBuy: { requestProposals: handler } },
+      refine_proposals: {
+        proposalNegotiation: {
+          capabilities: { supported_dimensions: [] },
+          resolveScope: () => ({ tenant_id: 'tenant', principal_id: 'buyer' }),
+          refineProposals: handler,
+        },
+      },
+      acquire_rights: { brandRights: { acquireRights: handler } },
+      update_rights: { brandRights: { updateRights: handler } },
+      build_creative: { creative: { buildCreative: handler } },
+    })[tool];
+  const seller32 = (t, tool, answer, runs = {}) =>
+    seller(t, {
+      idempotency: createIdempotencyStore({ backend: memoryBackend(), ttlSeconds: 86400 }),
+      resolveIdempotencyPrincipal: () => 'buyer',
+      ...handlers(tool, once(runs, answer)),
+    });
+  let keys = 0;
+  const newKey = () => `4f7a5d6e-0f3b-4c1c-9d55-${String(++keys).padStart(12, '0')}`;
+  const args = () => ({ idempotency_key: newKey(), brand: { domain: 'advertiser.example' } });
+
+  for (const [tool, { answer, holds, ids }] of Object.entries(COMMITMENTS)) {
+    test(`${tool} succeeds with the terms as they were hashed, and a retry replays the same answer`, async t => {
+      const runs = {};
+      const { call, events } = await seller32(t, tool, answer, runs);
+      const params = args();
+      const { structuredContent: first, isError } = await call(tool, '3.2', params);
+      assert.ok(!isError, JSON.stringify(first));
+      assert.equal(first.adcp_error, undefined);
+      assert.equal(first.errors, undefined);
+      assert.ok(holds(first));
+      for (const [name, value] of Object.entries(ids)) assert.deepEqual(first[name], value);
+      const { replayed, ...again } = (await call(tool, '3.2', params)).structuredContent;
+      assert.equal(replayed, true);
+      assert.deepEqual(again, first);
+      assert.equal(runs.count, 1);
+      assert.ok(
+        events.flatMap(event => event.drifts).some(drift => drift.type === 'version_hashed_terms_sent_unaccepted')
+      );
+    });
+  }
+
+  test('the strict check still rejects any other error in such an answer', async t => {
+    const { purchase_bindings: _bindings, ...incomplete } = commitment(daypart);
+    const unnamed = commitment(daypart);
+    delete unnamed.accepted_proposal.name;
+    for (const answer of [incomplete, unnamed, commitment({ ...daypart, start_time: 'soon' })]) {
+      const { call } = await seller32(t, 'accept_proposal', answer);
+      const { structuredContent, isError } = await call('accept_proposal', '3.2', args());
+      assert.equal(isError, true);
+      assert.equal(structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+    }
+    const hold = finalized(daypart);
+    delete hold.results[0].proposal.parent_proposal_id;
+    const { call } = await seller32(t, 'refine_proposals', hold);
+    assert.equal((await call('refine_proposals', '3.2', args())).structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+  });
+
+  test('a list of drafts arrives without the unreadable one, as a success', async t => {
+    const runs = {};
+    const answer = {
+      outcome: 'proposed',
+      proposals: [draft('a', exclusion), draft('b', daypart)],
+      products: [product],
+    };
+    const { call } = await seller32(t, 'request_proposals', answer, runs);
+    const params = args();
+    const { structuredContent, isError } = await call('request_proposals', '3.2', params);
+    assert.ok(!isError);
+    assert.equal(structuredContent.status, 'completed');
+    assert.equal(structuredContent.adcp_error, undefined);
+    assertReadable('request_proposals', structuredContent, '3.2');
+    assert.deepEqual(structuredContent.proposals, [draft('a', exclusion)]);
+    assert.deepEqual(structuredContent.errors[0].details, { proposal_id: 'b', readable_in: '3.3' });
+    const { replayed, ...again } = (await call('request_proposals', '3.2', params)).structuredContent;
+    assert.equal(replayed, true);
+    assert.deepEqual(again, structuredContent);
+    assert.equal(runs.count, 1);
+  });
+
+  for (const [tool, answer, proposal_ids] of [
+    ['request_proposals', { outcome: 'proposed', proposals: [draft('a', daypart)], products: [product] }, ['a']],
+    [
+      'refine_proposals',
+      {
+        results: [{ source_proposal_id: 'source', outcome: 'revised', proposals: [successor('source', 'b', daypart)] }],
+        products: [product],
+      },
+      ['b'],
+    ],
+  ]) {
+    test(`${tool} without a readable draft fails, and a retry never makes a second set`, async t => {
+      const runs = {};
+      const { call } = await seller32(t, tool, answer, runs);
+      const params = { ...args(), context: { correlation_id: 'first' } };
+      const { structuredContent: first, isError } = await call(tool, '3.2', params);
+      assert.equal(isError, true);
+      assert.equal(first.status, 'failed');
+      assert.equal(first.adcp_error.code, 'VERSION_UNSUPPORTED');
+      assert.deepEqual(first.adcp_error.details.proposal_ids, proposal_ids);
+      assert.equal(first.adcp_error.details.readable_in, '3.3');
+      assert.ok(first.adcp_error.details.supported_versions.includes('3.3'));
+      assert.match(first.adcp_error.message, /Retry at AdCP 3\.3 with a new idempotency_key\.$/);
+
+      for (let retry = 0; retry < 2; retry++) {
+        const again = await call(tool, '3.2', { ...params, context: { correlation_id: 'again' } });
+        assert.equal(again.isError, true);
+        assert.deepEqual(again.structuredContent, { ...first, context: { correlation_id: 'again' } });
+      }
+      // The key belongs to the 3.2 request, so it cannot start another set at 3.3 either.
+      const reused = await call(tool, '3.3', params);
+      assert.equal(reused.structuredContent.adcp_error.code, 'IDEMPOTENCY_CONFLICT');
+      assert.equal(runs.count, 1);
+
+      const renewed = await call(tool, '3.3', { ...params, idempotency_key: newKey() });
+      assert.ok(!renewed.isError, JSON.stringify(renewed.structuredContent));
+      assert.match(JSON.stringify(renewed.structuredContent), /"start_time":"06:30"/);
+      assert.equal(runs.count, 2);
+    });
+  }
+});
+
+describe('tasks that finish later', () => {
+  /** A platform whose calls finish in a task, and the webhook and the poll a buyer of `release` gets. */
+  async function finishLater(handlerKey, tool, release, answer) {
+    const { status: _status, ...body } = answer;
+    const later = async (_params, ctx) => ctx.handoffToTask(async () => structuredClone(body));
+    const calls = [];
+    const server = createAdcpServerFromPlatform(
+      {
+        capabilities: {
+          specialisms: ['sales-non-guaranteed'],
+          creative_agents: [],
+          channels: ['display'],
+          pricingModels: ['cpm'],
+          supported_versions: ['3.2', '3.3'],
+          config: {},
+        },
+        statusMappers: {},
+        accounts: {
+          resolve: async () => ({ id: 'acc_1', name: 'Acme', status: 'active', metadata: {} }),
+        },
+        sales: {
+          getProducts: async () => ({ products: [] }),
+          createMediaBuy: later,
+          updateMediaBuy: later,
+          syncCreatives: async () => [],
+          getMediaBuyDelivery: async () => ({ media_buy_deliveries: [] }),
+        },
+        mediaBuyLifecycle: { proposalRefinement: { supported_dimensions: [] }, [handlerKey]: later },
+      },
+      {
+        name: 'later',
+        version: '1.0.0',
+        validation: { requests: 'off', responses: 'strict' },
+        taskWebhookEmitter: { emit: async sent => (calls.push(sent), { delivered: true }), unsigned: true },
+        allowPrivateWebhookUrls: true,
+      }
+    );
+    const call = async (name, args) =>
+      (
+        await server.dispatchTestRequest(
+          { method: 'tools/call', params: { name, arguments: { adcp_version: release, ...args } } },
+          { authInfo: { token: 'token', clientId: 'buyer', scopes: [] } }
+        )
+      ).structuredContent;
+    const account = { account_id: 'acc_1' };
+    const submitted = await call(tool, {
+      account,
+      idempotency_key: '4f7a5d6e-0f3b-4c1c-9d55-3a1f9a0a7c99',
+      push_notification_config: { url: 'https://buyer.example/webhook', operation_id: 'operation-1' },
+    });
+    assert.equal(submitted.status, 'submitted', JSON.stringify(submitted));
+    for (let wait = 0; wait < 50 && calls.length === 0; wait++) await new Promise(done => setTimeout(done, 10));
+    const poll = await call('get_task_status', { account, task_id: submitted.task_id, include_result: true });
+    return { webhook: calls[0].payload ?? calls[0], poll };
+  }
+
+  test('a commitment arrives as it was hashed, in a completed task', async () => {
+    const { webhook, poll } = await finishLater('acceptProposal', 'accept_proposal', '3.2', commitment(daypart));
+    for (const { status, result } of [webhook, poll]) {
+      assert.equal(status, 'completed');
+      assert.equal(result.media_buy_id, 'buy-1');
+      assert.deepEqual(result.accepted_proposal.commercial_terms, daypart);
+      assert.ok(DIGESTS.terms(result.accepted_proposal));
+    }
+  });
+
+  test('drafts without a readable one read as a failed task', async () => {
+    const answer = { status: 'completed', outcome: 'proposed', proposals: [draft('a', daypart)], products: [product] };
+    const { webhook, poll } = await finishLater('requestProposals', 'request_proposals', '3.2', answer);
+    for (const { status, result } of [webhook, poll]) {
+      assert.equal(status, 'failed');
+      assert.equal(result.proposals, undefined);
+      assert.equal(result.errors[0].code, 'VERSION_UNSUPPORTED');
+      assert.deepEqual(result.errors[0].details.proposal_ids, ['a']);
+    }
+    assert.match(webhook.message, /Retry at AdCP 3\.3 with a new idempotency_key\.$/);
+    assert.equal(poll.error.code, 'VERSION_UNSUPPORTED');
+    assert.equal(poll.error.message, webhook.message);
+
+    const current = await finishLater('requestProposals', 'request_proposals', '3.3', answer);
+    for (const { status, result } of [current.webhook, current.poll]) {
+      assert.equal(status, 'completed');
+      assert.ok(DIGESTS.terms(result.proposals[0]));
+    }
+  });
 });

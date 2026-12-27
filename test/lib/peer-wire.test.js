@@ -38,7 +38,8 @@ const { cases } = JSON.parse(gunzipSync(fs.readFileSync(path.join(FIXTURES, 'cas
 /**
  * Differences 3.x peers are meant to see. `matches` gets the place that
  * differs (list positions as `[]`), what the baseline and this checkout sent
- * there, and the fields that now refuse the request, if any. Each one has to occur, so an entry can't outlive its reason.
+ * there, the fields that now refuse the request, and the drafts that now fail
+ * the answer, if any. Each one has to occur, so an entry can't outlive its reason.
  */
 const BEFORE_3_3 = ['3.0', '3.1', '3.2'];
 const INTENDED = [
@@ -134,6 +135,25 @@ const INTENDED = [
     matches: ({ tool, release, refused }) =>
       tool === 'check_governance' && release === '3.2' && refused?.join() === 'proposal.commercial_terms',
   },
+  {
+    name: 'committed terms 3.2 cannot carry are sent as they were hashed',
+    reason:
+      'They were sent changed, under the digest of the original. What was agreed cannot be left out, because the ' +
+      '3.2 answer requires the terms, so a strictly validating 3.2 buyer sees an error there and keeps the ids.',
+    matches: ({ tool, place, release, now }) =>
+      ['accept_proposal', 'buy_products', 'refine_proposals'].includes(tool) &&
+      release === '3.2' &&
+      /^\/(?:accepted_proposal|results\[\]\/proposal)\/commercial_terms\//.test(place) &&
+      now === 'as written',
+  },
+  {
+    name: 'request_proposals fails when 3.2 can carry none of the drafts',
+    reason:
+      'The only draft in the answer was sent changed, under the digest of the original. The whole answer is now a ' +
+      'VERSION_UNSUPPORTED error that names the draft, so every place in it differs.',
+    matches: ({ tool, release, unreadable }) =>
+      tool === 'request_proposals' && release === '3.2' && unreadable?.length > 0,
+  },
 ];
 
 const used = new Set();
@@ -178,6 +198,7 @@ describe(`3.x peers receive what ${baseline.package}@${baseline.version} sent th
               baseline: before.has(at) ? (before.get(at) ?? 'removed') : 'as written',
               now: now.has(at) ? (now.get(at) ?? 'removed') : 'as written',
               refused: payload?.refused,
+              unreadable: (payload?.adcp_error ?? payload?.errors?.[0])?.details?.proposal_ids,
             };
             if (!intended(difference)) unexpected.push(difference);
           }

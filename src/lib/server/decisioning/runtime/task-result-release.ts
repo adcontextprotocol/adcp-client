@@ -14,19 +14,26 @@ import { projectPlatformIdsForRelease, toolHasPlatformIdRows } from '../../../ut
  * Convert `result` for task type `tool` from `fromVersion` (the server's
  * release) to `toVersion` (the served release). The errors of a failed or
  * rejected result also go through `core/error.json`, which covers a task type
- * whose schema has no Error arm. The input is never mutated.
+ * whose schema has no Error arm. The input is never mutated. `refused` is the
+ * message of the error that `data` holds when a completed task's result cannot
+ * be read at the served release: draft proposals it has no form for. The task
+ * then reads as failed to that caller.
  */
 export function projectTaskResultForRelease(
   tool: string,
   result: unknown,
   range: { fromVersion: string; toVersion: string }
-): { data: unknown; drifts: VersionDrift[] } {
+): { data: unknown; drifts: VersionDrift[]; refused?: string } {
   const converted = responseInServedRelease(tool, result, {
     serverVersion: range.fromVersion,
     servedVersion: range.toVersion,
   });
   const errors = projectErrorsForRelease(converted.data, { toolName: tool, ...range });
-  return { data: platformIdsFor(tool, errors.data, range.toVersion), drifts: [...converted.drifts, ...errors.drifts] };
+  return {
+    data: platformIdsFor(tool, errors.data, range.toVersion),
+    drifts: [...converted.drifts, ...errors.drifts],
+    ...(converted.refused && { refused: converted.refused[0]!.message }),
+  };
 }
 
 /**
@@ -45,9 +52,11 @@ export function projectBoundTaskResultForRelease(
   result: unknown,
   recordedServerVersion: string,
   servedVersion: string
-): unknown {
+): { data: unknown; refused?: string } {
   const steps = translationSteps(recordedServerVersion, servedVersion);
-  if (steps.length === 0 && !isAdcp4OrLater(servedVersion)) return platformIdsFor(tool, result, servedVersion);
+  if (steps.length === 0 && !isAdcp4OrLater(servedVersion)) {
+    return { data: platformIdsFor(tool, result, servedVersion) };
+  }
   for (const step of steps) {
     for (const version of [step.upper, step.lower]) {
       if (!hasSchemaBundle(version)) throw new Error(`AdCP ${version} schemas are not packaged in this SDK`);
@@ -56,7 +65,7 @@ export function projectBoundTaskResultForRelease(
   return projectTaskResultForRelease(tool, result, {
     fromVersion: recordedServerVersion,
     toVersion: servedVersion,
-  }).data;
+  });
 }
 
 /**

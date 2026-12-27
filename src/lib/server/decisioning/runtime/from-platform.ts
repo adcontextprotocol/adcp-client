@@ -6106,13 +6106,21 @@ function buildTaskWebhookPayload(
   // rejected it is the terminal artifact; for failed it carries
   // `errors: AdcpStructuredError[]` alongside the empty success shape.
   if ((status === 'completed' || status === 'rejected') && artifact.result !== undefined) {
-    payload.result = webhookResultForRelease(opts, resultForServedRelease(opts, artifact.result), status);
+    const { data, refused } = resultForServedRelease(opts, artifact.result);
+    if (refused === undefined) {
+      payload.result = webhookResultForRelease(opts, data, status);
+    } else {
+      // The task finished, but this buyer's release has no form for what it made.
+      payload.status = 'failed';
+      payload.result = data;
+      payload.message = refused;
+    }
   }
-  if (status === 'rejected' && artifact.message !== undefined) {
+  if (status === 'rejected' && artifact.message !== undefined && payload.message === undefined) {
     payload.message = artifact.message;
   }
   if (status === 'failed' && artifact.error !== undefined) {
-    payload.result = resultForServedRelease(opts, artifact.result ?? { errors: [artifact.error] });
+    payload.result = resultForServedRelease(opts, artifact.result ?? { errors: [artifact.error] }).data;
     payload.message = artifact.error.message;
   }
   return payload;
@@ -6124,17 +6132,17 @@ function buildTaskWebhookPayload(
  * external push settlement converts its result with the same `projectTaskResultForRelease`. The
  * stored result is never mutated.
  */
-function resultForServedRelease(opts: DispatchHitlOpts, result: unknown): unknown {
+function resultForServedRelease(opts: DispatchHitlOpts, result: unknown): { data: unknown; refused?: string } {
   const served = opts.servedAdcpVersion;
-  if (served === undefined || opts.serverAdcpVersion === undefined) return result;
-  const { data, drifts } = projectTaskResultForRelease(opts.tool, result, {
+  if (served === undefined || opts.serverAdcpVersion === undefined) return { data: result };
+  const { data, drifts, refused } = projectTaskResultForRelease(opts.tool, result, {
     fromVersion: opts.serverAdcpVersion,
     toVersion: served,
   });
   if (drifts.length > 0) {
     opts.logger.info(`Converted ${opts.tool} task webhook result down to AdCP ${served}`, { tool: opts.tool, drifts });
   }
-  return data;
+  return { data, ...(refused !== undefined && { refused }) };
 }
 
 const WEBHOOK_MEDIA_BUY_RESULT_TOOLS = new Set(['create_media_buy', 'update_media_buy', 'cancel_media_buy']);

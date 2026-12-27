@@ -58,6 +58,8 @@ export {
 } from './negotiate';
 export type { NegotiatedAdcpRelease, AdcpNegotiationFailure, AdcpNegotiationSource } from './negotiate';
 export { projectToolPayload, releaseDefinesTool } from './schema-projection';
+export { withStandIns } from './as-hashed';
+export type { ServedResponse } from './translate';
 export { applyReleaseRenames, registerReleaseRenameMap, unregisterReleaseRenameMap } from './renames';
 export {
   LISTED_BUYING_MODE,

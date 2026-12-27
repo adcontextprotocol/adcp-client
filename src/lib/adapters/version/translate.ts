@@ -37,12 +37,13 @@ import {
   timestampsInUtc,
   withAudienceList,
 } from './3.3/index';
-import { jsonPath, planHashedStep, type WithheldNotice } from './as-hashed';
+import { DRAFT_TOOLS, jsonPath, planHashedStep, type WithheldNotice } from './as-hashed';
 import {
   forbidsBeside,
   projectAnswer,
   projectSchemaPayload,
   projectToolPayload,
+  type PayloadPath,
   type ProjectionDrop,
   type ProjectionResult,
 } from './schema-projection';
@@ -98,8 +99,14 @@ export interface RequestTranslation<T = unknown> {
 export interface ServedResponse<T = unknown> {
   data: T;
   drifts: VersionDrift[];
-  /** Set when the answer is a read that cannot be served at the release: `data` then holds these errors. */
+  /** Set when the answer cannot be served at the release: `data` then holds these errors. */
   refused?: WithheldNotice[];
+  /**
+   * Where `data` has parts that were sent as they were hashed although the
+   * release does not accept them. A check against the release has to look past
+   * these, and only these (`withStandIns`).
+   */
+  unaccepted?: PayloadPath[];
 }
 
 export interface ResponseTranslation<T = unknown> {
@@ -621,6 +628,7 @@ export function convertResponseToRelease<T>(
   let current: unknown = data;
   let withheld: WithheldNotice[] = [];
   let incomplete = false;
+  let unaccepted: PayloadPath[] = [];
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   const steps = translationSteps(options.fromVersion, options.toVersion);
   for (const [index, step] of steps.entries()) {
@@ -656,6 +664,7 @@ export function convertResponseToRelease<T>(
       current = finished.data;
       withheld = finished.withheld;
       incomplete = finished.incomplete;
+      unaccepted = finished.unaccepted;
       drifts.push(...finished.drifts);
     }
     if (projected.kept.length > 0) drifts.push(keptDrift(toolName, projected.kept, step));
@@ -668,11 +677,11 @@ export function convertResponseToRelease<T>(
         `${adcpMinorLine(step.lower) ?? step.lower} cannot express: ${projected.dropped.map(d => d.path).join(', ')}.`,
     });
   }
-  if (withheld.length === 0) return { data: current as T, drifts };
-  return {
-    ...tellCaller(toolName, current as Record<string, unknown>, withheld, { ...options, incomplete }),
-    drifts,
-  } as ServedResponse<T>;
+  const told =
+    withheld.length === 0
+      ? { data: current }
+      : tellCaller(toolName, current as Record<string, unknown>, withheld, { ...options, incomplete });
+  return { ...told, drifts, ...(unaccepted.length > 0 && { unaccepted }) } as ServedResponse<T>;
 }
 
 /** Reads whose answer holds many things, so that one of them can be left out. */
@@ -690,10 +699,11 @@ const LISTS: ReadonlySet<string> = new Set([
 
 /**
  * Say what was left out of an answer, where the older release has room for it.
- * A list keeps the rest and names what is missing in `errors`. A read of one
- * thing fails. A call that changed something still reports its success: its
- * success shapes forbid `errors`, and 3.2 accepts only a fixed list of warning
- * codes, so the envelope's `message` says it.
+ * A list keeps the rest and names what is missing in `errors`, and so does an
+ * answer with draft proposals. A read of one thing fails, as do drafts when
+ * none is left. Any other call that changed something still reports its
+ * success: its success shapes forbid `errors`, and 3.2 accepts only a fixed
+ * list of warning codes, so the envelope's `message` says it.
  */
 function tellCaller(
   toolName: string,
@@ -701,9 +711,10 @@ function tellCaller(
   withheld: WithheldNotice[],
   options: { toVersion: string; mutating: boolean; incomplete: boolean }
 ): { data: unknown; refused?: WithheldNotice[] } {
-  if (!options.mutating && (options.incomplete || !LISTS.has(toolName)))
+  if (options.incomplete || (!options.mutating && !LISTS.has(toolName)))
     return { data: { errors: withheld }, refused: withheld };
-  if (!options.mutating && !forbidsBeside(toolName, 'sync', options.toVersion, body, 'errors')) {
+  const inErrors = !options.mutating || DRAFT_TOOLS.has(toolName);
+  if (inErrors && !forbidsBeside(toolName, 'sync', options.toVersion, body, 'errors')) {
     return { data: { ...body, errors: [...(Array.isArray(body.errors) ? body.errors : []), ...withheld] } };
   }
   const told = [...(options.mutating ? ['The call succeeded.'] : []), ...withheld.map(notice => notice.message)].join(
