@@ -215,10 +215,6 @@ function keptDrift(toolName: string, paths: string[], step: TranslationStep): Ve
   };
 }
 
-function* indexed<T>(items: T[]): Generator<[number, T, T[]]> {
-  for (const [index, item] of items.entries()) yield [index, item, items];
-}
-
 const UNDECLARED_FIELDS_SENT = 'version_undeclared_fields_sent';
 
 /** Fields whose loss a buyer would notice on the bill. */
@@ -499,7 +495,8 @@ export function convertRequestToRelease<T>(
     return current;
   };
   let current: unknown = params;
-  for (const [index, step, steps] of indexed(translationSteps(options.fromVersion, options.toVersion))) {
+  const steps = translationSteps(options.fromVersion, options.toVersion);
+  for (const [index, step] of steps.entries()) {
     // A mutating request that would lose anything is refused, and a pinned one loses nothing.
     const plan =
       index === steps.length - 1 && !options.mutating && !options.keepUndeclared && !crossesIntoAdcp4(step)
@@ -606,7 +603,8 @@ export function convertResponseToRelease<T>(
   let withheld: WithheldNotice[] = [];
   let incomplete = false;
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
-  for (const [index, step, steps] of indexed(translationSteps(options.fromVersion, options.toVersion))) {
+  const steps = translationSteps(options.fromVersion, options.toVersion);
+  for (const [index, step] of steps.entries()) {
     // Only the last step reaches the caller, so its release decides what can be sent as it was hashed.
     const plan =
       index === steps.length - 1 && !crossesIntoAdcp4(step)

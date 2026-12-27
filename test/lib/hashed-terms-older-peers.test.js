@@ -26,7 +26,7 @@ const objects = require('../helpers/hashed-objects.js');
 const { DIGESTS, commercialTerms, mediaBuy, rightsGrant, formatSnapshot, manifest, policyProfile } = objects;
 
 /** The releases a seller answers from. Both are the same on a line whose own release is 3.3. */
-const SERVERS = [...new Set(['3.3', ADCP_VERSION])];
+const SERVERS = [...new Set(['3.3', ADCP_VERSION.startsWith('3.3') ? '3.3' : ADCP_VERSION])];
 
 const LIST = { agent_url: 'https://lists.example/mcp', list_id: 'kids' };
 const targeting = overlay => commercialTerms({ targeting: overlay });
