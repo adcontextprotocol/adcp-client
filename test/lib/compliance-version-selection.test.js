@@ -1,20 +1,19 @@
 /**
  * A compliance version is resolved like a schema version: a release line, a
  * patch the package doesn't ship and a prerelease alias select the bundle it
- * does ship, in every function that takes a version and in the CLI.
+ * does ship, in every function that takes a version. The CLI's
+ * `--compliance-version` is in `cli-compliance-version-selection.test.js`.
  */
 
 process.env.NODE_ENV = 'test';
 
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
-const { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
-const os = require('node:os');
+const { readdirSync, readFileSync } = require('node:fs');
 const path = require('node:path');
 
 const storyboards = require('../../dist/lib/testing/storyboard/index.js');
-const { namesReleaseOf, resolveComplianceVersion } = require('../../dist/lib/testing/storyboard/compliance.js');
+const { namesReleaseOf } = require('../../dist/lib/testing/storyboard/compliance.js');
 const signing = require('../../dist/lib/testing/storyboard/request-signing/index.js');
 const { loadRequestSchema } = require('../../dist/lib/conformance/schemaLoader.js');
 const { getSchemaBundleRoot, hasSchemaBundle } = require('../../dist/lib/validation/schema-loader.js');
@@ -131,84 +130,4 @@ test('a release line names its own releases and nothing else', () => {
   ]) {
     assert.equal(namesReleaseOf(requested, declared), expected, `${requested} ${declared}`);
   }
-});
-
-describe('--compliance-version', () => {
-  const NEWEST = STABLE.at(-1);
-  const cli = (args, env = {}) =>
-    spawnSync('node', [path.join(ROOT, 'bin/adcp.js'), 'storyboard', ...args], {
-      encoding: 'utf8',
-      maxBuffer: 2 ** 26,
-      env: { ...process.env, ...env },
-    });
-
-  test('takes a release line in list and show', () => {
-    const [{ id }] = storyboards.listAllComplianceStoryboards({ version: NEWEST });
-    for (const args of [
-      ['list', '--json'],
-      ['show', id, '--json'],
-    ]) {
-      const exact = cli([...args, '--compliance-version', NEWEST]);
-      assert.equal(exact.status, 0, exact.stderr);
-      for (const version of [line(NEWEST), `${line(NEWEST)}.0`]) {
-        const result = cli([...args, '--compliance-version', version]);
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stdout, exact.stdout, `${args[0]} ${version}`);
-      }
-    }
-  });
-
-  test('says which versions there are', () => {
-    const result = cli(['list', '--compliance-version', '3.9']);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /not found for AdCP "3\.9"/);
-    for (const version of PACKAGED) assert.ok(result.stderr.includes(version), result.stderr);
-  });
-
-  test('checks a release line against a test kit or directory of that line, and an exact version exactly', t => {
-    const other = `${line(NEWEST)}.1`;
-    const work = mkdtempSync(path.join(os.tmpdir(), 'adcp-compliance-line-'));
-    t.after(() => rmSync(work, { recursive: true, force: true }));
-    const dir = path.join(work, 'compliance', 'cache', other);
-    cpSync(path.join(CACHE, NEWEST, 'test-kits'), path.join(dir, 'test-kits'), { recursive: true });
-    const index = JSON.parse(readFileSync(path.join(CACHE, NEWEST, 'index.json'), 'utf8'));
-    writeFileSync(
-      path.join(dir, 'index.json'),
-      JSON.stringify({ ...index, adcp_version: other, published_version: other })
-    );
-    assert.equal(resolveComplianceVersion(line(NEWEST), { complianceDir: dir }), other);
-
-    const storyboard = path.join(work, 'storyboard.yaml');
-    writeFileSync(
-      storyboard,
-      'id: line\ntitle: Line\nprotocol: media-buy\nphases:\n  - id: p\n    title: P\n    steps:\n' +
-        '      - id: s\n        title: S\n        task: get_adcp_capabilities\n        request: {}\n'
-    );
-    const kit = path.join(
-      dir,
-      'test-kits',
-      readdirSync(path.join(dir, 'test-kits')).find(name => /^acme.*\.yaml$/.test(name))
-    );
-    const run = ['run', 'test-mcp', '--file', storyboard, '--dry-run'];
-    const packagedKit = path.join(CACHE, NEWEST, 'test-kits', path.basename(kit));
-    for (const version of [NEWEST, line(NEWEST), `${line(NEWEST)}.0`]) {
-      const result = cli([...run, '--test-kit', packagedKit, '--compliance-version', version]);
-      assert.equal(result.status, 0, `${version}: ${result.stderr}`);
-    }
-    for (const [version, expected] of [
-      [line(NEWEST), 0],
-      [other, 0],
-      [NEWEST, 2],
-      ['3.1', 2],
-    ]) {
-      const withKit = cli([...run, '--test-kit', kit, '--compliance-version', version]);
-      assert.equal(withKit.status, expected, `${version}: ${withKit.stderr}`);
-      const withDir = cli([...run, '--compliance-dir', dir, '--compliance-version', version]);
-      assert.equal(withDir.status, expected, `${version}: ${withDir.stderr}`);
-      if (expected !== 0) {
-        assert.match(withKit.stderr, new RegExp(`--compliance-version ${version.replaceAll('.', '\\.')} was`));
-        assert.match(withDir.stderr, new RegExp(`--compliance-version ${version.replaceAll('.', '\\.')} selected`));
-      }
-    }
-  });
 });
