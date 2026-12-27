@@ -380,7 +380,7 @@ describe('egress projection of stored and cached results', () => {
   });
 
   it('projectBoundTaskResultForRelease: projects names even when versions are equal', () => {
-    const atPin = projectBoundTaskResultForRelease(
+    const { data: atPin } = projectBoundTaskResultForRelease(
       'sync_audiences',
       single,
       DEFAULT_ADCP_VERSION,
@@ -392,7 +392,7 @@ describe('egress projection of stored and cached results', () => {
       seller_id: 'p',
       platform_id: 'p',
     });
-    const at32 = projectBoundTaskResultForRelease(
+    const { data: at32 } = projectBoundTaskResultForRelease(
       'sync_audiences',
       { audiences: [{ audience_id: 'a', action: 'created', platform_id: 'p' }] },
       '3.2',
@@ -401,7 +401,7 @@ describe('egress projection of stored and cached results', () => {
     assert.deepStrictEqual(at32.audiences[0], { audience_id: 'a', action: 'created', seller_id: 'p' });
     const other = { audiences: [{ platform_id: 'x' }] };
     assert.strictEqual(
-      projectBoundTaskResultForRelease('get_products', other, DEFAULT_ADCP_VERSION, DEFAULT_ADCP_VERSION),
+      projectBoundTaskResultForRelease('get_products', other, DEFAULT_ADCP_VERSION, DEFAULT_ADCP_VERSION).data,
       other
     );
   });
