@@ -424,10 +424,12 @@ before(() => {
     symlinkedDir,
   }));
   scenario.epoch = (async () => {
-    const off = runChild(epoch);
+    // One at a time: the plan rewrites the root's files, and a run that reads
+    // one while another run is writing it sees a truncated document.
+    const off = await runChild(epoch);
     const cold = await runChild(epoch, { cacheDir: epochDir });
     const warm = await runChild(epoch, { cacheDir: epochDir });
-    return { off: await off, cold, warm, epochDir };
+    return { off, cold, warm, epochDir };
   })();
   // One warm dir; each safety case damages its own copy.
   scenario.safetyWarm = runChild(SMALL_PLAN, { cacheDir: safetyWarmDir }).then(run => ({
