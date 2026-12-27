@@ -43,6 +43,60 @@ function kit(extra = {}) {
 }
 
 describe('createReportingTestKit', () => {
+  test('publishes package daily snapshots and source-final official revisions', async () => {
+    const k = kit({
+      packageReporting: true,
+      offerings: [offerings.dailyAnalytics(), offerings.dailyOfficial()],
+      buys: [
+        {
+          media_buy_id: 'mb_1',
+          account_id: 'acc_a',
+          confirmed_at: day(0.1),
+          start_time: day(1),
+          end_time: day(25),
+          packages: [
+            {
+              package_id: 'pkg-1',
+              reporting_delivery_offering_ids: ['fixture-daily-snapshot', 'fixture-daily-official'],
+            },
+          ],
+        },
+      ],
+      reportRows: ({ packageBindings }) =>
+        packageBindings.map(({ mediaBuyId, packageId }) => ({
+          media_buy_id: mediaBuyId,
+          package_id: packageId,
+          impressions: 10,
+          spend: '1.25',
+        })),
+    });
+    const buyer = k.buyer('agency-x');
+    await buyer.reporting.subscribe(analyticsDaily);
+    await buyer.reporting.subscribe({
+      ...analyticsDaily,
+      subscription_id: 'analytics-official',
+      selector: { ...analyticsDaily.selector, required_finality: 'official' },
+    });
+    await k.clock.advance('P3D');
+    const result = await buyer.call('get_reporting_status', { account: { account_id: 'acc_a' }, view: 'periods' });
+    assert.equal(result.success, true, JSON.stringify(result));
+    const periods = result.data.periods;
+    assert.ok(periods.some(period => period.required_finality === 'snapshot' && period.revision_count === 1));
+    assert.ok(periods.some(period => period.required_finality === 'official' && period.revision_count === 1));
+    assert.ok(
+      result.data.revisions.some(
+        revision => revision.finality === 'snapshot' && revision.coverage.covered_package_ids.includes('pkg-1')
+      )
+    );
+    assert.ok(
+      result.data.revisions.some(
+        revision =>
+          revision.finality === 'official' &&
+          revision.finality_basis === 'source_final' &&
+          revision.coverage.covered_package_ids.includes('pkg-1')
+      )
+    );
+  });
   test('owed periods are produced as the clock advances, and the two sides agree', async () => {
     const k = kit();
     const buyer = k.buyer('agency-x');

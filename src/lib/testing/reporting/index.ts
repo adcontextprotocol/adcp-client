@@ -31,12 +31,20 @@ import { createHash } from 'node:crypto';
 import type { TaskResult } from '../../core/ConversationTypes';
 import { ReportingClient } from '../../principal/reporting-facade';
 import type { ReconcileReport } from '../../principal/reporting-reconcile';
-import { createReliableReportingService, type ReliableReportingServiceV1 } from '../../reporting/service';
+import {
+  createReliableReportingService,
+  defaultSubscriptionConfiguration,
+  type ReliableReportingServiceV1,
+} from '../../reporting/service';
 import { redactedReportingSourceOfferingV1, redactedReportingSourceRequestV1 } from '../../reporting/source/fixtures';
 import { createReportingPeriodCalendarV1 } from '../../reporting/subscriptions/calendar';
 import { diffCoverageTraces } from '../../reporting/subscriptions/explain';
 import { REPORTING_WIND_DOWN_TASKS } from '../../server/decisioning/account';
 import { createAdcpServerFromPlatform } from '../../server/decisioning/runtime/from-platform';
+import type { SalesPlatform } from '../../server/decisioning/specialisms/sales';
+import type { PersistentNotificationRuntime } from '../../server/notification-subscriptions';
+import type { PgQueryable } from '../../server/postgres-task-store';
+import type { AdcpStateStore } from '../../server/state-store';
 import {
   TestControllerError,
   type ReportingSubscriptionProbeParams,
@@ -69,11 +77,18 @@ export interface ReportingTestBuy {
   confirmed_at: string | null;
   start_time: string;
   end_time: string;
+  total_budget?: number;
   /**
    * Defaults to one package listing every offering. `added_at` marks a package added after
    * `confirmed_at`; `get_media_buys` serves it, as sellers advertising subscriptions must (adcp#8718).
    */
-  packages?: Array<{ package_id: string; reporting_delivery_offering_ids?: string[]; added_at?: string }>;
+  packages?: Array<{
+    package_id: string;
+    budget?: number;
+    buyer_ref?: string;
+    reporting_delivery_offering_ids?: string[];
+    added_at?: string;
+  }>;
 }
 
 /** Options for {@link createReportingTestKit} and {@link createReferenceReportingSeller}. */
@@ -87,6 +102,21 @@ export interface ReportingTestKitOptions {
   tenantId?: string;
   /** `subscriptions.max_accounts`. Defaults to 100. */
   maxAccounts?: number;
+  storage?: ReportingStorage;
+  notifications?: PersistentNotificationRuntime;
+  serverPool?: PgQueryable;
+  stateStore?: AdcpStateStore;
+  packageReporting?: boolean;
+  reportRows?: (input: {
+    start: string;
+    end: string;
+    mediaBuyIds: string[];
+    packageBindings: Array<{ mediaBuyId: string; packageId: string }>;
+    official: boolean;
+  }) => Array<Record<string, string | number>>;
+  sourceContract?: typeof redactedReportingSourceOfferingV1.contract;
+  agentUrl?: string;
+  sales?: Required<Pick<SalesPlatform, 'getProducts' | 'createMediaBuy'>>;
 }
 
 /** A buyer bound to the kit's seller: the task methods `client.reporting` needs, plus `reporting`. */
@@ -162,17 +192,16 @@ export const offerings = {
       standard_dimensions: options.dimensions ?? ['package'],
     } as ReportingTestOffering;
   },
+  dailyOfficial(options: { offering_id?: string } = {}): ReportingTestOffering {
+    const snapshot = offerings.dailyAnalytics({ offering_id: options.offering_id ?? 'fixture-daily-official' });
+    return {
+      ...snapshot,
+      schedule: { ...snapshot.schedule, delivery_sla: 'PT1H' },
+      supported_finality: ['official'],
+    };
+  },
 };
 
-/**
- * The reference seller on the managed path: one `subscriptions` block on the Reliable Reporting
- * service, a platform serving `accounts.list` (with timezone and grant) and `getMediaBuys`, and a
- * source adapter that reports one impression per buy per period. Everything is in memory and on
- * `clock`. A `utc` offering's source reports in UTC; an `account_timezone` offering's source reports
- * in each account's timezone, as `resolveSource` returns it.
- *
- * @experimental
- */
 export function createReferenceReportingSeller(
   options: ReportingTestKitOptions & { complyTest?: ComplyControllerConfig }
 ): ReferenceReportingSeller {
@@ -191,7 +220,9 @@ export function createReferenceReportingSeller(
   };
   const now = () => clock.now;
   const tenantId = options.tenantId ?? 'reference';
+  if (options.packageReporting && !options.reportRows) throw new TypeError('Package reporting needs reportRows');
   const deliveryOfferings = options.offerings ?? [offerings.dailyAnalytics()];
+  const fullGrant = options.sales ? [...FULL_GRANT, 'get_products', 'create_media_buy'] : FULL_GRANT;
   const state: ReferenceReportingSeller['state'] = {
     accounts: new Map(
       (options.accounts ?? []).map(account => [
@@ -199,14 +230,14 @@ export function createReferenceReportingSeller(
         {
           ...account,
           grants: new Map<string, { allowed_tasks: string[] } | null>(
-            (account.grants ?? []).map(buyer => [buyer, { allowed_tasks: [...FULL_GRANT] }])
+            (account.grants ?? []).map(buyer => [buyer, { allowed_tasks: [...fullGrant] }])
           ),
         },
       ])
     ),
     buys: new Map((options.buys ?? []).map(buy => [buy.media_buy_id, structuredClone(buy)])),
   };
-  const storage = memoryStorage({ now });
+  const storage = options.storage ?? memoryStorage({ now });
   const buyerOf = (ctx: unknown): string | undefined => {
     const context = ctx as { authInfo?: { clientId?: string }; callerMutationScope?: { principal_id?: string } };
     return context?.callerMutationScope?.principal_id ?? context?.authInfo?.clientId;
@@ -237,8 +268,34 @@ export function createReferenceReportingSeller(
   const sourceOfferingFor = (offering: ReportingTestOffering): Json => {
     const value = { ...structuredClone(sourceOffering), offeringId: offering.offering_id } as unknown as Json & {
       sourceTimezone: { ianaTimezone?: string };
+      applicability: { constituentKinds: string[] };
+      dimensions: Array<{ name: string; support: string }>;
+      cadence?: Json;
+      grain: string;
     };
     if (offering.schedule.alignment === 'account_timezone') delete value.sourceTimezone.ianaTimezone;
+    if (options.sourceContract) value.contract = options.sourceContract;
+    if (options.packageReporting) {
+      value.grain = 'one row per package per media buy per period';
+      value.applicability.constituentKinds = ['media_buy', 'package_item'];
+      value.dimensions.push({ name: 'package_id', support: 'exact' });
+    }
+    if (offering.supported_finality.includes('official')) {
+      const triggerSupport = value.cadence!.triggerSupport;
+      delete value.cadence;
+      Object.assign(value, {
+        publicationClass: 'AUTHORITATIVE',
+        revisionSemantics: 'official_with_declared_correction_policy',
+        finalization: {
+          schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
+          expectedAvailabilityLag: 'PT0S',
+          worstCaseAvailabilityLag: 'PT0S',
+          triggerSupport,
+          correctionWindow: 'P7D',
+          correctionPolicy: 'immutable_correction',
+        },
+      });
+    }
     return value;
   };
   const offeringFor = (offeringId: string | undefined) =>
@@ -251,11 +308,52 @@ export function createReferenceReportingSeller(
         offering.offering_id,
         {
           sourceOffering: sourceOfferingFor(offering),
-          deliveryOffering: offering,
-          fetchSlice: (slice: { start_date: string; end_date: string; media_buy_ids: string[] }) => ({
+          deliveryOffering: options.packageReporting
+            ? {
+                ...offering,
+                reporting_profile: {
+                  ...offering.reporting_profile,
+                  grain: 'one row per package per media buy per period',
+                  primary_keys: ['media_buy_id', 'package_id'],
+                },
+              }
+            : offering,
+          fetchSlice: (slice: {
+            start_date: string;
+            end_date: string;
+            media_buy_ids: string[];
+            constituents: Array<{ constituent_id: string; media_buy_id: string; package_id?: string }>;
+            requested_metrics: string[];
+          }) => ({
             reporting_period: { start: slice.start_date, end: slice.end_date },
             currency: 'USD',
-            reporting_rows: slice.media_buy_ids.map(media_buy_id => ({ media_buy_id, impressions: 1, spend: '1.00' })),
+            reporting_rows: options.reportRows
+              ? options.reportRows({
+                  start: slice.start_date,
+                  end: slice.end_date,
+                  mediaBuyIds: slice.media_buy_ids,
+                  packageBindings: slice.constituents.flatMap(item =>
+                    item.package_id ? [{ mediaBuyId: item.media_buy_id, packageId: item.package_id }] : []
+                  ),
+                  official: offering.supported_finality.includes('official'),
+                })
+              : slice.media_buy_ids.map(media_buy_id => ({ media_buy_id, impressions: 1, spend: '1.00' })),
+            ...(offering.supported_finality.includes('official') ? { is_final: true } : {}),
+            ...(options.packageReporting
+              ? {
+                  availability_evidence: {
+                    version: '1.0',
+                    cells: slice.constituents.flatMap(constituent =>
+                      slice.requested_metrics.map(metric => ({
+                        constituent_id: constituent.constituent_id,
+                        metric,
+                        status: 'present',
+                        data_through: slice.end_date,
+                      }))
+                    ),
+                  },
+                }
+              : {}),
           }),
         },
       ])
@@ -263,6 +361,9 @@ export function createReferenceReportingSeller(
     contact: { name: 'Reporting operations', email: 'reporting@reference-seller.example' },
     automatedRecoveryWindowSeconds: 86_400,
     statusRetentionDays: redactedReportingSourceOfferingV1.retentionDays,
+    ...(options.sourceContract
+      ? { reportDefinitionVersions: { [options.sourceContract.reportDefinitionSha256]: '1.2' } }
+      : {}),
     resolveSource: (account: { id: string }, configuration: { offeringId?: string }) => {
       const offering = offeringFor(configuration?.offeringId);
       const timezone =
@@ -274,24 +375,70 @@ export function createReferenceReportingSeller(
       };
     },
     resolveCurrency: () => 'USD',
-    resolveCoverage: (account: { id: string }) => ({
-      constituents: [...state.buys.values()]
-        .filter(buy => buy.account_id === account.id)
-        .map(buy => ({
-          ...structuredClone(template!),
-          constituentId: `constituent-${buy.media_buy_id}`,
+    resolveCoverage: (account: { id: string }) => {
+      const buys = [...state.buys.values()].filter(buy => buy.account_id === account.id);
+      const constituents = buys.map(buy => ({
+        ...structuredClone(template!),
+        constituentId: `constituent-${buy.media_buy_id}`,
+        mediaBuyId: buy.media_buy_id,
+        productBinding: {
+          ...structuredClone(template!.productBinding),
           mediaBuyId: buy.media_buy_id,
-          productBinding: {
-            ...structuredClone(template!.productBinding),
-            mediaBuyId: buy.media_buy_id,
-            bindingId: `binding-${buy.media_buy_id}`,
-          },
-        })),
-    }),
+          bindingId: `binding-${buy.media_buy_id}`,
+        },
+      }));
+      const packageItems = options.packageReporting
+        ? buys.flatMap(buy =>
+            (buy.packages ?? []).map(pkg => {
+              const item = { ...structuredClone(template!) } as Record<string, unknown>;
+              const binding = { ...structuredClone(template!.productBinding) } as Record<string, unknown>;
+              delete item.mediaBuyId;
+              delete binding.mediaBuyId;
+              return {
+                ...item,
+                constituentId: `constituent-${buy.media_buy_id}-${pkg.package_id}`,
+                constituentKind: 'package_item',
+                packageId: pkg.package_id,
+                productBinding: {
+                  ...binding,
+                  bindingKind: 'package_item_product',
+                  packageId: pkg.package_id,
+                  bindingId: `binding-${buy.media_buy_id}-${pkg.package_id}`,
+                },
+              };
+            })
+          )
+        : [];
+      return {
+        constituents: [...constituents, ...packageItems],
+        ...(options.packageReporting
+          ? {
+              packageBindings: buys.flatMap(buy =>
+                (buy.packages ?? []).map(pkg => ({
+                  constituentId: `constituent-${buy.media_buy_id}-${pkg.package_id}`,
+                  mediaBuyId: buy.media_buy_id,
+                }))
+              ),
+            }
+          : {}),
+      };
+    },
     resolveConsumerId: (context: unknown) => buyerOf(context) ?? 'anonymous',
     subscriptions: {
+      configure: (generation: Parameters<typeof defaultSubscriptionConfiguration>[0]) => {
+        const policy = defaultSubscriptionConfiguration(generation);
+        if (generation.subscription.selector.required_finality === 'official') {
+          policy.finalityPolicy = {
+            policyId: 'reference-source-final',
+            basis: 'source_final',
+            sourceSignal: 'get_media_buy_delivery.is_final',
+          };
+        }
+        return policy;
+      },
       principal: {
-        agentUrl: 'https://reference-seller.example/mcp',
+        agentUrl: options.agentUrl ?? 'https://reference-seller.example/mcp',
+        ...(options.notifications ? { notifications: options.notifications } : {}),
         resolvePrincipal: (ctx: unknown) => {
           const buyer = buyerOf(ctx);
           if (!buyer) throw new Error('authenticated caller required');
@@ -341,22 +488,31 @@ export function createReferenceReportingSeller(
       }),
     },
     sales: {
+      ...options.sales,
       getMediaBuys: async (input: { account?: { account_id?: string } }) => ({
         media_buys: [...state.buys.values()]
           .filter(buy => buy.account_id === input.account?.account_id)
           .map(buy => ({
             media_buy_id: buy.media_buy_id,
-            status: buy.canceled_at ? 'canceled' : buy.completed_at ? 'completed' : 'active',
+            status: buy.canceled_at
+              ? 'canceled'
+              : buy.completed_at || now() >= new Date(buy.end_time)
+                ? 'completed'
+                : now() < new Date(buy.start_time)
+                  ? 'pending_start'
+                  : 'active',
             currency: 'USD',
-            total_budget: 1000,
+            total_budget: buy.total_budget ?? 1000,
             revision: 1,
             confirmed_at: buy.confirmed_at,
             start_time: buy.start_time,
             end_time: buy.end_time,
             ...(buy.canceled_at ? { cancellation: { canceled_at: buy.canceled_at, canceled_by: 'buyer' } } : {}),
             ...(buy.completed_at ? { completed_at: buy.completed_at } : {}),
-            packages: (buy.packages ?? [{ package_id: 'pkg-1' }]).map(pkg => ({
+            packages: (buy.packages ?? (options.packageReporting ? [] : [{ package_id: 'pkg-1' }])).map(pkg => ({
               package_id: pkg.package_id,
+              ...(pkg.budget !== undefined ? { budget: pkg.budget } : {}),
+              ...(pkg.buyer_ref !== undefined ? { buyer_ref: pkg.buyer_ref } : {}),
               reporting_delivery_offering_ids:
                 pkg.reporting_delivery_offering_ids ?? deliveryOfferings.map(offering => offering.offering_id),
               ...(pkg.added_at !== undefined ? { added_at: pkg.added_at } : {}),
@@ -379,6 +535,8 @@ export function createReferenceReportingSeller(
           name: 'reporting-reference-seller',
           version: '1.0.0',
           protocol: service.principals!.protocol,
+          ...(options.serverPool ? { pool: options.serverPool, taskRegistryNamespace: tenantId } : {}),
+          ...(options.stateStore ? { stateStore: options.stateStore } : {}),
           validation: { requests: 'strict', responses: 'strict' },
           ...(options.complyTest ? { complyTest: options.complyTest } : {}),
         } as never

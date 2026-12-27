@@ -147,7 +147,9 @@ local now_ms = (tonumber(redis_time[1]) * 1000) + math.floor(tonumber(redis_time
 if raw then
   local current = cjson.decode(raw)
   if current.snapshotFingerprint ~= ARGV[1] then return cjson.encode({result = 'conflict'}) end
-  if current.state == 'settled' then return cjson.encode({result = 'duplicate', settled = true}) end
+  if current.state == 'settled' then
+    return cjson.encode({result = 'duplicate', settled = true, disposition = current.disposition})
+  end
   if not current.leaseExpiresAtMs or tonumber(current.leaseExpiresAtMs) < now_ms then
     current.leaseOwner = ARGV[4]
     current.leaseVersion = tonumber(current.leaseVersion or 0) + 1
@@ -162,6 +164,7 @@ end
 local record = cjson.decode(ARGV[2])
 record.state = 'pending'
 record.attemptCount = 1
+record.postCount = 0
 record.nextAttemptAtMs = now_ms
 record.leaseOwner = ARGV[4]
 record.leaseVersion = 1
@@ -231,6 +234,22 @@ record.leaseExpiresAtMs = now_ms + tonumber(ARGV[3])
 redis.call('SET', KEYS[1], cjson.encode(record))
 redis.call('ZADD', KEYS[2], record.leaseExpiresAtMs, ARGV[4])
 return tostring(record.leaseExpiresAtMs)
+`;
+
+const OUTBOX_RESERVE_POST_SCRIPT = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return false end
+local record = cjson.decode(raw)
+local redis_time = redis.call('TIME')
+local now_ms = (tonumber(redis_time[1]) * 1000) + math.floor(tonumber(redis_time[2]) / 1000)
+if record.state ~= 'pending' or record.leaseOwner ~= ARGV[1]
+   or tonumber(record.leaseVersion) ~= tonumber(ARGV[2])
+   or not record.leaseExpiresAtMs or tonumber(record.leaseExpiresAtMs) < now_ms then return false end
+local post_count = tonumber(record.postCount or 0)
+if post_count >= tonumber(ARGV[3]) then return false end
+record.postCount = post_count + 1
+redis.call('SET', KEYS[1], cjson.encode(record))
+return tostring(record.postCount)
 `;
 
 const OUTBOX_RELEASE_SCRIPT = `
@@ -339,7 +358,12 @@ export function redisWebhookDeliveryRecoveryBackend(
       if (typeof result !== 'string') {
         throw new Error('redisWebhookDeliveryRecoveryBackend.checkpoint: corrupt Redis response');
       }
-      let parsed: { result?: WebhookRecoveryCheckpointResult; lease?: unknown; settled?: boolean };
+      let parsed: {
+        result?: WebhookRecoveryCheckpointResult;
+        lease?: unknown;
+        settled?: boolean;
+        disposition?: 'delivered' | 'terminal';
+      };
       try {
         parsed = JSON.parse(result);
       } catch (cause) {
@@ -352,6 +376,7 @@ export function redisWebhookDeliveryRecoveryBackend(
         result: parsed.result,
         ...(parsed.lease !== undefined && { lease: parseRecoveryRecord(JSON.stringify(parsed.lease), 'checkpoint') }),
         ...(parsed.settled === true && { settled: true }),
+        ...(parsed.disposition !== undefined && { disposition: parsed.disposition }),
       };
     },
     async settle(key, disposition): Promise<void> {
@@ -383,6 +408,20 @@ export function redisWebhookDeliveryRecoveryBackend(
         c.eval(OUTBOX_RENEW_SCRIPT, {
           keys: [redisKey, pendingIndex],
           arguments: [lease.leaseOwner, String(lease.leaseVersion), String(leaseMs), digest],
+        })
+      );
+      return result === null || result === false ? null : Number(result);
+    },
+    async reservePost(lease, maxAttempts): Promise<number | null> {
+      assertLeaseControls(lease.leaseOwner, 1);
+      if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 1_000_000) {
+        throw new TypeError('maxAttempts must be an integer from 1 through 1000000');
+      }
+      const { redisKey } = storage(lease.key);
+      const result = await runtimeCall('reservePost', () =>
+        c.eval(OUTBOX_RESERVE_POST_SCRIPT, {
+          keys: [redisKey],
+          arguments: [lease.leaseOwner, String(lease.leaseVersion), String(maxAttempts)],
         })
       );
       return result === null || result === false ? null : Number(result);
@@ -421,6 +460,7 @@ function parseRecoveryRecord(raw: unknown, operation: string): WebhookRecoveryRe
     const parsed = JSON.parse(raw) as WebhookRecoveryRecord & { snapshotJson?: string };
     record = {
       ...parsed,
+      postCount: parsed.postCount ?? 0,
       snapshot:
         typeof parsed.snapshotJson === 'string'
           ? (JSON.parse(parsed.snapshotJson) as WebhookRecoveryRecord['snapshot'])
@@ -435,6 +475,7 @@ function parseRecoveryRecord(raw: unknown, operation: string): WebhookRecoveryRe
     typeof record.snapshotFingerprint !== 'string' ||
     typeof record.storageFingerprint !== 'string' ||
     !Number.isSafeInteger(record.attemptCount) ||
+    !Number.isSafeInteger(record.postCount) ||
     !Number.isSafeInteger(record.nextAttemptAtMs) ||
     typeof record.leaseOwner !== 'string' ||
     !Number.isSafeInteger(record.leaseVersion) ||

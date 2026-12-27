@@ -1041,6 +1041,27 @@ export class ReportingLedgerSnapshotUnavailableError extends Error {
   }
 }
 
+export const REPORTING_LEDGER_CAPACITY_ERROR_CODE = 'REPORTING_LEDGER_CAPACITY_EXCEEDED' as const;
+
+export class ReportingLedgerCapacityError extends Error {
+  readonly code = REPORTING_LEDGER_CAPACITY_ERROR_CODE;
+  readonly snapshotTooLarge: boolean;
+
+  constructor(message: string, options: { snapshotTooLarge?: boolean } = {}) {
+    super(message);
+    this.name = 'ReportingLedgerCapacityError';
+    this.snapshotTooLarge = options.snapshotTooLarge ?? false;
+  }
+}
+
+export function isReportingLedgerCapacityError(error: unknown): error is ReportingLedgerCapacityError {
+  return (
+    error instanceof Error &&
+    error.name === 'ReportingLedgerCapacityError' &&
+    (error as { code?: unknown }).code === REPORTING_LEDGER_CAPACITY_ERROR_CODE
+  );
+}
+
 export class ReportingConsumerStatusConflictError extends Error {
   /**
    * The message is diagnostic-only. The protocol handler always returns a
@@ -1063,6 +1084,7 @@ export function isReportingLedgerErrorNamed(
   error: unknown,
   name:
     | 'ReportingLedgerSnapshotUnavailableError'
+    | 'ReportingLedgerSnapshotBusyError'
     | 'ReportingConsumerStatusConflictError'
     | 'ReportingLedgerIssueIntegrityError'
     | 'ReportingLedgerLeaseLostError'
@@ -1190,6 +1212,8 @@ export interface ReportingLedgerStore {
     /** Restrict the lease to one exact reporting period. */
     reporting_obligation_id?: string;
     excludeConfigurationIds?: string[];
+    /** Prefer eligible history for this claim; falls back to live work when none is ready. */
+    preferHistory?: boolean;
     /** Claim live work first; omit history for these source offering IDs once their cycle budget is spent. */
     excludeHistoryOfferingIds?: string[];
   }): Promise<ReportingLedgerLeaseV1 | null>;
@@ -1338,13 +1362,17 @@ export interface ReportingLedgerStore {
   refreshObligatedConsumerRosterVersions?(input: { account_id?: string; limit: number }): Promise<number>;
   listTransitions(reporting_obligation_id: string): Promise<ReportingLedgerStatusTransitionV1[]>;
   listPendingTransitions(input?: { account_id?: string; limit?: number }): Promise<ReportingLedgerStatusTransitionV1[]>;
-  createSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1>;
+  createSnapshot(
+    query: ReportingLedgerSnapshotQueryV1,
+    options?: { signal?: AbortSignal }
+  ): Promise<ReportingLedgerSnapshotV1>;
   /** Throw ReportingLedgerSnapshotUnavailableError for unknown, expired, or mismatched cursors and snapshots. */
   readSnapshotPage(
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1>;
 }
 
@@ -1404,7 +1432,8 @@ export interface ReportingConsumerStatusLedgerStore {
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1>;
   getConsumerStatusBatchReplay(
     input: ReportingConsumerStatusReplayInputV1
@@ -1535,6 +1564,20 @@ export interface ReportingProducerV1 {
    * This path never traverses history or publishes corrections.
    */
   runLatestClosedPeriod(input: { configurationId: string; now: Date }): Promise<{
+    planned: number;
+    claimed: number;
+    revisionsCommitted: number;
+    notReady: number;
+    failed: number;
+    reconcilesDeferred: number;
+    lockContendedConfigurationIds?: string[];
+  }>;
+  /**
+   * Publish at most the sub-day period containing one host-selected instant.
+   * The ledger's due-time predicate remains authoritative, so this never
+   * claims the obligation before period end plus delivery SLA.
+   */
+  runSubdayPeriod(input: { configurationId: string; periodContaining: Date; now: Date }): Promise<{
     planned: number;
     claimed: number;
     revisionsCommitted: number;

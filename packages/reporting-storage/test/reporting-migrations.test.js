@@ -3,7 +3,9 @@ const { describe, test } = require('node:test');
 
 const {
   REPORTING_LEDGER_MIGRATION,
+  REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
   PostgresReportingLedgerStore,
 } = require('@adcp/reporting-storage');
 const { REPORTING_NOTIFICATION_ACTIVITY_MIGRATION } = require('@adcp/reporting-storage/notifications');
@@ -14,7 +16,6 @@ describe('Reliable Reporting migrations', () => {
       'configurations',
       'obligations',
       'revisions',
-      'revision_slice_history',
       'adjustments',
       'consumer_statuses',
       'issues',
@@ -23,6 +24,8 @@ describe('Reliable Reporting migrations', () => {
     ]) {
       assert.match(REPORTING_LEDGER_MIGRATION, new RegExp(`CREATE TABLE IF NOT EXISTS adcp_reporting_${table}`));
     }
+    assert.doesNotMatch(REPORTING_LEDGER_MIGRATION, /adcp_reporting_revision_slice_history/);
+    assert.equal(REPORTING_REVISION_SLICE_HISTORY_MIGRATION, 'SELECT 1');
     assert.match(
       REPORTING_NOTIFICATION_ACTIVITY_MIGRATION,
       /CREATE TABLE IF NOT EXISTS "adcp_reporting_notification_activity"/
@@ -36,7 +39,12 @@ describe('Reliable Reporting migrations', () => {
         acknowledgeIsolatedDatabase: true,
       }
     );
-    assert.deepEqual(store.migrations, [REPORTING_LEDGER_MIGRATION, REPORTING_REVISION_SLICE_HISTORY_MIGRATION]);
+    assert.deepEqual(store.migrations, [
+      REPORTING_LEDGER_MIGRATION,
+      REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+      REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
+      REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
+    ]);
     assert.equal(Object.isFrozen(store.migrations), true);
   });
 });

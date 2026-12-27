@@ -10,6 +10,7 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert');
 
 const { buildSeedCalls, runControllerSeeding } = require('../../dist/lib/testing/storyboard/seeding');
+const { mapStoryboardResultsToTrackResult } = require('../../dist/lib/testing/compliance/storyboard-tracks');
 const { runStoryboard } = require('../../dist/lib/testing/storyboard/runner');
 
 // ────────────────────────────────────────────────────────────
@@ -407,6 +408,16 @@ describe('runControllerSeeding', () => {
       'no mutating seed call should be issued after preflight finds an unsupported seed scenario'
     );
     assert.strictEqual(result.phase.steps.length, 2);
+    // The product call was skipped too, but pricing blocked both calls.
+    const track = mapStoryboardResultsToTrackResult(
+      'core',
+      [{ storyboard_id: storyboard.id, overall_passed: true, phases: [result.phase], total_duration_ms: 0 }],
+      {}
+    );
+    assert.deepStrictEqual(
+      track.scenarios[0].steps.map(step => step.unsupported_seed_scenario),
+      ['seed_pricing_option', 'seed_pricing_option']
+    );
     for (const step of result.phase.steps) {
       assert.strictEqual(step.skipped, true);
       assert.strictEqual(step.skip_reason, 'fixture_seed_unsupported');
@@ -634,6 +645,7 @@ describe('runStoryboard: controller seeding integration', () => {
     const seedPhase = result.phases.find(p => p.phase_id === '__controller_seeding__');
     assert.ok(seedPhase);
     for (const step of seedPhase.steps) {
+      assert.strictEqual(step.skip?.unsupported_seed_scenario, 'seed_product');
       assert.strictEqual(step.skipped, true);
       assert.strictEqual(step.skip_reason, 'fixture_seed_unsupported');
       assert.strictEqual(step.skip.reason, 'not_applicable');

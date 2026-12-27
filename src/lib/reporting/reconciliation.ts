@@ -1,4 +1,6 @@
 import { createHash } from 'crypto';
+import { isAbortOrTimeoutError } from '../protocols/abort';
+import { withMCPConnectionScope } from '../protocols/mcp-scope';
 import type {
   GetReportingStatusRequest,
   GetReportingStatusResponse,
@@ -17,6 +19,8 @@ import type {
 import { generateIdempotencyKey } from '../utils/idempotency';
 import { canonicalize } from '../utils/jcs';
 import { reportingMaxPageSize } from './pagination';
+import { compareReportingInstants } from './ledger/instant';
+import { REPORTING_LEDGER_CAPACITY_ERROR_CODE } from './ledger/types';
 import {
   detectReportingContentMismatch,
   type ReportingContractFactsV1,
@@ -34,6 +38,14 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
+const PENDING_STATUS_CONFIRMATION_MAX = 128;
+const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
+const EMPTY_REVISION_COMMIT_RESERVE_MS = 15_000;
+const EMPTY_REVISION_COMMIT_RESERVE_SHARE = 1 / 12;
+// Share each bounded pass even when the cost of an exact read is unknown.
+const DAILY_OPENING_READS = 2;
+const DAY_MILLISECONDS = 86_400_000;
+const RECONCILIATION_BATCH_SIZE = 256;
 
 /**
  * Ceiling on the accumulated rows of one revision read, in approximate bytes.
@@ -98,14 +110,19 @@ export interface ReportingCoverageEvidence {
   partially_covered_media_buy_ids: string[];
   unsupported_media_buy_ids: string[];
   unknown_media_buy_ids: string[];
+  not_owed_media_buy_ids?: string[];
   package_ids: string[];
   covered_package_ids: string[];
   unsupported_package_ids: string[];
   unknown_package_ids: string[];
+  not_owed_package_ids?: string[];
   limitations: ReportingCoverageLimitation[];
 }
 
-export type ExpectedReportingCoverage = Omit<ReportingCoverageEvidence, 'evaluated_at' | 'limitations'>;
+export type ExpectedReportingCoverage = Omit<
+  ReportingCoverageEvidence,
+  'evaluated_at' | 'limitations' | 'not_owed_media_buy_ids' | 'not_owed_package_ids'
+>;
 
 export type ExpectedReportingBuyCoverage = Omit<
   ExpectedReportingCoverage,
@@ -120,6 +137,8 @@ export type ExpectedReportingBuyCoverage = Omit<
 export type ReportingCanonicalDigestEvidence = ReportingCanonicalContentDigest & {
   canonicalization_uri: string;
 };
+
+type EmptyRevisionCommitResult = 'committed' | 'already_committed' | 'deferred';
 
 type ManagedReportingRevision = Omit<ReportingRevision, 'canonical_content_digest'> & {
   report_definition_uri?: string;
@@ -190,7 +209,7 @@ export interface ReportingReconciliationClient {
       reporting_revision_id: string;
       pagination?: { max_results?: number; cursor?: string };
     },
-    options?: { signal?: AbortSignal; reportingObligation?: ReportingRevisionReadObligation }
+    options?: { signal?: AbortSignal; reportingObligation?: ReportingRevisionReadObligation; deferEmptyCommit?: true }
   ): Promise<{
     status?: string;
     reporting_revision_binding?: {
@@ -202,6 +221,10 @@ export interface ReportingReconciliationClient {
     reporting_rows?: unknown[];
     pagination?: { has_more?: boolean; cursor?: string; total_count?: number };
   }>;
+  commitEmptyRevisions?(
+    entries: readonly Pick<ReportingInspectionContext, 'revision' | 'obligation'>[],
+    options: { signal: AbortSignal }
+  ): Promise<ReadonlyMap<string, EmptyRevisionCommitResult>>;
 }
 
 /**
@@ -239,6 +262,41 @@ export interface ReportingLedger {
    * has anything new to say.
    */
   consumerStatuses?: ReportingConsumerStatus[];
+}
+
+/** Durable partial state for one snapshot-consistent reporting ledger walk. */
+export interface ReportingLedgerWalkCheckpointV1 {
+  validatedAgainst?: string;
+  /** SHA-256 of the account and period request this walk belongs to. */
+  requestSha256: string;
+  /** Request pinned to the snapshot cursor until this walk completes. */
+  request?: Omit<GetReportingStatusRequest, 'view' | 'pagination'>;
+  /** Cursor that requests the first page not represented in this checkpoint. */
+  cursor: string;
+  ledgerSnapshotId: string;
+  ledgerAsOf: string;
+  changesCheckpoint?: string;
+  changesCheckpointPresent: boolean;
+  accountId: string;
+  scope: NonNullable<GetReportingStatusResponse['scope']>;
+  totalCount?: number;
+  totalCountPresent: boolean;
+  pageCount: number;
+  seenCursors: string[];
+  obligations: ReportingObligation[];
+  revisions: ReportingRevision[];
+  materializations: ReportingMaterialization[];
+  receipts: ReportingReceipt[];
+  adjustments: ReportingAdjustment[];
+  adjustmentReceipts: ReportingAdjustmentReceipt[];
+  consumerStatuses: ReportingConsumerStatus[];
+}
+
+/** Persistence hook used by a durable consumer to resume a bounded ledger walk. */
+export interface ReportingLedgerWalkPersistenceV1 {
+  checkpoint?: ReportingLedgerWalkCheckpointV1;
+  validated?(checkpoint: ReportingLedgerWalkCheckpointV1): Promise<void>;
+  save(checkpoint: ReportingLedgerWalkCheckpointV1 | undefined): Promise<void>;
 }
 
 export interface ReportingLedgerLimits {
@@ -682,6 +740,14 @@ export interface ReportingPendingConsumerStatus {
  */
 export interface ReportingPendingConsumerStatusStore {
   get(key: ReportingPendingConsumerStatusKey): Promise<ReportingPendingConsumerStatus | undefined>;
+  findPending?(
+    keys: ReportingPendingConsumerStatusKey[],
+    after: string | undefined,
+    limit: number
+  ): Promise<{
+    entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+    cursor?: string;
+  }>;
   put(
     key: ReportingPendingConsumerStatusKey,
     pending: ReportingPendingConsumerStatus,
@@ -742,6 +808,7 @@ export interface ObligationReconciliation {
  * (`revisionReadTiming`).
  */
 export interface ReportingConsumerStatusPlanV1 {
+  emptyRevisionCommit?: EmptyRevisionCommitResult | 'failed';
   deliveryConfigId: string;
   deliveryConfigVersion: number;
   reportDefinitionId: string;
@@ -813,6 +880,9 @@ export interface ReportingConsumerStatusPlanV1 {
    * - `local_budget_exhausted` — the buyer's own read budget ran out before it
    *   could consume the revision. Self-inflicted, so it is silence rather than
    *   an `unreadable` claim against a seller that did nothing wrong.
+   * - `deferred` — the runtime deliberately limited this pass to a priority
+   *   revision. The later revision remains eligible for another pass without
+   *   claiming that any wall-clock budget expired.
    * - `deadline_unknown` — no posting deadline could be derived, so this period
    *   will never post. Two causes, both named in `reason`: a pin the buyer has
    *   to supply is missing, or the seller's own `obligation.expected_at` is
@@ -834,6 +904,7 @@ export interface ReportingConsumerStatusPlanV1 {
     | 'leaf_undisclosed'
     | 'consumption_unavailable'
     | 'local_budget_exhausted'
+    | 'deferred'
     | 'deadline_unknown'
     | 'chain_indeterminate'
     | 'posting_unavailable'
@@ -912,6 +983,10 @@ export interface ReportingReconciliationResult {
     reportingStatusId?: string;
     errors: unknown[];
   }>;
+  pendingStatusCursor?: string;
+  revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
   /**
    * The seller's own count of obligations past the buyer's posting deadline
    * with no current status from this caller. Surfaced verbatim; it is a
@@ -941,6 +1016,9 @@ interface ReconcileReportingBaseOptions {
   maxInspectionAttempts?: number;
   inspectionRetryBaseDelayMs?: number;
   ledgerLimits?: ReportingLedgerLimits;
+  pendingStatusCursor?: string;
+  /** Durable partial snapshot used when a ledger walk spans consumer runs. */
+  ledgerWalk?: ReportingLedgerWalkPersistenceV1;
   now?: Date;
   /**
    * The seller's advertised `operations_contact`, recorded by the buyer from
@@ -980,14 +1058,26 @@ interface ReconcileReportingBaseOptions {
   revisionReadTiming?: ReportingRevisionReadTiming;
   /**
    * Start exact-revision reads after this revision in the ordered work set,
-   * wrapping once at the end. Consumer runtimes use this cursor so a bounded
-   * run resumes after its last attempted revision.
+   * wrapping once at the end.
    */
   revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
   /** Read this revision before the rest of the ordered work set. */
   revisionReadPriority?: string;
   /** Return after attesting the priority revision so its status can be committed immediately. */
   revisionReadPriorityOnly?: boolean;
+}
+
+export interface ReportingRevisionReadPositionV1 {
+  periodEnd: string;
+  reportingRevisionId: string;
+}
+
+export interface ReportingRevisionReadRotationV1 {
+  phase: number;
+  unreadableAfter?: ReportingRevisionReadPositionV1;
+  integrityAfter?: ReportingRevisionReadPositionV1;
 }
 
 /** When `reconcileReporting` reads an advertised revision. See `revisionReadTiming`. */
@@ -1030,13 +1120,25 @@ export type ReconcileReportingOptions<TCredential = unknown> = ReconcileReportin
       }
   );
 
+type ReportingStatusFailure = Extract<GetReportingStatusResponse, { status: 'failed' }>;
+
 export class ReportingReconciliationError extends Error {
+  declare readonly failure_kind?: ReportingStatusFailure['failure_kind'];
+  declare readonly errors?: ReportingStatusFailure['errors'];
+  declare readonly retryable?: true;
+
   constructor(
     readonly code: string,
-    message: string
+    message: string,
+    failure?: Pick<ReportingStatusFailure, 'failure_kind' | 'errors'>
   ) {
     super(message);
     this.name = 'ReportingReconciliationError';
+    if (failure) {
+      this.failure_kind = failure.failure_kind;
+      this.errors = failure.errors;
+      if (code !== REPORTING_LEDGER_CAPACITY_ERROR_CODE) this.retryable = true;
+    }
   }
 }
 
@@ -1229,10 +1331,12 @@ export function isReportingCoverageEvidence(value: unknown): value is ReportingC
     'partially_covered_media_buy_ids',
     'unsupported_media_buy_ids',
     'unknown_media_buy_ids',
+    'not_owed_media_buy_ids',
     'package_ids',
     'covered_package_ids',
     'unsupported_package_ids',
     'unknown_package_ids',
+    'not_owed_package_ids',
     'limitations',
   ]);
   if (
@@ -1250,10 +1354,12 @@ export function isReportingCoverageEvidence(value: unknown): value is ReportingC
     coverage.partially_covered_media_buy_ids,
     coverage.unsupported_media_buy_ids,
     coverage.unknown_media_buy_ids,
+    ...(coverage.not_owed_media_buy_ids === undefined ? [] : [coverage.not_owed_media_buy_ids]),
     coverage.package_ids,
     coverage.covered_package_ids,
     coverage.unsupported_package_ids,
     coverage.unknown_package_ids,
+    ...(coverage.not_owed_package_ids === undefined ? [] : [coverage.not_owed_package_ids]),
   ];
   if (!arrays.every(uniqueStrings) || !Array.isArray(coverage.limitations)) return false;
   const buyParts = [
@@ -1261,11 +1367,13 @@ export function isReportingCoverageEvidence(value: unknown): value is ReportingC
     ...coverage.partially_covered_media_buy_ids,
     ...coverage.unsupported_media_buy_ids,
     ...coverage.unknown_media_buy_ids,
+    ...(coverage.not_owed_media_buy_ids ?? []),
   ];
   const packageParts = [
     ...coverage.covered_package_ids,
     ...coverage.unsupported_package_ids,
     ...coverage.unknown_package_ids,
+    ...(coverage.not_owed_package_ids ?? []),
   ];
   if (
     new Set(buyParts).size !== buyParts.length ||
@@ -1299,41 +1407,36 @@ export function isReportingCoverageEvidence(value: unknown): value is ReportingC
       return false;
     }
   }
-  const full =
-    coverage.partially_covered_media_buy_ids.length === 0 &&
-    coverage.unsupported_media_buy_ids.length === 0 &&
-    coverage.unknown_media_buy_ids.length === 0 &&
-    coverage.unsupported_package_ids.length === 0 &&
-    coverage.unknown_package_ids.length === 0 &&
-    sameStringSet(coverage.fully_covered_media_buy_ids, coverage.media_buy_ids) &&
-    sameStringSet(coverage.covered_package_ids, coverage.package_ids);
-  if (coverage.status === 'full') return full;
-  const nonempty = coverage.media_buy_ids.length > 0 || coverage.package_ids.length > 0;
-  const hasCovered = coverage.fully_covered_media_buy_ids.length > 0 || coverage.covered_package_ids.length > 0;
-  const hasUncovered =
-    coverage.partially_covered_media_buy_ids.length > 0 ||
-    coverage.unsupported_media_buy_ids.length > 0 ||
-    coverage.unknown_media_buy_ids.length > 0 ||
-    coverage.unsupported_package_ids.length > 0 ||
-    coverage.unknown_package_ids.length > 0;
-  if (coverage.status === 'partial') return hasCovered && hasUncovered;
-  if (coverage.status === 'none')
-    return (
-      nonempty &&
-      coverage.fully_covered_media_buy_ids.length === 0 &&
-      coverage.partially_covered_media_buy_ids.length === 0 &&
-      coverage.covered_package_ids.length === 0 &&
-      coverage.unknown_media_buy_ids.length === 0 &&
-      coverage.unknown_package_ids.length === 0 &&
-      (coverage.unsupported_media_buy_ids.length > 0 || coverage.unsupported_package_ids.length > 0)
-    );
-  return (
-    coverage.status === 'unknown' &&
-    nonempty &&
-    !hasCovered &&
-    coverage.partially_covered_media_buy_ids.length === 0 &&
-    (coverage.unknown_media_buy_ids.length > 0 || coverage.unknown_package_ids.length > 0)
-  );
+  const unknown = coverage.unknown_media_buy_ids.length > 0 || coverage.unknown_package_ids.length > 0;
+  const unsupported = coverage.unsupported_media_buy_ids.length > 0 || coverage.unsupported_package_ids.length > 0;
+  const partial = coverage.partially_covered_media_buy_ids.length > 0;
+  if (!partial && !unsupported && !unknown) return coverage.status === 'full';
+  if (partial || coverage.fully_covered_media_buy_ids.length || coverage.covered_package_ids.length)
+    return coverage.status === 'partial';
+  return coverage.status === (unknown ? 'unknown' : 'none');
+}
+
+function revisionCoverageMatchesObligation(
+  revision: ReportingCoverageEvidence,
+  obligation: ReportingCoverageEvidence
+): boolean {
+  const notOwedBuys = revision.not_owed_media_buy_ids ?? [];
+  const notOwedPackages = revision.not_owed_package_ids ?? [];
+  if (
+    Date.parse(revision.evaluated_at) < Date.parse(obligation.evaluated_at) ||
+    !notOwedBuys.every(id => obligation.fully_covered_media_buy_ids.includes(id)) ||
+    !notOwedPackages.every(id => obligation.covered_package_ids.includes(id))
+  )
+    return false;
+  return same(revision, {
+    ...obligation,
+    status: revision.status,
+    evaluated_at: revision.evaluated_at,
+    fully_covered_media_buy_ids: obligation.fully_covered_media_buy_ids.filter(id => !notOwedBuys.includes(id)),
+    covered_package_ids: obligation.covered_package_ids.filter(id => !notOwedPackages.includes(id)),
+    ...(revision.not_owed_media_buy_ids === undefined ? {} : { not_owed_media_buy_ids: notOwedBuys }),
+    ...(revision.not_owed_package_ids === undefined ? {} : { not_owed_package_ids: notOwedPackages }),
+  });
 }
 
 function coverageMatchesExpected(
@@ -1564,11 +1667,89 @@ function addImmutable<T>(map: Map<string, T>, id: string, value: T, kind: string
   map.set(id, value);
 }
 
+function ledgerWalkRequestSha256(request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>): string {
+  return createHash('sha256').update(canonicalize(request)).digest('hex');
+}
+
+export function isCursorSnapshotMismatch(response: unknown): boolean {
+  if (!response || typeof response !== 'object') return false;
+  const { status, errors, adcp_error } = response as { status?: unknown; errors?: unknown; adcp_error?: unknown };
+  if (status !== undefined && status !== 'failed') return false;
+  return [adcp_error, ...(Array.isArray(errors) ? errors : [])].some(
+    error => (error as { code?: unknown } | null | undefined)?.code === 'CURSOR_SNAPSHOT_MISMATCH'
+  );
+}
+
+function isSnapshotLookupUnavailable(response: GetReportingStatusResponse): boolean {
+  return (
+    response.status === 'failed' &&
+    'failure_kind' in response &&
+    response.failure_kind === 'lookup_unavailable' &&
+    Array.isArray(response.errors) &&
+    response.errors.some(error => error && typeof error === 'object' && error.code === 'NOT_FOUND')
+  );
+}
+
+const LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL = 64;
+const LEDGER_LOAD_DEADLINE_MESSAGE = 'get_reporting_status exceeded the reporting ledger load deadline';
+
+function isRetryableStatusReadTimeout(error: unknown): boolean {
+  if (error instanceof ReportingReconciliationError) {
+    return error.code === 'LEDGER_LIMIT_EXCEEDED' && error.message === LEDGER_LOAD_DEADLINE_MESSAGE;
+  }
+  if (!error || typeof error !== 'object' || !isAbortOrTimeoutError(error)) return false;
+  if ('name' in error && error.name === 'AbortError') return false;
+  return !('retryable' in error && error.retryable === false);
+}
+
 export async function loadReportingLedger(
   client: ReportingReconciliationClient,
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
   maxSnapshotRestarts = 2,
-  limits: ReportingLedgerLimits = {}
+  limits: ReportingLedgerLimits = {},
+  walk?: ReportingLedgerWalkPersistenceV1
+): Promise<ReportingLedger> {
+  // Share discovery across pages and snapshot restarts, even when a caller groups multiple accounts in one scope.
+  return withMCPConnectionScope(() => walkReportingLedger(client, request, maxSnapshotRestarts, limits, walk), {
+    isolate: true,
+    preserveOnInterruption: true,
+  });
+}
+
+export async function loadReportingLedgerVerificationScope(
+  client: ReportingReconciliationClient,
+  request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
+  previous: Pick<ReportingLedger, 'accountId' | 'ledgerSnapshotId' | 'ledgerAsOf'>,
+  scope: { deliveryConfigId: string; period: { start: string; end: string } },
+  limits: ReportingLedgerLimits
+): Promise<ReportingLedger> {
+  const ledger = await loadReportingLedger(
+    client,
+    {
+      ...request,
+      delivery_config_ids: [scope.deliveryConfigId],
+      period: scope.period,
+      changes_after: undefined,
+    },
+    0,
+    limits
+  );
+  if (
+    ledger.accountId !== previous.accountId ||
+    ledger.ledgerSnapshotId === previous.ledgerSnapshotId ||
+    compareReportingInstants(ledger.ledgerAsOf, previous.ledgerAsOf) <= 0
+  ) {
+    throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'verification requires a fresh scoped ledger snapshot');
+  }
+  return ledger;
+}
+
+async function walkReportingLedger(
+  client: ReportingReconciliationClient,
+  request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
+  maxSnapshotRestarts: number,
+  limits: ReportingLedgerLimits,
+  walk?: ReportingLedgerWalkPersistenceV1
 ): Promise<ReportingLedger> {
   if (!Number.isSafeInteger(maxSnapshotRestarts) || maxSnapshotRestarts < 0 || maxSnapshotRestarts > 10) {
     throw new ReportingReconciliationError(
@@ -1595,6 +1776,14 @@ export async function loadReportingLedger(
       'maxLoadMs must be an integer from 1 through 3600000'
     );
   }
+  const requestSha256 = ledgerWalkRequestSha256(request);
+  let resumed = walk?.checkpoint;
+  let persistedWalk = resumed !== undefined;
+  if (resumed && resumed.requestSha256 !== requestSha256) {
+    await walk?.save(undefined);
+    resumed = undefined;
+    persistedWalk = false;
+  }
   const deadline = Date.now() + maxLoadMs;
   for (let restart = 0; restart <= maxSnapshotRestarts; restart += 1) {
     try {
@@ -1605,21 +1794,37 @@ export async function loadReportingLedger(
       const adjustments = new Map<string, ReportingAdjustment>();
       const adjustmentReceipts = new Map<string, ReportingAdjustmentReceipt>();
       const consumerStatuses = new Map<string, ReportingConsumerStatus>();
-      const seenCursors = new Set<string>();
-      let cursor: string | undefined;
-      let snapshotId: string | undefined;
-      let ledgerAsOf: string | undefined;
-      let changesCheckpoint: string | undefined;
-      let checkpointPresence: boolean | undefined;
-      let accountId: string | undefined;
-      let scope: NonNullable<GetReportingStatusResponse['scope']> | undefined;
-      let totalCount: number | undefined;
-      let totalCountPresence: boolean | undefined;
-      let pageCount = 0;
+      const checkpoint = restart === 0 ? resumed : undefined;
+      const checkpointPageCount = checkpoint?.pageCount ?? 0;
+      for (const item of checkpoint?.obligations ?? [])
+        addImmutable(obligations, item.reporting_obligation_id, item, 'obligation');
+      for (const item of checkpoint?.revisions ?? [])
+        addImmutable(revisions, item.reporting_revision_id, item, 'revision');
+      for (const item of checkpoint?.materializations ?? [])
+        addImmutable(materializations, item.reporting_materialization_id, item, 'materialization');
+      for (const item of checkpoint?.receipts ?? []) addImmutable(receipts, item.reporting_receipt_id, item, 'receipt');
+      for (const item of checkpoint?.adjustments ?? [])
+        addImmutable(adjustments, item.reporting_adjustment_id, item, 'adjustment');
+      for (const item of checkpoint?.adjustmentReceipts ?? [])
+        addImmutable(adjustmentReceipts, item.reporting_receipt_id, item, 'adjustment receipt');
+      for (const item of checkpoint?.consumerStatuses ?? [])
+        addImmutable(consumerStatuses, item.reporting_status_id, item, 'consumer status');
+      const seenCursors = new Set(checkpoint?.seenCursors ?? []);
+      let cursor: string | undefined = checkpoint?.cursor;
+      let snapshotId: string | undefined = checkpoint?.ledgerSnapshotId;
+      let ledgerAsOf: string | undefined = checkpoint?.ledgerAsOf;
+      let changesCheckpoint: string | undefined = checkpoint?.changesCheckpoint;
+      let checkpointPresence: boolean | undefined = checkpoint?.changesCheckpointPresent;
+      let accountId: string | undefined = checkpoint?.accountId;
+      let scope: NonNullable<GetReportingStatusResponse['scope']> | undefined = checkpoint?.scope;
+      let totalCount: number | undefined = checkpoint?.totalCount;
+      let totalCountPresence: boolean | undefined = checkpoint?.totalCountPresent;
+      let pageCount = checkpointPageCount;
+      let retryPage = checkpoint;
+      let pendingPage: (() => ReportingLedgerWalkCheckpointV1) | undefined;
 
       do {
-        pageCount += 1;
-        if (pageCount > maxPages || Date.now() > deadline) {
+        if (pageCount >= maxPages) {
           throw new ReportingReconciliationError('LEDGER_LIMIT_EXCEEDED', 'reporting ledger exceeded load limits');
         }
         const response = await callBeforeDeadline(
@@ -1634,12 +1839,29 @@ export async function loadReportingLedger(
             ),
           deadline,
           'LEDGER_LIMIT_EXCEEDED',
-          'get_reporting_status exceeded the reporting ledger load deadline'
-        );
+          LEDGER_LOAD_DEADLINE_MESSAGE
+        ).catch(async error => {
+          // The maps still contain exactly the validated prefix. The request
+          // that exhausted the budget must be retried with the same cursor.
+          if (pendingPage && isRetryableStatusReadTimeout(error)) {
+            await walk?.save(pendingPage());
+          }
+          throw error;
+        });
+        if (cursor && (isCursorSnapshotMismatch(response) || isSnapshotLookupUnavailable(response))) {
+          throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'seller rejected the saved snapshot cursor');
+        }
         if (response.status !== 'completed' || response.view !== 'periods') {
           throw new ReportingReconciliationError(
-            'STATUS_READ_FAILED',
-            'get_reporting_status did not return a completed periods view'
+            response.status === 'failed' &&
+              'errors' in response &&
+              response.errors?.some(error => error.code === REPORTING_LEDGER_CAPACITY_ERROR_CODE)
+              ? REPORTING_LEDGER_CAPACITY_ERROR_CODE
+              : 'STATUS_READ_FAILED',
+            'get_reporting_status did not return a completed periods view',
+            response.status === 'failed' && 'failure_kind' in response && 'errors' in response
+              ? { failure_kind: response.failure_kind, errors: response.errors }
+              : undefined
           );
         }
         if (!response.ledger_snapshot_id || !response.ledger_as_of || !response.account_id || !response.scope) {
@@ -1722,6 +1944,7 @@ export async function loadReportingLedger(
         if (totalCount !== undefined && totalCount > maxRecords) {
           throw new ReportingReconciliationError('LEDGER_LIMIT_EXCEEDED', 'reporting ledger exceeds record limit');
         }
+        if (!pagination.has_more && walk?.validated && pendingPage) retryPage = pendingPage();
         for (const item of response.periods ?? [])
           addImmutable(obligations, item.reporting_obligation_id, item, 'obligation');
         for (const item of response.revisions ?? [])
@@ -1748,12 +1971,50 @@ export async function loadReportingLedger(
           throw new ReportingReconciliationError('LEDGER_LIMIT_EXCEEDED', 'reporting ledger exceeds record limit');
         }
 
+        pageCount += 1;
         if (pagination.has_more) {
           if (!pagination.cursor || seenCursors.has(pagination.cursor)) {
             throw new ReportingReconciliationError('CURSOR_LOOP', 'ledger pagination did not advance');
           }
           seenCursors.add(pagination.cursor);
           cursor = pagination.cursor;
+          // The checkpoint contains every deduplicated record needed to finish
+          // this snapshot. Saving every growing page would make persistence
+          // quadratic. Materialize the arrays only at the first page of a run,
+          // at fixed intervals for crash recovery, or when the next read times out.
+          if (walk) {
+            const page = {
+              requestSha256,
+              request,
+              cursor,
+              ledgerSnapshotId: snapshotId,
+              ledgerAsOf,
+              ...(changesCheckpoint ? { changesCheckpoint } : {}),
+              changesCheckpointPresent: checkpointPresence,
+              accountId,
+              scope,
+              ...(totalCount !== undefined ? { totalCount } : {}),
+              totalCountPresent: totalCountPresence,
+              pageCount,
+            };
+            pendingPage = () => ({
+              ...page,
+              seenCursors: [...seenCursors],
+              obligations: [...obligations.values()],
+              revisions: [...revisions.values()],
+              materializations: [...materializations.values()],
+              receipts: [...receipts.values()],
+              adjustments: [...adjustments.values()],
+              adjustmentReceipts: [...adjustmentReceipts.values()],
+              consumerStatuses: [...consumerStatuses.values()],
+            });
+            if (pageCount === checkpointPageCount + 1 || pageCount % LEDGER_WALK_CHECKPOINT_PAGE_INTERVAL === 0) {
+              retryPage = pendingPage();
+              await walk.save(retryPage);
+              pendingPage = undefined;
+              persistedWalk = true;
+            }
+          }
         } else {
           cursor = undefined;
         }
@@ -1777,6 +2038,8 @@ export async function loadReportingLedger(
         adjustments,
         adjustmentReceipts
       );
+      if (retryPage && walk?.validated) await walk.validated(retryPage);
+      else if (persistedWalk) await walk?.save(undefined);
       return {
         ledgerSnapshotId: snapshotId,
         ledgerAsOf,
@@ -1792,13 +2055,13 @@ export async function loadReportingLedger(
         adjustmentReceipts: [...adjustmentReceipts.values()],
       };
     } catch (error) {
-      if (
-        !(error instanceof ReportingReconciliationError) ||
-        error.code !== 'SNAPSHOT_CHANGED' ||
-        restart === maxSnapshotRestarts
-      ) {
+      if (!(error instanceof ReportingReconciliationError) || error.code !== 'SNAPSHOT_CHANGED') {
         throw error;
       }
+      if (persistedWalk) await walk?.save(undefined);
+      resumed = undefined;
+      persistedWalk = false;
+      if (restart === maxSnapshotRestarts) throw error;
     }
   }
   throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'ledger never stabilized');
@@ -1964,30 +2227,71 @@ function sameReportingPeriod(left: unknown, right: unknown): boolean {
   return same(leftDimensions, rightDimensions);
 }
 
-function sameReportingSlice(left: ReportingSliceFields, right: ReportingSliceFields): boolean {
-  return (
-    left.account_id === right.account_id &&
-    left.report_definition_id === right.report_definition_id &&
-    left.reporting_profile === right.reporting_profile &&
-    Array.isArray(left.media_buy_ids) &&
-    Array.isArray(right.media_buy_ids) &&
-    sameStringSet(left.media_buy_ids, right.media_buy_ids) &&
-    sameReportingPeriod(left.period, right.period)
-  );
+function reportingSliceIdentityKey(value: ReportingSliceFields): string | undefined {
+  if (!Array.isArray(value.media_buy_ids) || !isReportingPeriodShape(value.period)) return undefined;
+  const start = instantIdentityKey(value.period.start);
+  const end = instantIdentityKey(value.period.end);
+  if (start === undefined || end === undefined) return undefined;
+  const periodDimensions: Record<string, unknown> = { ...value.period };
+  delete periodDimensions.start;
+  delete periodDimensions.end;
+  return canonical({
+    account_id: value.account_id,
+    report_definition_id: value.report_definition_id,
+    reporting_profile: value.reporting_profile,
+    media_buy_ids: [...value.media_buy_ids].sort(),
+    period: { start, end, dimensions: periodDimensions },
+  });
 }
 
-/**
- * Whether another obligation in the ledger covers this obligation's logical
- * slice at a different required finality, so revisions in the slice have to
- * be attributed by finality rather than shared.
- */
-function sharesSliceWithOtherFinality(obligation: ManagedReportingObligation, ledger: ReportingLedger): boolean {
-  return ledger.obligations.some(
-    other =>
-      other.reporting_obligation_id !== obligation.reporting_obligation_id &&
-      other.required_finality !== obligation.required_finality &&
-      sameReportingSlice(other, obligation)
-  );
+interface ReportingSelectionIndex {
+  materializationsByObligation: ReadonlyMap<string, readonly ReportingMaterialization[]>;
+  receiptsByObligation: ReadonlyMap<string, readonly ReportingReceipt[]>;
+  revisionsById: ReadonlyMap<string, ManagedReportingRevision>;
+  revisionsBySlice: ReadonlyMap<string, readonly ManagedReportingRevision[]>;
+  revisionPositions: ReadonlyMap<string, number>;
+  obligationSliceKeys: ReadonlyMap<ManagedReportingObligation, string>;
+  finalitiesBySlice: ReadonlyMap<string, ReadonlySet<ManagedReportingObligation['required_finality']>>;
+}
+
+function indexReportingSelection(ledger: ReportingLedger): ReportingSelectionIndex {
+  const receiptsByObligation = new Map<string, ReportingReceipt[]>();
+  for (const receipt of ledger.receipts) {
+    const receipts = receiptsByObligation.get(receipt.reporting_obligation_id);
+    if (receipts) receipts.push(receipt);
+    else receiptsByObligation.set(receipt.reporting_obligation_id, [receipt]);
+  }
+  const revisionsById = new Map<string, ManagedReportingRevision>();
+  const revisionsBySlice = new Map<string, ManagedReportingRevision[]>();
+  const revisionPositions = new Map<string, number>();
+  for (const [position, revision] of ledger.revisions.entries()) {
+    revisionsById.set(revision.reporting_revision_id, revision);
+    revisionPositions.set(revision.reporting_revision_id, position);
+    const sliceKey = reportingSliceIdentityKey(revision);
+    if (sliceKey === undefined) continue;
+    const revisions = revisionsBySlice.get(sliceKey);
+    if (revisions) revisions.push(revision);
+    else revisionsBySlice.set(sliceKey, [revision]);
+  }
+  const obligationSliceKeys = new Map<ManagedReportingObligation, string>();
+  const finalitiesBySlice = new Map<string, Set<ManagedReportingObligation['required_finality']>>();
+  for (const obligation of ledger.obligations) {
+    const sliceKey = reportingSliceIdentityKey(obligation);
+    if (sliceKey === undefined) continue;
+    obligationSliceKeys.set(obligation, sliceKey);
+    const finalities = finalitiesBySlice.get(sliceKey);
+    if (finalities) finalities.add(obligation.required_finality);
+    else finalitiesBySlice.set(sliceKey, new Set([obligation.required_finality]));
+  }
+  return {
+    materializationsByObligation: indexMaterializationsByObligation(ledger.materializations),
+    receiptsByObligation,
+    revisionsById,
+    revisionsBySlice,
+    revisionPositions,
+    obligationSliceKeys,
+    finalitiesBySlice,
+  };
 }
 
 function reportingRevisionScopeKey(value: ManagedReportingRevision | ManagedReportingObligation): string {
@@ -2036,19 +2340,33 @@ function assertDirectReportingLedgerGraph(ledger: ReportingLedger): void {
 function selectCurrent(
   obligation: ManagedReportingObligation,
   ledger: ReportingLedger,
-  expected?: ExpectedReportingPeriod
+  expected?: ExpectedReportingPeriod,
+  selectionIndex = indexReportingSelection(ledger)
 ): { revision?: ManagedReportingRevision; materialization?: ReportingMaterialization; reasons: string[] } {
   const reasons: string[] = [];
-  const attempts = ledger.materializations.filter(
-    item => item.reporting_obligation_id === obligation.reporting_obligation_id
-  );
+  const attempts = selectionIndex.materializationsByObligation.get(obligation.reporting_obligation_id) ?? [];
   const revisionIds = new Set(attempts.map(item => item.reporting_revision_id));
   // Include owned revisions even before this destination has an artifact.
   // Keep explicit artifact joins too, so an off-scope reference is diagnosed
   // below instead of being hidden by the logical-slice join.
-  const slice = ledger.revisions.filter(
-    item => revisionIds.has(item.reporting_revision_id) || sameReportingSlice(item, obligation)
-  );
+  const sliceKey = selectionIndex.obligationSliceKeys.get(obligation);
+  const revisionsInSlice = sliceKey === undefined ? [] : (selectionIndex.revisionsBySlice.get(sliceKey) ?? []);
+  const slice = [...revisionsInSlice];
+  const includedRevisionIds = new Set(slice.map(item => item.reporting_revision_id));
+  for (const revisionId of revisionIds) {
+    const revision = selectionIndex.revisionsById.get(revisionId);
+    if (revision && !includedRevisionIds.has(revisionId)) {
+      slice.push(revision);
+      includedRevisionIds.add(revisionId);
+    }
+  }
+  if (revisionIds.size > 0 && slice.length > 1) {
+    slice.sort(
+      (left, right) =>
+        (selectionIndex.revisionPositions.get(left.reporting_revision_id) ?? Number.MAX_SAFE_INTEGER) -
+        (selectionIndex.revisionPositions.get(right.reporting_revision_id) ?? Number.MAX_SAFE_INTEGER)
+    );
+  }
   // A revision does not name its obligation (`core/reporting-revision.json`:
   // one canonical revision may fan out to many obligations), so it is joined
   // by logical slice. When the only obligation for a slice is this one, every
@@ -2061,12 +2379,13 @@ function selectCurrent(
   // therefore become complete from a snapshot revision"). An explicit
   // materialization join is the seller attributing the revision to this
   // obligation, so it stays a candidate whatever its finality.
-  const candidates = sharesSliceWithOtherFinality(obligation, ledger)
-    ? slice.filter(
-        item => revisionIds.has(item.reporting_revision_id) || item.finality === obligation.required_finality
-      )
-    : slice;
-  const receipts = ledger.receipts.filter(item => item.reporting_obligation_id === obligation.reporting_obligation_id);
+  const candidates =
+    sliceKey !== undefined && (selectionIndex.finalitiesBySlice.get(sliceKey)?.size ?? 0) > 1
+      ? slice.filter(
+          item => revisionIds.has(item.reporting_revision_id) || item.finality === obligation.required_finality
+        )
+      : slice;
+  const receipts = selectionIndex.receiptsByObligation.get(obligation.reporting_obligation_id) ?? [];
   const successfulAttempts = attempts.filter(item => item.status === 'available' || item.status === 'delivered');
   const acceptedReceipts = receipts.filter(item => item.status === 'accepted');
   const closedHealthy = obligation.health === 'healthy' || obligation.health === 'complete';
@@ -2186,10 +2505,12 @@ function selectCurrent(
   if (!sameInstant(obligation.scope_resolved_at, obligation.period?.end)) reasons.push('SCOPE_CUTOFF_MISMATCH');
   if (
     !isReportingCoverageEvidence(obligation.coverage) ||
+    obligation.coverage.not_owed_media_buy_ids !== undefined ||
+    obligation.coverage.not_owed_package_ids !== undefined ||
     !sameInstant(obligation.coverage.evaluated_at, obligation.scope_resolved_at) ||
     !sameStringSet(obligation.coverage.media_buy_ids, obligation.media_buy_ids ?? []) ||
     !isReportingCoverageEvidence(revision.coverage) ||
-    !same(revision.coverage, obligation.coverage)
+    !revisionCoverageMatchesObligation(revision.coverage, obligation.coverage)
   ) {
     reasons.push('COVERAGE_SCOPE_MISMATCH');
   }
@@ -2377,7 +2698,9 @@ function planReportingConsumerStatuses(
   matchingObligations: ReadonlyMap<ExpectedReportingPeriod, ManagedReportingObligation>,
   missingExpectedPeriods: readonly ExpectedReportingPeriod[],
   unansweredExpectedPeriods: readonly ExpectedReportingPeriod[],
-  now: Date
+  consumerStatusChains: ConsumerStatusChainIndex,
+  now: Date,
+  selectionIndex: ReportingSelectionIndex
 ): ReportingConsumerStatusPlanV1[] {
   const missing = new Set(missingExpectedPeriods);
   const unanswered = new Set(unansweredExpectedPeriods);
@@ -2448,7 +2771,7 @@ function planReportingConsumerStatuses(
         ? { declared: expectedAt, pinned: pinnedExpectation }
         : undefined;
     const leaf = currentConsumerLeaf(
-      ledger,
+      consumerStatusChains,
       base,
       (obligationForPeriod as { current_consumer_status_id?: unknown } | undefined)?.current_consumer_status_id
     );
@@ -2499,7 +2822,7 @@ function planReportingConsumerStatuses(
     }
 
     const obligation = obligationForPeriod;
-    const selected = selectCurrent(obligation, ledger, expected);
+    const selected = selectCurrent(obligation, ledger, expected, selectionIndex);
     const revision = selected.revision;
     // A chain the buyer could not resolve is not the same claim as a period the
     // seller never published for, and it is not a claim about the head either:
@@ -2662,6 +2985,78 @@ interface ConsumerStatusLeaf {
   undisclosed: boolean;
 }
 
+interface ConsumerStatusChain {
+  statementsById: ReadonlyMap<string, ReportingConsumerStatus>;
+  inferredLeaf: ConsumerStatusLeaf;
+}
+
+type ConsumerStatusChainIndex = ReadonlyMap<string, ConsumerStatusChain>;
+
+function consumerStatusChainKey(key: {
+  deliveryConfigId: string;
+  deliveryConfigVersion: number;
+  reportDefinitionId: string;
+  period: { start: string; end: string };
+}): string {
+  return canonical([
+    key.deliveryConfigId,
+    key.deliveryConfigVersion,
+    key.reportDefinitionId,
+    key.period.start,
+    key.period.end,
+  ]);
+}
+
+function indexConsumerStatusChains(statuses: readonly ReportingConsumerStatus[]): ConsumerStatusChainIndex {
+  const statementsByChain = new Map<string, ReportingConsumerStatus[]>();
+  for (const statement of statuses) {
+    if (
+      typeof statement.delivery_config_id !== 'string' ||
+      !Number.isFinite(statement.delivery_config_version) ||
+      typeof statement.report_definition_id !== 'string' ||
+      !isReportingPeriodShape(statement.period)
+    ) {
+      continue;
+    }
+    const key = consumerStatusChainKey({
+      deliveryConfigId: statement.delivery_config_id,
+      deliveryConfigVersion: statement.delivery_config_version,
+      reportDefinitionId: statement.report_definition_id,
+      period: statement.period,
+    });
+    const chain = statementsByChain.get(key);
+    if (chain) chain.push(statement);
+    else statementsByChain.set(key, [statement]);
+  }
+
+  const chains = new Map<string, ConsumerStatusChain>();
+  for (const [key, statements] of statementsByChain) {
+    const statementsById = new Map<string, ReportingConsumerStatus>();
+    const superseded = new Set<string>();
+    for (const statement of statements) {
+      if (!statementsById.has(statement.reporting_status_id)) {
+        statementsById.set(statement.reporting_status_id, statement);
+      }
+      if (typeof statement.supersedes_reporting_status_id === 'string') {
+        superseded.add(statement.supersedes_reporting_status_id);
+      }
+    }
+    const leaves = statements.filter(statement => !superseded.has(statement.reporting_status_id));
+    // More than one unsuperseded statement means the chain already forked, which
+    // only the seller can resolve. Appending to either branch would deepen it.
+    const inferredLeaf: ConsumerStatusLeaf =
+      leaves.length === 1
+        ? {
+            statusId: leaves[0]!.reporting_status_id,
+            statement: leaves[0]!,
+            undisclosed: false,
+          }
+        : { undisclosed: leaves.length > 1 };
+    chains.set(key, { statementsById, inferredLeaf });
+  }
+  return chains;
+}
+
 /**
  * Attach the chain discipline every statement needs: name the exact current
  * leaf, never date a statement before the one it supersedes, and say nothing
@@ -2773,6 +3168,8 @@ function suppressionReason(
       return "not posted: the seller's period.source_timezone is not a recognized IANA zone, and that value is part of the chain's logical key — record ExpectedReportingPeriod.periodSourceTimezone, or have the seller correct it";
     case 'local_budget_exhausted':
       return "not posted: the buyer's own ledgerLimits read budget ran out before the revision could be consumed";
+    case 'deferred':
+      return 'not posted: this revision was deferred while the runtime recovered a priority revision';
     case 'chain_indeterminate':
       // The draft already says which defect it was, and the two differ: a fork
       // leaves no head at all, a missing predecessor leaves one the buyer
@@ -2839,7 +3236,7 @@ function sameOptionalSha256(left: string | undefined, right: string | undefined)
  * obligation exists and the seller attaches them afterwards.
  */
 function currentConsumerLeaf(
-  ledger: ReportingLedger,
+  consumerStatusChains: ConsumerStatusChainIndex,
   key: {
     deliveryConfigId: string;
     deliveryConfigVersion: number;
@@ -2849,31 +3246,14 @@ function currentConsumerLeaf(
   declaredLeafId?: unknown
 ): ConsumerStatusLeaf {
   const declared = typeof declaredLeafId === 'string' ? declaredLeafId : undefined;
-  const chain = (ledger.consumerStatuses ?? []).filter(
-    statement =>
-      statement.delivery_config_id === key.deliveryConfigId &&
-      statement.delivery_config_version === key.deliveryConfigVersion &&
-      statement.report_definition_id === key.reportDefinitionId &&
-      statement.period?.start === key.period.start &&
-      statement.period?.end === key.period.end
-  );
+  const chain = consumerStatusChains.get(consumerStatusChainKey(key));
   if (declared) {
-    const statement = chain.find(candidate => candidate.reporting_status_id === declared);
+    const statement = chain?.statementsById.get(declared);
     return statement
       ? { statusId: declared, statement, undisclosed: false }
       : { statusId: declared, undisclosed: true };
   }
-  const superseded = new Set(
-    chain
-      .map(statement => statement.supersedes_reporting_status_id)
-      .filter((value): value is string => typeof value === 'string')
-  );
-  const leaves = chain.filter(statement => !superseded.has(statement.reporting_status_id));
-  // More than one unsuperseded statement means the chain already forked, which
-  // only the seller can resolve. Appending to either branch would deepen it.
-  if (leaves.length !== 1) return { undisclosed: leaves.length > 1 };
-  const statement = leaves[0]!;
-  return { statusId: statement.reporting_status_id, statement, undisclosed: false };
+  return chain?.inferredLeaf ?? { undisclosed: false };
 }
 
 /**
@@ -3612,6 +3992,23 @@ export function evaluateReportingLedger(
    */
   operationsContact?: { url?: string; email?: string }
 ): Omit<ReportingReconciliationResult, 'submittedReceipts' | 'submittedAdjustmentReceipts'> {
+  return evaluateReportingLedgerWithConsumerStatusIndex(
+    ledger,
+    expectedPeriods,
+    now,
+    operationsContact,
+    indexConsumerStatusChains(ledger.consumerStatuses ?? [])
+  );
+}
+
+function evaluateReportingLedgerWithConsumerStatusIndex(
+  ledger: ReportingLedger,
+  expectedPeriods: ExpectedReportingPeriod[] | undefined,
+  now: Date,
+  operationsContact: { url?: string; email?: string } | undefined,
+  consumerStatusChains: ConsumerStatusChainIndex,
+  selectionIndex = indexReportingSelection(ledger)
+): Omit<ReportingReconciliationResult, 'submittedReceipts' | 'submittedAdjustmentReceipts'> {
   assertExpectedMemberships(expectedPeriods);
   assertDirectReportingLedgerGraph(ledger);
   const obligationResults: ObligationReconciliation[] = [];
@@ -3620,7 +4017,7 @@ export function evaluateReportingLedger(
   const expected = expectedPeriods ?? [];
   const { expectedByIdentity, obligationCounts, obligationsByIdentity, identityByExpected, identityByObligation } =
     buildExpectedIdentityIndex(ledger.obligations, expected);
-  const materializationsByObligation = indexMaterializationsByObligation(ledger.materializations);
+  const materializationsByObligation = selectionIndex.materializationsByObligation;
   const matchingObligations = matchExpectedPeriods(
     expected,
     identityByExpected,
@@ -3668,7 +4065,7 @@ export function evaluateReportingLedger(
     const matchingExpected = expectedByIdentity.get(identity) ?? [];
     const bijective = matchingExpected.length === 1 && obligationCounts.get(identity) === 1;
     const expected = bijective ? matchingExpected[0] : undefined;
-    const selected = selectCurrent(obligation, ledger, expected);
+    const selected = selectCurrent(obligation, ledger, expected, selectionIndex);
     const reasons = [...selected.reasons];
     if (matchingExpected.length > 0 && !bijective) reasons.push('EXPECTED_PERIOD_NOT_BIJECTIVE');
     // Guarded and bounded: `health` is seller-supplied, so a non-string threw
@@ -3689,8 +4086,8 @@ export function evaluateReportingLedger(
     }
     if (selected.revision) uniqueRevisions.set(selected.revision.reporting_revision_id, selected.revision);
     if (obligation.reconciliation_mode === 'consumer_receipt' && selected.revision && selected.materialization) {
-      const accepted = ledger.receipts.some(receipt =>
-        receiptMatches(receipt, selected.revision!, selected.materialization!)
+      const accepted = (selectionIndex.receiptsByObligation.get(obligation.reporting_obligation_id) ?? []).some(
+        receipt => receiptMatches(receipt, selected.revision!, selected.materialization!)
       );
       if (!accepted) reasons.push('MISSING_MATCHING_CONSUMER_RECEIPT');
 
@@ -3753,7 +4150,9 @@ export function evaluateReportingLedger(
     matchingObligations,
     missingExpectedPeriods,
     unansweredExpectedPeriods,
-    now
+    consumerStatusChains,
+    now,
+    selectionIndex
   );
   const escalations = collectReportingEscalations(ledger, { ...(operationsContact ? { operationsContact } : {}) });
   const scopeDefinitive = ledger.scope.scope_closed && ledger.scope.coverage_complete;
@@ -3982,6 +4381,177 @@ function adjustmentCheckpointMatches(
   );
 }
 
+async function yieldReportingBatch(position: number): Promise<void> {
+  if (position > 0 && position % RECONCILIATION_BATCH_SIZE === 0) {
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+}
+
+async function dailyReadSlots(
+  daily: number[],
+  plans: ReportingConsumerStatusPlanV1[],
+  now: Date,
+  hasPendingRead: (plan: ReportingConsumerStatusPlanV1) => Promise<boolean>
+): Promise<number[]> {
+  const rotating = daily.slice(0, DAILY_OPENING_READS);
+  if (daily.length < 2) return rotating;
+
+  // Only the newest closed pair and two other revisions in cursor order need hints.
+  // Equal end times retain cursor order, including sibling daily feeds.
+  const end = (index: number) => Date.parse(plans[index]!.period.end);
+  const newest: number[] = [];
+  for (const index of daily) {
+    const closed = end(index);
+    if (closed > now.getTime()) continue;
+    const before = newest.findIndex(other => closed > end(other));
+    if (before >= 0) newest.splice(before, 0, index);
+    else newest.push(index);
+    if (newest.length > DAILY_OPENING_READS) newest.pop();
+  }
+  const candidates = [...newest];
+  for (const index of daily) {
+    if (candidates.length === 2 * DAILY_OPENING_READS) break;
+    if (!candidates.includes(index)) candidates.push(index);
+  }
+  const pending = await Promise.all(candidates.map(index => hasPendingRead(plans[index]!)));
+  // Keep the cursor moving through a single outstanding feed when there is
+  // neither a closed pair to protect nor a pending retry to move aside.
+  const closedPair = newest.length === 2 && end(newest[0]!) === end(newest[1]!);
+  if (!closedPair && !pending.includes(true)) return rotating;
+
+  // A pending statement changes scheduling only. Every retry still needs an
+  // exact read and seller confirmation, in cursor order when all are pending.
+  const fresh = candidates.filter((_, position) => !pending[position]);
+  return [...new Set([...fresh, ...rotating])].slice(0, DAILY_OPENING_READS);
+}
+
+function shareReadTurns(leading: readonly number[], trailing: readonly number[]): number[] {
+  const ordered: number[] = [];
+  for (let i = 0; i < Math.max(leading.length, trailing.length); i++) {
+    if (i < leading.length) ordered.push(leading[i]!);
+    if (i < trailing.length) ordered.push(trailing[i]!);
+  }
+  return ordered;
+}
+
+function interleaveFirstReads(
+  remaining: readonly number[],
+  subdayPacing: ReadonlySet<number>,
+  overdueNeverPostedPacing: ReadonlySet<number>
+): number[] {
+  if (remaining.length < 2 || !subdayPacing.size) return [...remaining];
+  const pacing = remaining.filter(index => subdayPacing.has(index));
+  const other = remaining.filter(index => !subdayPacing.has(index));
+  const overdueNeverPosted = pacing.filter(index => overdueNeverPostedPacing.has(index));
+  const pacingBacklog = pacing.filter(index => !overdueNeverPostedPacing.has(index));
+  const orderedPacing = shareReadTurns(overdueNeverPosted, pacingBacklog);
+  return subdayPacing.has(remaining[0]!) ? shareReadTurns(orderedPacing, other) : shareReadTurns(other, orderedPacing);
+}
+
+type ReportingReadSlot = 'backlog' | 'overdue' | 'unreadable' | 'integrity' | 'newest';
+
+const REVISION_READ_CYCLE: readonly ReportingReadSlot[] = [
+  'backlog',
+  'newest',
+  'backlog',
+  'newest',
+  'unreadable',
+  'newest',
+  'backlog',
+  'newest',
+  'overdue',
+  'newest',
+  'integrity',
+  'newest',
+];
+
+interface ReportingReadTurn {
+  phase: number;
+  keepsOldestPosition: boolean;
+}
+
+function newestReadOrder(
+  firstReads: readonly number[],
+  plans: readonly ReportingConsumerStatusPlanV1[],
+  lastNewestRead: string | undefined
+): number[] {
+  const end = (index: number) => Date.parse(plans[index]!.period.end);
+  const order = [...firstReads].sort(
+    (left, right) =>
+      end(right) - end(left) ||
+      plans[left]!.deliveryConfigId.localeCompare(plans[right]!.deliveryConfigId) ||
+      plans[left]!.deliveryConfigVersion - plans[right]!.deliveryConfigVersion ||
+      plans[left]!.reportDefinitionId.localeCompare(plans[right]!.reportDefinitionId) ||
+      left - right
+  );
+  const last = order.findIndex(index => plans[index]!.reportingRevisionId === lastNewestRead);
+  if (last < 0 || end(order[0]!) > end(order[last]!)) return order;
+  return [...order.slice(last + 1), ...order.slice(0, last + 1)];
+}
+
+function compareReadPositions(left: ReportingRevisionReadPositionV1, right: ReportingRevisionReadPositionV1): number {
+  const byPeriod = Date.parse(right.periodEnd) - Date.parse(left.periodEnd);
+  if (byPeriod) return byPeriod;
+  if (left.reportingRevisionId === right.reportingRevisionId) return 0;
+  return left.reportingRevisionId > right.reportingRevisionId ? -1 : 1;
+}
+
+function readPositionOf(plan: ReportingConsumerStatusPlanV1): ReportingRevisionReadPositionV1 {
+  return { periodEnd: plan.period.end, reportingRevisionId: plan.reportingRevisionId! };
+}
+
+function rotatedReadOrder(
+  queue: readonly number[],
+  plans: readonly ReportingConsumerStatusPlanV1[],
+  after: ReportingRevisionReadPositionV1 | undefined
+): number[] {
+  const order = [...queue].sort((left, right) =>
+    compareReadPositions(readPositionOf(plans[left]!), readPositionOf(plans[right]!))
+  );
+  if (!after) return order;
+  const next = order.findIndex(index => compareReadPositions(after, readPositionOf(plans[index]!)) < 0);
+  return next <= 0 ? order : [...order.slice(next), ...order.slice(0, next)];
+}
+
+function assignReadTurns(
+  queues: Record<ReportingReadSlot, readonly number[]>,
+  turns: Map<number, ReportingReadTurn>,
+  firstPhase: number
+): void {
+  const waiting = {
+    backlog: [...queues.backlog].reverse(),
+    overdue: [...queues.overdue].reverse(),
+    unreadable: [...queues.unreadable].reverse(),
+    integrity: [...queues.integrity].reverse(),
+    newest: [...queues.newest].reverse(),
+  };
+  const next = (slot: ReportingReadSlot): number | undefined => {
+    const queue = waiting[slot];
+    while (queue.length && turns.has(queue[queue.length - 1]!)) queue.pop();
+    return queue[queue.length - 1];
+  };
+  const oldestWaiting = () =>
+    next('overdue') !== undefined ||
+    next('backlog') !== undefined ||
+    next('unreadable') !== undefined ||
+    next('integrity') !== undefined;
+  let phase = firstPhase % REVISION_READ_CYCLE.length;
+  for (;;) {
+    const slot = REVISION_READ_CYCLE[phase]!;
+    const index = next(slot);
+    let step = 1;
+    if (index !== undefined) {
+      const keepsOldestPosition = slot === 'backlog' && index !== next('overdue');
+      turns.set(index, { phase, keepsOldestPosition });
+    } else if (oldestWaiting()) {
+      if (slot !== 'newest') step = 2;
+    } else if (next('newest') === undefined) {
+      return;
+    }
+    phase = (phase + step) % REVISION_READ_CYCLE.length;
+  }
+}
+
 export async function reconcileReporting<TCredential = unknown>(
   options: ReconcileReportingOptions<TCredential>
 ): Promise<ReportingReconciliationResult> {
@@ -4050,12 +4620,32 @@ export async function reconcileReporting<TCredential = unknown>(
     );
   }
   assertExpectedMemberships(options.expectedPeriods);
+  const configuredLedgerWalk = options.ledgerWalk;
+  let ledgerWalk: ReportingLedgerWalkPersistenceV1 | undefined;
+  if (configuredLedgerWalk) {
+    const activeWalk: ReportingLedgerWalkPersistenceV1 = {
+      ...(configuredLedgerWalk.checkpoint ? { checkpoint: configuredLedgerWalk.checkpoint } : {}),
+      async validated(checkpoint) {
+        delete activeWalk.checkpoint;
+        if (configuredLedgerWalk.validated) await configuredLedgerWalk.validated(checkpoint);
+        else await configuredLedgerWalk.save(undefined);
+      },
+      save: async checkpoint => {
+        if (checkpoint) activeWalk.checkpoint = checkpoint;
+        else delete activeWalk.checkpoint;
+        await configuredLedgerWalk.save(checkpoint);
+      },
+    };
+    ledgerWalk = activeWalk;
+  }
   let ledger = await loadReportingLedger(
     options.client,
     options.request,
     options.maxSnapshotRestarts,
-    options.ledgerLimits
+    options.ledgerLimits,
+    ledgerWalk
   );
+  let selectionIndex = indexReportingSelection(ledger);
   const newReceipts: ReportingReceipt[] = [];
   const newAdjustmentReceipts: ReportingAdjustmentReceipt[] = [];
   const pendingSubmissions: Array<{ receipt: ReportingReceipt; idempotencyKey: string }> = [];
@@ -4077,16 +4667,22 @@ export async function reconcileReporting<TCredential = unknown>(
     options.expectedPeriods
   );
 
-  for (const obligation of ledger.obligations) {
+  for (const [position, obligation] of ledger.obligations.entries()) {
+    await yieldReportingBatch(position);
     if (obligation.reconciliation_mode !== 'consumer_receipt') continue;
     const identity = expectedIdentityKey(obligation);
     const matches = expectedByIdentity.get(identity) ?? [];
     if (matches.length !== 1 || obligationCounts.get(identity) !== 1) continue;
     const expected = matches[0]!;
-    const selected = selectCurrent(obligation, ledger, expected);
+    const selected = selectCurrent(obligation, ledger, expected, selectionIndex);
     if (!selected.revision || !selected.materialization || selected.reasons.length) continue;
-    if (ledger.receipts.some(receipt => receiptMatches(receipt, selected.revision!, selected.materialization!)))
+    if (
+      (selectionIndex.receiptsByObligation.get(obligation.reporting_obligation_id) ?? []).some(receipt =>
+        receiptMatches(receipt, selected.revision!, selected.materialization!)
+      )
+    ) {
       continue;
+    }
     if (!inspect) {
       throw new ReportingReconciliationError(
         'INSPECTOR_REQUIRED',
@@ -4124,18 +4720,20 @@ export async function reconcileReporting<TCredential = unknown>(
   }
 
   const eligibleRevisions = new Map<string, ReportingRevision>();
-  for (const obligation of ledger.obligations) {
+  for (const [position, obligation] of ledger.obligations.entries()) {
+    await yieldReportingBatch(position);
     if (obligation.reconciliation_mode !== 'consumer_receipt') continue;
     const identity = expectedIdentityKey(obligation);
     const matches = expectedByIdentity.get(identity) ?? [];
     if (matches.length !== 1 || obligationCounts.get(identity) !== 1) continue;
-    const selected = selectCurrent(obligation, ledger, matches[0]);
+    const selected = selectCurrent(obligation, ledger, matches[0], selectionIndex);
     if (selected.revision?.finality === 'official' && selected.reasons.length === 0) {
       eligibleRevisions.set(selected.revision.reporting_revision_id, selected.revision);
     }
   }
   const adjustmentReceiptHistories = indexAdjustmentReceipts(ledger.adjustmentReceipts ?? []);
-  for (const adjustment of ledger.adjustments ?? []) {
+  for (const [position, adjustment] of (ledger.adjustments ?? []).entries()) {
+    await yieldReportingBatch(position);
     const revision = eligibleRevisions.get(adjustment.adjusts_reporting_revision_id);
     if (!revision) continue;
     const current = currentAdjustmentReceipt(adjustment, adjustmentReceiptHistories);
@@ -4277,14 +4875,24 @@ export async function reconcileReporting<TCredential = unknown>(
       options.client,
       options.request,
       options.maxSnapshotRestarts,
-      options.ledgerLimits
+      options.ledgerLimits,
+      ledgerWalk
     );
+    selectionIndex = indexReportingSelection(ledger);
   }
 
   // One clock for the whole run: planning, attestation and every timestamp the
   // buyer puts its name to come from here.
   const now = options.now ?? new Date();
-  const evaluated = evaluateReportingLedger(ledger, options.expectedPeriods, now, options.operationsContact);
+  const consumerStatusChains = indexConsumerStatusChains(ledger.consumerStatuses ?? []);
+  const evaluated = evaluateReportingLedgerWithConsumerStatusIndex(
+    ledger,
+    options.expectedPeriods,
+    now,
+    options.operationsContact,
+    consumerStatusChains,
+    selectionIndex
+  );
 
   // rc.3 buyer duty: a current status is owed by `expected_at` plus the
   // seller's advertised recovery window — not merely before the scope closes.
@@ -4298,14 +4906,43 @@ export async function reconcileReporting<TCredential = unknown>(
   // revisions are left unread rather than accused: `unreadable` says the seller
   // advertised bytes the buyer could not consume, and a buyer that stopped
   // reading to stay inside its own limit has not established that.
-  const readDeadline = Date.now() + (options.ledgerLimits?.maxLoadMs ?? 60_000);
+  const revisionBudgetMs = options.ledgerLimits?.maxLoadMs ?? 60_000;
+  const revisionDeadline = Date.now() + revisionBudgetMs;
+  const readDeadline = options.client.commitEmptyRevisions
+    ? revisionDeadline -
+      Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
+    : revisionDeadline;
   const plans = evaluated.consumerStatuses;
+  const schedulingDeadline = () =>
+    Math.min(revisionDeadline, Date.now() + Math.min(5_000, Math.max(1, Math.floor(revisionBudgetMs / 12))));
+  let pendingStatusBatch: Awaited<ReturnType<typeof findPendingConsumerStatuses>> | undefined;
+  if (options.pendingConsumerStatusStore && ledger.consumerStatuses?.length) {
+    const keys = new Map<string, ReportingPendingConsumerStatusKey>();
+    for (const plan of plans) {
+      const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+      keys.set(canonical(key), key);
+    }
+    const confirmationDeadline = schedulingDeadline();
+    try {
+      pendingStatusBatch = await callBeforeDeadline(
+        () =>
+          findPendingConsumerStatuses(
+            options.pendingConsumerStatusStore!,
+            [...keys.values()],
+            options.pendingStatusCursor
+          ),
+        confirmationDeadline,
+        'LEDGER_LIMIT_EXCEEDED',
+        'pending consumer status confirmation exceeded the reporting read deadline'
+      );
+    } catch (error) {
+      if (!(error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED')) throw error;
+    }
+  }
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
-  // Overdue periods read first. Within that class, unfinished chains precede
-  // checks against an existing leaf, then the earliest deadline and period.
-  // A bounded run therefore advances the oldest incomplete work instead of
-  // spending every pass re-reading a leaf that is likely unchanged. Results
-  // still keep the planned order.
+  // Rotate the full backlog before reserving reads so each group follows
+  // the cursor. The remaining work keeps overdue periods and unfinished
+  // chains first within the rotation. Results keep the planned order.
   let readOrder = [...plans.keys()].sort((left, right) => {
     const leftPlan = plans[left]!;
     const rightPlan = plans[right]!;
@@ -4326,21 +4963,167 @@ export async function reconcileReporting<TCredential = unknown>(
       readOrder = [...readOrder.slice(cursorIndex + 1), ...readOrder.slice(0, cursorIndex + 1)];
     }
   }
+  const priority = new Set<number>();
   if (options.revisionReadPriority !== undefined) {
-    const priorityIndex = readOrder.findIndex(
-      index => plans[index]?.reportingRevisionId === options.revisionReadPriority
-    );
-    if (priorityIndex > 0) {
-      readOrder = [
-        readOrder[priorityIndex]!,
-        ...readOrder.slice(0, priorityIndex),
-        ...readOrder.slice(priorityIndex + 1),
-      ];
+    const retry = readOrder.find(index => plans[index]!.reportingRevisionId === options.revisionReadPriority);
+    if (retry !== undefined) priority.add(retry);
+  }
+  const readable = readOrder.filter(index => {
+    const plan = plans[index]!;
+    return plan.requiresConsumption && plan.suppressed === undefined && (plan.overdue || readEarly);
+  });
+  const subdayPacing = new Set<number>();
+  const overdueNeverPostedPacing = new Set<number>();
+  for (const index of readable) {
+    const expected = options.expectedPeriods?.[index];
+    if (expected?.feedPurpose !== 'pacing') continue;
+    const duration = Date.parse(expected.periodEnd) - Date.parse(expected.periodStart);
+    if (!(duration > 0 && duration < DAY_MILLISECONDS)) continue;
+    subdayPacing.add(index);
+    const plan = plans[index]!;
+    const { statement } = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
+    if (plan.overdue && plan.supersedesReportingStatusId === undefined && statement === undefined) {
+      overdueNeverPostedPacing.add(index);
     }
   }
+
+  // A failed read of this revision still needs a retry. A replacement revision
+  // gets a first read of its own.
+  // A local calendar day can be shorter or longer than 24 hours.
+  const dailyObligations = new Set(
+    ledger.obligations
+      .filter(obligation => obligation.schedule?.period_duration === 'P1D')
+      .map(obligation => obligation.reporting_obligation_id)
+  );
+  const daily: number[] = [];
+  const firstReads: number[] = [];
+  const unreadable: number[] = [];
+  const integrity: number[] = [];
+  for (const index of readable) {
+    if (priority.has(index)) continue;
+    const plan = plans[index]!;
+    const { statement } = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
+    if (statement && statement.reporting_revision_id === plan.reportingRevisionId) {
+      if (statement.consumer_status === 'unreadable') {
+        unreadable.push(index);
+        continue;
+      }
+      if (
+        (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
+        statement.observed_revision_content_sha256
+      ) {
+        integrity.push(index);
+        continue;
+      }
+    }
+    firstReads.push(index);
+    const duration = Date.parse(plan.period.end) - Date.parse(plan.period.start);
+    if (
+      duration === DAY_MILLISECONDS ||
+      (plan.reportingObligationId && dailyObligations.has(plan.reportingObligationId))
+    ) {
+      daily.push(index);
+    }
+  }
+  const turns = new Map<number, ReportingReadTurn>();
+  const newest = newestReadOrder(firstReads, plans, options.revisionReadNewest);
+  const savedPhase = (options.revisionReadRotation?.phase ?? 0) % REVISION_READ_CYCLE.length;
+  if (REVISION_READ_CYCLE[savedPhase] === 'newest' && newest.length) {
+    priority.add(newest[0]!);
+    turns.set(newest[0]!, { phase: savedPhase, keepsOldestPosition: false });
+  }
+  const store = options.pendingConsumerStatusStore;
+  const hasPendingDailyRead = async (plan: ReportingConsumerStatusPlanV1) => {
+    const id = plan.reportingRevisionId;
+    if (!id || !store) return false;
+    const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+    // A failed hint cannot establish consumption. The mandatory pre-post
+    // lookup and replay checks still run independently after attestation.
+    const hint = await callBeforeDeadline(
+      () => store.get(key),
+      Math.min(readDeadline, schedulingDeadline()),
+      'LEDGER_LIMIT_EXCEEDED',
+      'daily scheduling lookup exceeded the read deadline'
+    ).catch(() => undefined);
+    const statement = hint?.statement;
+    return (
+      statement?.reporting_revision_id === id &&
+      (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
+      typeof statement.observed_revision_content_sha256 === 'string' &&
+      sameSha256(
+        statement.observed_revision_content_sha256,
+        selectionIndex.revisionsById.get(id)?.revision_content_sha256
+      )
+    );
+  };
   let budgetExhausted = false;
+  const orderRemainingReads = async () => {
+    const unscheduledDaily = daily.filter(index => !priority.has(index));
+    const opening =
+      !store || options.revisionReadPriorityOnly || budgetExhausted || Date.now() >= readDeadline
+        ? unscheduledDaily.slice(0, DAILY_OPENING_READS)
+        : await dailyReadSlots(unscheduledDaily, plans, now, hasPendingDailyRead);
+    // Give daily reports the opening pair, then keep the cursor order within
+    // each queue. Either queue can use the remaining turns once the other drains.
+    const overdueFirst = (indexes: readonly number[]) =>
+      [...indexes].sort((left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue));
+    const oldestFirst = (indexes: readonly number[]) =>
+      overdueFirst(interleaveFirstReads(indexes, subdayPacing, overdueNeverPostedPacing));
+    const unscheduled = firstReads.filter(index => !priority.has(index));
+    assignReadTurns(
+      {
+        backlog: [...opening, ...oldestFirst(unscheduled.filter(index => !opening.includes(index)))],
+        overdue: overdueFirst(unscheduled),
+        unreadable: rotatedReadOrder(unreadable, plans, options.revisionReadRotation?.unreadableAfter),
+        integrity: rotatedReadOrder(integrity, plans, options.revisionReadRotation?.integrityAfter),
+        newest,
+      },
+      turns,
+      turns.size ? savedPhase + 1 : savedPhase
+    );
+    for (const index of turns.keys()) priority.add(index);
+    return [...priority, ...readOrder.filter(index => !priority.has(index))];
+  };
+  let oldestRead = options.revisionReadAfter;
+  let newestRead = options.revisionReadNewest;
+  let rotation = options.revisionReadRotation;
+  const takeTurn = (index: number) => {
+    const turn = turns.get(index);
+    if (!turn) return;
+    const plan = plans[index]!;
+    const slot = REVISION_READ_CYCLE[turn.phase];
+    rotation = {
+      ...rotation,
+      phase: (turn.phase + 1) % REVISION_READ_CYCLE.length,
+      ...(slot === 'unreadable' ? { unreadableAfter: readPositionOf(plan) } : {}),
+      ...(slot === 'integrity' ? { integrityAfter: readPositionOf(plan) } : {}),
+    };
+    if (slot === 'newest') newestRead = plan.reportingRevisionId;
+    else if ((slot === 'backlog' || slot === 'overdue') && !turn.keepsOldestPosition) {
+      oldestRead = plan.reportingRevisionId;
+    }
+  };
+  let scheduled = [...priority];
   let priorityRead = false;
-  for (const index of readOrder) {
+  const emptyCommits = options.client.commitEmptyRevisions
+    ? emptyRevisionCommitQueue(
+        options.client.commitEmptyRevisions.bind(options.client),
+        ledger,
+        selectionIndex,
+        plans,
+        attested,
+        revisionDeadline
+      )
+    : undefined;
+  const flushAtReadCutoff = async () => {
+    if (emptyCommits?.pending() && (budgetExhausted || Date.now() >= readDeadline)) await emptyCommits.flush();
+  };
+  for (let position = 0; position < plans.length; position++) {
+    await flushAtReadCutoff();
+    if (position === scheduled.length) scheduled = await orderRemainingReads();
+    const index = scheduled[position]!;
+    await yieldReportingBatch(position);
+    await flushAtReadCutoff();
     const plan = plans[index]!;
     if (!plan.overdue && !(readEarly && plan.requiresConsumption)) continue;
     // A plan suppressed before attestation is not going to be posted whatever
@@ -4349,11 +5132,15 @@ export async function reconcileReporting<TCredential = unknown>(
     // attestation — that comparison includes the recomputed digest, which is
     // how a revision rewritten under a stable id gets caught.
     if (plan.suppressed !== undefined) continue;
-    if (
-      budgetExhausted ||
-      (priorityRead && plan.requiresConsumption) ||
-      (plan.requiresConsumption && Date.now() >= readDeadline)
-    ) {
+    if (priorityRead && plan.requiresConsumption) {
+      attested[index] = {
+        ...plan,
+        suppressed: 'deferred',
+        reason: suppressionReason('deferred', plan.reason),
+      };
+      continue;
+    }
+    if (budgetExhausted || (plan.requiresConsumption && Date.now() >= readDeadline)) {
       attested[index] = plan.requiresConsumption
         ? {
             ...plan,
@@ -4363,7 +5150,18 @@ export async function reconcileReporting<TCredential = unknown>(
         : plan;
       continue;
     }
-    const next = await attestConsumerStatusPlan(plan, ledger, options, readDeadline, now);
+    const candidate = emptyCommits?.candidate(plan);
+    if (!candidate && emptyCommits?.pending()) await emptyCommits.flush();
+    const next = await attestConsumerStatusPlan(
+      plan,
+      ledger,
+      consumerStatusChains,
+      options,
+      readDeadline,
+      now,
+      !!candidate,
+      () => takeTurn(index)
+    );
     if (
       options.revisionReadPriorityOnly === true &&
       plan.reportingRevisionId === options.revisionReadPriority &&
@@ -4376,7 +5174,12 @@ export async function reconcileReporting<TCredential = unknown>(
     if (next.suppressed === 'local_budget_exhausted' && next.budgetScope === 'run') budgetExhausted = true;
     const { budgetScope: _scope, ...carried } = next;
     attested[index] = carried.overdue || carried.suppressed !== undefined ? carried : withheldUntilDeadline(carried);
+    if (candidate && emptyCommits && carried.consumerStatus === 'received' && isConsumedRevisionStatement(carried)) {
+      if (emptyCommits.enqueue(index, candidate)) await emptyCommits.flush();
+    }
+    await flushAtReadCutoff();
   }
+  if (emptyCommits?.pending()) await emptyCommits.flush();
   const consumerStatuses = attested;
   // Whether a plan is posted this run: every overdue plan, and before the
   // deadline only a completed read of a revision the seller listed.
@@ -4388,6 +5191,40 @@ export async function reconcileReporting<TCredential = unknown>(
     key: ReportingPendingConsumerStatusKey;
     pending: ReportingPendingConsumerStatus;
   }> = [];
+  const conflictingChains = new Set<string>();
+  if (pendingStatusBatch?.entries.length) {
+    const recordedById = new Map((ledger.consumerStatuses ?? []).map(status => [status.reporting_status_id, status]));
+    const plansByChain = new Map(
+      consumerStatuses.map(plan => [
+        canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan)),
+        plan,
+      ])
+    );
+    for (const { key, pending } of pendingStatusBatch.entries) {
+      const chain = canonical(key);
+      const plan = plansByChain.get(chain);
+      if (!plan) continue;
+      const statusId = pending.statement.reporting_status_id;
+      if (typeof statusId !== 'string') continue;
+      const recorded = recordedById.get(statusId);
+      if (!recorded) continue;
+      if (sameRecordedConsumerStatus(pending.statement, recorded)) {
+        confirmed.push({ key, pending });
+      } else {
+        conflictingChains.add(chain);
+        failedConsumerStatuses.push({
+          plan,
+          reportingStatusId: statusId,
+          errors: [
+            {
+              code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+              message: 'seller recorded different content for the pending reporting status ID',
+            },
+          ],
+        });
+      }
+    }
+  }
   // `batch_identity`: "A batch MUST contain at most one statement for each
   // logical chain ... sellers reject every duplicate-chain entry in that batch
   // without evaluating their supersession order." Two expected periods can
@@ -4410,6 +5247,8 @@ export async function reconcileReporting<TCredential = unknown>(
   const owed: ReportingConsumerStatusPlanV1[] = [];
   const claimedChains = new Set<string>();
   for (const plan of consumerStatuses) {
+    if (conflictingChains.has(canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan))))
+      continue;
     if (!postsNow(plan) || plan.suppressed !== undefined) continue;
     const chain = canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan));
     if (claimedChains.has(chain)) {
@@ -4520,9 +5359,21 @@ export async function reconcileReporting<TCredential = unknown>(
       // buyer that silently loses one believes it discharged a duty it did not.
       posted.forEach((plan, index) => {
         const result = results[index] as
-          | { result?: string; reporting_status_id?: unknown; errors?: unknown }
+          | {
+              result?: string;
+              reporting_status_id?: unknown;
+              consumer_status?: ReportingConsumerStatus;
+              errors?: unknown;
+            }
           | undefined;
-        if (result && ['recorded', 'unchanged'].includes(result.result ?? '')) {
+        if (
+          result &&
+          ['recorded', 'unchanged'].includes(result.result ?? '') &&
+          result.consumer_status &&
+          sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
+          (!Array.isArray(result.errors) || result.errors.length === 0) &&
+          normalizedInstant(result.consumer_status.recorded_at) !== undefined
+        ) {
           postedConsumerStatuses.push(plan);
           // Confirmed durable at the seller, so it is no longer pending. A
           // failure deliberately leaves it, because the next run must retry
@@ -4535,10 +5386,22 @@ export async function reconcileReporting<TCredential = unknown>(
         }
         failedConsumerStatuses.push({
           plan,
-          ...(typeof result?.reporting_status_id === 'string' ? { reportingStatusId: result.reporting_status_id } : {}),
+          ...(typeof result?.reporting_status_id === 'string'
+            ? { reportingStatusId: result.reporting_status_id }
+            : typeof result?.consumer_status?.reporting_status_id === 'string'
+              ? { reportingStatusId: result.consumer_status.reporting_status_id }
+              : {}),
           // Bounded: seller objects of arbitrary size and shape that land
           // wherever the adopter logs its reconciliation result.
-          errors: Array.isArray(result?.errors) ? result.errors.slice(0, 16) : [],
+          errors:
+            Array.isArray(result?.errors) && result.errors.length > 0
+              ? result.errors.slice(0, 16)
+              : [
+                  {
+                    code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+                    message: 'seller did not acknowledge the exact submitted reporting status',
+                  },
+                ],
         });
       });
     }
@@ -4551,11 +5414,87 @@ export async function reconcileReporting<TCredential = unknown>(
   return {
     ...evaluated,
     consumerStatuses,
+    ...(pendingStatusBatch?.cursor ? { pendingStatusCursor: pendingStatusBatch.cursor } : {}),
+    ...(oldestRead !== undefined ? { revisionReadAfter: oldestRead } : {}),
+    ...(newestRead !== undefined ? { revisionReadNewest: newestRead } : {}),
+    ...(rotation ? { revisionReadRotation: rotation } : {}),
     submittedReceipts: newReceipts,
     submittedAdjustmentReceipts: newAdjustmentReceipts,
     postedConsumerStatuses,
     failedConsumerStatuses,
     ...(consumerStatusPending !== undefined ? { consumerStatusPending } : {}),
+  };
+}
+
+function emptyRevisionCommitQueue(
+  commit: NonNullable<ReportingReconciliationClient['commitEmptyRevisions']>,
+  ledger: ReportingLedger,
+  selection: ReportingSelectionIndex,
+  plans: ReportingConsumerStatusPlanV1[],
+  attested: ReportingConsumerStatusPlanV1[],
+  deadline: number
+) {
+  const obligations = new Map(ledger.obligations.map(item => [item.reporting_obligation_id, item]));
+  const excluded = new Set<string>();
+  for (const revision of ledger.revisions) {
+    if (revision.supersedes_reporting_revision_id) excluded.add(revision.supersedes_reporting_revision_id);
+  }
+  const seen = new Set<string>();
+  for (const { reportingRevisionId: id } of plans) {
+    if (!id) continue;
+    if (seen.has(id)) excluded.add(id);
+    seen.add(id);
+  }
+  type Entry = Parameters<typeof commit>[0][number];
+  const batch = new Map<number, Entry>();
+  return {
+    candidate(plan: ReportingConsumerStatusPlanV1): Entry | undefined {
+      const id = plan.reportingRevisionId;
+      if (!plan.requiresConsumption || plan.consumerStatus !== 'received' || !id || excluded.has(id)) return;
+      const revision = selection.revisionsById.get(id);
+      const obligation = plan.reportingObligationId && obligations.get(plan.reportingObligationId);
+      if (!obligation || revision?.row_count !== 0 || revision.supersedes_reporting_revision_id) return;
+      if (!revision.revision_content_sha256) return;
+      return { revision, obligation };
+    },
+    pending: () => batch.size > 0,
+    enqueue(index: number, entry: Entry) {
+      batch.set(index, entry);
+      return batch.size === EMPTY_REVISION_COMMIT_BATCH_MAX;
+    },
+    async flush() {
+      let results: Awaited<ReturnType<typeof commit>> | undefined;
+      let expired = false;
+      try {
+        results = await callBeforeDeadline(
+          signal => commit([...batch.values()], { signal }),
+          deadline,
+          'EMPTY_REVISION_COMMIT_DEADLINE',
+          'empty revision commit exceeded the reporting read deadline'
+        );
+        expired = Date.now() >= deadline;
+      } catch (error) {
+        expired = error instanceof ReportingReconciliationError && error.code === 'EMPTY_REVISION_COMMIT_DEADLINE';
+      }
+      for (const index of batch.keys()) {
+        const result = results?.get?.(plans[index]!.reportingRevisionId!);
+        if (!expired && (result === 'committed' || result === 'already_committed')) {
+          attested[index] = { ...attested[index]!, emptyRevisionCommit: result };
+          continue;
+        }
+        attested[index] = {
+          ...plans[index]!,
+          emptyRevisionCommit: expired || result === 'deferred' ? 'deferred' : 'failed',
+          suppressed: expired ? 'local_budget_exhausted' : 'deferred',
+          reason: expired
+            ? suppressionReason('local_budget_exhausted', plans[index]!.reason)
+            : result === 'deferred'
+              ? 'not posted: the buyer deferred the empty revision commit'
+              : 'not posted: the empty revision commit failed or returned no valid result',
+        };
+      }
+      batch.clear();
+    },
   };
 }
 
@@ -4604,9 +5543,12 @@ interface ExhaustedReportingReadBudgetV1 {
 async function attestConsumerStatusPlan(
   plan: ReportingConsumerStatusPlanV1,
   ledger: ReportingLedger,
+  consumerStatusChains: ConsumerStatusChainIndex,
   options: ReconcileReportingOptions,
   deadline: number,
-  now: Date
+  now: Date,
+  deferEmptyCommit: boolean,
+  onReadStart: () => void
 ): Promise<AttestedConsumerStatusPlan> {
   if (!plan.requiresConsumption || !plan.reportingRevisionId) return plan;
   if (!options.client.getMediaBuyDelivery) {
@@ -4628,9 +5570,11 @@ async function attestConsumerStatusPlan(
         }
       : undefined,
     deadline,
-    now
+    now,
+    deferEmptyCommit,
+    onReadStart
   );
-  const leaf = currentConsumerLeaf(ledger, plan, plan.supersedesReportingStatusId);
+  const leaf = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
 
   if ('budgetExhausted' in outcome) {
     return {
@@ -4663,7 +5607,10 @@ async function attestConsumerStatusPlan(
   const declared = ledger.revisions.find(
     revision => revision.reporting_revision_id === plan.reportingRevisionId
   )?.revision_content_sha256;
-  if (declared !== undefined && !sameSha256(outcome.digest, declared)) {
+  if (
+    (deferEmptyCommit && outcome.rowCount !== 0) ||
+    (declared !== undefined && !sameSha256(outcome.digest, declared))
+  ) {
     return withSuppression(
       {
         ...plan,
@@ -4781,7 +5728,9 @@ async function consumeReportingRevision(
   reportingRevisionId: string,
   reportingObligation: ReportingRevisionReadObligation | undefined,
   deadline: number,
-  now: Date
+  now: Date,
+  deferEmptyCommit: boolean,
+  onReadStart: () => void
 ): Promise<ConsumedReportingRevisionV1 | UnconsumableReportingRevisionV1 | ExhaustedReportingReadBudgetV1> {
   const read = options.client.getMediaBuyDelivery!;
   const maxPages = options.ledgerLimits?.maxPages ?? 1_000;
@@ -4810,15 +5759,21 @@ async function consumeReportingRevision(
       pages += 1;
       if (pages > maxPages) return { budgetExhausted: 'revision' };
       const response = await callBeforeDeadline(
-        signal =>
-          read(
+        signal => {
+          onReadStart();
+          return read(
             {
               ...(options.request.account ? { account: options.request.account } : {}),
               reporting_revision_id: reportingRevisionId,
               pagination: { max_results: reportingMaxPageSize(), ...(cursor ? { cursor } : {}) },
             },
-            { signal, ...(reportingObligation ? { reportingObligation: { ...reportingObligation } } : {}) }
-          ),
+            {
+              signal,
+              ...(reportingObligation ? { reportingObligation: { ...reportingObligation } } : {}),
+              ...(deferEmptyCommit ? { deferEmptyCommit: true } : {}),
+            }
+          );
+        },
         deadline,
         'CONSUMER_STATUS_READ_FAILED',
         'get_media_buy_delivery exceeded the reporting request deadline'
@@ -5095,6 +6050,43 @@ const REPLAYABLE_STATEMENT_KEYS = new Set([
   'failure_code',
 ]);
 
+function sameRecordedConsumerStatus(pending: Record<string, unknown>, recorded: ReportingConsumerStatus): boolean {
+  if (pending.reporting_status_id !== recorded.reporting_status_id) return false;
+  if (Object.keys(pending).some(key => !REPLAYABLE_STATEMENT_KEYS.has(key))) return false;
+  const recordedStatement = recorded as unknown as Record<string, unknown>;
+  const keys = [...REPLAYABLE_STATEMENT_KEYS].filter(
+    key => Object.hasOwn(pending, key) || Object.hasOwn(recordedStatement, key)
+  );
+  return keys.every(key =>
+    key === 'status_as_of'
+      ? sameRecordedInstant(pending[key], recordedStatement[key])
+      : key === 'period'
+        ? sameRecordedPeriod(pending[key], recordedStatement[key])
+        : same(pending[key], recordedStatement[key])
+  );
+}
+
+function sameRecordedInstant(left: unknown, right: unknown): boolean {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  try {
+    return compareReportingInstants(left, right) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function sameRecordedPeriod(left: unknown, right: unknown): boolean {
+  if (!isReportingPeriodShape(left) || !isReportingPeriodShape(right)) return false;
+  if (!sameRecordedInstant(left.start, right.start) || !sameRecordedInstant(left.end, right.end)) return false;
+  const leftDimensions: Record<string, unknown> = { ...left };
+  const rightDimensions: Record<string, unknown> = { ...right };
+  delete leftDimensions.start;
+  delete leftDimensions.end;
+  delete rightDimensions.start;
+  delete rightDimensions.end;
+  return same(leftDimensions, rightDimensions);
+}
+
 function replayMatchesPlan(
   statement: Record<string, unknown>,
   plan: ReportingConsumerStatusPlanV1,
@@ -5215,6 +6207,33 @@ function pendingConsumerStatusKey(
     reportDefinitionId: plan.reportDefinitionId,
     periodStart: plan.period.start,
     periodEnd: plan.period.end,
+  };
+}
+
+async function findPendingConsumerStatuses(
+  store: ReportingPendingConsumerStatusStore,
+  keys: ReportingPendingConsumerStatusKey[],
+  after: string | undefined
+): Promise<{
+  entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+  cursor?: string;
+}> {
+  if (store.findPending) return store.findPending(keys, after, PENDING_STATUS_CONFIRMATION_MAX);
+  const ordered = keys
+    .map(key => ({ key, hash: createHash('sha256').update(canonical(key)).digest('hex') }))
+    .sort(
+      (left, right) =>
+        Number(left.hash <= (after ?? '')) - Number(right.hash <= (after ?? '')) || left.hash.localeCompare(right.hash)
+    )
+    .slice(0, PENDING_STATUS_CONFIRMATION_MAX);
+  const pending = await Promise.all(ordered.map(({ key }) => store.get(key)));
+  return {
+    entries: ordered.flatMap(({ key }, index) => (pending[index] ? [{ key, pending: pending[index]! }] : [])),
+    ...(pending.some(Boolean) || keys.length > PENDING_STATUS_CONFIRMATION_MAX
+      ? { cursor: ordered[ordered.length - 1]!.hash }
+      : after
+        ? { cursor: after }
+        : {}),
   };
 }
 
