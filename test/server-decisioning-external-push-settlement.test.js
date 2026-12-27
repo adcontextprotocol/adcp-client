@@ -175,7 +175,7 @@ describe('projectBoundTaskResultForRelease', () => {
   test('no minor-line step returns the same reference', () => {
     const input = result();
     assert.strictEqual(
-      projectBoundTaskResultForRelease('create_media_buy', input, '3.3.0-beta.6', '3.3.0-beta.6'),
+      projectBoundTaskResultForRelease('create_media_buy', input, '3.3.0-beta.6', '3.3.0-beta.6').data,
       input
     );
   });
@@ -495,6 +495,58 @@ describe('external push settlement with PostgreSQL', { skip: !DATABASE_URL && 'D
       const [post] = await deliverPending(coordinator);
       assert.strictEqual(post.body.result.errors[0].mutation_outcome, 'not_applied');
       assert.deepStrictEqual(post.body.result.errors[0].buyer_reason, BUYER_REASON);
+    });
+
+    test('drafts a 3.2 caller cannot read go out as a failed task, and settling them again stays compatible', async () => {
+      const objects = require('./helpers/hashed-objects.js');
+      const daypart = { daypart_targets: [{ days: ['monday'], start_time: '06:30', end_time: '09:30' }] };
+      const drafts = () => ({
+        outcome: 'proposed',
+        proposals: [objects.proposal(objects.commercialTerms({ targeting: daypart }))],
+        products: [{ product_id: 'product-1', name: 'Product' }],
+      });
+      const { registry, coordinator } = stack();
+      const state = { queued: [] };
+      const platform = buildPlatform(async () => ({}));
+      platform.capabilities.supported_versions = ['3.2', '3.3'];
+      platform.mediaBuyLifecycle = { requestProposals: externalProducer(state) };
+      const server = createAdcpServerFromPlatform(platform, {
+        name: 'external-push',
+        version: '0.0.1',
+        validation: { requests: 'off', responses: 'off' },
+        taskRegistry: registry,
+        taskSettlementCoordinator: coordinator,
+      });
+      const { structuredContent } = await server.dispatchTestRequest(
+        {
+          method: 'tools/call',
+          params: {
+            name: 'request_proposals',
+            arguments: {
+              adcp_version: '3.2',
+              account: { account_id: 'acc_1' },
+              idempotency_key: '00000000-0000-4000-8000-0000000d4a57',
+              push_notification_config: PUSH,
+            },
+          },
+        },
+        { authInfo: { token: 'token', clientId: 'buyer', scopes: [] } }
+      );
+      assert.strictEqual(structuredContent.status, 'submitted', JSON.stringify(structuredContent));
+      const [ref] = state.queued;
+      assert.strictEqual((await lib.completeBoundPushTask(coordinator, ref, drafts())).outcome, 'applied');
+      const again = async () => (await lib.completeBoundPushTask(coordinator, ref, drafts())).compatibility;
+      assert.strictEqual(await again(), 'compatible');
+      const [post] = await deliverPending(coordinator);
+      assert.strictEqual(post.body.status, 'failed');
+      assert.match(post.body.message, /Retry at AdCP 3\.3 with a new idempotency_key\.$/);
+      assert.strictEqual(post.body.result.errors[0].code, 'VERSION_UNSUPPORTED');
+      assert.deepStrictEqual(post.body.result.errors[0].details.proposal_ids, ['proposal-1']);
+      assert.strictEqual(await again(), 'compatible');
+      // The task itself completed, and its row keeps the drafts for a caller on 3.3.
+      const stored = await registry.getTask(ref.taskId, ref);
+      assert.strictEqual(stored.status, 'completed');
+      assert.deepStrictEqual(stored.result.proposals, drafts().proposals);
     });
 
     const NO_TOKEN_PUSH = { url: PUSH.url, operation_id: PUSH.operation_id };

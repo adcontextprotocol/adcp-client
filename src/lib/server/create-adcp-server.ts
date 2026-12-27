@@ -3,9 +3,11 @@ import { parseAdcpRelease as parseFullAdcpRelease } from '../adapters/version/ne
 import { assertWebBotAuthSigningKey, getWebBotAuthLegacyOriginGate } from '../signing/web-bot-auth';
 import {
   downgradeResponse,
+  withStandIns,
   getVersionAdapter,
   translationSteps,
   upgradeRequest,
+  type ServedResponse,
   type VersionDrift,
 } from '../adapters/version';
 import {
@@ -2076,7 +2078,9 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * field the conversion removed or moved, with JSON paths, so a seller can
    * record what an older buyer did not receive. Terms a digest covers are never
    * among the removed fields: they are sent as they were hashed, or withheld
-   * and reported as `version_hashed_terms_withheld`. The same events are logged
+   * and reported as `version_hashed_terms_withheld`. Committed terms the
+   * buyer's release does not accept are sent all the same, and reported as
+   * `version_hashed_terms_sent_unaccepted`. The same events are logged
    * at `debug` (requests) and `info` (responses). A throwing callback is
    * logged and ignored.
    */
@@ -6565,8 +6569,14 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       const errors = projectErrorsForRelease(converted.data, { toolName: body.task_type, ...range });
       drifts.push(...converted.drifts, ...errors.drifts);
       if (errors.data !== body.result) changes.result = errors.data;
+      if (converted.refused) {
+        // The task finished, but this buyer cannot read what it made.
+        const [first] = converted.refused;
+        changes.status = 'failed';
+        changes.error = { code: first!.code, message: first!.message, field: first!.field, details: first!.details };
+      }
     }
-    if (isPlainObject(body.error)) {
+    if (changes.error === undefined && isPlainObject(body.error)) {
       const converted = convertErrorToRelease(body.task_type, body.error, range);
       drifts.push(...converted.drifts);
       if (converted.data !== body.error) changes.error = converted.data;
@@ -9247,6 +9257,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // Error-classified bodies (an `errors[]` arm, a failed, rejected or
           // canceled status) are converted too; the envelope `adcp_error` is
           // left to `finalize`, which converts every error the same way.
+          let unaccepted: ServedResponse['unaccepted'];
           if (translatesRelease && formatted.structuredContent) {
             const downgraded = downgradeResponse(toolName, formatted.structuredContent, {
               fromVersion: adcpVersion,
@@ -9271,22 +9282,45 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
                 drifts: downgraded.drifts,
               });
             }
-            // A read of one thing that the served release cannot carry as it was hashed.
+            // A read of one thing that the served release cannot carry as it
+            // was hashed, or drafts of which it can carry none.
             if (downgraded.refused) {
               const [first] = downgraded.refused;
-              return rejectHandlerResponse(
-                finalize(
-                  adcpError('VERSION_UNSUPPORTED', {
-                    message: first!.message,
-                    field: first!.field,
-                    details: {
-                      ...first!.details,
-                      supported_versions: supportedVersionsForTool(toolName, toolVersionRanges, capConfig, adcpVersion),
-                    },
-                  })
-                )
+              const refusal = finalize(
+                adcpError('VERSION_UNSUPPORTED', {
+                  message: first!.message,
+                  field: first!.field,
+                  details: {
+                    ...first!.details,
+                    supported_versions: supportedVersionsForTool(toolName, toolVersionRanges, capConfig, adcpVersion),
+                  },
+                })
               );
+              if (!idempotencyCheck || !idempotency || !(toolIsMutating || requestIsStateChanging)) {
+                return rejectHandlerResponse(refusal);
+              }
+              // The seller made the drafts. A retry with the same key has to get
+              // this answer again, never a second set, so it is stored like a
+              // success rather than fenced as an unknown outcome.
+              try {
+                await idempotency.save({
+                  principal: idempotencyCheck.principal,
+                  key: idempotencyCheck.key,
+                  payloadHash: idempotencyCheck.payloadHash,
+                  claimToken: idempotencyCheck.claimToken,
+                  response: stripEnvelopeEcho(refusal),
+                  extraScope: idempotencyCheck.extraScope,
+                });
+              } catch (err) {
+                logger.warn('Idempotency save failed — a refused draft answer will not be replayed', {
+                  tool: toolName,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                return rejectHandlerResponse(refusal);
+              }
+              return refusal;
             }
+            unaccepted = downgraded.unaccepted;
           }
           // The status above was stamped at the server's release. Restamp it at
           // the served release before validating, as `finalize` will, so the
@@ -9300,8 +9334,12 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // Runs on the structured payload the handler produced. Errors
           // have their own envelope (`adcp_error`) and are skipped here —
           // their shape is enforced by the adcpError() builder.
+          // Committed terms the served release cannot carry were sent as they
+          // were hashed: the check looks past exactly those objects.
           if (responseValidationMode !== 'off' && !handlerFailed) {
-            const payload = formatted.structuredContent;
+            const payload = unaccepted
+              ? withStandIns(formatted.structuredContent, unaccepted)
+              : formatted.structuredContent;
             const outcome = validateFrameworkPayload(
               toolName,
               'response',

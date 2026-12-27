@@ -52,6 +52,8 @@ export {
 } from './negotiate';
 export type { NegotiatedAdcpRelease, AdcpNegotiationFailure, AdcpNegotiationSource } from './negotiate';
 export { projectToolPayload, releaseDefinesTool } from './schema-projection';
+export { withStandIns } from './as-hashed';
+export type { ServedResponse } from './translate';
 export type { ProjectionDrop, ProjectionResult } from './schema-projection';
 
 const REGISTRY = new Map<string, ReadonlyMap<string, VersionAdapter>>();
