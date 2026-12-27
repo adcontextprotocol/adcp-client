@@ -29,7 +29,14 @@ import {
   toSingleAssetSlots,
 } from './listing-renames-4-0';
 import { applyReleaseRenames } from './renames';
-import { expandShorthands, renameRateLimitScope, timestampsInUtc } from './forms-4-0';
+import { isGovernedRequest, sealDigested, type SealedPayload } from './digests';
+import {
+  AUDIENCE_LIST_MOVE,
+  expandShorthands,
+  renameRateLimitScope,
+  timestampsInUtc,
+  withAudienceList,
+} from './3.3/index';
 import { projectSchemaPayload, projectToolPayload, type ProjectionDrop } from './schema-projection';
 import type { VersionAdapter, VersionDrift } from './types';
 
@@ -179,6 +186,28 @@ function droppedDrift(toolName: string, drops: ProjectionDrop[], step: Translati
   };
 }
 
+const UNDECLARED_FIELDS_SENT = 'version_undeclared_fields_sent';
+
+/** Fields whose loss a buyer would notice on the bill. */
+const MONEY_FIELD_PATTERN = /budget|bid|spend|price|cap(?:$|[^a-z])|commitment|pacing/i;
+
+/** What a pinned call sends although its release does not define it. */
+function undeclaredDrift(toolName: string, drops: ProjectionDrop[], step: TranslationStep): VersionDrift {
+  const paths = drops.map(drop => drop.path);
+  const money = paths.filter(path => MONEY_FIELD_PATTERN.test(path));
+  const release = adcpMinorLine(step.lower) ?? step.lower;
+  return {
+    type: UNDECLARED_FIELDS_SENT,
+    message:
+      `${toolName}: sent ${paths.length} field(s) AdCP ${release} does not define, because the call is pinned to it: ` +
+      `${paths.join(', ')}. The seller may ignore them.` +
+      (money.length > 0 ? ` Do not rely on these budget or bid fields: ${money.join(', ')}.` : ''),
+    undeclaredFields: paths,
+    fromVersion: step.upper,
+    toVersion: step.lower,
+  };
+}
+
 function identityDrift(toolName: string, drops: ProjectionDrop[], step: TranslationStep): VersionDrift {
   const paths = drops.map(drop => drop.path);
   return {
@@ -190,6 +219,35 @@ function identityDrift(toolName: string, drops: ProjectionDrop[], step: Translat
     fromVersion: step.upper,
     toVersion: step.lower,
   };
+}
+
+/**
+ * Take what a digest or signature covers out of a payload that is converted to
+ * or from AdCP 4.0, so no step changes it (see `digests.ts`). A copy made only
+ * for validation is converted whole. Between 3.x releases nothing is taken out.
+ */
+function sealForChain(
+  toolName: string,
+  payload: unknown,
+  options: { fromVersion: string; toVersion: string; forValidation?: boolean },
+  drifts: VersionDrift[]
+): SealedPayload {
+  const { fromVersion, toVersion } = options;
+  if (options.forValidation || isAdcp4OrLater(fromVersion) === isAdcp4OrLater(toVersion)) {
+    return { payload, restore: converted => converted };
+  }
+  if (!isAdcp4OrLater(toVersion)) return sealDigested(toolName, payload);
+  let widened = false;
+  const sealed = sealDigested(toolName, payload, covered => {
+    const record = withAudienceList(covered);
+    if (record !== covered) widened = true;
+    return record;
+  });
+  if (widened) {
+    const drift = renamedDrift(toolName, [AUDIENCE_LIST_MOVE], fromVersion, toVersion);
+    drifts.push({ ...drift, message: `${drift.message} The record's content_digest covers the value as it was sent.` });
+  }
+  return sealed;
 }
 
 /** `RATE_LIMITED` scope names change at 3.2 on the way down and at 4.0 on the way up; 3.3 accepts both. */
@@ -233,7 +291,7 @@ function renameStep(
   step: TranslationStep,
   mode: 'down' | 'up',
   drifts: VersionDrift[],
-  options: { forValidation?: boolean; singleAssetSlots?: boolean } = {}
+  options: { singleAssetSlots?: boolean } = {}
 ): unknown {
   const [fromVersion, toVersion] = mode === 'down' ? [step.upper, step.lower] : [step.lower, step.upper];
   const renamed = applyReleaseRenames(toolName, direction, current, step, mode);
@@ -267,8 +325,7 @@ function renameStep(
       toolName,
       direction === 'request' ? 'request' : 'sync',
       renamed.value,
-      toVersion,
-      options
+      toVersion
     );
     renamed.value = timestamps.value;
     if (timestamps.drift) drifts.push({ ...timestamps.drift, fromVersion, toVersion });
@@ -311,14 +368,25 @@ export function convertRequestToRelease<T>(
     adapters: AdapterLookup;
     /** Whether the request changes seller state (`isMutatingTask`). */
     mutating: boolean;
-    /** Rename and reshape only: send what the older release doesn't declare, too. */
+    /** Rename and reshape only: send what the older release doesn't declare too, and report it. */
     keepUndeclared?: boolean;
+    /** @internal Convert digest-covered objects too, to learn what they would lose. */
+    unsealed?: boolean;
   }
 ): RequestTranslation<T> {
   const drifts: VersionDrift[] = [];
   const identityFields: RequestTranslation['identityFields'] = [];
   const refusedFields: RequestTranslation['refusedFields'] = [];
-  let current: unknown = params;
+  const sealed = sealForChain(toolName, params, { ...options, forValidation: options.unsealed }, drifts);
+  if (sealed.payload !== params) {
+    // A covered object is sent as written, but what the older release does not
+    // define in it is still refused, or reported on a pinned call: the seller
+    // would not honor it.
+    const inFull = convertRequestToRelease(toolName, params, { ...options, unsealed: true });
+    if (inFull.refusedFields.length > 0) return inFull;
+    drifts.push(...inFull.drifts.filter(drift => drift.type === UNDECLARED_FIELDS_SENT));
+  }
+  let current: unknown = sealed.payload;
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   for (const step of translationSteps(options.fromVersion, options.toVersion)) {
     const adapter = options.adapters(step.key, toolName);
@@ -328,8 +396,12 @@ export function convertRequestToRelease<T>(
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
     current = renameStep(toolName, 'request', current, step, 'down', drifts, { singleAssetSlots });
-    if (options.keepUndeclared) continue;
     const projected = projectToolPayload(toolName, 'request', current, step.upper, step.lower);
+    if (options.keepUndeclared) {
+      if (projected.dropped.length > 0 && sealed.payload === params)
+        drifts.push(undeclaredDrift(toolName, projected.dropped, step));
+      continue;
+    }
     if (projected.renamed?.length) {
       current = projected.value;
       drifts.push(renamedDrift(toolName, projected.renamed, step.upper, step.lower));
@@ -369,7 +441,7 @@ export function convertRequestToRelease<T>(
       drifts.push(identityDrift(toolName, identity, step));
     }
   }
-  return { params: current as T, drifts, identityFields, refusedFields };
+  return { params: sealed.restore(current) as T, drifts, identityFields, refusedFields };
 }
 
 /**
@@ -382,16 +454,17 @@ export function convertResponseFromRelease<T>(
   options: { fromVersion: string; toVersion: string; adapters: AdapterLookup; forValidation?: boolean }
 ): ResponseTranslation<T> {
   const drifts: VersionDrift[] = [];
-  let current: unknown = data;
+  const sealed = sealForChain(toolName, data, options, drifts);
+  let current: unknown = sealed.payload;
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
-    current = renameStep(toolName, 'response', current, step, 'up', drifts, options);
+    current = renameStep(toolName, 'response', current, step, 'up', drifts);
     const adapter = options.adapters(step.key, toolName);
     if (!adapter?.adaptResponse) continue;
     const adapted = adapter.adaptResponse(current);
     current = adapted.data;
     if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.lower, toVersion: step.upper });
   }
-  return { data: current as T, drifts };
+  return { data: sealed.restore(current) as T, drifts };
 }
 
 /**
@@ -405,16 +478,20 @@ export function convertRequestFromRelease<T>(
   options: { fromVersion: string; toVersion: string; adapters: AdapterLookup; forValidation?: boolean }
 ): { params: T; drifts: VersionDrift[] } {
   const drifts: VersionDrift[] = [];
-  let current: unknown = params;
+  const sealed = sealForChain(toolName, params, options, drifts);
+  let current: unknown = sealed.payload;
+  const governed = !options.forValidation && isGovernedRequest(params);
   for (const step of [...translationSteps(options.toVersion, options.fromVersion)].reverse()) {
-    current = renameStep(toolName, 'request', current, step, 'up', drifts, options);
+    // The seller checks the governance token against the request it was sent.
+    if (governed && isAdcp4OrLater(step.upper) && !isAdcp4OrLater(step.lower)) continue;
+    current = renameStep(toolName, 'request', current, step, 'up', drifts);
     const adapter = options.adapters(step.key, toolName);
     if (!adapter?.upgradeRequest) continue;
     const adapted = adapter.upgradeRequest(current);
     current = adapted.params;
     if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.lower, toVersion: step.upper });
   }
-  return { params: current as T, drifts };
+  return { params: sealed.restore(current) as T, drifts };
 }
 
 /**
@@ -429,7 +506,8 @@ export function convertResponseToRelease<T>(
   options: { fromVersion: string; toVersion: string; adapters: AdapterLookup }
 ): { data: T; drifts: VersionDrift[] } {
   const drifts: VersionDrift[] = [];
-  let current: unknown = data;
+  const sealed = sealForChain(toolName, data, options, drifts);
+  let current: unknown = sealed.payload;
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   for (const step of translationSteps(options.fromVersion, options.toVersion)) {
     const adapter = options.adapters(step.key, toolName);
@@ -450,7 +528,7 @@ export function convertResponseToRelease<T>(
         `${adcpMinorLine(step.lower) ?? step.lower} cannot express: ${projected.dropped.map(d => d.path).join(', ')}.`,
     });
   }
-  return { data: current as T, drifts };
+  return { data: sealed.restore(current) as T, drifts };
 }
 
 /**

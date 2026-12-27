@@ -4,7 +4,7 @@
  * the bound push settlement a worker runs both use this, so a buyer's terminal
  * webhook has the same shape whichever path settles the task.
  */
-import { downgradeResponse, type VersionDrift } from '../../../adapters/version';
+import { isAdcp4OrLater, responseInServedRelease, type VersionDrift } from '../../../adapters/version';
 import { translationSteps } from '../../../adapters/version/translate';
 import { projectErrorsForRelease } from '../../error-release-projection';
 import { hasSchemaBundle } from '../../../validation/schema-loader';
@@ -21,7 +21,10 @@ export function projectTaskResultForRelease(
   result: unknown,
   range: { fromVersion: string; toVersion: string }
 ): { data: unknown; drifts: VersionDrift[] } {
-  const converted = downgradeResponse(tool, result, range);
+  const converted = responseInServedRelease(tool, result, {
+    serverVersion: range.fromVersion,
+    servedVersion: range.toVersion,
+  });
   const errors = projectErrorsForRelease(converted.data, { toolName: tool, ...range });
   return { data: platformIdsFor(tool, errors.data, range.toVersion), drifts: [...converted.drifts, ...errors.drifts] };
 }
@@ -44,7 +47,7 @@ export function projectBoundTaskResultForRelease(
   servedVersion: string
 ): unknown {
   const steps = translationSteps(recordedServerVersion, servedVersion);
-  if (steps.length === 0) return platformIdsFor(tool, result, servedVersion);
+  if (steps.length === 0 && !isAdcp4OrLater(servedVersion)) return platformIdsFor(tool, result, servedVersion);
   for (const step of steps) {
     for (const version of [step.upper, step.lower]) {
       if (!hasSchemaBundle(version)) throw new Error(`AdCP ${version} schemas are not packaged in this SDK`);

@@ -327,6 +327,22 @@ describe('timestamps', () => {
   });
 });
 
+test('a term an older seller cannot honor is refused inside a digest-covered object too', () => {
+  const right = { rights_id: 'r', rights_agent: {}, uses: [], excluded_channels: ['ctv'], content_digest: 'sha256:x' };
+  const params = { creatives: [{ creative_id: 'c', rights: [right] }] };
+  for (const from of ['3.3', V4]) {
+    const { refusedFields } = convertRequest('sync_creatives', params, { fromVersion: from, toVersion: '3.2' });
+    assert.deepEqual(
+      refusedFields.map(field => field.path),
+      ['creatives[0].rights[0].excluded_channels'],
+      `from ${from}`
+    );
+  }
+  const kept = convertRequest('sync_creatives', params, { fromVersion: V4, toVersion: '3.3' });
+  assert.deepEqual(kept.refusedFields, []);
+  assert.equal(kept.params, params);
+});
+
 /** The rows with no 4.0 equivalent, and why a conversion would invent something. */
 const NO_EQUIVALENT = [
   [

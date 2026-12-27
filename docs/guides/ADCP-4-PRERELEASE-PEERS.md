@@ -54,7 +54,9 @@ Your own code works with the shapes of the generated types, so an answer from a
 creative asset slot as an array, `verdict: 'pass'` as `'passed'`), and a server's
 handlers receive requests the same way. Errors and webhook results are converted
 too. Each conversion is reported: in `result.debug_logs`, through
-`onVersionTranslation`, or in a webhook's `metadata.versionTranslations`. Set `adcpVersion: '3.3'` to work with the 3.3 shapes instead. For a
+`onVersionTranslation`, or in a webhook's `metadata.versionTranslations`. What a
+digest or signature covers is passed on as the peer wrote it, so the digest still
+verifies. Set `adcpVersion: '3.3'` to work with the 3.3 shapes instead. For a
 field 4.0 removed that a 3.x peer still uses, intersect the type with the
 exported helper, such as `Product & Adcp3FormatIds`.
 

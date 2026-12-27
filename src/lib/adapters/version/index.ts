@@ -19,7 +19,7 @@
  */
 
 import { shouldOmit31Fields } from '../../utils/adcp-version-config';
-import { ADCP_VERSION } from '../../version';
+import { ADCP_FINAL_MINOR_BY_MAJOR, ADCP_VERSION } from '../../version';
 import { compareAdcpMinorLines, parseAdcpRelease } from './negotiate';
 import { hasSchemaBundle } from '../../validation/schema-loader';
 import { isMutatingTask } from '../../utils/idempotency';
@@ -28,6 +28,7 @@ import { v30Adapters } from './3.0/index';
 import { v31Adapters } from './3.1/index';
 import { v32Adapters } from './3.2/index';
 import { v33Adapters } from './3.3/index';
+import { isAdcp4OrLater } from './listing-renames-4-0';
 import { RELEASE_RENAMES_4_0 } from './release-renames-4-0';
 import { registerReleaseRenameMap } from './renames';
 import {
@@ -203,6 +204,26 @@ export function downgradeResponse<T>(
   options: { fromVersion: string; toVersion: string }
 ): { data: T; drifts: import('./types').VersionDrift[] } {
   return convertResponseToRelease(toolName, data, { ...options, adapters: getVersionAdapter });
+}
+
+/**
+ * Server side: a handler's response in the release it is served at. The handler
+ * may answer in the names and forms of the server's release or, on AdCP 4, in
+ * those of the last AdCP 3 release: an older caller needs the first converted
+ * down, and an AdCP 4 caller the second converted up.
+ */
+export function responseInServedRelease<T>(
+  toolName: string,
+  data: T,
+  options: { serverVersion: string; servedVersion: string }
+): { data: T; drifts: import('./types').VersionDrift[]; fromVersion: string } {
+  const { serverVersion, servedVersion } = options;
+  if (!isAdcp4OrLater(servedVersion)) {
+    const range = { fromVersion: serverVersion, toVersion: servedVersion };
+    return { ...downgradeResponse(toolName, data, range), fromVersion: serverVersion };
+  }
+  const fromVersion = `3.${ADCP_FINAL_MINOR_BY_MAJOR[3]}`;
+  return { ...convertResponse(toolName, data, { fromVersion, toVersion: servedVersion }), fromVersion };
 }
 
 /**

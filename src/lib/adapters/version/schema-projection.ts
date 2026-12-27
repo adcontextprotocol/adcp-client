@@ -410,8 +410,6 @@ interface StringMapping {
   matches(value: string): boolean;
   /** Whether a schema that applies to the string declares it. */
   declared(schema: Record<string, unknown>): boolean;
-  /** Whether to leave an object member, and everything in it, alone. */
-  skip?: (key: string, value: Record<string, unknown>) => boolean;
   map(path: string, value: string): string;
 }
 
@@ -477,7 +475,6 @@ function mapStrings(
   const index = indexProperties(nodes);
   let out = value as Record<string, unknown>;
   for (const [key, entry] of ownEntries(value)) {
-    if (isObject(entry) && mapping.skip?.(key, entry)) continue;
     const entrySchemas = schemasForKey(index, key) ?? index.additional;
     const mapped = mapStrings(entry, entrySchemas, joinPath(path, key), mapping, depth + 1);
     if (mapped !== entry) out = { ...out, [key]: mapped };

@@ -11,7 +11,7 @@ const { after, describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 
-const { ADCP_VERSION, SingleAgentClient } = require('../../dist/lib/index.js');
+const { ADCP_VERSION, LegacyContentStandardsAdapter, SingleAgentClient } = require('../../dist/lib/index.js');
 const { AdcpError } = require('../../dist/lib/server/decisioning/index.js');
 const { createAdcpServer } = require('../../dist/lib/server/create-adcp-server.js');
 const protocols = require('../../dist/lib/protocols');
@@ -24,6 +24,7 @@ const TOOLS = [
   'calibrate_content',
   'get_media_buys',
   'create_media_buy',
+  'update_media_buy',
   'get_signals',
 ];
 
@@ -244,6 +245,41 @@ describe('a client that sets no adcpVersion', () => {
     assert.match(result.error, /verdict/);
   });
 
+  test('a pinned call sends fields its release does not define, and says so', async t => {
+    const seller = await startSeller(t, {
+      supported: RELEASES,
+      answers: { update_media_buy: () => ({ status: 'submitted', task_id: 't1' }) },
+    });
+    const written = {
+      account: { account_id: 'a' },
+      media_buy_id: 'mb1',
+      revision: 1,
+      idempotency_key: 'k-0123456789abcdef',
+      daily_budget_cap: 50,
+      bidding: { max_bid: 5 },
+      name: 'Autumn',
+    };
+    for (const [config, options] of [
+      [{ wireAdcpVersion: '3.1' }, undefined],
+      [{}, { wireAdcpVersion: '3.1' }],
+    ]) {
+      const result = await clientFor(seller, config).executeTask('update_media_buy', written, undefined, options);
+      const { args } = seller.calls.at(-1);
+      assert.equal(args.daily_budget_cap, 50);
+      assert.deepEqual(args.bidding, { max_bid: 5 });
+      const report = (result.debug_logs ?? []).filter(log => log.type === 'version_undeclared_fields_sent');
+      const named = report.flatMap(log => log.undeclaredFields);
+      for (const field of ['daily_budget_cap', 'bidding', 'name'])
+        assert.ok(named.includes(field), `${field}: ${named}`);
+      const [message] = report.map(log => log.message).filter(text => /budget or bid/.test(text));
+      assert.match(message ?? '', /budget or bid.*daily_budget_cap/);
+      assert.match(message, /budget or bid.*bidding/);
+      assert.doesNotMatch(message.slice(message.search(/budget or bid/)), /name/);
+    }
+    const inRange = await clientFor(seller, { wireAdcpVersion: '3.3' }).executeTask('update_media_buy', written);
+    assert.ok(!(inRange.debug_logs ?? []).some(log => log.type === 'version_undeclared_fields_sent'));
+  });
+
   test('converts for a seller that lists only a 3.3 prerelease', async t => {
     const seller = await startSeller(t, {
       supported: ['3.3-beta.1'],
@@ -308,29 +344,29 @@ describe('a client that sets no adcpVersion', () => {
   });
 });
 
-describe('a webhook that names no release, for an operation this process did not start', () => {
-  const deliver = async (config, taskType, result) => {
-    let seen;
-    const client = clientFor(
-      { url: 'https://seller.example/mcp', protocol: 'mcp' },
-      { ...config, handlers: { onTaskStatusChange: (data, metadata) => void (seen = { data, metadata }) } }
-    );
-    await client.handleWebhook(
-      {
-        idempotency_key: 'webhook-event-0001-abcdef',
-        operation_id: 'another-process',
-        task_id: 'seller-task',
-        task_type: taskType,
-        status: 'completed',
-        timestamp: '2027-01-01T00:00:00Z',
-        result,
-      },
-      taskType,
-      'another-process'
-    );
-    return seen;
-  };
+const deliver = async (config, taskType, result) => {
+  let seen;
+  const client = clientFor(
+    { url: 'https://seller.example/mcp', protocol: 'mcp' },
+    { ...config, handlers: { onTaskStatusChange: (data, metadata) => void (seen = { data, metadata }) } }
+  );
+  await client.handleWebhook(
+    {
+      idempotency_key: 'webhook-event-0001-abcdef',
+      operation_id: 'another-process',
+      task_id: 'seller-task',
+      task_type: taskType,
+      status: 'completed',
+      timestamp: '2027-01-01T00:00:00Z',
+      result,
+    },
+    taskType,
+    'another-process'
+  );
+  return seen;
+};
 
+describe('a webhook that names no release, for an operation this process did not start', () => {
   test('is read in the shapes of the types', async () => {
     const sent = { media_buy_id: 'mb1', implementation_date: '2027-01-01T00:00:00Z' };
     const { data, metadata } = await deliver({}, 'update_media_buy', sent);
@@ -341,6 +377,57 @@ describe('a webhook that names no release, for an operation this process did not
     const pinned = await deliver({ adcpVersion: '3.3' }, 'update_media_buy', sent);
     assert.equal(pinned.data.implementation_date, sent.implementation_date);
     assert.equal(pinned.metadata.versionTranslations, undefined);
+  });
+});
+
+describe('a webhook that names no release, on a client pinned to AdCP 4.0', () => {
+  test('from a 3.3 seller is read in the 4.0 shapes, and one already in them is left alone', async () => {
+    const at = '2027-01-01T00:00:00Z';
+    const pin = { adcpVersion: ADCP_VERSION };
+    const older = await deliver(pin, 'update_media_buy', { media_buy_id: 'mb1', implementation_date: at });
+    assert.equal(older.data.effective_at, at);
+    assert.equal(Object.hasOwn(older.data, 'implementation_date'), false);
+    assert.equal(older.metadata.versionTranslations?.[0].type, 'version_fields_renamed');
+
+    const sent = { media_buy_id: 'mb1', effective_at: at };
+    const newer = await deliver(pin, 'update_media_buy', sent);
+    assert.deepEqual(newer.data, sent);
+    assert.equal(newer.metadata.versionTranslations, undefined);
+  });
+});
+
+describe('a server that serves AdCP 4.0 too', () => {
+  test('answers each caller in its release, from a handler that writes the 3.x values', async () => {
+    const adapter = new (class extends LegacyContentStandardsAdapter {
+      isSupported() {
+        return true;
+      }
+    })();
+    const server = createAdcpServer({
+      name: 'opted-in',
+      version: '1.0.0',
+      idempotency: 'disabled',
+      adcpVersion: ADCP_VERSION,
+      validation: { requests: 'strict', responses: 'strict' },
+      resolveAccount: async ref => ({ id: ref.account_id ?? 'a' }),
+      governance: { validateContentDelivery: params => adapter.validateContentDelivery(params) },
+    });
+    for (const [release, verdict] of [
+      ['3.1', 'pass'],
+      ['3.2', 'pass'],
+      ['3.3', 'pass'],
+      ['4.0-beta.1', 'passed'],
+    ]) {
+      const { artifact, standards_id } = CALIBRATE;
+      const { structuredContent } = await server.dispatchTestRequest({
+        method: 'tools/call',
+        params: {
+          name: 'validate_content_delivery',
+          arguments: { adcp_version: release, standards_id, records: [{ record_id: 'r1', artifact }] },
+        },
+      });
+      assert.equal(structuredContent.results?.[0].verdict, verdict, `${release}: ${JSON.stringify(structuredContent)}`);
+    }
   });
 });
 

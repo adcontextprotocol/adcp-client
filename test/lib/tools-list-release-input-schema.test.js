@@ -200,3 +200,48 @@ describe('tools/list input schemas follow the listing release (MCP 2026-07-28 tr
     assert.ok(properties(toolNamed(newer, 'list_products')).includes('include_collections'));
   });
 });
+
+/** Every framework tool, from the SDK's own domain tables, with a handler that is never called. */
+function serverWithEveryTool(options = {}) {
+  const handler = async () => ({});
+  const domains = {
+    mediaBuy:
+      'getProducts listProducts listCollections requestProposals refineProposals declineProposals buyProducts acceptProposal controlMediaBuy listProposals createMediaBuy updateMediaBuy getMediaBuys getMediaBuyDelivery providePerformanceFeedback listCreativeFormats syncCreatives listCreatives',
+    signals: 'getSignals activateSignal',
+    creative:
+      'listCreativeFormats listTransformers buildCreative previewCreative validateInput syncCreatives listCreatives getCreativeDelivery getCreativeFeatures',
+    governance:
+      'createPropertyList updatePropertyList getPropertyList listPropertyLists deletePropertyList createCollectionList updateCollectionList getCollectionList listCollectionLists deleteCollectionList listContentStandards getContentStandards createContentStandards updateContentStandards calibrateContent validateContentDelivery getMediaBuyArtifacts syncPlans checkGovernance reportPlanOutcome getPlanAuditLogs',
+    accounts: 'listAccounts syncAccounts syncGovernance reportUsage getAccountFinancials',
+    brandRights: 'getBrandIdentity getRights acquireRights updateRights',
+    eventTracking: 'syncEventSources logEvent syncAudiences syncCatalogs',
+    sponsoredIntelligence: 'getOffering initiateSession sendMessage terminateSession',
+  };
+  const config = Object.fromEntries(
+    Object.entries(domains).map(([domain, names]) => [
+      domain,
+      Object.fromEntries(names.split(' ').map(name => [name, handler])),
+    ])
+  );
+  return createAdcpServer({ name: 'every-tool', version: '1.0.0', idempotency: 'disabled', ...config, ...options });
+}
+
+describe('without exposeToolSchemas, the default', () => {
+  test('every tool lists the same open schema at every release', async () => {
+    const server = serverWithEveryTool();
+    for (const release of [undefined, '3.0', '3.1', '3.2', '3.3']) {
+      for (const mcpToolProfile of [undefined, 'all']) {
+        const listed = await listTools(mcpToolProfile ? serverWithEveryTool({ mcpToolProfile }) : server, release);
+        assert.ok(listed.tools.length > 15, `${release}: ${listed.tools.length} tools`);
+        if (mcpToolProfile !== 'all') continue;
+        assert.ok(listed.tools.length > 40, `${release}: ${listed.tools.length} tools`);
+        const closed = listed.tools.filter(tool => Object.keys(tool.inputSchema.properties ?? {}).length > 0);
+        assert.deepEqual(
+          closed.map(tool => `${tool.name}: ${properties(tool)}`),
+          [],
+          `a ${release ?? 'versionless'} caller sees a schema that names only some fields`
+        );
+      }
+    }
+  });
+});

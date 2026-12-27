@@ -3,6 +3,8 @@ import { parseAdcpRelease as parseFullAdcpRelease } from '../adapters/version/ne
 import { assertWebBotAuthSigningKey, getWebBotAuthLegacyOriginGate } from '../signing/web-bot-auth';
 import {
   downgradeResponse,
+  isAdcp4OrLater,
+  responseInServedRelease,
   getVersionAdapter,
   translationSteps,
   upgradeRequest,
@@ -3524,6 +3526,9 @@ function releaseProjectedInputHints(
     return rename === undefined ? field : field === rename.legacy ? rename.listed : rename.legacy;
   };
   const listed = Object.keys(inputSchema.properties);
+  // The open schema every tool has unless `exposeToolSchemas` is set. Naming
+  // one field in it would read as the only field the tool takes.
+  if (listed.length === 0) return undefined;
   const newest = getToolRequestTopLevelFields(toolName, ADCP_VERSION);
   const names = new Set(listed.map(nameAt));
   const removedSince = newest ? [...fields].filter(field => !newest.has(field) && !names.has(field)) : [];
@@ -6724,14 +6729,17 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   ): McpToolResponse => {
     if (toolName !== 'get_task_status' && toolName !== 'tasks_get') return response;
     if (response.isError === true) return response;
-    if (translationSteps(adcpVersion, servedVersion).length === 0) return response;
+    if (translationSteps(adcpVersion, servedVersion).length === 0 && !isAdcp4OrLater(servedVersion)) return response;
     const body = response.structuredContent as Record<string, unknown> | undefined;
     if (!body || typeof body.task_type !== 'string') return response;
     const range = { fromVersion: adcpVersion, toVersion: servedVersion };
     const drifts: VersionDrift[] = [];
     const changes: Record<string, unknown> = {};
     if (body.result && typeof body.result === 'object') {
-      const converted = downgradeResponse(body.task_type, body.result, range);
+      const converted = responseInServedRelease(body.task_type, body.result, {
+        serverVersion: adcpVersion,
+        servedVersion,
+      });
       const errors = projectErrorsForRelease(converted.data, { toolName: body.task_type, ...range });
       drifts.push(...converted.drifts, ...errors.drifts);
       if (errors.data !== body.result) changes.result = errors.data;
@@ -9468,28 +9476,30 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // Error-classified bodies (an `errors[]` arm, a failed, rejected or
           // canceled status) are converted too; the envelope `adcp_error` is
           // left to `finalize`, which converts every error the same way.
-          if (translatesRelease && formatted.structuredContent) {
-            const downgraded = downgradeResponse(toolName, formatted.structuredContent, {
-              fromVersion: adcpVersion,
-              toVersion: requestRelease.validationVersion,
+          // On AdCP 4 a handler may also answer in the 3.3 names and forms, which an
+          // AdCP 4 caller needs converted up.
+          if ((translatesRelease || isAdcp4OrLater(requestRelease.validationVersion)) && formatted.structuredContent) {
+            const answered = responseInServedRelease(toolName, formatted.structuredContent, {
+              serverVersion: adcpVersion,
+              servedVersion: requestRelease.validationVersion,
             });
-            if (downgraded.data !== formatted.structuredContent) {
+            if (answered.data !== formatted.structuredContent) {
               const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
               formatted = cloneFormattedResponse(formatted);
-              formatted.structuredContent = downgraded.data;
-              syncContentJsonText(formatted, downgraded.data, mirrors);
+              formatted.structuredContent = answered.data;
+              syncContentJsonText(formatted, answered.data, mirrors);
             }
-            if (downgraded.drifts.length > 0) {
-              logger.info(`Converted ${toolName} response down to AdCP ${requestRelease.validationVersion}`, {
+            if (answered.drifts.length > 0) {
+              logger.info(`Converted ${toolName} response to AdCP ${requestRelease.validationVersion}`, {
                 tool: toolName,
-                drifts: downgraded.drifts,
+                drifts: answered.drifts,
               });
               reportVersionTranslation({
                 tool: toolName,
                 direction: 'response',
-                fromVersion: adcpVersion,
+                fromVersion: answered.fromVersion,
                 toVersion: requestRelease.validationVersion,
-                drifts: downgraded.drifts,
+                drifts: answered.drifts,
               });
             }
           }

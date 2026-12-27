@@ -56,6 +56,7 @@ import type { AccountReference, AgentConfig } from '../types';
 import { accountKeySites, naturalAccountKey, reducedFields, valueAt, withReducedKeyAt } from './account-reduction';
 import { ADCP_ENVELOPE_FIELDS } from '../types/adcp';
 import {
+  ADCP_FINAL_MINOR_BY_MAJOR,
   ADCP_VERSION,
   DEFAULT_ADCP_VERSION,
   parseAdcpMajorVersion,
@@ -4009,6 +4010,13 @@ export class SingleAgentClient {
       : undefined;
   }
 
+  /** The final release of the major before this client's own, e.g. `3.3` for a client on AdCP 4. */
+  private get lastReleaseOfPreviousMajor(): string | undefined {
+    const major = parseAdcpMajorVersion(this.resolvedAdcpVersion) - 1;
+    const minor = ADCP_FINAL_MINOR_BY_MAJOR[major];
+    return minor === undefined ? undefined : `${major}.${minor}`;
+  }
+
   /** Effective release pin emitted in protocol envelopes. @internal */
   getWireAdcpVersion(): string {
     return this.config.wireAdcpVersion ?? this.getAdcpVersion();
@@ -5444,10 +5452,22 @@ export class SingleAgentClient {
       const versionTranslations: VersionDrift[] = [];
       const converted = this.convertWebhookResultToClientRelease(parsed, versionTranslations);
       if (versionTranslations.length > 0) metadata = { ...metadata, versionTranslations };
+      // The stored fingerprint of an event covers its result in the release this
+      // client speaks, which does not move with the shapes results are read in:
+      // an event handled before an SDK upgrade is still a duplicate after it.
+      const spoken = this.unpinnedWireRelease;
+      const dedupResult = (
+        spoken === undefined || versionTranslations.length === 0
+          ? undefined
+          : this.canonicalizeWebhookCreativeResult(
+              metadata,
+              this.convertWebhookResultToClientRelease(parsed, undefined, spoken),
+              canonicalCreativeTask
+            )
+      ) as AdCPAsyncResponseData | undefined;
       const canonicalResult = this.canonicalizeWebhookCreativeResult(metadata, converted, canonicalCreativeTask);
-      const dedupResult = canonicalResult as AdCPAsyncResponseData | undefined;
       const dedupMetadata = { ...metadata };
-      let webhookResult = dedupResult;
+      let webhookResult = canonicalResult as AdCPAsyncResponseData | undefined;
       let suppressHandler = false;
 
       const dispatchClaimedWebhook = async (): Promise<boolean> => {
@@ -5618,7 +5638,7 @@ export class SingleAgentClient {
       };
       try {
         deduped = await this.asyncHandler.runWebhookDeduplicated({
-          result: dedupResult,
+          result: dedupResult ?? (canonicalResult as AdCPAsyncResponseData | undefined),
           metadata: dedupMetadata,
           dispatch: dispatchClaimedWebhook,
         });
@@ -8055,9 +8075,16 @@ export class SingleAgentClient {
    * here. The seller's own `adcp_version` names the release it served; an
    * AdCP 3.0 seller sends none, so fall back to the release this client
    * negotiated for the operation, then to the one it speaks when it knows
-   * nothing about the seller (a webhook another process requested, say).
+   * nothing about the seller (a webhook another process requested, say). A
+   * client pinned to a newer major may have negotiated down, so it reads such a
+   * result as the last release of the major before: one already written in the
+   * client's own names has none of the older ones to convert.
    */
-  private convertWebhookResultToClientRelease(parsed: WebhookParseSuccess, report?: VersionDrift[]): unknown {
+  private convertWebhookResultToClientRelease(
+    parsed: WebhookParseSuccess,
+    report?: VersionDrift[],
+    toVersion: string = this.resolvedAdcpVersion
+  ): unknown {
     const served = [parsed.result, parsed.envelope]
       .map(value =>
         value && typeof value === 'object' && typeof (value as { adcp_version?: unknown }).adcp_version === 'string'
@@ -8069,7 +8096,8 @@ export class SingleAgentClient {
       served ??
       this.negotiatedReleaseByOperation.get(parsed.metadata.operationId) ??
       this.config.wireAdcpVersion ??
-      this.unpinnedWireRelease;
+      this.unpinnedWireRelease ??
+      this.lastReleaseOfPreviousMajor;
     if (release === undefined || parsed.result === undefined || parsed.result === null) {
       return parsed.result;
     }
@@ -8078,7 +8106,7 @@ export class SingleAgentClient {
     const resultType = taskType === 'media_buy_delivery' ? 'get_media_buy_delivery' : taskType;
     const converted = convertResponse(resultType, parsed.result, {
       fromVersion: release,
-      toVersion: this.resolvedAdcpVersion,
+      toVersion,
     });
     report?.push(...converted.drifts);
     return converted.data;
