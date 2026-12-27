@@ -13,10 +13,11 @@ const http = require('node:http');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
 
-const { ADCP_VERSION, convertRequest, downgradeResponse, projectResponseForRelease, withStandIns } = {
+const { ADCP_VERSION, convertRequest, downgradeResponse, projectResponseForRelease } = {
   ...require('../../dist/lib/version.js'),
   ...require('../../dist/lib/adapters/version/index.js'),
 };
+const { withStandIns } = require('../../dist/lib/adapters/version/as-hashed.js');
 const { projectTaskResultForRelease } = require('../../dist/lib/server/decisioning/runtime/task-result-release.js');
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5');

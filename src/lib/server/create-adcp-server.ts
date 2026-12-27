@@ -5,13 +5,13 @@ import {
   downgradeResponse,
   isAdcp4OrLater,
   responseInServedRelease,
-  withStandIns,
   getVersionAdapter,
   translationSteps,
   upgradeRequest,
-  type ServedResponse,
   type VersionDrift,
 } from '../adapters/version';
+import { withStandIns } from '../adapters/version/as-hashed';
+import type { ServedResponse } from '../adapters/version/translate';
 import {
   isIdentity33SchemaScope,
   withIdentity33SchemaScope,
