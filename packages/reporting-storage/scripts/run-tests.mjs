@@ -47,14 +47,17 @@ export const SERIAL_TESTS = [
 ];
 
 /**
- * Files that set their own long timeout because they write and read 10,000-row collections. The runner's
- * 120-second per-file timeout would cut them off whenever the parallel group is busy, so they run one at a
- * time, after the serial group, with SLOW_TEST_TIMEOUT_MS each. Alone, the collection-limits file takes about
- * 30 seconds. The budget stays at 5 minutes so that a slow run still fails as a clean per-file timeout inside
- * CI's 15-minute job cap (the whole job takes about 7 minutes), not as an opaque job timeout.
+ * Files that set their own long timeout because they work on very large snapshots: 10,000-row collections, or
+ * payloads near the memory bounds. The runner's 120-second per-file timeout would cut them off whenever the
+ * parallel group is busy, so they run one at a time, after the serial group, with SLOW_TEST_TIMEOUT_MS each.
+ * The budget leaves room for every file here to run out its time inside CI's 15-minute job cap (the rest of the
+ * job takes about 6 minutes), so a slow run fails as a clean per-file timeout, not as an opaque job timeout.
  */
-export const SLOW_TESTS = ['reporting-snapshot-collection-limits-pg.test.js'];
-const SLOW_TEST_TIMEOUT_MS = 300_000;
+export const SLOW_TESTS = [
+  'reporting-snapshot-collection-limits-pg.test.js',
+  'reporting-snapshot-memory-bounds-pg.test.js',
+];
+const SLOW_TEST_TIMEOUT_MS = 240_000;
 
 /** Re-run with `REPORTING_ROW_STORAGE=chunked`, which stores rows as verified chunks instead of inline. */
 export const CHUNKED_TESTS = [
