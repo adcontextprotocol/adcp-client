@@ -249,6 +249,9 @@ describe('PostgreSQL reporting history ownership', { skip: !databaseUrl && 'Post
     const first = await store.claimObligation(claim);
     assert.equal(first.obligation.history, undefined, 'live priority also holds without exclusions');
     await store.releaseObligationLease(first);
+    const reserved = await store.claimObligation({ ...claim, preferHistory: true });
+    assert.equal(reserved.obligation.history, true, 'a reserved history slot must not be consumed by live work');
+    await store.releaseObligationLease(reserved);
   });
 
   test('checks overlap atomically against an installed successor', async () => {

@@ -1,6 +1,20 @@
+// The PR title check reads one title from stdin; the check of a PR's commits
+// passes `--from`. Only the commits are filtered below.
+const lintsCommitRange = process.argv.some(arg => arg === '--from' || arg.startsWith('--from='));
+
+/**
+ * A commit GitHub made when it squash-merged a pull request: its header ends in
+ * the PR's number, such as ` (#4030)`. The title was already checked on that
+ * PR, and GitHub adds the number afterwards, which can take a valid header over
+ * the length limit. Such a commit can't be reworded any more, and a merge of
+ * `main` into `next` brings it into another PR's range.
+ */
+const isSquashMergedPullRequest = message => / \(#\d+\)$/.test(message.split(/\r?\n/, 1)[0]);
+
 module.exports = {
   extends: ['@commitlint/config-conventional'],
   parserPreset: 'conventional-changelog-conventionalcommits',
+  ignores: lintsCommitRange ? [isSquashMergedPullRequest] : [],
   rules: {
     'type-enum': [
       2,

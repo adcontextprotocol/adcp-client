@@ -52,7 +52,9 @@ import {
   REPORTING_ISSUE_EVENTS_MIGRATION,
   REPORTING_LEDGER_CHANGES_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
+  REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
   REPORTING_ROW_STORAGE_MIGRATION,
   PostgresReportingLedgerStore,
   sweepExpiredReportingLedgerState,
@@ -162,6 +164,8 @@ export type CreatePostgresReliableReportingProductionServiceOptionsV1<TCtxMeta =
   notifications: ProductionNotificationOptions;
   managedDelivery: {
     adapter: ReportingManagedDeliveryAdapterV1;
+    /** Buyer-visible offering IDs. The complete adapter registry remains available to retained obligations. */
+    advertisedOfferingIds?: readonly string[];
     resourceRetentionDays: number;
     authorizationRevocationSeconds: number;
     store?: Omit<PostgresReportingManagedDeliveryStoreOptions, 'notificationActivityPort'>;
@@ -217,7 +221,7 @@ export interface PostgresReliableReportingProductionServiceV1<TCtxMeta = Record<
     core: Awaited<ReturnType<ReliableReportingServiceV1<TCtxMeta>['runCycle']>>;
     managed: Awaited<ReturnType<ReportingManagedDeliveryRuntimeV1['runWorker']>>;
   }>;
-  recoverOnce(options: { deploymentWide: true }): Promise<{
+  recoverOnce(options: { deploymentWide: true; limit?: number; signal?: AbortSignal }): Promise<{
     activity: Awaited<ReturnType<PostgresReportingNotificationActivityRuntime['recoverOnce']>>;
     webhookOutbox: Awaited<ReturnType<PostgresPersistentNotificationRuntime['recoverOnce']>>;
   }>;
@@ -456,7 +460,9 @@ export async function createPostgresReliableReportingProductionService<TCtxMeta 
   const subscriptions = core.subscriptionWiring;
   const migrations = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
+    REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+    REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
     ...(options.rowStorage ? [REPORTING_ROW_STORAGE_MIGRATION] : []),
     ...(options.changeFeed ? [REPORTING_LEDGER_CHANGES_MIGRATION] : []),
     // The outbox the issue observer reads; without it the core service refuses the observer at its first cycle.
@@ -479,6 +485,9 @@ export async function createPostgresReliableReportingProductionService<TCtxMeta 
     ...(options.legacyRevisionReader ? { legacyRevisionReader: options.legacyRevisionReader } : {}),
     store: managedStore,
     adapter: options.managedDelivery.adapter,
+    ...(options.managedDelivery.advertisedOfferingIds
+      ? { advertisedOfferingIds: options.managedDelivery.advertisedOfferingIds }
+      : {}),
     // `standard_dimensions` and `unmapped_dimensions` (published with reporting subscriptions) are
     // defined after the offering schema the managed runtime validates against, which is closed.
     offerings: core.capabilities.offerings.map(offering => {
@@ -714,8 +723,13 @@ export async function createPostgresReliableReportingProductionService<TCtxMeta 
       if (recoveryOptions?.deploymentWide !== true) {
         throw new TypeError('Reliable Reporting production recovery requires deploymentWide: true');
       }
-      const activityResult = await notificationActivity.recoverOnce();
-      const webhookOutbox = await notifications.recoverOnce();
+      const passOptions = {
+        ...(recoveryOptions.limit !== undefined ? { limit: recoveryOptions.limit } : {}),
+        ...(recoveryOptions.signal !== undefined ? { signal: recoveryOptions.signal } : {}),
+      };
+      const activityResult = await notificationActivity.recoverOnce(passOptions);
+      recoveryOptions.signal?.throwIfAborted();
+      const webhookOutbox = await notifications.recoverOnce(passOptions);
       return { activity: activityResult, webhookOutbox };
     },
     start(scheduler) {

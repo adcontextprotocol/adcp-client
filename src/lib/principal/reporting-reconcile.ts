@@ -14,7 +14,12 @@
  */
 import type { InputHandler, TaskOptions, TaskResult } from '../core/ConversationTypes';
 import { CoverageInputError, ReportingSubscriptionError } from '../errors';
-import { loadReportingLedger, type ReportingLedger } from '../reporting/reconciliation';
+import {
+  isCursorSnapshotMismatch,
+  loadReportingLedger,
+  ReportingReconciliationError,
+  type ReportingLedger,
+} from '../reporting/reconciliation';
 import {
   groupOwedSubscriptionPeriodsV1,
   owedSubscriptionPeriodsV1,
@@ -37,6 +42,7 @@ import {
   type ReportingSubscriptionOfferingV1,
 } from '../reporting/subscriptions/selection';
 import type { ReportingSubscriptionState } from '../types/core.generated';
+import type { GetReportingStatusRequest } from '../types/tools.generated';
 import {
   applyReceiptPolicy,
   emptyReceiptReport,
@@ -461,7 +467,9 @@ function ledgerClient(client: ReportingReadClient) {
     getReportingStatus: async (params: unknown) => {
       if (!client.getReportingStatus) throw new ReadFailure('get_reporting_status', 'UNSUPPORTED_FEATURE', 'no method');
       const result = await client.getReportingStatus(params as Json);
-      if (!result.success || !result.data) {
+      const refusedWalkCursor =
+        !!(params as GetReportingStatusRequest).pagination?.cursor && isCursorSnapshotMismatch(result.data);
+      if (!refusedWalkCursor && (!result.success || !result.data)) {
         throw new ReadFailure('get_reporting_status', 'TASK_FAILED', `get_reporting_status failed: ${result.error}`);
       }
       return result.data as never;
@@ -691,7 +699,9 @@ function accountIssue(cause: NonNullable<ReconcileAccount['error']>, accountId: 
 function failure(error: unknown, fallbackTask: string): NonNullable<ReconcileAccount['error']> {
   if (error instanceof ReadFailure) return { task: error.task, code: error.code, message: error.message };
   if (error instanceof CoverageInputError) return { task: 'coverage', code: error.code, message: error.message };
-  return { task: fallbackTask, code: 'TASK_FAILED', message: error instanceof Error ? error.message : String(error) };
+  const code =
+    error instanceof ReportingReconciliationError && error.code === 'SNAPSHOT_CHANGED' ? error.code : 'TASK_FAILED';
+  return { task: fallbackTask, code, message: error instanceof Error ? error.message : String(error) };
 }
 
 /**

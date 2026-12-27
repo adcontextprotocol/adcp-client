@@ -31,11 +31,16 @@ import {
 import { canonicalReportingInstant, compareReportingInstants } from './instant';
 import { getRevisionMetadataFromStore, readRevisionRowsFromStore } from './revision-metadata';
 import { isReportingRowStoreError } from './row-storage-errors';
-import { reportingPeriodSchedule } from './schedule';
-import { isReportingLedgerErrorNamed } from './types';
+import { reportingDeliveryExpectedAt, reportingPeriodSchedule } from './schedule';
+import {
+  isReportingLedgerCapacityError,
+  isReportingLedgerErrorNamed,
+  REPORTING_LEDGER_CAPACITY_ERROR_CODE,
+} from './types';
 import type {
   ReportingConsumerMismatchEscalationV1,
   ReportingHealthV1,
+  ReportingLedgerCapacityError,
   ReportingLedgerConfigurationV1,
   ReportingLedgerAdjustmentSnapshotV1,
   ReportingLedgerConsumerStatementV1,
@@ -208,8 +213,10 @@ export function createReportingStatusHandler<TContext = unknown>(
       let snapshot = null;
       if (!snapshotId) {
         try {
-          snapshot = await store.createSnapshot(query);
+          snapshot = await store.createSnapshot(query, { signal: context.signal });
         } catch (error) {
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) return snapshotBusy(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -223,8 +230,12 @@ export function createReportingStatusHandler<TContext = unknown>(
       let page;
       if (view === 'periods' || view === 'revision') {
         try {
-          page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit);
+          page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit, {
+            signal: context.signal,
+          });
         } catch (error) {
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) return snapshotBusy(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -724,18 +735,18 @@ function reportingPageBounds(): ReportingPageBounds {
 
 /**
  * `pagination` as AdCP defines it: an object whose `max_results` is an integer within the schema's bounds
- * (the schema's default when absent) and whose `cursor` is a string. Anything else is a `VALIDATION_ERROR`, as
- * for any other schema-invalid field, so the same request behaves the same on every seller. (`pagination.limit`
- * is not an AdCP field.)
+ * (the schema's default when absent) and whose `cursor` is a string. Anything else is an `INVALID_REQUEST`, the
+ * code the framework's request validation gives any other schema-invalid field (#3674), so the same request behaves
+ * the same on every seller whether or not that validation runs. (`pagination.limit` is not an AdCP field.)
  */
 function reportingPagination(value: unknown): { pageSize: number; pagination: Record<string, unknown> } {
   const bounds = reportingPageBounds();
   if (value !== undefined && !isRecord(value)) {
-    throw new AdcpError('VALIDATION_ERROR', { message: 'pagination must be an object', field: 'pagination' });
+    throw new AdcpError('INVALID_REQUEST', { message: 'pagination must be an object', field: 'pagination' });
   }
   const pagination = value ?? {};
   if (pagination.cursor !== undefined && typeof pagination.cursor !== 'string') {
-    throw new AdcpError('VALIDATION_ERROR', {
+    throw new AdcpError('INVALID_REQUEST', {
       message: 'pagination.cursor must be a string',
       field: 'pagination.cursor',
     });
@@ -743,7 +754,7 @@ function reportingPagination(value: unknown): { pageSize: number; pagination: Re
   const size = pagination.max_results;
   if (size === undefined) return { pageSize: bounds.default, pagination };
   if (typeof size !== 'number' || !Number.isInteger(size) || size < bounds.minimum || size > bounds.maximum) {
-    throw new AdcpError('VALIDATION_ERROR', {
+    throw new AdcpError('INVALID_REQUEST', {
       message: `pagination.max_results must be an integer from ${bounds.minimum} to ${bounds.maximum}`,
       field: 'pagination.max_results',
       suggestion: `Send an integer from ${bounds.minimum} to ${bounds.maximum}, or omit it for the default of ${bounds.default}.`,
@@ -1608,7 +1619,11 @@ function nextObligationDue(
   if (first > last) return [];
   const periodStartAt = schedule.boundary(first);
   if (periodStartAt >= ownershipEnd) return [];
-  return [new Date(schedule.period(first).end + expectedOffset).toISOString()];
+  return [
+    new Date(
+      reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, schedule.period(first).end)
+    ).toISOString(),
+  ];
 }
 
 function reportingLedgerConfigurationOwnershipEnd(
@@ -1709,6 +1724,42 @@ function operationalUnavailable(view: ReportingLedgerSnapshotQueryV1['view']): G
     view,
     failure_kind: 'operational',
     errors: [{ code: 'HISTORY_UNAVAILABLE', message: 'Reporting history is temporarily unavailable.' }],
+  } as GetReportingStatusResponse;
+}
+
+function snapshotBusy(view: ReportingLedgerSnapshotQueryV1['view']): GetReportingStatusResponse {
+  return {
+    status: 'failed',
+    view,
+    failure_kind: 'operational',
+    errors: [
+      {
+        code: 'SERVICE_UNAVAILABLE',
+        message: 'Reporting status is busy. Retry shortly.',
+        recovery: 'transient',
+        retry_after: 5,
+      },
+    ],
+  } as GetReportingStatusResponse;
+}
+
+function capacityExceeded(
+  view: ReportingLedgerSnapshotQueryV1['view'],
+  error: ReportingLedgerCapacityError
+): GetReportingStatusResponse {
+  return {
+    status: 'failed',
+    view,
+    failure_kind: 'operational',
+    errors: [
+      {
+        code: REPORTING_LEDGER_CAPACITY_ERROR_CODE,
+        message: error.snapshotTooLarge
+          ? 'Reporting status is too large to read at once. Request a shorter period or a narrower scope.'
+          : 'Reporting status exceeds the supported read capacity.',
+        recovery: 'correctable',
+      },
+    ],
   } as GetReportingStatusResponse;
 }
 

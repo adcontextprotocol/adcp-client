@@ -23,6 +23,7 @@ const {
 } = require('../../dist/lib/reporting/source/index.js');
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform.js');
 const { getValidator } = require('../../dist/lib/validation/schema-loader.js');
+const { createReportingStatusHandler } = require('../../dist/lib/reporting/ledger/index.js');
 const { MemoryLedgerStore } = require('../helpers/memory-reporting-ledger-store.js');
 const { createTestPrincipalLifecycle } = require('../helpers/principal-runtime.js');
 const { canonicalize } = require('../../dist/lib/utils/jcs.js');
@@ -288,7 +289,7 @@ describe('ReliableReportingService', () => {
       accountId: 'account-a',
       definitionIds: [subday.report_definition_id],
     });
-    assert.equal(result.planned, 1);
+    assert.equal(result.planned, 2);
     assert.equal(result.claimed, 1);
     assert.equal(
       (await store.listObligations()).every(value => value.configurationId === subday.configurationId),
@@ -1170,6 +1171,42 @@ describe('ReliableReportingService', () => {
       },
     });
     assert.equal(unauthenticated.structuredContent.adcp_error.code, 'AUTH_MISSING');
+  });
+
+  test("hands a status read's cancel signal to the ledger store", async () => {
+    const { service, store } = serviceFixture();
+    const createSnapshot = store.createSnapshot.bind(store);
+    const received = [];
+    store.createSnapshot = async (query, options) => {
+      received.push(options?.signal);
+      return createSnapshot(query);
+    };
+    const server = createAdcpServerFromPlatform(
+      service.install({
+        capabilities: { specialisms: [], config: {} },
+        accounts: {
+          resolution: 'explicit',
+          resolve: async ref => ({ id: ref?.account_id ?? 'account-a', ctx_metadata: {} }),
+          upsert: async () => [],
+        },
+      }),
+      { name: 'reporting-cancel-test', version: '1.0.0', adcpVersion: '3.2.1' }
+    );
+    const request = new AbortController();
+
+    const status = await server.dispatchTestRequest(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'get_reporting_status',
+          arguments: { account: { account_id: 'account-a' }, view: 'summary' },
+        },
+      },
+      { authInfo: { clientId: 'buyer-a' }, signal: request.signal }
+    );
+
+    assert.equal(status.structuredContent.status, 'completed');
+    assert.deepEqual(received, [request.signal]);
   });
 
   test('refuses to advertise a configuration task without the native account handler', () => {
@@ -2644,6 +2681,151 @@ describe('ReliableReportingService', () => {
     };
     const ok = serviceFixture({ adapters: { fixture: wide } });
     assert.equal(ok.service.capabilities.offerings[0].schedule.period_duration, 'P2D');
+  });
+
+  test('deployment-wide planning keeps the next account continuous while a source spans a PT5M boundary', async () => {
+    const { service, store } = serviceFixture({ resolveCurrency: () => 'USD' });
+    const periodMilliseconds = 300_000;
+    const start = Date.now() - 60_000;
+    const period = { start: new Date(start).toISOString(), end: new Date(start + periodMilliseconds).toISOString() };
+    for (const id of ['account-a', 'account-b']) {
+      const installed = await service.installConfiguration(configuration(), { account: { id, ctx_metadata: {} } });
+      // Only A has an elapsed period to fetch. B needs its open period reserved before A's fetch returns.
+      const anchor = new Date(id === 'account-a' ? start - periodMilliseconds : start).toISOString();
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: anchor,
+        schedule: { anchor, periodMilliseconds, deliverySlaMilliseconds: 0, recoveryWindowMilliseconds: 86_400_000 },
+      });
+    }
+
+    const workers = [];
+    service.producer.runWorker = async options => {
+      workers.push(options.account_id);
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0 };
+    };
+    service.start({ intervalMilliseconds: 60_000, deploymentWide: true });
+    try {
+      for (let tick = 0; tick < 200 && !workers.length; tick += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      assert.deepEqual(workers, ['account-a']);
+      store.ledgerAsOf = new Date(start + periodMilliseconds + 1).toISOString();
+      const account = { account_id: 'account-b' };
+      const status = await createReportingStatusHandler(store)({ account, view: 'periods', period }, { account });
+      assert.equal(status.status, 'completed');
+      const obligations = await store.listObligations('account-b');
+      assert.equal(obligations.length, 1);
+      assert.equal(obligations[0].nextAttemptAt, period.end);
+    } finally {
+      await service.stop();
+    }
+    assert.deepEqual(workers, ['account-a'], 'shutdown leaves queued accounts for another pass');
+  });
+
+  test('deployment-wide planning keeps later closes readable while a worker is still publishing', async t => {
+    const start = Date.parse('2026-12-20T04:50:00Z');
+    const interval = 300_000;
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+    const { service, store } = serviceFixture({ resolveCurrency: () => 'USD' });
+    const account = { account_id: 'account-b' };
+    const install = async (id, duration, anchor, supersededAt) => {
+      const installed = await service.installConfiguration(configuration({ delivery_config_id: id }), {
+        account: { id: id === 'publisher' ? 'account-a' : account.account_id, ctx_metadata: {} },
+      });
+      const at = new Date(anchor).toISOString();
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: at,
+        supersededAt,
+        schedule: {
+          anchor: at,
+          periodMilliseconds: duration,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      });
+    };
+    await install('publisher', interval, start - interval);
+    await install('pacing', interval, start);
+    await install('ending', interval, start, new Date(start + interval + 1).toISOString());
+    await install('daily', 86_400_000, start + 2 * interval - 86_400_000);
+    const workers = [];
+    service.producer.runWorker = async options => {
+      workers.push(options.account_id);
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0 };
+    };
+    const tick = async () => {
+      t.mock.timers.tick(60_000);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    service.start({ deploymentWide: true, intervalMilliseconds: 60_000 });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(workers, ['account-a']);
+      const scans = t.mock.method(store, 'listObligations');
+      for (let minute = 0; minute < 6; minute++) await tick();
+      assert.equal(scans.mock.callCount(), 0);
+      const pending = [...store.obligations.values()].filter(
+        row => row.delivery_config_id === 'pacing' && row.periodOrdinal === 1
+      );
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].nextAttemptAt, new Date(start + 2 * interval).toISOString());
+      for (let minute = 6; minute < 11; minute++) await tick();
+      assert.equal(scans.mock.callCount(), 0);
+      store.ledgerAsOf = new Date().toISOString();
+      const period = { start: new Date(start).toISOString(), end: new Date(start + 2 * interval).toISOString() };
+      const status = await createReportingStatusHandler(store)({ account, view: 'periods', period }, { account });
+      assert.equal(status.status, 'completed');
+      const rows = await store.listObligations(account.account_id);
+      assert.deepEqual(
+        rows
+          .filter(row => row.delivery_config_id === 'pacing')
+          .map(row => row.periodOrdinal)
+          .sort(),
+        [0, 1, 2]
+      );
+      assert.deepEqual(
+        rows
+          .filter(row => row.delivery_config_id === 'ending')
+          .map(row => row.periodOrdinal)
+          .sort(),
+        [0, 1]
+      );
+      assert.equal(rows.filter(row => row.delivery_config_id === 'daily' && row.periodOrdinal === 0).length, 1);
+      assert.deepEqual(workers, ['account-a']);
+    } finally {
+      await service.stop();
+    }
+    const count = store.obligations.size;
+    for (let minute = 0; minute < 5; minute++) await tick();
+    assert.equal(store.obligations.size, count);
+    assert.deepEqual(workers, ['account-a']);
+  });
+
+  test('deployment-wide planning and execution failures stay scoped to their accounts', async t => {
+    const { service } = serviceFixture({ resolveCurrency: () => 'USD' });
+    for (const id of ['account-a', 'account-b', 'account-c']) {
+      await service.installConfiguration(configuration(), { account: { id, ctx_metadata: {} } });
+    }
+    const errors = [];
+    const workers = [];
+    service.producer.planObligations = async (_now, options) => {
+      if (options.account_id === 'account-b') throw new Error('B planning failed');
+      return [];
+    };
+    service.producer.runWorker = async options => {
+      workers.push(options.account_id);
+      if (options.account_id === 'account-a') throw new Error('A execution failed');
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0 };
+    };
+    t.after(() => service.stop());
+    service.start({ intervalMilliseconds: 60_000, deploymentWide: true, onError: error => errors.push(error.message) });
+    for (let tick = 0; tick < 200 && workers.length < 2; tick += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(errors, ['B planning failed', 'A execution failed']);
+    assert.deepEqual(workers, ['account-a', 'account-c']);
   });
 
   test('rotates tenants under the producer default cap, not only explicit budgets', async () => {

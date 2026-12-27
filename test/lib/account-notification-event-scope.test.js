@@ -79,7 +79,14 @@ function fixture(t, overrides = {}, formatted = false, calls = []) {
   return { server, calls, call };
 }
 
-function assertRejected(response, index = 0, field = 'notification_configs[0].event_types[0]') {
+// A schema-rejected event type is INVALID_REQUEST (#3674); the delete_missing
+// refusal it forces on sibling rows is a policy failure, so VALIDATION_ERROR.
+function assertRejected(
+  response,
+  index = 0,
+  field = 'notification_configs[0].event_types[0]',
+  code = 'INVALID_REQUEST'
+) {
   assert.notEqual(response.isError, true, JSON.stringify(response.structuredContent));
   const body = response.structuredContent;
   assert.equal(body.adcp_error, undefined);
@@ -88,7 +95,7 @@ function assertRejected(response, index = 0, field = 'notification_configs[0].ev
   if (row.account)
     assert.equal(row.status, undefined, 'failed settings updates must not invent an account lifecycle state');
   else assert.equal(row.status, 'rejected');
-  assert.equal(row.errors[0].code, 'VALIDATION_ERROR');
+  assert.equal(row.errors[0].code, code);
   assert.equal(row.errors[0].field, field);
   assert.equal(row.notification_configs, undefined, 'rejected subscriptions must not be echoed');
   assert.ok(!JSON.stringify(response).includes('write-only-secret'));
@@ -151,7 +158,7 @@ test('diagnostic limits preserve per-account failures beyond 100 invalid entries
     const row = response.structuredContent.accounts[index];
     assert.equal(row.brand.domain, invalid[index].brand.domain);
     assert.equal(row.action, 'failed');
-    assert.equal(row.errors[0].code, 'VALIDATION_ERROR');
+    assert.equal(row.errors[0].code, 'INVALID_REQUEST');
     assert.equal(row.errors[0].field, 'notification_configs[0].event_types[0]');
   }
   assert.equal(response.structuredContent.accounts[150].action, 'updated');
@@ -201,7 +208,7 @@ test('other malformed request fields keep strict request-level rejection', async
     await t.test(JSON.stringify(args.accounts), async t => {
       const { call, calls } = fixture(t);
       const response = await call(args);
-      assert.equal(response.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.equal(response.structuredContent.adcp_error.code, 'INVALID_REQUEST');
       assert.deepEqual(calls, []);
     });
   }
@@ -505,7 +512,7 @@ test('replacement rosters with invalid events refuse every row without deactivat
         })
       );
       assertRejected(response);
-      assertRejected(response, 1, 'delete_missing');
+      assertRejected(response, 1, 'delete_missing', 'VALIDATION_ERROR');
       assert.equal(handlerCalls, 0);
       assert.deepEqual([...active], ['invalid.example', 'valid.example', 'omitted.example']);
       assert.equal(response.structuredContent.dry_run === true, dryRun);
@@ -575,7 +582,7 @@ test('legacy response schemas keep opaque failure identities on the strict reque
           ]
         : [opaque, entry(['product.updated'], 'valid')];
       const response = await call(request(accounts, { adcp_version: '3.1', delete_missing: deleteMissing }));
-      assert.equal(response.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.equal(response.structuredContent.adcp_error.code, 'INVALID_REQUEST');
       assert.deepEqual(calls, []);
     });
   }
