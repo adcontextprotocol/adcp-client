@@ -79,9 +79,12 @@ const INTENDED = [
       tool === 'sync_plans' && place === '/plans[]/version' && before === 'as written' && now === 0,
   },
   {
-    name: 'why a plan failed is removed',
-    reason: '4.0 added `errors` to a plan, which 3.x does not define and 3.0 to 3.2 refuse.',
-    matches: ({ tool, place, now }) => tool === 'sync_plans' && place === '/plans[]/errors' && now === 'removed',
+    name: 'why a plan failed moves to the answer before 3.3',
+    reason: 'A 3.0 to 3.2 plan takes no `errors`, which 4.0 added. The answer does.',
+    matches: ({ tool, place, release, now }) =>
+      tool === 'sync_plans' &&
+      BEFORE_3_3.includes(release) &&
+      ((place === '/plans[]/errors' && now === 'removed') || (place === '/errors[]' && now?.field === 'plans[1]')),
   },
   {
     name: 'reporting coverage exemptions are removed before 3.3',

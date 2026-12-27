@@ -38,6 +38,16 @@ export interface VersionDrift {
   toVersion?: string;
 }
 
+/** A value of a request that the older release has no form for, so the request must not be sent. */
+export interface RequestRefusal {
+  /** Path of the field. */
+  path: string;
+  /** The field with its value, for the message: `webhook_url: null`. */
+  value: string;
+  /** What the caller can do instead. */
+  suggestion: string;
+}
+
 export interface VersionAdapter {
   /** AdCP tool name this adapter handles (snake_case, e.g. `create_media_buy`). */
   readonly toolName: string;
@@ -48,7 +58,7 @@ export interface VersionAdapter {
    * description. When no adaptation is needed the original params reference
    * is returned unchanged.
    */
-  adaptRequest?(params: unknown): { params: unknown; drift?: VersionDrift };
+  adaptRequest?(params: unknown): { params: unknown; drift?: VersionDrift; refused?: RequestRefusal[] };
 
   /** Compatibility fallback when no authoritative wire release was negotiated. */
   adaptUnnegotiatedRequest?(params: unknown): { params: unknown; drift?: VersionDrift };
@@ -71,4 +81,10 @@ export interface VersionAdapter {
    * this release cannot express.
    */
   downgradeResponse?(data: unknown): { data: unknown; drift?: VersionDrift };
+
+  /**
+   * Server side: paths of response fields this release doesn't declare but
+   * accepts, which the schema projection leaves in because the caller needs them.
+   */
+  readonly keepUndeclared?: RegExp;
 }

@@ -38,7 +38,7 @@ import {
   withAudienceList,
 } from './3.3/index';
 import { projectSchemaPayload, projectToolPayload, type ProjectionDrop } from './schema-projection';
-import type { VersionAdapter, VersionDrift } from './types';
+import type { RequestRefusal, VersionAdapter, VersionDrift } from './types';
 
 /**
  * How to convert a request whose account key uses fields the target release
@@ -80,9 +80,10 @@ export interface RequestTranslation<T = unknown> {
   /**
    * Fields of a mutating request the target release cannot express and whose
    * loss would change what the seller does. The caller must not send the
-   * request when this is non-empty.
+   * request when this is non-empty. An adapter that knows the field says what
+   * the caller can do instead.
    */
-  refusedFields: Array<{ path: string; introducedIn: string }>;
+  refusedFields: Array<{ path: string; introducedIn: string } & Partial<Omit<RequestRefusal, 'path'>>>;
 }
 
 export interface ResponseTranslation<T = unknown> {
@@ -401,6 +402,8 @@ export function convertRequestToRelease<T>(
     if (adapter?.adaptRequest) {
       const adapted = adapter.adaptRequest(current);
       current = adapted.params;
+      const introducedIn = adcpMinorLine(step.upper) ?? step.upper;
+      refusedFields.push(...(adapted.refused ?? []).map(refusal => ({ ...refusal, introducedIn })));
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
     current = renameStep(toolName, 'request', current, step, 'down', drifts, { singleAssetSlots });
@@ -526,6 +529,21 @@ export function convertRequestFromRelease<T>(
 }
 
 /**
+ * Put back the removed fields whose path matches `kept`. The projection copied
+ * every object it removed a field from, so `source` is not changed.
+ */
+function keepFields(projected: { value: unknown; dropped: ProjectionDrop[] }, source: unknown, kept: RegExp): void {
+  projected.dropped = projected.dropped.filter(drop => {
+    if (drop.kind !== 'field' || !kept.test(drop.path)) return true;
+    const keys = drop.path.split(/[.[\]]+/).filter(Boolean);
+    const field = keys.pop()!;
+    const holder = (root: unknown) => keys.reduce((node, key) => (node as Record<string, unknown>)[key], root);
+    (holder(projected.value) as Record<string, unknown>)[field] = (holder(source) as Record<string, unknown>)[field];
+    return false;
+  });
+}
+
+/**
  * Server side: convert a handler's response from the server's release
  * `fromVersion` down to the served release `toVersion`. Each step runs the
  * hand-written `downgradeResponse`, then removes and reports what the older
@@ -550,6 +568,7 @@ export function convertResponseToRelease<T>(
     }
     current = renameStep(toolName, 'response', current, step, 'down', drifts, { singleAssetSlots });
     const projected = projectToolPayload(toolName, 'sync', current, step.upper, step.lower);
+    if (adapter?.keepUndeclared) keepFields(projected, current, adapter.keepUndeclared);
     current = sealed.restore(projected.value);
     if (projected.renamed?.length) drifts.push(renamedDrift(toolName, projected.renamed, step.upper, step.lower));
     if (projected.dropped.length === 0) continue;
