@@ -53,6 +53,52 @@ function request(accountId, deliveryConfigIds) {
   return { accountId, deliveryConfigIds, deadline: new Date(Date.now() + 10_000) };
 }
 
+function obligation(configurationValue, suffix, periodOrdinal = 0) {
+  const start = new Date(
+    Date.parse(configurationValue.schedule.anchor) + periodOrdinal * configurationValue.schedule.periodMilliseconds
+  ).toISOString();
+  const end = new Date(Date.parse(start) + configurationValue.schedule.periodMilliseconds).toISOString();
+  return {
+    reporting_obligation_id: `${configurationValue.configurationId}-${suffix}`,
+    configurationId: configurationValue.configurationId,
+    account: configurationValue.account,
+    sourceScope: configurationValue.sourceScope,
+    delivery_config_id: configurationValue.delivery_config_id,
+    delivery_config_version: configurationValue.delivery_config_version,
+    periodOrdinal,
+    offeringId: configurationValue.offeringId,
+    report_definition_id: configurationValue.report_definition_id,
+    feedPurpose: configurationValue.feedPurpose,
+    requiredFinality: configurationValue.requiredFinality,
+    period: { start, end, sourceTimezone: configurationValue.sourceTimezone },
+    schedule: configurationValue.schedule,
+    scopeResolvedAt: end,
+    coverage: {
+      status: 'full',
+      evaluatedAt: end,
+      mediaBuyIds: configurationValue.mediaBuyIds,
+      fullyCoveredMediaBuyIds: configurationValue.mediaBuyIds,
+      partiallyCoveredMediaBuyIds: [],
+      unsupportedMediaBuyIds: [],
+      unknownMediaBuyIds: [],
+    },
+    requestedMetrics: configurationValue.requestedMetrics,
+    requestedDimensions: configurationValue.requestedDimensions,
+    constituents: configurationValue.constituents,
+    mediaBuyIds: configurationValue.mediaBuyIds,
+    sourceSettings: configurationValue.sourceSettings,
+    contract: configurationValue.contract,
+    expectedAt: end,
+    recoveryDeadlineAt: end,
+    publicationOffsets: [],
+    state: 'pending',
+    nextAttemptAt: end,
+    attemptCount: 0,
+    semanticFingerprint: `${configurationValue.semanticFingerprint}-${suffix}`,
+    createdAt: end,
+  };
+}
+
 function containsCompleteEffects(rows, effects) {
   if (!effects.records.length) return false;
   return effects.records.every(expected => {
@@ -394,5 +440,838 @@ describe('configuration scope on PostgreSQL', { skip: !DATABASE_URL && 'PostgreS
       }
     );
     assert.deepEqual(await store.listConfigurations(account), []);
+  });
+
+  test('retains a durable absent-family fence when the separate projection transaction fails', async () => {
+    const account = randomUUID();
+    const input = configuration(account, randomUUID());
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS app_route_acceptances (
+         projection_id TEXT PRIMARY KEY,
+         state TEXT NOT NULL,
+         fence_revision TEXT
+       )`
+    );
+    const accepted = await pool.connect();
+    let authorization;
+    try {
+      await accepted.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        accepted,
+        { accounts: [{ accountId: account, deliveryConfigIds: [input.delivery_config_id] }] },
+        async scope => {
+          await accepted.query(`INSERT INTO app_route_acceptances (projection_id, state) VALUES ($1, 'pending')`, [
+            'absent-projection',
+          ]);
+          const fence = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'absent-projection',
+            families: [{ deliveryConfigId: input.delivery_config_id }],
+          });
+          authorization = {
+            accountId: account,
+            projectionId: 'absent-projection',
+            fenceRevision: fence.fenceRevision,
+          };
+          await accepted.query('UPDATE app_route_acceptances SET fence_revision = $2 WHERE projection_id = $1', [
+            'absent-projection',
+            fence.fenceRevision,
+          ]);
+        }
+      );
+      await accepted.query('COMMIT');
+    } finally {
+      accepted.release();
+    }
+
+    const readback = await pool.connect();
+    try {
+      await readback.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        readback,
+        { accounts: [{ accountId: account, deliveryConfigIds: [input.delivery_config_id] }] },
+        async scope => {
+          const replay = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'absent-projection',
+            families: [{ deliveryConfigId: input.delivery_config_id }],
+          });
+          assert.equal(replay.inserted, false);
+          assert.equal(replay.fenceRevision, authorization.fenceRevision);
+        }
+      );
+      await readback.query('ROLLBACK');
+    } finally {
+      readback.release();
+    }
+
+    const conflict = await pool.connect();
+    try {
+      await conflict.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          conflict,
+          { accounts: [{ accountId: account, deliveryConfigIds: [input.delivery_config_id] }] },
+          scope =>
+            scope.recordPlanningProjection({
+              accountId: account,
+              projectionId: 'absent-projection',
+              families: [
+                {
+                  deliveryConfigId: input.delivery_config_id,
+                  expectedConfigurationId: randomUUID(),
+                },
+              ],
+            })
+        ),
+        error => error.code === 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT'
+      );
+      await conflict.query('ROLLBACK');
+    } finally {
+      conflict.release();
+    }
+
+    const failed = await pool.connect();
+    try {
+      await failed.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          failed,
+          { accounts: [{ accountId: account, deliveryConfigIds: [input.delivery_config_id] }] },
+          async scope => {
+            await failed.query(`SELECT projection_id FROM app_route_acceptances WHERE projection_id = $1 FOR UPDATE`, [
+              'absent-projection',
+            ]);
+            await scope.putConfiguration(input, authorization);
+            await failed.query(`UPDATE app_route_acceptances SET state = 'projected' WHERE projection_id = $1`, [
+              'absent-projection',
+            ]);
+            await scope.completePlanningProjection(authorization);
+            throw new Error('route projection failed');
+          }
+        ),
+        /route projection failed/
+      );
+      await failed.query('ROLLBACK');
+    } finally {
+      failed.release();
+    }
+    assert.deepEqual(
+      (await pool.query('SELECT state FROM app_route_acceptances WHERE projection_id = $1', ['absent-projection']))
+        .rows,
+      [{ state: 'pending' }]
+    );
+    assert.equal(
+      (
+        await pool.query('SELECT 1 FROM adcp_reporting_configuration_projection_fences WHERE projection_id = $1', [
+          'absent-projection',
+        ])
+      ).rowCount,
+      1
+    );
+    assert.deepEqual(await store.listConfigurations(account), []);
+
+    const projected = await pool.connect();
+    try {
+      await projected.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        projected,
+        { accounts: [{ accountId: account, deliveryConfigIds: [input.delivery_config_id] }] },
+        async scope => {
+          await projected.query(`SELECT projection_id FROM app_route_acceptances WHERE projection_id = $1 FOR UPDATE`, [
+            'absent-projection',
+          ]);
+          await scope.putConfiguration(input, authorization);
+          await projected.query(`UPDATE app_route_acceptances SET state = 'projected' WHERE projection_id = $1`, [
+            'absent-projection',
+          ]);
+          assert.equal((await scope.completePlanningProjection(authorization)).removed, true);
+        }
+      );
+      await projected.query('COMMIT');
+    } finally {
+      projected.release();
+    }
+    assert.deepEqual(
+      (await pool.query('SELECT state FROM app_route_acceptances WHERE projection_id = $1', ['absent-projection']))
+        .rows,
+      [{ state: 'projected' }]
+    );
+    assert.equal((await store.putObligation(obligation(input, 'after-projection'))).inserted, true);
+  });
+
+  test('keeps a family paused across a successor until every pending projection completes', async () => {
+    const account = randomUUID();
+    const predecessor = configuration(account, randomUUID(), randomUUID());
+    await store.putConfiguration(predecessor);
+    const existing = obligation(predecessor, 'existing');
+    await store.putObligation(existing);
+    const transaction = await pool.connect();
+    let first;
+    let second;
+    try {
+      await transaction.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        transaction,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        async scope => {
+          first = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'successor-first',
+            families: [
+              {
+                deliveryConfigId: predecessor.delivery_config_id,
+                expectedConfigurationId: predecessor.configurationId,
+                expectedPlanningEnd: null,
+              },
+            ],
+          });
+          second = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'successor-second',
+            families: [
+              {
+                deliveryConfigId: predecessor.delivery_config_id,
+                expectedConfigurationId: predecessor.configurationId,
+              },
+            ],
+          });
+        }
+      );
+      await transaction.query('COMMIT');
+    } finally {
+      transaction.release();
+    }
+    const successor = {
+      ...predecessor,
+      configurationId: randomUUID(),
+      delivery_config_version: 2,
+      installedAt: '2026-12-21T00:00:00.000Z',
+      semanticFingerprint: randomUUID(),
+    };
+    const projection = await pool.connect();
+    try {
+      await projection.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        projection,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        async scope => {
+          const authorization = {
+            accountId: account,
+            projectionId: 'successor-first',
+            fenceRevision: first.fenceRevision,
+          };
+          await scope.putConfiguration(successor, authorization);
+          await scope.completePlanningProjection(authorization);
+        }
+      );
+      await projection.query('COMMIT');
+    } finally {
+      projection.release();
+    }
+    assert.equal((await store.putObligation(existing)).inserted, false);
+    await assert.rejects(store.putObligation(obligation(successor, 'blocked', 1)), {
+      name: 'ReportingLedgerPlanningEndedError',
+    });
+    const completion = await pool.connect();
+    try {
+      await completion.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        completion,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        scope =>
+          scope.completePlanningProjection({
+            accountId: account,
+            projectionId: 'successor-second',
+            fenceRevision: second.fenceRevision,
+          })
+      );
+      await completion.query('COMMIT');
+    } finally {
+      completion.release();
+    }
+    assert.equal((await store.putObligation(obligation(successor, 'resumed', 1))).inserted, true);
+  });
+
+  test('tightens a finite predecessor only under the projection generation and cap fences', async () => {
+    const account = randomUUID();
+    const predecessor = configuration(account, randomUUID(), randomUUID());
+    const successor = {
+      ...predecessor,
+      configurationId: randomUUID(),
+      delivery_config_version: 2,
+      installedAt: '2026-12-23T00:00:00.000Z',
+      semanticFingerprint: randomUUID(),
+    };
+    await store.putConfiguration(predecessor);
+    await store.putConfiguration(successor);
+    const accepted = await pool.connect();
+    let authorization;
+    try {
+      await accepted.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        accepted,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        async scope => {
+          const fence = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'predecessor-tightening',
+            families: [
+              {
+                deliveryConfigId: predecessor.delivery_config_id,
+                expectedConfigurationId: successor.configurationId,
+              },
+            ],
+          });
+          authorization = {
+            accountId: account,
+            projectionId: 'predecessor-tightening',
+            fenceRevision: fence.fenceRevision,
+          };
+        }
+      );
+      await accepted.query('COMMIT');
+    } finally {
+      accepted.release();
+    }
+    const projected = await pool.connect();
+    try {
+      await projected.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        projected,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        async scope => {
+          const first = await scope.tightenConfigurationPlanning({
+            ...authorization,
+            configurationId: predecessor.configurationId,
+            expectedFamilyConfigurationId: successor.configurationId,
+            expectedPlanningEnd: null,
+            planningEnd: '2026-12-22T00:00:00.000Z',
+          });
+          assert.equal(first.outcome, 'recorded');
+          const locked = (await scope.listConfigurations(account)).find(
+            record => record.configuration_id === predecessor.configurationId
+          );
+          assert.equal(locked.planning_end, '2026-12-22T00:00:00.000Z');
+          const retry = await scope.tightenConfigurationPlanning({
+            ...authorization,
+            configurationId: predecessor.configurationId,
+            expectedFamilyConfigurationId: successor.configurationId,
+            expectedPlanningEnd: locked.planning_end,
+            planningEnd: '2026-12-22T00:00:00.000Z',
+          });
+          assert.equal(retry.outcome, 'unchanged');
+          const second = await scope.tightenConfigurationPlanning({
+            ...authorization,
+            configurationId: predecessor.configurationId,
+            expectedFamilyConfigurationId: successor.configurationId,
+            expectedPlanningEnd: '2026-12-22T00:00:00.000Z',
+            planningEnd: '2026-12-21T00:00:00.000Z',
+          });
+          assert.equal(second.configuration.planningEnd, '2026-12-21T00:00:00.000Z');
+          await scope.completePlanningProjection(authorization);
+        }
+      );
+      await projected.query('COMMIT');
+    } finally {
+      projected.release();
+    }
+  });
+
+  test('refuses a rounded projection cap when imported storage retains greater precision', async () => {
+    const account = randomUUID();
+    const predecessor = configuration(account, randomUUID(), randomUUID());
+    await store.putConfiguration(predecessor);
+    await pool.query(
+      `UPDATE adcp_reporting_configurations
+          SET planning_end = $2::text::timestamptz,
+              data = jsonb_set(data, '{planningEnd}', to_jsonb($2::text), true)
+        WHERE configuration_id = $1`,
+      [predecessor.configurationId, '2026-12-21T00:00:00.123456Z']
+    );
+    let authorization;
+    const accepted = await pool.connect();
+    try {
+      await accepted.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        accepted,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        async scope => {
+          const fence = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'microsecond-cap-import',
+            families: [
+              {
+                deliveryConfigId: predecessor.delivery_config_id,
+                expectedConfigurationId: predecessor.configurationId,
+                expectedPlanningEnd: '2026-12-21T00:00:00.123Z',
+              },
+            ],
+          });
+          authorization = {
+            accountId: account,
+            projectionId: 'microsecond-cap-import',
+            fenceRevision: fence.fenceRevision,
+          };
+        }
+      );
+      await accepted.query('COMMIT');
+    } finally {
+      accepted.release();
+    }
+    const successor = {
+      ...predecessor,
+      configurationId: randomUUID(),
+      delivery_config_version: 2,
+      installedAt: '2026-12-22T00:00:00.000Z',
+      semanticFingerprint: randomUUID(),
+    };
+    const projected = await pool.connect();
+    try {
+      await projected.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          projected,
+          { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+          scope => scope.putConfiguration(successor, authorization)
+        ),
+        /planning end storage is inconsistent/
+      );
+      await projected.query('ROLLBACK');
+    } finally {
+      projected.release();
+    }
+    assert.deepEqual(await store.listConfigurations(account), [
+      { ...predecessor, planningEnd: '2026-12-21T00:00:00.123456Z' },
+    ]);
+  });
+
+  test('serializes projection records and preserves mixed-case replay identity', async () => {
+    const account = randomUUID();
+    const families = ['family-a', 'Family-B'];
+    const conflict = await pool.connect();
+    try {
+      await conflict.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          conflict,
+          { accounts: [{ accountId: account, deliveryConfigIds: families }] },
+          async scope => {
+            const mutable = {
+              accountId: account,
+              projectionId: 'concurrent-family-projection',
+              families: [{ deliveryConfigId: families[0] }],
+            };
+            const first = scope.recordPlanningProjection(mutable);
+            mutable.families[0].deliveryConfigId = families[1];
+            const second = scope.recordPlanningProjection({
+              accountId: account,
+              projectionId: 'concurrent-family-projection',
+              families: [{ deliveryConfigId: families[1] }],
+            });
+            await Promise.all([first, second]);
+          }
+        ),
+        error => error.code === 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT'
+      );
+      await conflict.query('ROLLBACK');
+    } finally {
+      conflict.release();
+    }
+    assert.equal(
+      (
+        await pool.query(
+          'SELECT 1 FROM adcp_reporting_configuration_projection_fences WHERE account_id = $1 AND projection_id = $2',
+          [account, 'concurrent-family-projection']
+        )
+      ).rowCount,
+      0
+    );
+
+    const recorded = await pool.connect();
+    let authorization;
+    try {
+      await recorded.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        recorded,
+        { accounts: [{ accountId: account, deliveryConfigIds: families }] },
+        async scope => {
+          const first = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'mixed-case-projection',
+            families: families.map(deliveryConfigId => ({ deliveryConfigId })),
+          });
+          const replay = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'mixed-case-projection',
+            families: [...families].reverse().map(deliveryConfigId => ({ deliveryConfigId })),
+          });
+          assert.equal(replay.inserted, false);
+          assert.equal(replay.fenceRevision, first.fenceRevision);
+          authorization = {
+            accountId: account,
+            projectionId: 'mixed-case-projection',
+            fenceRevision: first.fenceRevision,
+          };
+        }
+      );
+      await recorded.query('COMMIT');
+    } finally {
+      recorded.release();
+    }
+
+    const dropped = await pool.connect();
+    try {
+      await dropped.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          dropped,
+          { accounts: [{ accountId: account, deliveryConfigIds: families }] },
+          async scope => {
+            void scope.completePlanningProjection(authorization);
+          }
+        ),
+        /completion result was not observed/
+      );
+      await dropped.query('ROLLBACK');
+    } finally {
+      dropped.release();
+    }
+    assert.equal(
+      (
+        await pool.query(
+          'SELECT 1 FROM adcp_reporting_configuration_projection_fences WHERE account_id = $1 AND projection_id = $2',
+          [account, 'mixed-case-projection']
+        )
+      ).rowCount,
+      2
+    );
+
+    const caught = await pool.connect();
+    try {
+      await caught.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          caught,
+          { accounts: [{ accountId: account, deliveryConfigIds: families }] },
+          async scope => {
+            await scope
+              .completePlanningProjection({ ...authorization, fenceRevision: `sha256:${'0'.repeat(64)}` })
+              .catch(() => undefined);
+          }
+        ),
+        error => error.code === 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT'
+      );
+      await caught.query('ROLLBACK');
+    } finally {
+      caught.release();
+    }
+
+    const detached = await pool.connect();
+    try {
+      await detached.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          detached,
+          { accounts: [{ accountId: account, deliveryConfigIds: families }] },
+          async scope => {
+            void scope.completePlanningProjection(authorization).catch(() => undefined);
+          }
+        ),
+        /completion result was not observed/
+      );
+      await detached.query('ROLLBACK');
+    } finally {
+      detached.release();
+    }
+
+    const completed = await pool.connect();
+    try {
+      await completed.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        completed,
+        { accounts: [{ accountId: account, deliveryConfigIds: families }] },
+        async scope => {
+          assert.equal((await scope.completePlanningProjection(authorization)).removed, true);
+        }
+      );
+      await completed.query('COMMIT');
+    } finally {
+      completed.release();
+    }
+
+    const missing = await pool.connect();
+    try {
+      await missing.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          missing,
+          { accounts: [{ accountId: account, deliveryConfigIds: families }] },
+          scope => scope.completePlanningProjection(authorization)
+        ),
+        error => error.code === 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT'
+      );
+      await missing.query('ROLLBACK');
+    } finally {
+      missing.release();
+    }
+  });
+
+  test('detaches ordinary obligation identity before waiting for its account lock', async () => {
+    const account = randomUUID();
+    const first = configuration(account, randomUUID(), randomUUID());
+    const second = configuration(account, randomUUID(), randomUUID());
+    await store.putConfiguration(first);
+    await store.putConfiguration(second);
+    const accepted = await pool.connect();
+    try {
+      await accepted.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        accepted,
+        { accounts: [{ accountId: account, deliveryConfigIds: [second.delivery_config_id] }] },
+        async scope => {
+          await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'mutable-obligation-projection',
+            families: [{ deliveryConfigId: second.delivery_config_id }],
+          });
+        }
+      );
+      await accepted.query('COMMIT');
+    } finally {
+      accepted.release();
+    }
+    const blocker = await pool.connect();
+    const mutable = obligation(first, 'mutable');
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account}`,
+      ]);
+      const insertion = store.putObligation(mutable);
+      mutable.configurationId = second.configurationId;
+      mutable.delivery_config_id = second.delivery_config_id;
+      mutable.reporting_obligation_id = `${second.configurationId}-mutable`;
+      mutable.semanticFingerprint = second.semanticFingerprint;
+      await blocker.query('ROLLBACK');
+      assert.equal((await insertion).inserted, true);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+    assert.equal(
+      (
+        await store.findObligationByOrdinal({
+          account_id: account,
+          configurationId: first.configurationId,
+          periodOrdinal: 0,
+        })
+      ).configurationId,
+      first.configurationId
+    );
+    assert.equal(
+      await store.findObligationByOrdinal({
+        account_id: account,
+        configurationId: second.configurationId,
+        periodOrdinal: 0,
+      }),
+      null
+    );
+  });
+
+  test('requires a fresh caller snapshot and rejects overlapping scopes on one client', async () => {
+    const account = randomUUID();
+    const family = randomUUID();
+    const repeatable = await pool.connect();
+    try {
+      await repeatable.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          repeatable,
+          { accounts: [{ accountId: account, deliveryConfigIds: [family] }] },
+          async () => undefined
+        ),
+        /READ COMMITTED/
+      );
+      await repeatable.query('ROLLBACK');
+    } finally {
+      repeatable.release();
+    }
+
+    const client = await pool.connect();
+    const entered = deferred();
+    const release = deferred();
+    try {
+      await client.query('BEGIN');
+      const first = store.withCallerConfigurationTransaction(
+        client,
+        { accounts: [{ accountId: account, deliveryConfigIds: [family] }] },
+        async () => {
+          entered.resolve();
+          await release.promise;
+        }
+      );
+      await entered.promise;
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          client,
+          { accounts: [{ accountId: account, deliveryConfigIds: [family] }] },
+          async () => undefined
+        ),
+        /Overlapping reporting configuration scopes/
+      );
+      release.resolve();
+      await first;
+      await client.query('ROLLBACK');
+    } finally {
+      release.resolve();
+      client.release();
+    }
+  });
+
+  test('rechecks a waited generation and rejects backdated projected successors', async () => {
+    const account = randomUUID();
+    const predecessor = configuration(account, randomUUID(), randomUUID());
+    await store.putConfiguration(predecessor);
+    const accepted = await pool.connect();
+    let authorization;
+    try {
+      await accepted.query('BEGIN');
+      await store.withCallerConfigurationTransaction(
+        accepted,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        async scope => {
+          const fence = await scope.recordPlanningProjection({
+            accountId: account,
+            projectionId: 'waited-generation',
+            families: [
+              {
+                deliveryConfigId: predecessor.delivery_config_id,
+                expectedConfigurationId: predecessor.configurationId,
+              },
+            ],
+          });
+          authorization = {
+            accountId: account,
+            projectionId: 'waited-generation',
+            fenceRevision: fence.fenceRevision,
+          };
+        }
+      );
+      await accepted.query('COMMIT');
+    } finally {
+      accepted.release();
+    }
+
+    const backdated = {
+      ...predecessor,
+      configurationId: randomUUID(),
+      delivery_config_version: 2,
+      installedAt: '2026-12-19T00:00:00.000Z',
+      semanticFingerprint: randomUUID(),
+    };
+    const projected = await pool.connect();
+    try {
+      await projected.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          projected,
+          { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+          scope => scope.putConfiguration(backdated, authorization)
+        ),
+        /cannot regress/
+      );
+      await projected.query('ROLLBACK');
+    } finally {
+      projected.release();
+    }
+
+    await pool.query(
+      `INSERT INTO adcp_reporting_configurations
+         (configuration_id, account_id, delivery_config_id, delivery_config_version,
+          semantic_fingerprint, data, created_at, history_start, planning_end, subscription_key)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), NULL, NULL, '')`,
+      [
+        backdated.configurationId,
+        account,
+        backdated.delivery_config_id,
+        backdated.delivery_config_version,
+        backdated.semanticFingerprint,
+        JSON.stringify(backdated),
+      ]
+    );
+    const skewed = await pool.connect();
+    try {
+      await skewed.query('BEGIN');
+      await assert.rejects(
+        store.withCallerConfigurationTransaction(
+          skewed,
+          { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+          scope =>
+            scope.endConfigurationPlanning({
+              ...authorization,
+              configurationId: predecessor.configurationId,
+              planningEnd: '2026-12-20T00:00:00.000Z',
+            })
+        ),
+        error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+      );
+      await skewed.query('ROLLBACK');
+    } finally {
+      skewed.release();
+    }
+    await pool.query('DELETE FROM adcp_reporting_configurations WHERE configuration_id = $1', [
+      backdated.configurationId,
+    ]);
+
+    const successor = {
+      ...predecessor,
+      configurationId: randomUUID(),
+      delivery_config_version: 2,
+      installedAt: '2026-12-21T00:00:00.000Z',
+      semanticFingerprint: randomUUID(),
+    };
+    const holder = await pool.connect();
+    const waiting = await pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account}`,
+      ]);
+      await holder.query(
+        `INSERT INTO adcp_reporting_configurations
+           (configuration_id, account_id, delivery_config_id, delivery_config_version,
+            semantic_fingerprint, data, created_at, history_start, planning_end, subscription_key)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, clock_timestamp(), NULL, NULL, '')`,
+        [
+          successor.configurationId,
+          account,
+          successor.delivery_config_id,
+          successor.delivery_config_version,
+          successor.semanticFingerprint,
+          JSON.stringify(successor),
+        ]
+      );
+      await waiting.query('BEGIN');
+      const operation = store.withCallerConfigurationTransaction(
+        waiting,
+        { accounts: [{ accountId: account, deliveryConfigIds: [predecessor.delivery_config_id] }] },
+        scope =>
+          scope.endConfigurationPlanning({
+            ...authorization,
+            configurationId: predecessor.configurationId,
+            planningEnd: '2026-12-21T00:00:00.000Z',
+          })
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      await holder.query('COMMIT');
+      await assert.rejects(operation, error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED');
+      await waiting.query('ROLLBACK');
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await waiting.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+      waiting.release();
+    }
   });
 });

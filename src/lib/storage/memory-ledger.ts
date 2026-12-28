@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import {
   assertReportingLedgerHistoryDoesNotOverlap,
   evaluateReportingLedgerCoverageV1,
+  isReportingLedgerOwedSetV1,
   mergeReportingLedgerOwedSetV1,
   reportingLedgerConfigurationPlanningEnd,
   reportingLedgerCoverageClosedV1,
@@ -39,8 +40,12 @@ import {
   ReportingConsumerStatusConflictError,
   ReportingConfigurationGenerationChangedError,
   ReportingConfigurationPlanningEndConflictError,
+  ReportingConfigurationPlanningProjectionConflictError,
   ReportingLedgerPlanningEndedError,
   ReportingLedgerSnapshotUnavailableError,
+  type ReportingConfigurationPlanningEndAmendmentV1,
+  type ReportingConfigurationPlanningProjectionAuthorizationV1,
+  type ReportingConfigurationPlanningProjectionV1,
   type ReportingLedgerStore,
 } from '../reporting/ledger/types';
 import { canonicalJsonV1, ReportingInstantV1Schema } from '../reporting/source/manifest';
@@ -67,6 +72,10 @@ function sha(value: unknown): string {
   return createHash('sha256').update(canonicalJsonV1(value)).digest('hex');
 }
 
+function compareIdentifiers(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
 function clone<T>(value: T): T {
   return structuredClone(value);
 }
@@ -79,6 +88,10 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
   readonly issueEvents = new Map<string, MemoryIssueEvent>();
   private issueEventSeq = 0;
   readonly configurations = new Map<string, Row>();
+  readonly configurationPlanningProjections = new Map<
+    string,
+    ReportingConfigurationPlanningProjectionV1 & { fenceRevision: string }
+  >();
   readonly obligations = new Map<string, Row>();
   readonly revisions = new Map<string, Row>();
   readonly adjustments = new Map<string, Row>();
@@ -209,6 +222,135 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     return { outcome: 'recorded' as const, configuration: clone(configuration) };
   }
 
+  async tightenConfigurationPlanning(input: ReportingConfigurationPlanningEndAmendmentV1) {
+    const stored = this.configurations.get(input.configurationId);
+    if (!stored || stored.account.account_id !== input.account_id || reportingLedgerSubscriptionKeyV1(stored) !== '') {
+      throw new ReportingConfigurationGenerationChangedError({
+        accountId: input.account_id,
+        configurationId: input.configurationId,
+      });
+    }
+    const configurations = [...this.configurations.values()].filter(
+      value =>
+        value.account.account_id === stored.account.account_id &&
+        value.delivery_config_id === stored.delivery_config_id &&
+        reportingLedgerSubscriptionKeyV1(value) === ''
+    );
+    const current = configurations
+      .sort(
+        (left, right) =>
+          left.delivery_config_version - right.delivery_config_version ||
+          compareIdentifiers(left.configurationId, right.configurationId)
+      )
+      .at(-1);
+    if (current?.configurationId !== input.expectedFamilyConfigurationId) {
+      throw new ReportingConfigurationGenerationChangedError({
+        accountId: input.account_id,
+        configurationId: input.configurationId,
+      });
+    }
+    const planningEnd = new Date(ReportingInstantV1Schema.parse(input.planningEnd)).toISOString();
+    const expectedPlanningEnd =
+      input.expectedPlanningEnd === null
+        ? null
+        : new Date(ReportingInstantV1Schema.parse(input.expectedPlanningEnd)).toISOString();
+    if ((stored.planningEnd ?? null) !== expectedPlanningEnd) {
+      throw new ReportingConfigurationPlanningEndConflictError({
+        accountId: input.account_id,
+        configurationId: input.configurationId,
+      });
+    }
+    const schedule = reportingPeriodSchedule(stored);
+    const planningEndOrdinal = schedule.ceil(Date.parse(planningEnd));
+    const firstOwnedOrdinal =
+      stored.historyStartOrdinal ??
+      Math.max(0, schedule.ceil(Math.max(Date.parse(stored.schedule.anchor), Date.parse(stored.installedAt))));
+    if (schedule.boundary(planningEndOrdinal) !== Date.parse(planningEnd)) {
+      throw new RangeError('Reporting planningEnd must match a frozen schedule boundary');
+    }
+    if (planningEndOrdinal < firstOwnedOrdinal) throw new RangeError('Reporting planningEnd precedes owned coverage');
+    if (Date.parse(planningEnd) > reportingLedgerConfigurationPlanningEnd(stored, configurations)) {
+      throw new ReportingConfigurationPlanningEndConflictError({
+        accountId: input.account_id,
+        configurationId: input.configurationId,
+      });
+    }
+    if (stored.planningEnd === planningEnd) return { outcome: 'unchanged' as const, configuration: clone(stored) };
+    if (stored.planningEnd !== undefined && Date.parse(planningEnd) >= Date.parse(stored.planningEnd)) {
+      throw new ReportingConfigurationPlanningEndConflictError({
+        accountId: input.account_id,
+        configurationId: input.configurationId,
+      });
+    }
+    const configuration = { ...stored, planningEnd };
+    this.configurations.set(input.configurationId, clone(configuration));
+    return { outcome: 'recorded' as const, configuration: clone(configuration) };
+  }
+
+  async recordConfigurationPlanningProjection(input: ReportingConfigurationPlanningProjectionV1) {
+    if (!Array.isArray(input.families) || !input.families.length) {
+      throw new TypeError('Reporting planning projection requires a nonempty family set');
+    }
+    const families = input.families
+      .map(family => ({
+        deliveryConfigId: family.deliveryConfigId,
+        ...(family.expectedConfigurationId === undefined
+          ? {}
+          : { expectedConfigurationId: family.expectedConfigurationId }),
+        ...(Object.hasOwn(family, 'expectedPlanningEnd')
+          ? {
+              expectedPlanningEnd:
+                typeof family.expectedPlanningEnd === 'string'
+                  ? new Date(ReportingInstantV1Schema.parse(family.expectedPlanningEnd)).toISOString()
+                  : family.expectedPlanningEnd,
+            }
+          : {}),
+      }))
+      .sort((left, right) => compareIdentifiers(left.deliveryConfigId, right.deliveryConfigId));
+    if (new Set(families.map(family => family.deliveryConfigId)).size !== families.length) {
+      throw new TypeError('Reporting planning projection families must be distinct');
+    }
+    const fenceRevision = `sha256:${createHash('sha256')
+      .update(canonicalJsonV1([input.account_id, input.projectionId, families]))
+      .digest('hex')}`;
+    const normalized = { ...input, families, fenceRevision };
+    const key = JSON.stringify([input.account_id, input.projectionId]);
+    const existing = this.configurationPlanningProjections.get(key);
+    if (existing) {
+      if (canonicalJsonV1(existing) !== canonicalJsonV1(normalized)) {
+        throw new ReportingConfigurationPlanningProjectionConflictError({
+          accountId: input.account_id,
+          deliveryConfigId: families[0]!.deliveryConfigId,
+          projectionId: input.projectionId,
+        });
+      }
+      return { inserted: false, fenceRevision };
+    }
+    this.configurationPlanningProjections.set(key, clone(normalized));
+    return { inserted: true, fenceRevision };
+  }
+
+  async completeConfigurationPlanningProjection(input: ReportingConfigurationPlanningProjectionAuthorizationV1) {
+    const key = JSON.stringify([input.account_id, input.projectionId]);
+    const existing = this.configurationPlanningProjections.get(key);
+    if (!existing) {
+      throw new ReportingConfigurationPlanningProjectionConflictError({
+        accountId: input.account_id,
+        deliveryConfigId: 'absent',
+        projectionId: input.projectionId,
+      });
+    }
+    if (existing.fenceRevision !== input.fenceRevision) {
+      throw new ReportingConfigurationPlanningProjectionConflictError({
+        accountId: input.account_id,
+        deliveryConfigId: existing.families[0]!.deliveryConfigId,
+        projectionId: input.projectionId,
+      });
+    }
+    this.configurationPlanningProjections.delete(key);
+    return { removed: true as const };
+  }
+
   async recordOwedSetProgress({ configurationId, account_id, ...progress }: Row): Promise<Row> {
     const stored = this.configurations.get(configurationId);
     if (!stored || stored.account.account_id !== account_id || !stored.subscription) {
@@ -250,8 +392,31 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     if (existing && existing.semanticFingerprint !== value.semanticFingerprint) throw new Error('immutable conflict');
     if (existing) return { inserted: false, value: clone(existing) };
     const configuration = this.configurations.get(value.configurationId);
-    if (configuration?.planningEnd && Date.parse(value.period.start) >= Date.parse(configuration.planningEnd)) {
+    if (!configuration) throw new ReportingLedgerPlanningEndedError();
+    if (
+      value.account.account_id !== configuration.account.account_id ||
+      value.delivery_config_id !== configuration.delivery_config_id ||
+      value.delivery_config_version !== configuration.delivery_config_version
+    ) {
       throw new ReportingLedgerPlanningEndedError();
+    }
+    if (!isReportingLedgerOwedSetV1(configuration)) {
+      const pending = [...this.configurationPlanningProjections.values()].some(
+        projection =>
+          projection.account_id === configuration.account.account_id &&
+          projection.families.some(family => family.deliveryConfigId === configuration.delivery_config_id)
+      );
+      const configurations = [...this.configurations.values()];
+      const ownedStart = Date.parse(
+        configuration.historyStart ??
+          new Date(
+            Math.max(Date.parse(configuration.schedule.anchor), Date.parse(configuration.installedAt))
+          ).toISOString()
+      );
+      const planningEnd = reportingLedgerConfigurationPlanningEnd(configuration, configurations);
+      if (pending || Date.parse(value.period.start) < ownedStart || Date.parse(value.period.start) >= planningEnd) {
+        throw new ReportingLedgerPlanningEndedError();
+      }
     }
     if (!existing) this.obligations.set(value.reporting_obligation_id, clone(value));
     return { inserted: !existing, value: clone(existing ?? value) };

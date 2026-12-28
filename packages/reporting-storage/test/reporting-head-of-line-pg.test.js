@@ -88,6 +88,7 @@ describe('reporting retention and sweep head-of-line blocking', { skip }, () => 
     await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
     pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
     await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await pool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
     const filesystem = ledger.createFilesystemReportingRowObjectProviderV1({ roots: { rows: root } });
     // Deletes of the keys in `failingKeys` fail, as a permanent provider error would.
@@ -549,6 +550,7 @@ describe('account change feed ordering', { skip }, () => {
     await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
     pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
     await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await pool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
     store = new ledger.PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true, changeFeed: true });
   });

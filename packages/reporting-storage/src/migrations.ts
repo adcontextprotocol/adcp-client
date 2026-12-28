@@ -21,6 +21,7 @@ import { REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION, REPORTING_OBJECT_WRITE_MIGR
 import {
   REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
   REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
+  REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
   REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
@@ -227,6 +228,12 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
     'reporting_configuration_planning_end',
     'Trusted exclusive planning bounds for exact reporting configuration generations. Adding and validating the constraint holds table locks for the migration transaction.',
     [REPORTING_CONFIGURATION_PLANNING_END_MIGRATION]
+  ),
+  migration(
+    '0019',
+    'reporting_configuration_projection_fences',
+    'Durable family planning pauses for accepted local projections. Additive; retire ordinary planners that do not enforce projection fences before activating the capability.',
+    [REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION]
   ),
 ]);
 

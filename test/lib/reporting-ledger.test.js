@@ -158,19 +158,21 @@ test('reserves every fifth claim for overdue history across single-iteration wor
   });
   const now = new Date('2026-12-15T12:00:00.000Z');
   const base = healthObligation();
-  await store.putObligation({
+  const history = {
     ...base,
     reporting_obligation_id: 'obligation-starved-history',
     history: true,
     semanticFingerprint: 'sha256:starved-history',
-  });
+  };
+  store.obligations.set(history.reporting_obligation_id, history);
   for (let index = 0; index < 5; index += 1) {
-    await store.putObligation({
+    const obligation = {
       ...base,
       reporting_obligation_id: `obligation-continuous-live-${index}`,
       periodOrdinal: index + 1,
       semanticFingerprint: `sha256:continuous-live-${index}`,
-    });
+    };
+    store.obligations.set(obligation.reporting_obligation_id, obligation);
   }
 
   for (let pass = 0; pass < 5; pass += 1) {
@@ -178,8 +180,8 @@ test('reserves every fifth claim for overdue history across single-iteration wor
     assert.equal(result.claimed, 1);
   }
 
-  const history = await store.getObligation('obligation-starved-history');
-  assert.equal(history.state, 'terminal', 'the reserved claim must drain history despite continuing live work');
+  const retainedHistory = await store.getObligation('obligation-starved-history');
+  assert.equal(retainedHistory.state, 'terminal', 'the reserved claim must drain history despite continuing live work');
   assert.equal(
     (await store.listObligations()).filter(obligation => !obligation.history && obligation.state === 'pending').length,
     1,
@@ -1467,6 +1469,26 @@ describe('seller reporting ledger', () => {
       sourceSettings: request.sourceSettings,
       contract: request.contract,
     };
+    for (const [field, value] of [
+      ['configurationId', 'caller-id'],
+      ['installedAt', '2026-03-08T06:55:00.000Z'],
+      ['semanticFingerprint', 'caller-fingerprint'],
+      [
+        'calendarRules',
+        {
+          canonicalTimezone: 'America/New_York',
+          tzdbVersion: 'caller',
+          icuVersion: 'caller',
+          firstOwnedOrdinal: 0,
+          firstOwnedBoundary: '2026-03-08T05:00:00.000Z',
+        },
+      ],
+    ]) {
+      await assert.rejects(
+        () => producer.installConfiguration({ ...valid, [field]: value }),
+        new RegExp(`must not supply derived field ${field}`)
+      );
+    }
     await assert.rejects(() =>
       producer.installConfiguration({ ...valid, schedule: { ...valid.schedule, anchor: 'bad' } })
     );
@@ -3768,7 +3790,7 @@ test('obligation claims can isolate and exclude a contended configuration genera
   const store = new MemoryLedgerStore();
   const now = '2026-12-08T00:00:00.000Z';
   for (const configurationId of ['contended-generation', 'ready-generation']) {
-    await store.putObligation({
+    const obligation = {
       reporting_obligation_id: `obligation-${configurationId}`,
       configurationId,
       account: { account_id: 'one-account' },
@@ -3777,7 +3799,8 @@ test('obligation claims can isolate and exclude a contended configuration genera
       state: 'pending',
       nextAttemptAt: now,
       semanticFingerprint: configurationId,
-    });
+    };
+    store.obligations.set(obligation.reporting_obligation_id, obligation);
   }
   const ready = await store.claimObligation({
     owner: 'worker',
@@ -4035,9 +4058,13 @@ test('planning end is trusted metadata and ordinary configuration replay preserv
   assert.equal(replay.installedAt, configuration.installedAt);
   assert.equal(replay.semanticFingerprint, configuration.semanticFingerprint);
   assert.equal(replay.planningEnd, '2026-01-01T00:05:00.000Z');
+  const ordinaryInput = structuredClone(configuration);
+  for (const field of ['configurationId', 'installedAt', 'semanticFingerprint', 'calendarRules', 'planningEnd']) {
+    delete ordinaryInput[field];
+  }
   await assert.rejects(
     fixture.producer.installConfiguration({
-      ...configuration,
+      ...ordinaryInput,
       planningEnd: '2026-01-01T00:05:00.000Z',
     }),
     /trusted operations/
@@ -4111,6 +4138,209 @@ test('the store fence suppresses an obligation from a stale planner snapshot', a
 
   assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:10:00.000Z'), []);
   assert.deepEqual(await fixture.store.listObligations(), []);
+});
+
+test('pending projections pause a family across successors until every projection completes', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const [existing] = await fixture.producer.planObligations('2026-01-01T00:01:00.000Z', { maxObligations: 1 });
+  const first = await fixture.store.recordConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-first',
+    families: [
+      {
+        deliveryConfigId: configuration.delivery_config_id,
+        expectedConfigurationId: configuration.configurationId,
+        expectedPlanningEnd: null,
+      },
+    ],
+  });
+  const second = await fixture.store.recordConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-second',
+    families: [{ deliveryConfigId: configuration.delivery_config_id }],
+  });
+  assert.equal(
+    (
+      await fixture.store.recordConfigurationPlanningProjection({
+        account_id: configuration.account.account_id,
+        projectionId: 'projection-first',
+        families: [
+          {
+            deliveryConfigId: configuration.delivery_config_id,
+            expectedConfigurationId: configuration.configurationId,
+            expectedPlanningEnd: null,
+          },
+        ],
+      })
+    ).inserted,
+    false
+  );
+  await assert.rejects(
+    fixture.store.recordConfigurationPlanningProjection({
+      account_id: configuration.account.account_id,
+      projectionId: 'projection-first',
+      families: [{ deliveryConfigId: configuration.delivery_config_id }],
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT'
+  );
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:11:00.000Z'), []);
+  const recovered = await fixture.producer.runWorker({
+    now: () => new Date('2026-01-01T00:11:00.000Z'),
+    maxIterations: 1,
+  });
+  assert.equal(recovered.revisionsCommitted, 1);
+  assert.equal((await fixture.store.listRevisions(existing.reporting_obligation_id)).length, 1);
+  assert.equal((await fixture.store.putObligation(existing)).inserted, false);
+  const subscription = {
+    ...configuration,
+    configurationId: 'projection-owed-set-generation',
+    semanticFingerprint: `sha256:${'1'.repeat(64)}`,
+    subscription: {
+      tenantId: 'projection-tenant',
+      principalId: 'projection-principal',
+      subscriptionId: 'projection-subscription',
+      offeringId: configuration.offeringId,
+      ownership: 'owed_set',
+    },
+  };
+  await fixture.store.putConfiguration(subscription);
+  assert.equal(
+    (
+      await fixture.store.putObligation({
+        ...existing,
+        reporting_obligation_id: 'projection-owed-set-obligation',
+        configurationId: subscription.configurationId,
+        semanticFingerprint: `sha256:${'2'.repeat(64)}`,
+      })
+    ).inserted,
+    true
+  );
+
+  const successor = await fixture.install({ deliveryConfigVersion: 2 });
+  await fixture.store.completeConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-first',
+    fenceRevision: first.fenceRevision,
+  });
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:16:00.000Z'), []);
+  await fixture.store.completeConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-second',
+    fenceRevision: second.fenceRevision,
+  });
+  const resumed = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z');
+  assert.ok(resumed.some(obligation => obligation.configurationId === successor.configurationId));
+});
+
+test('an absent-generation projection fence pauses the first installed generation', async () => {
+  const fixture = subdayProducerFixture();
+  const accountId = fixture.request.account.account_id;
+  const deliveryConfigId = 'subday-300000';
+  const pending = await fixture.store.recordConfigurationPlanningProjection({
+    account_id: accountId,
+    projectionId: 'projection-before-install',
+    families: [{ deliveryConfigId }],
+  });
+  await assert.rejects(
+    fixture.store.putObligation({
+      ...healthObligation(),
+      reporting_obligation_id: 'projection-before-install-obligation',
+      configurationId: 'projection-before-install-configuration',
+      account: { account_id: accountId },
+      delivery_config_id: deliveryConfigId,
+      delivery_config_version: 1,
+      semanticFingerprint: `sha256:${'3'.repeat(64)}`,
+    }),
+    { name: 'ReportingLedgerPlanningEndedError' }
+  );
+  await fixture.install();
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:06:00.000Z'), []);
+  await fixture.store.completeConfigurationPlanningProjection({
+    account_id: accountId,
+    projectionId: 'projection-before-install',
+    fenceRevision: pending.fenceRevision,
+  });
+  assert.equal((await fixture.producer.planObligations('2026-01-01T00:06:00.000Z')).length, 2);
+});
+
+test('a paused family does not consume another family planning budget', async () => {
+  const fixture = subdayProducerFixture();
+  const paused = await fixture.install();
+  const ready = {
+    ...paused,
+    configurationId: `${paused.configurationId}-ready`,
+    delivery_config_id: `${paused.delivery_config_id}-ready`,
+    semanticFingerprint: `sha256:${'9'.repeat(64)}`,
+  };
+  await fixture.store.putConfiguration(ready);
+  await fixture.store.recordConfigurationPlanningProjection({
+    account_id: paused.account.account_id,
+    projectionId: 'paused-family-budget',
+    families: [{ deliveryConfigId: paused.delivery_config_id }],
+  });
+
+  const planned = await fixture.producer.planObligations('2026-01-01T00:06:00.000Z', { maxObligations: 1 });
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].configurationId, ready.configurationId);
+});
+
+test('planning caps tighten only against the expected family generation and cap', async () => {
+  const fixture = subdayProducerFixture();
+  const predecessor = await fixture.install();
+  const middle = await fixture.install({ deliveryConfigVersion: 2 });
+  fixture.store.configurations.get(middle.configurationId).installedAt = '2026-01-01T00:30:00.000Z';
+  middle.installedAt = '2026-01-01T00:30:00.000Z';
+  const successor = await fixture.install({ deliveryConfigVersion: 3 });
+  fixture.store.configurations.get(successor.configurationId).installedAt = '2026-01-01T00:45:00.000Z';
+  successor.installedAt = '2026-01-01T00:45:00.000Z';
+  const base = {
+    account_id: predecessor.account.account_id,
+    configurationId: predecessor.configurationId,
+    expectedFamilyConfigurationId: successor.configurationId,
+  };
+  const recorded = await fixture.store.tightenConfigurationPlanning({
+    ...base,
+    expectedPlanningEnd: null,
+    planningEnd: '2026-01-01T00:20:00.000Z',
+  });
+  assert.equal(recorded.outcome, 'recorded');
+  const unchanged = await fixture.store.tightenConfigurationPlanning({
+    ...base,
+    expectedPlanningEnd: '2026-01-01T00:20:00.000Z',
+    planningEnd: '2026-01-01T00:20:00.000Z',
+  });
+  assert.equal(unchanged.outcome, 'unchanged');
+  await assert.rejects(
+    fixture.store.tightenConfigurationPlanning({
+      ...base,
+      expectedPlanningEnd: null,
+      planningEnd: '2026-01-01T00:10:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT'
+  );
+  const tightened = await fixture.store.tightenConfigurationPlanning({
+    ...base,
+    expectedPlanningEnd: '2026-01-01T00:20:00.000Z',
+    planningEnd: '2026-01-01T00:10:00.000Z',
+  });
+  assert.equal(tightened.configuration.planningEnd, '2026-01-01T00:10:00.000Z');
+  await assert.rejects(
+    fixture.store.tightenConfigurationPlanning({
+      ...base,
+      expectedPlanningEnd: '2026-01-01T00:10:00.000Z',
+      planningEnd: '2026-01-01T00:15:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT'
+  );
+  const middleCut = await fixture.store.tightenConfigurationPlanning({
+    account_id: middle.account.account_id,
+    configurationId: middle.configurationId,
+    expectedFamilyConfigurationId: successor.configurationId,
+    expectedPlanningEnd: null,
+    planningEnd: '2026-01-01T00:40:00.000Z',
+  });
+  assert.equal(middleCut.configuration.planningEnd, '2026-01-01T00:40:00.000Z');
 });
 
 test('planning end re-evaluates the generation after a concurrent successor install', async () => {

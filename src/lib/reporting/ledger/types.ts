@@ -1051,7 +1051,7 @@ export class ReportingConfigurationPlanningEndConflictError extends Error {
 
 export class ReportingLedgerPlanningEndedError extends Error {
   constructor() {
-    super('Reporting obligation period begins at or after the configuration planning end');
+    super('Reporting obligation cannot be newly planned for this configuration');
     this.name = 'ReportingLedgerPlanningEndedError';
   }
 }
@@ -1059,6 +1059,46 @@ export class ReportingLedgerPlanningEndedError extends Error {
 export interface ReportingConfigurationPlanningEndResultV1 {
   outcome: 'recorded' | 'unchanged';
   configuration: ReportingLedgerConfigurationV1;
+}
+
+export interface ReportingConfigurationPlanningEndAmendmentV1 {
+  account_id: string;
+  configurationId: string;
+  expectedFamilyConfigurationId: string;
+  expectedPlanningEnd: string | null;
+  planningEnd: string;
+}
+
+export interface ReportingConfigurationPlanningProjectionFamilyV1 {
+  deliveryConfigId: string;
+  expectedConfigurationId?: string;
+  expectedPlanningEnd?: string | null;
+}
+
+export interface ReportingConfigurationPlanningProjectionV1 {
+  account_id: string;
+  projectionId: string;
+  families: readonly ReportingConfigurationPlanningProjectionFamilyV1[];
+}
+
+export interface ReportingConfigurationPlanningProjectionAuthorizationV1 {
+  account_id: string;
+  projectionId: string;
+  fenceRevision: string;
+}
+
+export class ReportingConfigurationPlanningProjectionConflictError extends Error {
+  readonly code = 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT' as const;
+  readonly accountId: string;
+  readonly deliveryConfigId: string;
+  readonly projectionId: string;
+  constructor(details: { accountId: string; deliveryConfigId: string; projectionId: string }) {
+    super('Reporting configuration planning projection conflicts with stored lifecycle metadata');
+    this.name = 'ReportingConfigurationPlanningProjectionConflictError';
+    this.accountId = details.accountId;
+    this.deliveryConfigId = details.deliveryConfigId;
+    this.projectionId = details.projectionId;
+  }
 }
 
 /** Whether an error is a {@link ReportingConfigurationImmutableError}, including one from another SDK copy. */
