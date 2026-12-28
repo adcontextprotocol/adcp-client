@@ -227,5 +227,57 @@ describe('PostgreSQL reporting storage facade', { skip: !DATABASE_URL && 'Postgr
     await lib.postgresStorage({ pool }).checkSchema();
     const kept = await pool.query(`SELECT data FROM adcp_state WHERE collection = 'kept'`);
     assert.deepEqual(kept.rows[0].data, { a: 1 }, 'existing rows survive');
+    await pool.query('ALTER TABLE adcp_reporting_configurations DROP COLUMN planning_end');
+    await pool.query("DELETE FROM adcp_schema_migrations WHERE version = '0018'");
+    assert.deepEqual(
+      (await lib.pendingMigrations(pool)).map(item => item.version),
+      ['0018']
+    );
+    assert.deepEqual(
+      (await lib.migrate(pool)).map(item => item.version),
+      ['0018']
+    );
+    const planningEnd = await pool.query(
+      `SELECT is_nullable FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'adcp_reporting_configurations'
+          AND column_name = 'planning_end'`
+    );
+    assert.deepEqual(planningEnd.rows, [{ is_nullable: 'YES' }]);
+    const consistency = await pool.query(
+      `SELECT convalidated FROM pg_constraint
+        WHERE conrelid = 'adcp_reporting_configurations'::regclass
+          AND conname = 'adcp_reporting_configurations_planning_end_consistent'`
+    );
+    assert.deepEqual(consistency.rows, [{ convalidated: true }]);
+    await pool.query('DROP TABLE adcp_reporting_configuration_projection_fences');
+    await pool.query("DELETE FROM adcp_schema_migrations WHERE version = '0019'");
+    assert.deepEqual(
+      (await lib.pendingMigrations(pool)).map(item => item.version),
+      ['0019']
+    );
+    assert.deepEqual(
+      (await lib.migrate(pool)).map(item => item.version),
+      ['0019']
+    );
+    const projectionFence = await pool.query(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'adcp_reporting_configuration_projection_fences'
+        ORDER BY ordinal_position`
+    );
+    assert.deepEqual(
+      projectionFence.rows.map(row => row.column_name),
+      [
+        'account_id',
+        'delivery_config_id',
+        'projection_id',
+        'fence_revision',
+        'expected_configuration_id',
+        'planning_end_expected',
+        'expected_planning_end',
+        'created_at',
+      ]
+    );
   });
 });
