@@ -137,11 +137,13 @@ describe('orphan collector ownership fence', { skip: !DATABASE_URL && 'PostgreSQ
     await bootstrapPool.query(`CREATE SCHEMA "${bare}"`);
     livePool = await newPool(live);
     await livePool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await livePool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await livePool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
     await livePool.query(ledger.REPORTING_ORPHAN_FENCE_MIGRATION);
     // A database that has not applied the fence migration.
     barePool = await newPool(bare);
     await barePool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await barePool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await barePool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
     const filesystem = ledger.createFilesystemReportingRowObjectProviderV1({ roots: { rows: root } });
     provider = new Proxy(filesystem, {

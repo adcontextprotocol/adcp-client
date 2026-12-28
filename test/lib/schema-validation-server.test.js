@@ -6,12 +6,16 @@ const assert = require('node:assert');
 
 const { InMemoryStateStore } = require('../../dist/lib/index.js');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5/index.js');
+const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/index.js');
 
-async function callTool(server, toolName, params) {
-  const raw = await server.dispatchTestRequest({
-    method: 'tools/call',
-    params: { name: toolName, arguments: params ?? {} },
-  });
+async function callTool(server, toolName, params, clientId) {
+  const raw = await server.dispatchTestRequest(
+    {
+      method: 'tools/call',
+      params: { name: toolName, arguments: params ?? {} },
+    },
+    clientId ? { authInfo: { token: 'redacted', clientId, scopes: [] } } : undefined
+  );
   return raw;
 }
 
@@ -21,9 +25,21 @@ const VALID_GET_PRODUCTS = {
   buying_mode: 'brief',
 };
 
+// refine_proposals is defined from AdCP 3.2.
+const PROPOSAL_NEGOTIATION_ADCP_VERSION = '3.2.7';
+const IDEMPOTENCY_TTL_SECONDS = 3600;
+const REFINING_BUYER = 'buyer-a';
+// `refinements` must hold at least one entry, so the refinement validator rejects it.
+const EMPTY_REFINE_PROPOSALS = {
+  adcp_version: '3.2',
+  adcp_major_version: 3,
+  idempotency_key: 'empty-refinements-key-0001',
+  refinements: [],
+};
+
 describe('createAdcpServer validation middleware', () => {
   describe('requests: "strict"', () => {
-    test('rejects malformed requests with VALIDATION_ERROR before dispatch', async () => {
+    test('rejects malformed requests with INVALID_REQUEST before dispatch', async () => {
       let handlerCalled = false;
       const server = createAdcpServer({
         name: 'test',
@@ -41,7 +57,7 @@ describe('createAdcpServer validation middleware', () => {
       const res = await callTool(server, 'get_products', {}); // missing required fields
       assert.strictEqual(handlerCalled, false, 'handler must not run when request fails schema');
       assert.strictEqual(res.isError, true);
-      assert.strictEqual(res.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+      assert.strictEqual(res.structuredContent.adcp_error.code, 'INVALID_REQUEST');
       assert.ok(res.structuredContent.adcp_error.field, 'expected field pointer on error');
       assert.strictEqual(res.structuredContent.adcp_error.details.side, 'request');
     });
@@ -63,6 +79,98 @@ describe('createAdcpServer validation middleware', () => {
       const res = await callTool(server, 'get_products', VALID_GET_PRODUCTS);
       assert.notStrictEqual(res.isError, true);
       assert.ok(Array.isArray(res.structuredContent.products));
+    });
+
+    // The spec's code for a request that fails its schema is INVALID_REQUEST;
+    // VALIDATION_ERROR is reserved for failures beyond schema validation (#3674).
+    describe('every framework request-schema path answers INVALID_REQUEST', () => {
+      const strictServer = handlers =>
+        createAdcpServer({
+          name: 'test',
+          version: '0.0.1',
+          stateStore: new InMemoryStateStore(),
+          validation: { requests: 'strict' },
+          ...handlers,
+        });
+      const assertRequestSchemaRejection = (res, field) => {
+        assert.strictEqual(res.isError, true, JSON.stringify(res.structuredContent));
+        const error = res.structuredContent.adcp_error;
+        assert.strictEqual(error.code, 'INVALID_REQUEST');
+        assert.strictEqual(error.recovery, 'correctable');
+        assert.strictEqual(error.field, field);
+        assert.strictEqual(error.details.side, 'request');
+        assert.ok(error.issues.length > 0, 'issues stay on the envelope');
+        assert.deepStrictEqual(error.details.issues, error.issues);
+      };
+
+      test('a mutating tool without idempotency_key', async () => {
+        let handlerCalled = false;
+        const server = strictServer({
+          mediaBuy: {
+            createMediaBuy: async () => {
+              handlerCalled = true;
+              return {};
+            },
+          },
+        });
+        const context = { correlation_id: 'missing-idempotency-key' };
+        const res = await callTool(server, 'create_media_buy', {
+          account: { account_id: 'acct-1' },
+          brand: { domain: 'example.com' },
+          start_time: 'asap',
+          end_time: '2027-01-01T00:00:00Z',
+          packages: [{ product_id: 'product-1', budget: 5000, pricing_option_id: 'pricing-1' }],
+          context,
+        });
+        assert.strictEqual(handlerCalled, false);
+        assertRequestSchemaRejection(res, 'idempotency_key');
+        assert.deepStrictEqual(res.structuredContent.context, context);
+      });
+
+      test('get_adcp_capabilities', async () => {
+        const res = await callTool(strictServer({}), 'get_adcp_capabilities', { protocols: ['not_a_protocol'] });
+        assertRequestSchemaRejection(res, 'protocols[0]');
+      });
+
+      // frameworkRequestRejectionCode carves refine_proposals out: its
+      // validator mixes shape checks with business rules, so it keeps
+      // VALIDATION_ERROR while a sibling spec tool on the same server flips.
+      test('refine_proposals keeps VALIDATION_ERROR while get_products answers INVALID_REQUEST', async () => {
+        const handlerCalls = [];
+        const server = strictServer({
+          adcpVersion: PROPOSAL_NEGOTIATION_ADCP_VERSION,
+          idempotency: createIdempotencyStore({
+            backend: memoryBackend({ sweepIntervalMs: 0 }),
+            ttlSeconds: IDEMPOTENCY_TTL_SECONDS,
+          }),
+          resolveIdempotencyPrincipal: ctx => ctx.proposalRefinementScope?.principal_id,
+          mediaBuy: {
+            getProducts: async () => {
+              handlerCalls.push('get_products');
+              return { products: [] };
+            },
+          },
+          proposalNegotiation: {
+            capabilities: { supported_dimensions: [] },
+            resolveScope: ctx => ({ tenant_id: 'seller-tenant', principal_id: ctx.authInfo.clientId }),
+            refineProposals: async () => {
+              handlerCalls.push('refine_proposals');
+              return { status: 'completed', results: [], products: [] };
+            },
+          },
+        });
+
+        const refine = await callTool(server, 'refine_proposals', EMPTY_REFINE_PROPOSALS, REFINING_BUYER);
+        assert.strictEqual(refine.isError, true, JSON.stringify(refine.structuredContent));
+        const refineError = refine.structuredContent.adcp_error;
+        assert.strictEqual(refineError.code, 'VALIDATION_ERROR');
+        assert.strictEqual(refineError.field, 'refinements');
+        assert.strictEqual(refineError.details.side, 'request');
+
+        const products = await callTool(server, 'get_products', {}, REFINING_BUYER);
+        assertRequestSchemaRejection(products, 'buying_mode');
+        assert.deepStrictEqual(handlerCalls, []);
+      });
     });
   });
 

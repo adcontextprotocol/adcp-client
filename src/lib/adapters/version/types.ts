@@ -24,6 +24,8 @@ export interface VersionDrift {
   message: string;
   /** Names (or JSON paths) of the fields removed from the payload. */
   strippedFields?: string[];
+  /** Paths of fields that were sent although the target release does not define them. */
+  undeclaredFields?: string[];
   /** Fields whose values were moved or rewritten rather than removed. */
   movedFields?: Array<{ from: string; to: string }>;
   /** Individual drift types when one adaptation aggregates multiple changes. */

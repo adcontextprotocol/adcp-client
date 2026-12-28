@@ -4,7 +4,7 @@
 /**
  * AdCP SDK library version
  */
-export const LIBRARY_VERSION = '17.3.3';
+export const LIBRARY_VERSION = '17.7.0';
 
 /**
  * AdCP specification version this library is built for
@@ -114,10 +114,10 @@ export type AdcpVersion = (typeof COMPATIBLE_ADCP_VERSIONS)[number];
  * Full version information
  */
 export const VERSION_INFO = {
-  library: '17.3.3',
+  library: '17.7.0',
   adcp: '3.3.0',
   compatibleVersions: COMPATIBLE_ADCP_VERSIONS,
-  generatedAt: '2026-12-11T02:58:28.883Z',
+  generatedAt: '2026-12-28T01:56:03.565Z',
 } as const;
 
 /**

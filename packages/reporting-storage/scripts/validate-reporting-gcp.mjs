@@ -304,6 +304,19 @@ async function probe(ctx, section, name, work) {
 // ---------------------------------------------------------------------------
 // PostgreSQL ledger scenarios
 
+export async function applyLedgerMigrations(pool, ledger, bigquery, sink) {
+  await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+  if (Reflect.has(ledger, 'REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION')) {
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
+  }
+  await pool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
+  if (sink) {
+    await pool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
+    await pool.query(bigquery.REPORTING_WAREHOUSE_SINK_MIGRATION);
+    await pool.query(bigquery.REPORTING_WAREHOUSE_SINK_MIGRATION); // idempotent
+  }
+}
+
 async function openLedger(ctx, label, { sink = false, storeOptions = {} } = {}) {
   const { sdk, config } = ctx;
   const schema = `adcp_validation_${config.runId}_${label}`;
@@ -311,13 +324,7 @@ async function openLedger(ctx, label, { sink = false, storeOptions = {} } = {}) 
   ctx.schemas.push(schema);
   const pool = new ctx.Pool({ connectionString: config.pgUrl, options: `-c search_path="${schema}"`, max: 4 });
   ctx.pools.push(pool);
-  await pool.query(sdk.ledger.REPORTING_LEDGER_MIGRATION);
-  await pool.query(sdk.ledger.REPORTING_ROW_STORAGE_MIGRATION);
-  if (sink) {
-    await pool.query(sdk.ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
-    await pool.query(sdk.bigquery.REPORTING_WAREHOUSE_SINK_MIGRATION);
-    await pool.query(sdk.bigquery.REPORTING_WAREHOUSE_SINK_MIGRATION); // idempotent
-  }
+  await applyLedgerMigrations(pool, sdk.ledger, sdk.bigquery, sink);
   const store = new sdk.ledger.PostgresReportingLedgerStore(pool, {
     acknowledgeIsolatedDatabase: true,
     ...(sink ? { rowStorage: true, changeFeed: true } : {}),
@@ -1560,7 +1567,12 @@ function loadSdk(sdkRoot) {
   const load = file => require(path.join(sdkRoot, file));
   return {
     // The pre-split `@adcp/sdk/reporting/ledger` barrel: protocol layer plus storage exports.
-    ledger: { ...load(modules.sdkLedger), ...load(modules.storage), ...load(modules.managed), ...load(modules.notifications) },
+    ledger: {
+      ...load(modules.sdkLedger),
+      ...load(modules.storage),
+      ...load(modules.managed),
+      ...load(modules.notifications),
+    },
     bigquery: load(modules.bigquery),
     gcs: load(modules.gcs),
     createRowStorageFixture: require(fixtureHelper).createRowStorageFixture,

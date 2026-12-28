@@ -128,8 +128,8 @@ describe('cross-transport validation symmetry (#909)', () => {
       assert.ok(mcpErr, 'MCP must carry structured adcp_error (not raw -32602)');
       assert.ok(a2aErr, 'A2A must carry structured adcp_error');
 
-      assert.strictEqual(mcpErr.code, 'VALIDATION_ERROR');
-      assert.strictEqual(a2aErr.code, 'VALIDATION_ERROR');
+      assert.strictEqual(mcpErr.code, 'INVALID_REQUEST');
+      assert.strictEqual(a2aErr.code, 'INVALID_REQUEST');
       assert.strictEqual(mcpErr.code, a2aErr.code, 'error codes must match');
 
       assert.strictEqual(mcpErr.recovery, a2aErr.recovery, 'recovery classification must match');
@@ -194,16 +194,16 @@ describe('cross-transport validation symmetry (#909)', () => {
       // (e.g. a 404 on the MCP path would leave handlerRan=false too).
       assert.strictEqual(
         mcpAdcpError(mcpRes)?.code,
-        'VALIDATION_ERROR',
-        'MCP rejection must be the framework VALIDATION_ERROR, not a transport error'
+        'INVALID_REQUEST',
+        'MCP rejection must be the framework INVALID_REQUEST, not a transport error'
       );
 
       const a2aRes = await a2aCall(baseUrl, 'create_media_buy', badArgs);
       assert.strictEqual(handlerRan, false, 'A2A path must reject before handler');
       assert.strictEqual(
         a2aAdcpError(a2aRes)?.code,
-        'VALIDATION_ERROR',
-        'A2A rejection must be the framework VALIDATION_ERROR'
+        'INVALID_REQUEST',
+        'A2A rejection must be the framework INVALID_REQUEST'
       );
     } finally {
       await new Promise(r => server.close(r));

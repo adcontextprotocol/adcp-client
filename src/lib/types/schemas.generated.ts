@@ -1,5 +1,5 @@
 // Generated Zod v4 schemas from TypeScript types
-// Generated at: 2026-12-04T10:17:47.958Z
+// Generated at: 2026-12-22T08:28:11.291Z
 // Sources:
 //   - core.generated.ts (core types)
 //   - tools.generated.ts (tool types)
@@ -16195,7 +16195,15 @@ export const InstallmentDeliveryMetricsSchema = /* @__PURE__ */ (() => (Delivery
     scheduled_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     installment_status: InstallmentStatusSchema.optional(),
     publication: InstallmentPublicationSchema.optional()
-}).passthrough())))();
+}).passthrough()).superRefine((row, ctx) => {
+        if (row.spend === undefined) {
+            ctx.addIssue({ code: "custom", path: ["spend"], message: "Installment spend is required" });
+        }
+        if (row.publication !== undefined && row.installment_status !== undefined &&
+            ["scheduled","tentative","postponed","cancelled","live"].includes(row.installment_status)) {
+            ctx.addIssue({ code: "custom", path: ["publication"], message: "Publication is not allowed for this installment status" });
+        }
+    })))();
 
 export const InstallmentPropertyDeliveryMetricsSchema = /* @__PURE__ */ (() => (DeliveryMetricsSchema.merge(z.object({
     installment_ref: InstallmentReferenceSchema,
@@ -23129,8 +23137,18 @@ export const ComplyTestControllerResponseSchema = /* @__PURE__ */ (() => (z.obje
     payload: z.object({}).passthrough().optional()
 }).passthrough().and(z.union([ListScenariosSuccessSchema, StateTransitionSuccessSchema, SimulationSuccessSchema, ForcedDirectiveSuccessSchema, SeedSuccessSchema, ProvenanceAuditObservationsSuccessSchema, UpstreamTrafficSuccessSchema, ControllerErrorSchema]).describe("Must also satisfy at least one of these alternatives."))))();
 
+/**
+ * Structural union of every async task result. It keeps the first arm that parses, so it cannot tell
+ * which task sent a result. Validate webhooks with `parseMCPWebhookPayload` from `@adcp/sdk/webhooks`,
+ * which checks a terminal result against the schema of the envelope's `task_type`.
+ */
 export const AdCPAsyncResponseDataSchema: z.ZodType = /* @__PURE__ */ (() => (z.union([GetProductsResponseSchema, GetProductsRejectedSchema, GetProductsAsyncWorkingSchema, GetProductsAsyncInputRequiredSchema, GetProductsAsyncSubmittedSchema, RequestProposalsResponseSchema, RequestProposalsAsyncSubmittedSchema, RefineProposalsResponseSchema, RefineProposalsAsyncSubmittedSchema, DeclineProposalsResponseSchema, MediaBuyCommitmentResponseSchema, ControlMediaBuyResponseSchema, CompactTaskSubmittedSchema, CompactTaskWorkingSchema, CompactTaskInputRequiredSchema, GetSignalsResponseSchema, GetSignalsAsyncWorkingSchema, GetSignalsAsyncSubmittedSchema, CreateMediaBuyResponseSchema, CreateMediaBuyAsyncWorkingSchema, CreateMediaBuyAsyncInputRequiredSchema, CreateMediaBuyAsyncSubmittedSchema, UpdateMediaBuyResponseSchema, UpdateMediaBuyAsyncWorkingSchema, UpdateMediaBuyAsyncInputRequiredSchema, UpdateMediaBuyAsyncSubmittedSchema, MediaBuyDeliveryWebhookResultSchema, BuildCreativeResponseSchema, PreviewCreativeResponseSchema, BuildCreativeAsyncWorkingSchema, BuildCreativeAsyncInputRequiredSchema, BuildCreativeAsyncSubmittedSchema, GetCreativeFeaturesResponseSchema, GetCreativeFeaturesAsyncSubmittedSchema, SyncCreativesResponseSchema, SyncCreativesAsyncWorkingSchema, SyncCreativesAsyncInputRequiredSchema, SyncCreativesAsyncSubmittedSchema, SyncCatalogsResponseSchema, SyncCatalogsAsyncWorkingSchema, SyncCatalogsAsyncInputRequiredSchema, SyncCatalogsAsyncSubmittedSchema])))();
 
+/**
+ * MCP webhook envelope. `result` is the structural {@link AdCPAsyncResponseDataSchema} union: a parsed
+ * result is not dispatched by `task_type` and must not be used to tell the task apart. Validate webhooks
+ * with `parseMCPWebhookPayload` from `@adcp/sdk/webhooks` instead.
+ */
 export const MCPWebhookPayloadSchema: z.ZodType = /* @__PURE__ */ (() => (z.object({
     idempotency_key: z.string().min(16).max(255).regex(/^[A-Za-z0-9_.:-]{16,255}$/),
     notification_id: z.string().min(1).max(255).regex(/^[A-Za-z0-9_.:-]{1,255}$/).optional(),

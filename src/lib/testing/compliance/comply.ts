@@ -36,9 +36,17 @@ import {
   capabilityPathPredicates,
 } from '../storyboard/runner';
 import { applyNativeA2AComplianceTransportOptions } from '../storyboard/native-a2a-compliance';
+import { collectSandboxDependentPhases, storyboardRootSandboxReason } from '../storyboard/sandbox-applicability';
+import {
+  NO_RESULTS_TRACK_SKIP_REASON,
+  skippedTrackReason,
+  summarizeSkippedTracks,
+  trackSkipReasonLabel,
+} from './skipped-tracks';
 import { validateTestKit, validateTestKitAuthOverlay } from '../storyboard/test-kit';
 import { isProtectedContextKey } from '../storyboard/protected-context';
 import { assertNoPreparationAuthorizer } from '../storyboard/prepared-fixtures';
+import { assertValidWebhookWindowCap } from '../storyboard/webhook-assertions';
 import { checkAccountDiscoveryGate, isAccountBearingSpecialism } from './spec-conformance';
 
 // Side-effect import: registers default assertion stubs for invariant ids that
@@ -48,6 +56,12 @@ import { checkAccountDiscoveryGate, isAccountBearingSpecialism } from './spec-co
 // compliance cache fails at startup.
 import { registerDefaultInvariants } from '../storyboard/default-invariants';
 import { hasAnyRequiredTool } from '../storyboard/agent-routing';
+import {
+  NEEDS_CREDENTIALS,
+  isServedProtectedCall,
+  needsCredentialsHeadline,
+  storyboardRunHasCredentials,
+} from '../storyboard/auth-refusal';
 
 registerDefaultInvariants();
 import {
@@ -612,6 +626,13 @@ export interface ComplyOptions extends TestOptions {
    */
   webhook_receiver?: StoryboardRunOptions['webhook_receiver'];
   /**
+   * Cap every webhook observation window at this many seconds. Passed through
+   * to `runStoryboard`; see `StoryboardRunOptions.maxWebhookWindowSeconds`.
+   * A capped run records the cap in `ComplianceResult.max_webhook_window_seconds`
+   * and omits `bundle_results`: it is a local check, not a grading verdict.
+   */
+  maxWebhookWindowSeconds?: StoryboardRunOptions['maxWebhookWindowSeconds'];
+  /**
    * Target an inbound buyer/orchestrator receiver for `replay_webhook_vector`
    * storyboards. Passed through to `runStoryboard`.
    */
@@ -777,6 +798,7 @@ export type ComplyStoryboardRouting = ComplyStoryboardRoute | ComplyStoryboardSk
  */
 export async function comply(agentUrl: string, options: ComplyOptions = {}): Promise<ComplianceResult> {
   assertNoPreparationAuthorizer(options);
+  assertValidWebhookWindowCap(options);
   if ('platform_type' in options) {
     throw new Error(
       'comply() no longer accepts platform_type. Agent selection is now driven by ' +
@@ -825,7 +847,7 @@ export async function comply(agentUrl: string, options: ComplyOptions = {}): Pro
     withMCPConnectionScope(
       async () => {
         try {
-          return await complyImpl(agentUrl, options);
+          return withWebhookWindowCap(await complyImpl(agentUrl, options), options.maxWebhookWindowSeconds);
         } finally {
           await closeScopedConnections(options.protocol);
         }
@@ -833,6 +855,17 @@ export async function comply(agentUrl: string, options: ComplyOptions = {}): Pro
       { isolate: true }
     )
   );
+}
+
+/**
+ * Mark a capped run. Bundle verdicts are authoritative only for full-window
+ * runs, so a capped run reports the cap instead of `bundle_results`, the same
+ * way a targeted run does.
+ */
+function withWebhookWindowCap(result: ComplianceResult, cap: number | undefined): ComplianceResult {
+  if (cap === undefined) return result;
+  const { bundle_results: _withheld, ...rest } = result;
+  return { ...rest, max_webhook_window_seconds: cap };
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1112,6 +1145,13 @@ function carriesApplicabilityOrderRule(adcpVersion: string): boolean {
 const CAPABILITY_UNSUPPORTED_ROW_ID = 'capability_unsupported';
 
 /**
+ * Detailed skip reason of the root applicability row when the sandbox gate
+ * produced it (the agent declares `account.sandbox: false`). The row keeps the
+ * `capability_unsupported` phase and step ids.
+ */
+const SANDBOX_UNSUPPORTED_REASON = 'sandbox_unsupported';
+
+/**
  * Every key `buildCapabilityUnsupportedResult` emits, plus `notices`, which
  * its call sites spread in. A result carrying anything else is not the root
  * applicability skip.
@@ -1181,7 +1221,12 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
   // `capability_unsupported` token, and a future synthesized use of it would
   // silently inherit neutrality.
   const predicates = storyboardCapabilityPredicates(storyboard);
-  if (predicates.length === 0) return false;
+  // The other root applicability gate: a storyboard that needs a sandbox
+  // account is out of scope for an agent declaring `account.sandbox: false`
+  // (../storyboard/sandbox-applicability). Same anchor discipline — the
+  // storyboard must structurally carry the gate.
+  const hasSandboxGate = storyboardRootSandboxReason(storyboard) !== null;
+  if (predicates.length === 0 && !hasSandboxGate) return false;
   // Version-scoped, fail closed. The "Applicability order" paragraph that
   // makes this grade normative — capability predicates evaluated before
   // `requires`, an unsatisfied predicate keeping the storyboard "out of the
@@ -1262,7 +1307,12 @@ function isCapabilityUnsupportedSkip(storyboard: Storyboard, result: StoryboardR
     step.step_id === CAPABILITY_UNSUPPORTED_ROW_ID &&
     step.skipped === true &&
     step.passed === true &&
-    step.skip_reason === CAPABILITY_UNSUPPORTED_ROW_ID &&
+    // `sandbox_unsupported` is the same root row produced by the sandbox
+    // gate, so it needs the sandbox anchor; `capability_unsupported` keeps
+    // accepting either anchor, which also covers results recorded before the
+    // sandbox gate had its own reason.
+    (step.skip_reason === CAPABILITY_UNSUPPORTED_ROW_ID ||
+      (step.skip_reason === SANDBOX_UNSUPPORTED_REASON && hasSandboxGate)) &&
     // Canonical reason and a non-blank detail, per the output contract.
     step.skip?.reason === 'not_applicable' &&
     typeof step.skip.detail === 'string' &&
@@ -1312,6 +1362,7 @@ export function buildComplianceBundleResults(
         storyboard.phases.filter(phase => phase.branch_set !== undefined).map(phase => phase.id)
       );
       const phaseDefs = new Map(storyboard.phases.map(phase => [phase.id, phase]));
+      const sandboxGatedPhaseIds = collectSandboxDependentPhases(storyboard);
       const hasCoverageGapSkip = (result.passes?.flatMap(pass => pass.phases) ?? result.phases).some(phase =>
         phase.steps.some(step => {
           if (!step.skipped && step.skip === undefined && step.skip_reason === undefined) return false;
@@ -1322,7 +1373,7 @@ export function buildComplianceBundleResults(
           const phaseDef = phaseDefs.get(phase.phase_id);
           if (
             result.overall_passed &&
-            phaseDef?.requires_capability !== undefined &&
+            (phaseDef?.requires_capability !== undefined || sandboxGatedPhaseIds.has(phase.phase_id)) &&
             phase.steps.length > 0 &&
             phase.steps.every(
               candidate =>
@@ -2779,15 +2830,30 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
     const testedTracks: TestedTrackEntry[] = trackResults
       .filter(t => t.status === 'pass' || t.status === 'fail' || t.status === 'partial' || t.status === 'silent')
       .map(toTestedTrackEntry);
-    const skippedTracks = trackResults
-      .filter(t => t.status === 'skip')
-      .map(t => ({
-        track: t.track,
-        label: t.label,
-        reason: 'No storyboards produced results for this track',
-      }));
+    const skippedTracks = trackResults.filter(t => t.status === 'skip').map(toSkippedTrackEntry);
 
-    const overallStatus: OverallStatus = stoppedForTimeoutBudget ? 'partial' : computeOverallStatus(summary);
+    // Anonymous auth refusals (adcontextprotocol/adcp#9701): steps the agent
+    // refused because the run carried no credentials were skipped as
+    // `needs_credentials`. When no protected call was served at all, nothing
+    // the run graded says anything about the agent, so the run is not graded
+    // (`auth_required` with `not_graded_reason`), never `passing` on the
+    // strength of anonymous discovery alone. A step that genuinely failed (a
+    // 500, say) is still graded: the refusals never hide a real failure.
+    const credentials = assessAnonymousAuthRefusals(storyboardResults, runOptions);
+    const notGradedReason =
+      !stoppedForTimeoutBudget && credentials.refused > 0 && !credentials.served && (summary.steps_failed ?? 0) === 0
+        ? NEEDS_CREDENTIALS
+        : undefined;
+    if (notGradedReason) {
+      summary.headline = needsCredentialsHeadline(credentials.refused);
+    } else if (credentials.refused > 0) {
+      summary.headline += `; ${credentials.refused} step(s) not graded (needs credentials)`;
+    }
+    const overallStatus: OverallStatus = stoppedForTimeoutBudget
+      ? 'partial'
+      : notGradedReason
+        ? 'auth_required'
+        : computeOverallStatus(summary);
 
     const safeAgentUrl = redactOAuthUrlForOutput(agentUrl);
     const agentRef = options.agent_alias || safeAgentUrl;
@@ -2838,6 +2904,7 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
       completeness: stoppedForTimeoutBudget ? 'timed_out' : 'complete',
       agent_profile: profile,
       overall_status: overallStatus,
+      ...(notGradedReason && { not_graded_reason: notGradedReason }),
       tracks: trackResults,
       tested_tracks: testedTracks,
       skipped_tracks: skippedTracks,
@@ -2866,6 +2933,29 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
       notices: noticesDedup,
     };
   }
+}
+
+/**
+ * Steps skipped as `needs_credentials` across the run (each storyboard pass
+ * counted once), and whether the agent served any protected call. Both are 0 /
+ * false on a run that carried credentials: the runner never re-grades there.
+ *
+ * @internal Exported for tests.
+ */
+export function assessAnonymousAuthRefusals(
+  storyboardResults: readonly StoryboardResult[],
+  runOptions: Pick<StoryboardRunOptions, 'auth' | 'headers' | 'agents'>
+): { refused: number; served: boolean } {
+  if (storyboardRunHasCredentials(runOptions)) return { refused: 0, served: false };
+  let refused = 0;
+  let served = false;
+  for (const result of storyboardResults) {
+    for (const step of iterateResultSteps(result)) {
+      if (step.skipped && step.skip_reason === NEEDS_CREDENTIALS) refused++;
+      else if (isServedProtectedCall(step)) served = true;
+    }
+  }
+  return { refused, served };
 }
 
 function hasComplyTimeoutBudgetExpired(start: number, timeout_ms: number | undefined, now = Date.now()): boolean {
@@ -3145,13 +3235,7 @@ async function runWithDegradedProfile(
   // Scenario detail is canonical under `tracks`; `tested_tracks` is a
   // reference-only projection so full JSON output contains each scenario once.
   for (const t of trackResults) t._view = 'canonical';
-  const skippedTracks = trackResults
-    .filter(t => t.status === 'skip')
-    .map(t => ({
-      track: t.track,
-      label: t.label,
-      reason: 'No storyboards produced results for this track',
-    }));
+  const skippedTracks = trackResults.filter(t => t.status === 'skip').map(toSkippedTrackEntry);
 
   return {
     agent_url: safeAgentUrl,
@@ -3252,7 +3336,27 @@ export function computeOverallStatus(summary: ComplianceSummary): OverallStatus 
   return 'partial';
 }
 
-function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult[] = []): ComplianceSummary {
+/**
+ * `ComplianceResult.skipped_tracks` entry for a `skip` track. `reason` keeps
+ * its historical text when no step says why; otherwise it names the cause,
+ * and `skip_reason` carries the dominant detailed reason.
+ */
+function toSkippedTrackEntry(track: TrackResult): ComplianceResult['skipped_tracks'][number] {
+  const { reason, not_applicable } = skippedTrackReason(track);
+  const label = trackSkipReasonLabel(reason);
+  return {
+    track: track.track,
+    label: track.label,
+    reason:
+      reason === NO_RESULTS_TRACK_SKIP_REASON || label === undefined
+        ? 'No storyboards produced results for this track'
+        : `${not_applicable ? 'Not applicable' : 'Skipped'}: ${label}`,
+    skip_reason: reason,
+  };
+}
+
+/** @internal Exported for tests. */
+export function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult[] = []): ComplianceSummary {
   const passed = tracks.filter(t => t.status === 'pass').length;
   const failed = tracks.filter(t => t.status === 'fail').length;
   const skipped = tracks.filter(t => t.status === 'skip').length;
@@ -3260,21 +3364,30 @@ function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult
   const silent = tracks.filter(t => t.status === 'silent').length;
 
   const attempted = passed + failed + partial + silent;
+  // Skipped tracks are counted in the headline too, with their dominant
+  // reason: a run where most tracks were graded not applicable must not read
+  // as a small clean run ("1 passing, 1 partial" with six tracks skipped).
+  const skippedTracks = summarizeSkippedTracks(tracks);
   let headline: string;
 
   if (attempted === 0) {
     headline = 'No applicable tracks found for this agent';
-  } else if (failed === 0 && partial === 0 && silent === 0) {
-    headline = `All ${passed} track(s) pass`;
-  } else if (passed === 0 && partial === 0 && silent === 0) {
-    headline = `All ${failed} attempted track(s) failing`;
+    if (skippedTracks.parts.length > 0) headline += `: ${skippedTracks.parts.join(', ')}`;
   } else {
-    const parts: string[] = [];
-    if (passed > 0) parts.push(`${passed} passing`);
-    if (partial > 0) parts.push(`${partial} partial`);
-    if (silent > 0) parts.push(`${silent} silent`);
-    if (failed > 0) parts.push(`${failed} failing`);
-    headline = parts.join(', ');
+    let ran: string;
+    if (failed === 0 && partial === 0 && silent === 0) {
+      ran = `All ${passed} track(s) pass`;
+    } else if (passed === 0 && partial === 0 && silent === 0) {
+      ran = `All ${failed} attempted track(s) failing`;
+    } else {
+      const parts: string[] = [];
+      if (passed > 0) parts.push(`${passed} passing`);
+      if (partial > 0) parts.push(`${partial} partial`);
+      if (silent > 0) parts.push(`${silent} silent`);
+      if (failed > 0) parts.push(`${failed} failing`);
+      ran = parts.join(', ');
+    }
+    headline = [ran, ...skippedTracks.parts].join(', ');
   }
 
   // Per the runner-output contract, the top-level summary exposes step-level
@@ -3304,6 +3417,9 @@ function buildSummary(tracks: TrackResult[], storyboardResults: StoryboardResult
     tracks_skipped: skipped,
     tracks_partial: partial,
     tracks_silent: silent,
+    ...(skipped > 0
+      ? { tracks_not_applicable: skippedTracks.notApplicable, tracks_skipped_by_reason: skippedTracks.byReason }
+      : {}),
     headline,
     total_steps: totalSteps,
     steps_passed: stepsPassed,
@@ -3434,6 +3550,9 @@ export function formatComplianceResults(result: ComplianceResult): string {
       observation => observation.source?.code === 'timeout-budget-exceeded'
     );
     output += `⚠️  INCOMPLETE RUN: ${timeoutObservation?.message ?? 'The compliance timeout budget was reached before every selected storyboard ran.'}\n\n`;
+  }
+  if (result.max_webhook_window_seconds !== undefined) {
+    output += `⚠️  CAPPED WEBHOOK WINDOWS: every webhook observation window was capped at ${result.max_webhook_window_seconds}s. This is not a full-window result and carries no bundle verdicts.\n\n`;
   }
   if (
     result.summary.steps_passed !== undefined ||

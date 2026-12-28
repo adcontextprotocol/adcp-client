@@ -1173,6 +1173,25 @@ function parseAgentOptions(args) {
       ? args[webhookReceiverTlsKeyIdx + 1]
       : null;
 
+  // --max-webhook-window-seconds SECONDS: cap every webhook observation window
+  // at min(step window, SECONDS) for local and CI runs. Validated here so a bad
+  // value exits 2 before any agent contact, including under --dry-run.
+  const maxWebhookWindowFlagSet = args.some(
+    arg => arg === '--max-webhook-window-seconds' || arg.startsWith('--max-webhook-window-seconds=')
+  );
+  const maxWebhookWindowValue = readFlagValue(args, '--max-webhook-window-seconds');
+  let maxWebhookWindowSeconds;
+  if (maxWebhookWindowFlagSet) {
+    const parsed = Number(maxWebhookWindowValue);
+    if (maxWebhookWindowValue === null || !/^(\d+(\.\d*)?|\.\d+)$/.test(maxWebhookWindowValue) || !(parsed > 0)) {
+      console.error(
+        `ERROR: --max-webhook-window-seconds must be a positive number of seconds, got: ${maxWebhookWindowValue ?? '(none)'}`
+      );
+      process.exit(2);
+    }
+    maxWebhookWindowSeconds = parsed;
+  }
+
   const invariantsIdx = args.indexOf('--invariants');
   const invariantsValue =
     invariantsIdx !== -1 && invariantsIdx + 1 < args.length && !args[invariantsIdx + 1].startsWith('--')
@@ -1257,6 +1276,7 @@ function parseAgentOptions(args) {
     webhookReceiverPublicUrlValue,
     webhookReceiverTlsCertValue,
     webhookReceiverTlsKeyValue,
+    maxWebhookWindowValue,
     invariantsValue,
     signingTransportValue,
     signingSkipVectorsValue,
@@ -1302,6 +1322,7 @@ function parseAgentOptions(args) {
     complianceDir,
     schemaRoot,
     hostedStableLineAlias,
+    maxWebhookWindowSeconds,
   };
 }
 
@@ -2188,6 +2209,13 @@ WEBHOOK OPTIONS:
                                   \`sh -c\` wrapper — cleanup signals the
                                   direct child only).
                                   HTTP-on-the-wire — spec-compliant.
+  --max-webhook-window-seconds SECONDS
+                                  Cap every webhook observation window at
+                                  min(step window, SECONDS) for local and CI
+                                  runs. Default: no cap. The result records
+                                  the cap and marks each shortened step; a
+                                  capped assessment carries no bundle
+                                  verdicts. Hosted grading keeps full windows.
 
 REQUEST-SIGNING VECTOR OPTIONS (signed_requests storyboard):
   --signing-transport raw|mcp|a2a How the RFC 9421 conformance vectors are
@@ -2853,6 +2881,25 @@ function printStepSkipDetail(step) {
   }
 }
 
+/** Run options for `--max-webhook-window-seconds`; empty when the flag is absent. */
+function webhookWindowCapRunOptions(opts) {
+  return opts.maxWebhookWindowSeconds !== undefined ? { maxWebhookWindowSeconds: opts.maxWebhookWindowSeconds } : {};
+}
+
+function printWebhookWindowCapped(step) {
+  const capped = step.webhook_window_capped;
+  if (!capped) return;
+  console.log(`   Webhook window capped: ${capped.declared_seconds}s → ${capped.applied_seconds}s`);
+}
+
+function printWebhookWindowCapNotice(cap) {
+  if (cap === undefined) return;
+  console.log(
+    `⚠️  Webhook observation windows were capped at ${cap}s (--max-webhook-window-seconds). ` +
+      'This is not a full-window result.'
+  );
+}
+
 async function handleStoryboardRun(args) {
   let opts = parseAgentOptions(args);
   let {
@@ -3076,6 +3123,7 @@ async function handleStoryboardRun(args) {
     ...(mergedRunHeaders && { headers: mergedRunHeaders }),
     ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
     ...(requestSigningOpts ?? {}),
+    ...webhookWindowCapRunOptions(opts),
   };
 
   const restoreLogs = jsonOutput ? captureStdoutLogs() : null;
@@ -3129,6 +3177,7 @@ async function handleStoryboardRun(args) {
         console.log(`   Task: ${step.task}`);
         printCapabilityPrerequisiteSkip(step);
         printStepSkipDetail(step);
+        printWebhookWindowCapped(step);
         if (step.error) {
           console.log(`   Error: ${escapeTerminalControlChars(step.error)}`);
         }
@@ -3163,6 +3212,7 @@ async function handleStoryboardRun(args) {
     for (const line of formatStoryboardVerdictLines(result)) console.log(line);
     printStrictSummary(result.strict_validation_summary);
     printNotices(result.notices);
+    printWebhookWindowCapNotice(result.max_webhook_window_seconds);
   }
 
   if (opts.softFail && !result.overall_passed) printSoftFailBlock([result.storyboard_id], jsonOutput);
@@ -4111,6 +4161,7 @@ async function handleLocalAgentStoryboardRun(modulePath, args, opts) {
         ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
         ...mergeStoryboardContracts(parallelDispatchOpts),
         ...(requestSigningOpts ?? {}),
+        ...webhookWindowCapRunOptions(opts),
       },
       onStoryboardComplete:
         jsonOutput || format === 'junit'
@@ -4199,6 +4250,7 @@ async function handleLocalAgentStoryboardRun(modulePath, args, opts) {
     }
   }
   printNotices([...aggregatedNotices.values()]);
+  printWebhookWindowCapNotice(opts.maxWebhookWindowSeconds);
   if (opts.softFail && !result.overall_passed) {
     printSoftFailBlock(
       result.results.filter(r => !r.overall_passed).map(r => r.storyboard_id),
@@ -4551,6 +4603,7 @@ async function handleMultiInstanceStoryboardRun(args, opts, urls) {
     }),
     ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
     ...(requestSigningOpts ?? {}),
+    ...webhookWindowCapRunOptions(opts),
   };
 
   const restoreLogs = jsonOutput ? captureStdoutLogs() : null;
@@ -4598,6 +4651,7 @@ async function handleMultiInstanceStoryboardRun(args, opts, urls) {
           console.log(`   Task: ${step.task}`);
           printCapabilityPrerequisiteSkip(step);
           printStepSkipDetail(step);
+          printWebhookWindowCapped(step);
           if (step.error) {
             console.log(`   Error: ${escapeTerminalControlChars(step.error)}`);
           }
@@ -4634,6 +4688,7 @@ async function handleMultiInstanceStoryboardRun(args, opts, urls) {
     console.log(
       `${overallIcon} ${totals.passed} passed, ${totals.failed} failed, ${totals.skipped} skipped (${totals.duration}ms)${passSuffix}${hintTail}`
     );
+    printWebhookWindowCapNotice(opts.maxWebhookWindowSeconds);
   }
 
   if (opts.summaryFile && opts.summaryFileExplicit) {
@@ -4885,6 +4940,7 @@ async function handleAgentsRoutedStoryboardRun(args, opts, routing) {
     }),
     ...(opts.loadedTestKit !== undefined && { test_kit: opts.loadedTestKit }),
     ...(requestSigningOpts ?? {}),
+    ...webhookWindowCapRunOptions(opts),
     ...(routingProfiles && { _routingProfiles: routingProfiles }),
   };
 
@@ -4980,6 +5036,7 @@ async function handleAgentsRoutedStoryboardRun(args, opts, routing) {
           console.log(`   Task: ${step.task}`);
           printCapabilityPrerequisiteSkip(step);
           printStepSkipDetail(step);
+          printWebhookWindowCapped(step);
           if (step.error) console.log(`   Error: ${escapeTerminalControlChars(step.error)}`);
           for (const v of step.validations) {
             const vIcon = v.passed ? '✅' : '❌';
@@ -5007,6 +5064,7 @@ async function handleAgentsRoutedStoryboardRun(args, opts, routing) {
     console.log(
       `${overallIcon} ${totals.passed} passed, ${totals.failed} failed, ${totals.skipped} skipped (${totals.duration}ms) across ${Object.keys(routing.agents).length} agents${hintTail}`
     );
+    printWebhookWindowCapNotice(opts.maxWebhookWindowSeconds);
   }
 
   if (opts.summaryFile && opts.summaryFileExplicit) {
@@ -5152,6 +5210,7 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     ...(!opts.strictResponseSchemaValidation && { strictResponseSchemaValidation: false }),
     ...(opts.hostedStableLineAlias && { hostedStableLineAlias: opts.hostedStableLineAlias }),
     ...(requestSigningOpts ?? {}),
+    ...webhookWindowCapRunOptions(opts),
   };
 
   if (!opts.jsonOutput) {
@@ -5168,6 +5227,9 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     console.log(`   Protocol: ${protocol.toUpperCase()}`);
     if (storyboards) console.log(`   Storyboards: ${storyboards.join(', ')}`);
     console.log(`   Timeout: ${timeoutMs / 1000}s`);
+    if (opts.maxWebhookWindowSeconds !== undefined) {
+      console.log(`   Webhook windows: capped at ${opts.maxWebhookWindowSeconds}s — not a full-window result`);
+    }
     console.log(`   Auth: ${authLabel}`);
     if (opts.allowHttp) console.log(`   ⚠️  --allow-http set — results are not publishable`);
     console.log('');

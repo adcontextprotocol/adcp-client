@@ -7866,18 +7866,27 @@ export class SingleAgentClient {
 
   private throwFieldsUnsupportedAtRelease(
     taskType: string,
-    fields: ReadonlyArray<{ path: string; introducedIn: string }>,
+    fields: ReadonlyArray<{ path: string; introducedIn: string; suggestion?: string }>,
     negotiatedVersion: string
   ): never {
     const [first] = fields;
     const paths = fields.map(field => field.path);
+    // A field the SDK has better advice for says so itself.
+    const removable = fields.filter(field => field.suggestion === undefined).map(field => field.path);
     const accountMove = paths.some(path => /(?:^|\.)(?:operator_identity|revision)$/.test(path));
     const suggestion = accountMove
       ? `AdCP ${negotiatedVersion} cannot rekey an account or hand it to another operator (operator_identity, ` +
         `revision). Make the move once the seller supports AdCP ${first!.introducedIn}; until then the account ` +
         'keeps its current key and operator.'
-      : `Remove ${paths.join(', ')} for this seller, or reach it once it supports AdCP ${first!.introducedIn}. ` +
-        'Sending the request without them would change what the seller does.';
+      : [
+          ...fields.flatMap(field => field.suggestion ?? []),
+          ...(removable.length > 0
+            ? [
+                `Remove ${removable.join(', ')} for this seller, or reach it once it supports AdCP ` +
+                  `${first!.introducedIn}. Sending the request without them would change what the seller does.`,
+              ]
+            : []),
+        ].join(' ');
     throw new ProtocolFeatureUnsupportedError(
       paths.map(path => `${taskType}.${path}`),
       [],

@@ -160,11 +160,11 @@ test('@adcp/sdk/client/core keeps heavy generated-schema surfaces out of its eag
   }
 
   // The exclusions below guard the heavy surfaces by name. The count is a
-  // ceiling with headroom, not a pin: it was 216 when set, so features that
+  // ceiling with headroom, not a pin: it was 232 when set, so features that
   // each add a module or two to the focused client do not collide when they
   // merge in parallel, while an accidental barrel import still fails it. When
   // a change crosses it, check what joined the graph before raising it.
-  assert.ok(visited.size <= 230, `focused client eager graph grew to ${visited.size} internal modules`);
+  assert.ok(visited.size <= 246, `focused client eager graph grew to ${visited.size} internal modules`);
   for (const excluded of [
     'types/schemas.generated.mjs',
     'utils/response-schemas.mjs',

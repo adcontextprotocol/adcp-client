@@ -18,10 +18,12 @@ const {
   createInlineReportingSourceExecutor,
   redactedReportingSourceOfferingV1,
   redactedReportingSourceRequestV1,
+  reportingSourceCapabilitiesV1,
   reportingScheduleOriginV1,
 } = require('../../dist/lib/reporting/source/index.js');
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform.js');
 const { getValidator } = require('../../dist/lib/validation/schema-loader.js');
+const { createReportingStatusHandler } = require('../../dist/lib/reporting/ledger/index.js');
 const { MemoryLedgerStore } = require('../helpers/memory-reporting-ledger-store.js');
 const { createTestPrincipalLifecycle } = require('../helpers/principal-runtime.js');
 const { canonicalize } = require('../../dist/lib/utils/jcs.js');
@@ -48,6 +50,14 @@ const tightExecutor = (fetchSlice, offering, options = {}, capacities = {}, obse
     { ...SMALL_STAGING_BYTES, ...capacities },
     observer
   );
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(ready => {
+    resolve = ready;
+  });
+  return { promise, resolve };
+}
 
 function deliveryOffering() {
   const source = redactedReportingSourceOfferingV1;
@@ -94,8 +104,10 @@ function adapter(calls = []) {
     deliveryOffering: deliveryOffering(),
     fetchSlice: (request, context) => {
       calls.push({ request: structuredClone(request), sourceScope: structuredClone(context.sourceScope) });
+      const start = request.start_time ?? request.start_date;
+      const end = request.end_time ?? request.end_date;
       return {
-        reporting_period: { start: request.start_date, end: request.end_date },
+        reporting_period: { start, end },
         currency: context.sourceSettings.currency,
         reporting_rows: [],
       };
@@ -150,10 +162,13 @@ function zonedFixture(
     periodTimezone,
     accountResolved,
     retentionDays,
+    evictSettled,
+    windowFetch,
   } = {}
 ) {
   const zoned = adapter();
   if (retentionDays !== undefined) zoned.sourceOffering.retentionDays = retentionDays;
+  if (evictSettled) zoned.inlineReplayRetention = { evictSettled: true };
   // `account_resolved` leaves the zone unknown until the account is resolved,
   // so the construction-time gate cannot see it and install-time validation is
   // what runs. Pinning it instead makes construction the decisive gate.
@@ -163,6 +178,9 @@ function zonedFixture(
   if (accountResolved) delete zoned.sourceOffering.sourceTimezone.ianaTimezone;
   if (minimumWindow) {
     zoned.sourceOffering.windowing = { ...zoned.sourceOffering.windowing, minimumWindow };
+  }
+  if (/^PT/.test(periodDuration) && periodDuration !== 'PT24H') {
+    zoned.sourceOffering.cadence = { ...zoned.sourceOffering.cadence, fastestSafeCadence: periodDuration };
   }
   const { period_timezone_policy, period_timezone, ...base } = zoned.deliveryOffering.schedule;
   zoned.deliveryOffering.schedule =
@@ -177,6 +195,13 @@ function zonedFixture(
             period_timezone_policy: 'fixed',
             period_timezone: periodTimezone ?? timezone,
           };
+  if (windowFetch) {
+    zoned.executor = createInlineReportingSourceExecutor(zoned.fetchSlice, zoned.sourceOffering, {
+      replayRetention: zoned.inlineReplayRetention,
+      windowDeliveryFetch: zoned.fetchSlice,
+    });
+    delete zoned.fetchSlice;
+  }
   return serviceFixture({
     adapters: { fixture: zoned },
     resolveSource: account => ({
@@ -221,6 +246,404 @@ function serviceFixture(overrides = {}) {
 }
 
 describe('ReliableReportingService', () => {
+  test('installs and exactly replays a generation through a caller transaction port', async () => {
+    const resolutions = [];
+    const { service, store } = serviceFixture({
+      resolveSource: () => {
+        throw new Error('startup source resolver');
+      },
+      resolveCurrency: () => {
+        throw new Error('startup currency resolver');
+      },
+      resolveCoverage: () => {
+        throw new Error('startup coverage resolver');
+      },
+    });
+    const authority = {
+      resolveSource: (account, resolvedConfiguration) => {
+        resolutions.push(`source:${account.id}`);
+        resolvedConfiguration.schedule.recoveryWindowMilliseconds = 1;
+        return {
+          adapterId: 'fixture',
+          sourceScope: { network_id: `network-${account.id}` },
+          sourceTimezone: 'UTC',
+        };
+      },
+      resolveCurrency: (account, resolvedConfiguration) => {
+        resolutions.push(`currency:${account.id}`);
+        assert.equal(resolvedConfiguration.schedule.recoveryWindowMilliseconds, 86_400_000);
+        return 'USD';
+      },
+      resolveCoverage: (account, resolvedConfiguration) => {
+        resolutions.push(`coverage:${account.id}`);
+        assert.equal(resolvedConfiguration.schedule.recoveryWindowMilliseconds, 86_400_000);
+        return { constituents: [authorizedConstituent(account.id)] };
+      },
+    };
+    store.listConfigurations = async () => {
+      throw new Error('bound store read');
+    };
+    store.putConfiguration = async () => {
+      throw new Error('bound store write');
+    };
+    const records = [];
+    const writes = [];
+    const authorization = { accountId: 'account-a', projectionId: 'projection', fenceRevision: 'revision' };
+    const port = {
+      async listConfigurations(accountId) {
+        assert.equal(accountId, 'account-a');
+        return structuredClone(records);
+      },
+      async putConfiguration(candidate, receivedAuthorization) {
+        assert.deepEqual(receivedAuthorization, authorization);
+        writes.push(structuredClone(candidate));
+        const record = { data: structuredClone(candidate) };
+        records.push(record);
+        return { inserted: true, record: structuredClone(record) };
+      },
+    };
+    const context = { account: { id: 'account-a', ctx_metadata: {} } };
+    const installed = await service.installConfigurationInCallerTransaction(
+      configuration(),
+      context,
+      authority,
+      port,
+      authorization
+    );
+    assert.match(installed.configurationId, /^rcfg_/);
+    assert.equal(typeof installed.installedAt, 'string');
+    assert.match(installed.semanticFingerprint, /^sha256:/);
+    assert.equal(typeof installed.calendarRules?.tzdbVersion, 'string');
+    assert.equal(installed.sourceSettings.currency, 'USD');
+    assert.equal(installed.schedule.recoveryWindowMilliseconds, 86_400_000);
+    assert.deepEqual(installed.mediaBuyIds, ['media-buy-account-a']);
+    const replay = await service.installConfigurationInCallerTransaction(
+      configuration(),
+      context,
+      authority,
+      port,
+      authorization
+    );
+    assert.deepEqual(replay, installed);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(resolutions, [
+      'source:account-a',
+      'currency:account-a',
+      'coverage:account-a',
+      'source:account-a',
+      'currency:account-a',
+      'coverage:account-a',
+    ]);
+    await assert.rejects(
+      service.installConfigurationInCallerTransaction(
+        configuration({ requestedMetrics: ['impressions'] }),
+        context,
+        authority,
+        port,
+        authorization
+      ),
+      ReportingConfigurationImmutableError
+    );
+    assert.equal(writes.length, 1);
+  });
+
+  test('caller authority failures wait for transaction resolver quiescence', async () => {
+    for (const failureMode of ['synchronous', 'asynchronous']) {
+      const { service } = serviceFixture({
+        resolveSource: () => {
+          throw new Error('startup source resolver');
+        },
+        resolveCurrency: () => {
+          throw new Error('startup currency resolver');
+        },
+        resolveCoverage: () => {
+          throw new Error('startup coverage resolver');
+        },
+      });
+      const sourceEntered = deferred();
+      const releaseSource = deferred();
+      const events = [];
+      const expected = new Error(`${failureMode} currency failure`);
+      const authority = {
+        async resolveSource(account) {
+          events.push('source:first-read');
+          sourceEntered.resolve();
+          await releaseSource.promise;
+          events.push('source:second-read');
+          return {
+            adapterId: 'fixture',
+            sourceScope: { network_id: `network-${account.id}` },
+            sourceTimezone: 'UTC',
+          };
+        },
+        resolveCurrency:
+          failureMode === 'synchronous'
+            ? () => {
+                events.push('currency:failed');
+                throw expected;
+              }
+            : async () => {
+                events.push('currency:failed');
+                await Promise.resolve();
+                throw expected;
+              },
+        resolveCoverage() {
+          events.push('coverage:called');
+          return { constituents: [authorizedConstituent('account-a')] };
+        },
+      };
+      const port = {
+        listConfigurations: async () => [],
+        putConfiguration: async () => {
+          throw new Error('caller configuration write');
+        },
+      };
+      const installing = service.installConfigurationInCallerTransaction(
+        configuration(),
+        { account: { id: 'account-a', ctx_metadata: {} } },
+        authority,
+        port,
+        { accountId: 'account-a', projectionId: 'projection', fenceRevision: 'revision' }
+      );
+      await sourceEntered.promise;
+      assert.deepEqual(events, ['source:first-read']);
+      releaseSource.resolve();
+      await assert.rejects(installing, error => error === expected);
+      assert.deepEqual(events, ['source:first-read', 'source:second-read', 'currency:failed']);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(events, ['source:first-read', 'source:second-read', 'currency:failed']);
+    }
+  });
+
+  test('rejects generated caller lineage and history context before authority resolution', async () => {
+    const { service } = serviceFixture({
+      resolveSource: () => {
+        throw new Error('startup source resolver');
+      },
+      resolveCurrency: () => {
+        throw new Error('startup currency resolver');
+      },
+      resolveCoverage: () => {
+        throw new Error('startup coverage resolver');
+      },
+    });
+    const authority = {
+      resolveSource: () => {
+        throw new Error('transaction source resolver');
+      },
+      resolveCurrency: () => {
+        throw new Error('transaction currency resolver');
+      },
+      resolveCoverage: () => {
+        throw new Error('transaction coverage resolver');
+      },
+    };
+    const port = {
+      listConfigurations: async () => {
+        throw new Error('caller configuration read');
+      },
+      putConfiguration: async () => {
+        throw new Error('caller configuration write');
+      },
+    };
+    const authorization = { accountId: 'account-a', projectionId: 'projection', fenceRevision: 'revision' };
+    const context = { account: { id: 'account-a', ctx_metadata: {} } };
+    const intervalSchedule = {
+      ...configuration().schedule,
+      anchor: '2026-03-08T06:55:00.000Z',
+      periodMilliseconds: 300_000,
+    };
+    for (const [field, input] of [
+      ['configurationId', { ...configuration(), configurationId: 'caller-id' }],
+      ['installedAt', { ...configuration({ schedule: intervalSchedule }), installedAt: '2026-03-08T06:55:00.000Z' }],
+      ['semanticFingerprint', { ...configuration({ schedule: intervalSchedule }), semanticFingerprint: 'caller' }],
+      [
+        'calendarRules',
+        {
+          ...configuration(),
+          calendarRules: {
+            canonicalTimezone: 'America/New_York',
+            tzdbVersion: 'caller',
+            icuVersion: 'caller',
+            firstOwnedOrdinal: 0,
+            firstOwnedBoundary: '2026-03-08T05:00:00.000Z',
+          },
+        },
+      ],
+    ]) {
+      await assert.rejects(
+        service.installConfigurationInCallerTransaction(input, context, authority, port, authorization),
+        new RegExp(`trusted lineage field ${field}`)
+      );
+    }
+    await assert.rejects(
+      service.installConfigurationInCallerTransaction(
+        configuration(),
+        { ...context, historyStart: '2026-03-08T05:00:00.000Z' },
+        authority,
+        port,
+        authorization
+      ),
+      /cannot install reporting history ownership/
+    );
+  });
+
+  test('runs only matching installed sub-day definitions', async () => {
+    const calls = [];
+    const reportingAdapter = adapter(calls);
+    const { service, store } = serviceFixture({ adapters: { fixture: reportingAdapter } });
+    const subday = await service.installConfiguration(configuration(), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    const {
+      configurationId: _configurationId,
+      installedAt: _installedAt,
+      semanticFingerprint: _semanticFingerprint,
+      calendarRules: _calendarRules,
+      historyStart: _historyStart,
+      historyStartOrdinal: _historyStartOrdinal,
+      subscription: _subscription,
+      owedSet: _owedSet,
+      ...installedInput
+    } = store.configurations.get(subday.configurationId);
+    const daily = await service.producer.installConfiguration({
+      ...installedInput,
+      delivery_config_id: 'daily-config',
+      report_definition_id: 'delivery-daily-v1',
+      schedule: {
+        anchor: '2026-01-01T00:00:00.000Z',
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+      },
+    });
+    Object.assign(store.configurations.get(subday.configurationId), {
+      installedAt: '2026-01-01T00:00:00.000Z',
+      schedule: {
+        anchor: '2026-01-01T00:00:00.000Z',
+        periodMilliseconds: 300_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+      },
+    });
+    store.configurations.get(daily.configurationId).installedAt = '2026-01-01T00:00:00.000Z';
+
+    const skipped = await service.runLatestClosedSubdayPeriods({
+      now: new Date('2026-01-01T00:05:01.000Z'),
+      accountId: 'account-a',
+      definitionIds: ['another-definition'],
+    });
+    assert.equal(skipped.planned, 0);
+    const result = await service.runLatestClosedSubdayPeriods({
+      now: new Date('2026-01-01T00:05:01.000Z'),
+      accountId: 'account-a',
+      definitionIds: [subday.report_definition_id],
+    });
+    assert.equal(result.planned, 2);
+    assert.equal(result.claimed, 1);
+    assert.equal(
+      (await store.listObligations()).every(value => value.configurationId === subday.configurationId),
+      true
+    );
+  });
+
+  test('isolates a latest-period failure to its configuration', async () => {
+    const { service, store } = serviceFixture();
+    const failing = await service.installConfiguration(configuration({ delivery_config_id: 'failing-config' }), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    const succeeding = await service.installConfiguration(configuration({ delivery_config_id: 'succeeding-config' }), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    for (const installed of [failing, succeeding]) {
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: '2026-01-01T00:00:00.000Z',
+        schedule: {
+          anchor: '2026-01-01T00:00:00.000Z',
+          periodMilliseconds: 300_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      });
+    }
+    const expected = new Error('configuration unavailable');
+    const attempted = [];
+    service.producer.runLatestClosedPeriod = async input => {
+      attempted.push(input.configurationId);
+      if (input.configurationId === failing.configurationId) throw expected;
+      return {
+        planned: 1,
+        claimed: 1,
+        revisionsCommitted: 1,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+      };
+    };
+
+    const result = await service.runLatestClosedSubdayPeriods({
+      now: new Date('2026-01-01T00:05:01.000Z'),
+      accountId: 'account-a',
+    });
+
+    assert.equal(result.planned, 1);
+    assert.equal(result.claimed, 1);
+    assert.equal(result.failed, 1);
+    assert.deepEqual(result.configurationFailures, [{ configurationId: failing.configurationId, error: expected }]);
+    assert.deepEqual(attempted, [failing.configurationId, succeeding.configurationId]);
+  });
+
+  test('shares the latest period lease with a concurrent runCycle', async () => {
+    let sourceEntered;
+    const entered = new Promise(resolve => {
+      sourceEntered = resolve;
+    });
+    let releaseSource;
+    const release = new Promise(resolve => {
+      releaseSource = resolve;
+    });
+    const reportingAdapter = adapter();
+    reportingAdapter.executor = {
+      capabilities: reportingSourceCapabilitiesV1([reportingAdapter.sourceOffering]),
+      async execute() {
+        sourceEntered();
+        await release;
+        return { ok: false, error: { code: 'NOT_READY', retry: 'retryable', message: 'pending observation' } };
+      },
+      async read() {
+        throw new Error('no manifest object');
+      },
+    };
+    delete reportingAdapter.fetchSlice;
+    const { service, store } = serviceFixture({ adapters: { fixture: reportingAdapter } });
+    const installed = await service.installConfiguration(configuration(), {
+      account: { id: 'account-a', ctx_metadata: {} },
+    });
+    Object.assign(store.configurations.get(installed.configurationId), {
+      installedAt: '2026-01-01T00:00:00.000Z',
+      schedule: {
+        anchor: '2026-01-01T00:00:00.000Z',
+        periodMilliseconds: 300_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+      },
+    });
+    const now = new Date('2026-01-01T00:05:01.000Z');
+    const latest = service.runLatestClosedSubdayPeriods({ now, accountId: 'account-a' });
+    await entered;
+    const cycle = await service.runCycle({
+      accountId: 'account-a',
+      now,
+      maxObligations: 1,
+      maxWorkerIterations: 1,
+    });
+    assert.equal(cycle.claimed, 0);
+    releaseSource();
+    const result = await latest;
+    assert.equal(result.claimed, 1);
+    assert.equal(result.notReady, 1);
+  });
+
   test('serves an installed contract after the advertised contract changes', async () => {
     const installedAdapter = adapter();
     const { service: installing, store } = serviceFixture({ adapters: { fixture: installedAdapter } });
@@ -363,6 +786,7 @@ describe('ReliableReportingService', () => {
       { applicability: { products: { kind: 'host_attested' } } },
       { products: { kind: 'host_attested' } },
       { productIds: ['other-product'] },
+      { planningEnd: '2026-01-02T00:00:00.000Z' },
     ]) {
       const { service } = serviceFixture({ adapters: { fixture: reportingAdapter } });
       await assert.rejects(
@@ -998,6 +1422,42 @@ describe('ReliableReportingService', () => {
       },
     });
     assert.equal(unauthenticated.structuredContent.adcp_error.code, 'AUTH_MISSING');
+  });
+
+  test("hands a status read's cancel signal to the ledger store", async () => {
+    const { service, store } = serviceFixture();
+    const createSnapshot = store.createSnapshot.bind(store);
+    const received = [];
+    store.createSnapshot = async (query, options) => {
+      received.push(options?.signal);
+      return createSnapshot(query);
+    };
+    const server = createAdcpServerFromPlatform(
+      service.install({
+        capabilities: { specialisms: [], config: {} },
+        accounts: {
+          resolution: 'explicit',
+          resolve: async ref => ({ id: ref?.account_id ?? 'account-a', ctx_metadata: {} }),
+          upsert: async () => [],
+        },
+      }),
+      { name: 'reporting-cancel-test', version: '1.0.0', adcpVersion: '3.2.1' }
+    );
+    const request = new AbortController();
+
+    const status = await server.dispatchTestRequest(
+      {
+        method: 'tools/call',
+        params: {
+          name: 'get_reporting_status',
+          arguments: { account: { account_id: 'account-a' }, view: 'summary' },
+        },
+      },
+      { authInfo: { clientId: 'buyer-a' }, signal: request.signal }
+    );
+
+    assert.equal(status.structuredContent.status, 'completed');
+    assert.deepEqual(received, [request.signal]);
   });
 
   test('refuses to advertise a configuration task without the native account handler', () => {
@@ -1727,6 +2187,43 @@ describe('ReliableReportingService', () => {
     // UTC-aligned offerings need a zero-offset source timezone, and the zone is
     // pinned, so this is decidable before the offering is ever published.
     assert.throws(() => zonedFixture('Asia/Kolkata', { alignment: 'utc' }), /UTC offset is zero/);
+    assert.throws(
+      () =>
+        zonedFixture('Asia/Kolkata', {
+          alignment: 'utc',
+          periodDuration: 'PT5M',
+          minimumWindow: 'PT5M',
+        }),
+      /UTC offset is zero/
+    );
+
+    const realNow = Date.now;
+    try {
+      for (const now of ['2026-01-15T12:00:00.000Z', '2026-07-15T12:00:00.000Z']) {
+        Date.now = () => Date.parse(now);
+        assert.throws(
+          () =>
+            zonedFixture('Europe/London', {
+              alignment: 'utc',
+              periodDuration: 'PT5M',
+              minimumWindow: 'PT5M',
+            }),
+          /UTC offset is zero/,
+          `UTC alignment must reject a seasonally nonzero source timezone when checked in ${now}`
+        );
+      }
+    } finally {
+      Date.now = realNow;
+    }
+
+    assert.doesNotThrow(
+      () =>
+        zonedFixture('Australia/Lord_Howe', {
+          periodDuration: 'PT1H',
+          minimumWindow: 'PT1H',
+        }),
+      'source-local hourly periods are regenerated from each local day across a 30-minute offset change'
+    );
 
     // An anchor off the protocol period boundary: the executor refuses every
     // slice, so the generation must never install.
@@ -1778,15 +2275,6 @@ describe('ReliableReportingService', () => {
       /UTC offset|schedule-origin offset/
     );
 
-    // Sub-day windows have no source-local midnight boundary, so the offering
-    // is refused at construction and never reaches capabilities. The inline
-    // executor rejects the window first; an injected executor would instead
-    // trip the delivery-offering whole-day gate.
-    assert.throws(
-      () => zonedFixture('UTC', { periodDuration: 'PT12H', minimumWindow: 'PT12H' }),
-      /whole source-day fixed windows|not a whole number of source-local days/
-    );
-
     // A historical anchor whose offset change lands between the anchor and the
     // periods being generated now. Asia/Almaty held UTC+6 through 2023 and
     // moved to UTC+5 on 2024-03-01, so a 2022 generation looks stable for its
@@ -1830,6 +2318,163 @@ describe('ReliableReportingService', () => {
       );
       assert.equal(installed.sourceTimezone, 'Asia/Kolkata');
     }
+  });
+
+  test('plans every elapsed PT5M period across a source-timezone spring-forward day', async () => {
+    const start = '2026-03-08T05:00:00.000Z';
+    const end = '2026-03-09T04:00:00.000Z';
+    const { service } = zonedFixture('America/New_York', {
+      periodDuration: 'PT5M',
+      minimumWindow: 'PT5M',
+      retentionDays: 400,
+    });
+    await service.installConfiguration(
+      configuration({
+        expectedSourceTimezone: 'America/New_York',
+        schedule: {
+          anchor: new Date(reportingScheduleOriginV1('source_timezone', 'America/New_York')).toISOString(),
+          periodMilliseconds: 300_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      }),
+      { account: { id: 'account-a', ctx_metadata: {} }, historyStart: start }
+    );
+
+    const planned = await service.producer.planObligations(new Date(end), {
+      account_id: 'account-a',
+      maxObligations: 1_000,
+    });
+
+    assert.equal(planned.length, 276);
+    assert.ok(planned.every(obligation => Date.parse(obligation.period.end) <= Date.parse(end)));
+  });
+
+  test('anchors source-local sub-day grids at each local day start', async () => {
+    const cases = [
+      {
+        zone: 'Asia/Singapore',
+        duration: 'PT1H',
+        periodMilliseconds: 3_600_000,
+        start: '2026-11-30T16:00:00.000Z',
+        end: '2026-12-01T16:00:00.000Z',
+        expected: 24,
+      },
+      {
+        zone: 'Asia/Kathmandu',
+        duration: 'PT30M',
+        periodMilliseconds: 1_800_000,
+        start: '2026-11-30T18:15:00.000Z',
+        end: '2026-12-01T18:15:00.000Z',
+        expected: 48,
+      },
+      {
+        zone: 'Africa/Monrovia',
+        duration: 'PT5M',
+        periodMilliseconds: 300_000,
+        start: '2026-12-01T00:00:00.000Z',
+        end: '2026-12-02T00:00:00.000Z',
+        expected: 288,
+      },
+    ];
+
+    for (const fixture of cases) {
+      const { service } = zonedFixture(fixture.zone, {
+        periodDuration: fixture.duration,
+        minimumWindow: fixture.duration,
+        retentionDays: 400,
+      });
+      await service.installConfiguration(
+        configuration({
+          delivery_config_id: `delivery-config-${fixture.zone}`,
+          expectedSourceTimezone: fixture.zone,
+          schedule: {
+            anchor: new Date(reportingScheduleOriginV1('source_timezone', fixture.zone)).toISOString(),
+            periodMilliseconds: fixture.periodMilliseconds,
+            deliverySlaMilliseconds: 0,
+            recoveryWindowMilliseconds: 86_400_000,
+          },
+        }),
+        { account: { id: 'account-a', ctx_metadata: {} }, historyStart: fixture.start }
+      );
+
+      const planned = await service.producer.planObligations(new Date(fixture.end), {
+        account_id: 'account-a',
+        maxObligations: 1_000,
+      });
+      assert.equal(planned.length, fixture.expected, fixture.zone);
+      assert.equal(planned[0].period.start, fixture.start, fixture.zone);
+      assert.equal(planned.at(-1).period.end, fixture.end, fixture.zone);
+    }
+  });
+
+  test('commits and pages 300 zero-row PT5M revisions for a fall-back account-day', async () => {
+    const start = '2026-11-01T04:00:00.000Z';
+    const end = '2026-11-02T05:00:00.000Z';
+    const { service, store } = zonedFixture('America/New_York', {
+      periodDuration: 'PT5M',
+      minimumWindow: 'PT5M',
+      retentionDays: 400,
+      evictSettled: true,
+      windowFetch: true,
+    });
+    await service.installConfiguration(
+      configuration({
+        expectedSourceTimezone: 'America/New_York',
+        schedule: {
+          anchor: new Date(reportingScheduleOriginV1('source_timezone', 'America/New_York')).toISOString(),
+          periodMilliseconds: 300_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      }),
+      { account: { id: 'account-a', ctx_metadata: {} }, historyStart: start }
+    );
+    assert.equal(
+      (
+        await service.producer.planObligations(new Date(Date.parse(start) + 300_000 - 1), {
+          account_id: 'account-a',
+        })
+      ).length,
+      0,
+      'the first PT5M obligation is not exposed before its period ends'
+    );
+
+    const cycle = await service.runCycle({
+      accountId: 'account-a',
+      now: new Date(end),
+      maxObligations: 300,
+      maxWorkerIterations: 300,
+      maxHistorySlicesPerSource: 300,
+    });
+    assert.equal(cycle.planned, 300);
+    assert.equal(cycle.revisionsCommitted, 300, JSON.stringify(cycle));
+    store.ledgerAsOf = new Date(Date.parse(end) + 1).toISOString();
+
+    const periodIds = new Set();
+    const revisionIds = new Set();
+    let cursor;
+    do {
+      const status = await service.platform.getReportingStatus(
+        {
+          account: { account_id: 'account-a' },
+          view: 'periods',
+          period: { start, end },
+          pagination: { max_results: 100, ...(cursor ? { cursor } : {}) },
+        },
+        { account: { id: 'account-a' }, agent: { agent_url: 'https://buyer.example' } }
+      );
+      assert.equal(status.pagination.total_count, 600);
+      for (const period of status.periods) periodIds.add(period.reporting_obligation_id);
+      for (const revision of status.revisions) {
+        revisionIds.add(revision.reporting_revision_id);
+        assert.equal(revision.row_count, 0);
+      }
+      cursor = status.pagination.has_more ? status.pagination.cursor : undefined;
+    } while (cursor);
+
+    assert.equal(periodIds.size, 300);
+    assert.equal(revisionIds.size, 300);
   });
 
   test('keeps a legacy cumulative delivery handler reachable after installing reporting', async () => {
@@ -2287,6 +2932,151 @@ describe('ReliableReportingService', () => {
     };
     const ok = serviceFixture({ adapters: { fixture: wide } });
     assert.equal(ok.service.capabilities.offerings[0].schedule.period_duration, 'P2D');
+  });
+
+  test('deployment-wide planning keeps the next account continuous while a source spans a PT5M boundary', async () => {
+    const { service, store } = serviceFixture({ resolveCurrency: () => 'USD' });
+    const periodMilliseconds = 300_000;
+    const start = Date.now() - 60_000;
+    const period = { start: new Date(start).toISOString(), end: new Date(start + periodMilliseconds).toISOString() };
+    for (const id of ['account-a', 'account-b']) {
+      const installed = await service.installConfiguration(configuration(), { account: { id, ctx_metadata: {} } });
+      // Only A has an elapsed period to fetch. B needs its open period reserved before A's fetch returns.
+      const anchor = new Date(id === 'account-a' ? start - periodMilliseconds : start).toISOString();
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: anchor,
+        schedule: { anchor, periodMilliseconds, deliverySlaMilliseconds: 0, recoveryWindowMilliseconds: 86_400_000 },
+      });
+    }
+
+    const workers = [];
+    service.producer.runWorker = async options => {
+      workers.push(options.account_id);
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0 };
+    };
+    service.start({ intervalMilliseconds: 60_000, deploymentWide: true });
+    try {
+      for (let tick = 0; tick < 200 && !workers.length; tick += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      assert.deepEqual(workers, ['account-a']);
+      store.ledgerAsOf = new Date(start + periodMilliseconds + 1).toISOString();
+      const account = { account_id: 'account-b' };
+      const status = await createReportingStatusHandler(store)({ account, view: 'periods', period }, { account });
+      assert.equal(status.status, 'completed');
+      const obligations = await store.listObligations('account-b');
+      assert.equal(obligations.length, 1);
+      assert.equal(obligations[0].nextAttemptAt, period.end);
+    } finally {
+      await service.stop();
+    }
+    assert.deepEqual(workers, ['account-a'], 'shutdown leaves queued accounts for another pass');
+  });
+
+  test('deployment-wide planning keeps later closes readable while a worker is still publishing', async t => {
+    const start = Date.parse('2026-12-20T04:50:00Z');
+    const interval = 300_000;
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+    const { service, store } = serviceFixture({ resolveCurrency: () => 'USD' });
+    const account = { account_id: 'account-b' };
+    const install = async (id, duration, anchor, supersededAt) => {
+      const installed = await service.installConfiguration(configuration({ delivery_config_id: id }), {
+        account: { id: id === 'publisher' ? 'account-a' : account.account_id, ctx_metadata: {} },
+      });
+      const at = new Date(anchor).toISOString();
+      Object.assign(store.configurations.get(installed.configurationId), {
+        installedAt: at,
+        supersededAt,
+        schedule: {
+          anchor: at,
+          periodMilliseconds: duration,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 86_400_000,
+        },
+      });
+    };
+    await install('publisher', interval, start - interval);
+    await install('pacing', interval, start);
+    await install('ending', interval, start, new Date(start + interval + 1).toISOString());
+    await install('daily', 86_400_000, start + 2 * interval - 86_400_000);
+    const workers = [];
+    service.producer.runWorker = async options => {
+      workers.push(options.account_id);
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0 };
+    };
+    const tick = async () => {
+      t.mock.timers.tick(60_000);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    service.start({ deploymentWide: true, intervalMilliseconds: 60_000 });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(workers, ['account-a']);
+      const scans = t.mock.method(store, 'listObligations');
+      for (let minute = 0; minute < 6; minute++) await tick();
+      assert.equal(scans.mock.callCount(), 0);
+      const pending = [...store.obligations.values()].filter(
+        row => row.delivery_config_id === 'pacing' && row.periodOrdinal === 1
+      );
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0].nextAttemptAt, new Date(start + 2 * interval).toISOString());
+      for (let minute = 6; minute < 11; minute++) await tick();
+      assert.equal(scans.mock.callCount(), 0);
+      store.ledgerAsOf = new Date().toISOString();
+      const period = { start: new Date(start).toISOString(), end: new Date(start + 2 * interval).toISOString() };
+      const status = await createReportingStatusHandler(store)({ account, view: 'periods', period }, { account });
+      assert.equal(status.status, 'completed');
+      const rows = await store.listObligations(account.account_id);
+      assert.deepEqual(
+        rows
+          .filter(row => row.delivery_config_id === 'pacing')
+          .map(row => row.periodOrdinal)
+          .sort(),
+        [0, 1, 2]
+      );
+      assert.deepEqual(
+        rows
+          .filter(row => row.delivery_config_id === 'ending')
+          .map(row => row.periodOrdinal)
+          .sort(),
+        [0, 1]
+      );
+      assert.equal(rows.filter(row => row.delivery_config_id === 'daily' && row.periodOrdinal === 0).length, 1);
+      assert.deepEqual(workers, ['account-a']);
+    } finally {
+      await service.stop();
+    }
+    const count = store.obligations.size;
+    for (let minute = 0; minute < 5; minute++) await tick();
+    assert.equal(store.obligations.size, count);
+    assert.deepEqual(workers, ['account-a']);
+  });
+
+  test('deployment-wide planning and execution failures stay scoped to their accounts', async t => {
+    const { service } = serviceFixture({ resolveCurrency: () => 'USD' });
+    for (const id of ['account-a', 'account-b', 'account-c']) {
+      await service.installConfiguration(configuration(), { account: { id, ctx_metadata: {} } });
+    }
+    const errors = [];
+    const workers = [];
+    service.producer.planObligations = async (_now, options) => {
+      if (options.account_id === 'account-b') throw new Error('B planning failed');
+      return [];
+    };
+    service.producer.runWorker = async options => {
+      workers.push(options.account_id);
+      if (options.account_id === 'account-a') throw new Error('A execution failed');
+      return { claimed: 0, revisionsCommitted: 0, notReady: 0, failed: 0 };
+    };
+    t.after(() => service.stop());
+    service.start({ intervalMilliseconds: 60_000, deploymentWide: true, onError: error => errors.push(error.message) });
+    for (let tick = 0; tick < 200 && workers.length < 2; tick += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(errors, ['B planning failed', 'A execution failed']);
+    assert.deepEqual(workers, ['account-a', 'account-c']);
   });
 
   test('rotates tenants under the producer default cap, not only explicit budgets', async () => {

@@ -191,7 +191,7 @@ test('request and response diagnostics are the same with the cache off, cold and
   // The fixture is sensitive to what the listing compiled: without a listing,
   // create_media_buy's validator is never compiled, and /context/probe and
   // /ctxdata/probe resolve through a shorter diagnostic origin.
-  assert.equal(off.request.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+  assert.equal(off.request.structuredContent.adcp_error.code, 'INVALID_REQUEST');
   assert.equal(off.response.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
   assert.notDeepEqual(unlisted.request, off.request, 'the request fixture distinguishes the compile set');
   assert.notDeepEqual(unlisted.response, off.response, 'the response fixture distinguishes the compile set');

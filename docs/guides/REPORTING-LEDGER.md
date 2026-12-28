@@ -6,6 +6,18 @@ Two packages make it up. `@adcp/sdk` holds the protocol layer: the `ReportingLed
 
 > **Stability:** `@adcp/reporting-storage` is pre-1.0 and every export of it is experimental: breaking changes ship in its minor releases. Pin it with `~`. The store, transaction, lease and row-read interfaces in `@adcp/sdk/reporting/ledger` that it implements are `@experimental` too. See the [Reliable Reporting stability policy](REPORTING-STABILITY.md).
 
+## Trusted configuration planning end
+
+`reporting.endConfigurationPlanning({ account_id, configurationId, planningEnd })` records an exclusive planning end for one exact installed configuration generation. The production PostgreSQL composition forwards the same operation as `service.endConfigurationPlanning` and `service.core.endConfigurationPlanning`. It is a trusted lifecycle operation, not a configuration field accepted by `installConfiguration`. The caller must derive `planningEnd` from authoritative positive-end evidence and pass a boundary from the generation's frozen schedule. A boundary equal to the generation's first owned boundary is valid and records zero new periods; a boundary before owned coverage or between frozen boundaries is refused.
+
+The result is `recorded` on the first write and `unchanged` for an exact retry. A different value for the same generation throws `ReportingConfigurationPlanningEndConflictError` with code `REPORTING_CONFIGURATION_PLANNING_END_CONFLICT`. A missing, superseded, or no-longer-current target throws `ReportingConfigurationGenerationChangedError` with code `REPORTING_CONFIGURATION_GENERATION_CHANGED`. An exact retry remains `unchanged` after a successor is installed and never changes that successor. A store that does not implement the optional trusted operation is rejected explicitly.
+
+Planning stops before the exclusive boundary, including stale planner inserts that reach storage after the cutoff commits. Existing obligations at or beyond it are not removed or hidden: exact replay, revisions, scheduled restatements, receipts, snapshots, checkpoints, status, overdue projection, retention tombstones, and recovery continue normally. Installation identity, `installedAt`, semantic fingerprints, and replay data remain immutable; `planningEnd` is separate lifecycle metadata.
+
+The PostgreSQL implementation requires `@adcp/reporting-storage` migration `0018 reporting_configuration_planning_end`. This source change is based on storage 0.7.0 and ships through its paired SDK/storage changesets. Storage 0.3.7 has neither the operation nor the column and is not compatible with this capability. Upgrade to the paired release and run the versioned migrator through every pending version in order. A 0.3.7 schema recorded through 0012 must apply 0013, 0014, 0015, 0016, 0017, and then 0018; applying 0018 alone is not an upgrade from 0.3.7. Follow the documented concurrent-index and older-worker rules for the intervening migrations, and enable the application call only after the paired binaries and the full schema path are ready.
+
+Atomic local projection also requires migration `0019 reporting_configuration_projection_fences` and the caller-owned transaction API from the same paired SDK/storage release. A 0.3.7 lineage must apply every version from 0013 through 0019 in order; applying 0019 alone does not add the preceding ledger semantics. Retire every older ordinary planner before activating projection fences because those writers do not consult them and can still insert new obligations. The accepted application receipt and its family pause commit together before a separate projection transaction updates application routes and reporting lifecycle metadata. Pending pauses block only new ordinary-grid obligations, across successor installations; retained obligations, revisions and owed-set subscription targets remain available. The projection transaction supplies its own `READ COMMITTED` PostgreSQL client, declares all affected accounts and families before work begins, and removes only its exact fence after the application receipt is marked projected. Completion returns `removed: true` only for deletion of that exact fence; it does not prove the host work, must be observed, and rejects so the caller can roll back when the fence is absent or changed.
+
 ## Recommended: install the lifecycle service
 
 `createReliableReportingService` is the adapter-first Core path. A
@@ -252,7 +264,9 @@ Planning visits live periods across all configurations before history. Execution
 also claims live work first, including when history is already queued. Each
 worker pass executes at most `maxHistorySlicesPerSource` historical claims per
 source offering, defaulting to **10**; zero pauses history execution. The same
-option is accepted by `start()`. The optional
+option is accepted by `start()`. A PT5M account-day contains 288 periods, so the
+default needs 29 worker passes to drain one full day of history; size the budget
+explicitly when catch-up latency matters. The optional
 `maxHistoryObligationsPerSource` limits historical planning; by default history
 shares the existing `maxObligations` cap (1,000). Zero pauses historical planning.
 Fully plan historical ownership before a tzdb/ICU runtime upgrade, or retain
@@ -535,10 +549,10 @@ const getMediaBuyDelivery = createReportingDeliveryHandler(store);
 await sweepExpiredReportingLedgerState(pool);
 ```
 
-Pass `getReportingStatus` and `getMediaBuyDelivery` directly to the matching `createAdcpServer` slots. The delivery helper serves only exact `reporting_revision_id` reads and returns the row payload bound by the ledger revision. Both handlers take `pagination.max_results` as AdCP defines it, from `core/pagination-request.json`: an integer from 1 to 100, 50 when omitted. Any other value (and a `pagination` that is not an object or a `cursor` that is not a string) is refused with `VALIDATION_ERROR` (`field: 'pagination.max_results'`, `'pagination'` or `'pagination.cursor'`) before the ledger is read, so the same request behaves the same on every seller; page with `pagination.cursor`. The buyer-side walkers ask for the schema maximum, 100. Advertise `media_buy.reporting_delivery` in `experimental_features` together with a `media_buy.reporting_delivery` capability whose Reliable Reporting version is `1.0` only after both handlers are wired. Configure account resolution on the server: both handlers require the framework-resolved, caller-scoped account identity and never trust a request-body identity as an authorization boundary. If two callers can name the same upstream account, the resolver must issue distinct internal account IDs for their ledger namespaces. Install immutable delivery-configuration generations through `producer.installConfiguration`, call `planObligations()` after period close, and run `runWorker()` from a durable scheduler. Multiple workers are safe: PostgreSQL claims use `SKIP LOCKED`, expiring leases, and fencing generations.
+Pass `getReportingStatus` and `getMediaBuyDelivery` directly to the matching `createAdcpServer` slots. The delivery helper serves only exact `reporting_revision_id` reads and returns the row payload bound by the ledger revision. Both handlers take `pagination.max_results` as AdCP defines it, from `core/pagination-request.json`: an integer from 1 to 100, 50 when omitted. Any other value (and a `pagination` that is not an object or a `cursor` that is not a string) is refused with `INVALID_REQUEST` (`field: 'pagination.max_results'`, `'pagination'` or `'pagination.cursor'`) before the ledger is read, the code framework request validation gives a schema-invalid field, so the same request behaves the same on every seller; page with `pagination.cursor`. The buyer-side walkers ask for the schema maximum, 100. Advertise `media_buy.reporting_delivery` in `experimental_features` together with a `media_buy.reporting_delivery` capability whose Reliable Reporting version is `1.0` only after both handlers are wired. Configure account resolution on the server: both handlers require the framework-resolved, caller-scoped account identity and never trust a request-body identity as an authorization boundary. If two callers can name the same upstream account, the resolver must issue distinct internal account IDs for their ledger namespaces. Install immutable delivery-configuration generations through `producer.installConfiguration`, call `planObligations()` after period close, and run `runWorker()` from a durable scheduler. Multiple workers are safe: PostgreSQL claims use `SKIP LOCKED`, expiring leases, and fencing generations.
 
-The planner supports fixed millisecond schedules and an explicit source-calendar
-day schedule. For the latter, set the existing schedule identity fields to
+The planner supports fixed millisecond schedules and explicit source-calendar
+schedules. For a calendar day, set the existing schedule identity fields to
 `periodDuration: 'P1D'`, `alignment: 'source_timezone'`, and
 `periodTimezone: sourceTimezone`, with an IANA timezone and a source-local
 midnight `anchor`. Keep `periodMilliseconds: 86_400_000` as the nominal day;
@@ -548,9 +562,17 @@ spring and fall days span 23 and 25 hours. Where a DST gap swallows local
 midnight (America/Santiago, America/Havana, Africa/Cairo), the day starts at
 the instant midnight advances to, as `core/reporting-schedule.json`
 `period_generation` defines it, and the source is still asked for that one
-local date. The service fills these identity
-fields from its delivery offering; callers of the producer directly must supply
-them explicitly. `PT24H` continues to mean an elapsed 24 hours.
+local date.
+
+For source-local sub-day periods, use a `PT` duration that divides 24 hours.
+The grid restarts at each local day boundary rather than inheriting the zone's
+historical 1970 offset. This keeps PT1H Singapore, PT30M Kathmandu, and PT5M
+Monrovia on their current local wall-clock boundaries while preserving DST
+gaps and folds. Inline sources receive these bounds as RFC 3339 `start_time`
+and `end_time` instants; whole local days continue to use `start_date` and
+`end_date`. The service fills schedule identity fields from its delivery
+offering; callers of the producer directly must supply them explicitly.
+`PT24H` continues to mean an elapsed 24 hours.
 
 The new calendar path supports a fixed-time SLA, for example
 `deliverySlaDuration: 'PT4H'` with `deliverySlaMilliseconds: 14_400_000`.
@@ -656,7 +678,12 @@ that the current protocol does not define.
 
 Official configurations also pin a `finalityPolicy` (`policyId` plus `source_final` or `contractual_cutoff`). For `source_final`, set `sourceSignal` to the exact opaque signal identifier the adapter places in the manifest finality evidence's `evidenceRef`; the worker requires an exact match before irreversible official publication. Protocol `expected_at` is always period end plus the wire `delivery_sla`, including for official generations. The service also refuses a private `officialAfterMilliseconds` cutoff that disagrees with the offering's advertised `schedule.delivery_sla`; that source-finality boundary never replaces the public obligation clock.
 
-Every revision stores its rows together with an RFC 8785 JCS SHA-256 binding and exact decimal control totals for requested numeric metrics. A revision number and obligation are immutable. Official revisions are terminal; later source corrections are immutable adjustments bound to the official revision, never superseding revisions. Status snapshots omit row payloads, are capped at 8 MiB, expire after 15 minutes, and keep cursor pages stable over the flat obligation/revision/adjustment union. A periods response returns an opaque `changes_checkpoint`; echo that value verbatim as `changes_after` rather than supplying a timestamp. A brief account-lock barrier fixes each periods checkpoint cutoff before the read-only projection, keeping those checkpoints gap-free for SDK store writes without holding the publication lock during snapshot construction. The default table set is deployment-wide; use a dedicated database/schema and acknowledge that boundary explicitly. `sourceScope` must contain opaque routing identities only—never credentials or bearer tokens—because it is retained with the obligation. Retained resource locations are held to the same rule, and at the seam that persists them rather than only in the worker's pre-flight, because a caller driving `settleMaterialization` directly would otherwise store a presigned location that `get_reporting_status` then publishes. Query and fragment are refused on the raw string rather than on a successful parse, because a relative path carrying a presigning query never parsed as a URL at all; userinfo is refused as a colon-separated pair before the `@`, which is the credential shape, plus any `http(s)` userinfo at all. A blanket `@` rule would refuse `abfss://container@account.dfs.core.windows.net/...` and a Snowflake stage reference, neither of which carries a secret.
+Every revision stores its rows together with an RFC 8785 JCS SHA-256 binding and exact decimal control totals for requested numeric metrics. A revision number and obligation are immutable. Official revisions are terminal; later source corrections are immutable adjustments bound to the official revision, never superseding revisions. Status snapshots omit row payloads, expire after 15 minutes, and keep cursor pages stable over the flat obligation/revision/adjustment union. The PostgreSQL store keeps them gzip-compressed, in one row of at most 8 MiB or in compressed shards. One snapshot may expand to 256 MiB and hold 16,777,216 JSON values, and the active snapshots of one account may hold 128 MiB of stored bytes. A period too large for one snapshot returns `REPORTING_LEDGER_CAPACITY_EXCEEDED` and asks for a shorter period or a narrower scope. A process holds recently paged snapshots in memory, at most 192 MiB in total or one larger snapshot on its own. It builds or loads one snapshot at a time; another request waits up to 10 seconds and then fails with a transient `SERVICE_UNAVAILABLE`, while a page of a snapshot already in memory does not wait. A process with memory to spare can allow more with `setReportingSnapshotConcurrency(n)`. A request whose `signal` aborts leaves the queue at once; the SDK handlers pass the transport's signal, and a host that calls the platform in process passes its own as `context.signal`. Records in a returned snapshot share repeated values and are read-only. A periods response returns an opaque `changes_checkpoint`; echo that value verbatim as `changes_after` rather than supplying a timestamp. A brief account-lock barrier fixes each periods checkpoint cutoff before the read-only projection, keeping those checkpoints gap-free for SDK store writes without holding the publication lock during snapshot construction. The default table set is deployment-wide; use a dedicated database/schema and acknowledge that boundary explicitly. `sourceScope` must contain opaque routing identities only—never credentials or bearer tokens—because it is retained with the obligation. Retained resource locations are held to the same rule, and at the seam that persists them rather than only in the worker's pre-flight, because a caller driving `settleMaterialization` directly would otherwise store a presigned location that `get_reporting_status` then publishes. Query and fragment are refused on the raw string rather than on a successful parse, because a relative path carrying a presigning query never parsed as a URL at all; userinfo is refused as a colon-separated pair before the `@`, which is the credential shape, plus any `http(s)` userinfo at all. A blanket `@` rule would refuse `abfss://container@account.dfs.core.windows.net/...` and a Snowflake stage reference, neither of which carries a secret.
+
+At PT5M cadence, 85 days is about 24,480 periods before revisions and
+adjustments. Buyers retaining a similar `maxRecords` window should drain every
+page and persist each returned `changes_checkpoint`; resume with
+`changes_after` instead of repeatedly scanning that whole period range.
 
 ## Row storage
 
@@ -1312,10 +1339,53 @@ await store.saveFeedConsumerCursor('pacing', page.cursor); // holds back pruning
   is simply returned on a later page, after the cursor. The cost is that any
   older open transaction on the cluster, including an idle one in another
   database, holds every feed back until it ends; keep transactions short. An
-  empty page therefore means either caught up or held back, so poll again rather
-  than treating it as the end of the feed. The account scan is served by the
+  empty page can therefore be caught up or held back. When a probe confirms
+  committed changes are held back, the page has `stalled_by_snapshot` with `xmin`, `xmin_age`
+  (transaction IDs), up to 128 sampled withheld changes in `withheld_count`,
+  `withheld_count_at_least: true` when more exist, and the age of the first
+  withheld change by sequence in `oldest_withheld_age_seconds`. When the
+  oldest-row lookup reaches its 250 ms statement timeout after a withheld row
+  was confirmed, the page can carry `snapshot_check_timed_out` and only the
+  fields obtained before the timeout. If the count cannot confirm a withheld
+  row, the page has no stall state and the store emits
+  `reporting_change_feed_snapshot_check_failed`.
+  When visible in `pg_stat_activity`, it also includes `holding_transaction_age_seconds`,
+  `backend_xid`, `backend_xmin`, and `xact_start`. Without that field, poll
+  again as usual. The store emits the structured
+  `reporting_change_feed_snapshot_stalled` warning and calls
+  `onSnapshotStallMetric` with the same name when the hold exceeds
+  `snapshotStallThresholdMilliseconds` (default 60,000). These signals are
+  rate limited once per store per minute or threshold interval, whichever is
+  longer, and carry no account label. A reader cools a tracked account and kind
+  scope for one minute after a probe completes, including after a failed check.
+  A page read during that cooldown carries no cached stall state. The check is a
+  best-effort diagnostic. Only a short page can start one; a full page changes
+  nothing. A reader has 64 slots, and a slot is taken while a check runs and for
+  60 seconds after it completes, measured with a monotonic clock. The reader
+  tracks up to 1,024 account and kind scopes, oldest first: a new scope joins at
+  the end, a refused scope keeps its place, and a checked scope moves to the end.
+  A scope gets a check only when the scopes without a slot ahead of it are fewer
+  than the free slots; otherwise its page returns without diagnostic SQL. A scope
+  that holds no slot and has read no short page for more than 10 minutes is
+  dropped. When 1,024 scopes are tracked, a new one gets no check and
+  `onSnapshotStallMetric` receives
+  `reporting_change_feed_snapshot_scope_untracked`. For N scopes, admission is
+  best effort, about ceil(N/64) × (60.5 s + P) for a scope that stays
+  continuously tracked and keeps returning short pages. P bounds the wait to the
+  next short page or expiry among competing scopes. Expiry loses queue position.
+  With more than 64 scopes polled in the same quick order more than 10 minutes
+  apart, later scopes may never be probed. Scopes that stop polling can hold
+  others back for up to 10 minutes.
+  The page and diagnostic share one pooled connection. The diagnostic uses a
+  read-only repeatable-read transaction and a 500 ms deadline
+  across the complete diagnostic and transaction cleanup. A client is discarded
+  if cleanup is uncertain. Telemetry runs after release and its failures never
+  reject a page. The account scan is served by the
   `(account_id, xid, seq)` index that `REPORTING_LEDGER_CHANGES_MIGRATION`
   creates.
+- If the snapshot diagnostic query fails, `changesAfter` still returns the
+  original page and emits a rate limited
+  `reporting_change_feed_snapshot_check_failed` warning.
 - **A ledger database has exactly one writer SDK.** The store writes each change
   row under the account advisory lock. The feed no longer needs that lock for
   its order, but a second SDK is still unsupported: it can write rows the first

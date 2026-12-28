@@ -3,8 +3,10 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 
 const {
+  AgentClient,
   buildReportingAdjustmentReceipt,
   buildReportingReceipt,
   canonicalJsonSha256,
@@ -12,10 +14,121 @@ const {
   createReportingManifestInspector,
   evaluateReportingLedger,
   loadReportingLedger,
+  loadReportingLedgerVerificationScope,
   reconcileReporting,
+  ReportingClient,
   ReportingInspectionError,
+  ReportingReconciliationError,
+  withMCPConnectionScope,
 } = require('@adcp/sdk');
 const { TOOL_RESPONSE_SCHEMAS, getCanonicalToolValidator } = require('@adcp/sdk/schemas');
+const { startRefusingSeller } = require('./helpers/reporting-refusal-seller.js');
+
+test('verification reads one configuration and period from a larger account window', async () => {
+  const requested = [];
+  const client = {
+    async getReportingStatus(request) {
+      requested.push(request);
+      const page = response();
+      page.ledger_snapshot_id = 'verification-snapshot';
+      page.ledger_as_of = '2026-09-02T00:01:00Z';
+      page.pagination.total_count = 3;
+      return page;
+    },
+  };
+  const ledger = await loadReportingLedgerVerificationScope(
+    client,
+    { account: { account_id: 'account-1' } },
+    { accountId: 'account-1', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-09-02T00:00:00Z' },
+    { deliveryConfigId: 'billing-feed', period: { start: period.start, end: period.end } },
+    { maxPages: 12, maxLoadMs: 15_000 }
+  );
+  assert.equal(requested.length, 1);
+  assert.deepEqual(requested[0].delivery_config_ids, ['billing-feed']);
+  assert.deepEqual(requested[0].period, { start: period.start, end: period.end });
+  assert.equal(ledger.ledgerSnapshotId, 'verification-snapshot');
+  assert.equal(ledger.obligations.length, 1);
+});
+
+for (const [name, previous] of [
+  [
+    'a different account',
+    { accountId: 'account-2', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-09-02T00:00:00Z' },
+  ],
+  [
+    'a reused snapshot',
+    { accountId: 'account-1', ledgerSnapshotId: 'snapshot-before-receipt', ledgerAsOf: '2026-09-02T00:00:00Z' },
+  ],
+  [
+    'an earlier ledger timestamp',
+    { accountId: 'account-1', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-09-02T00:00:07Z' },
+  ],
+]) {
+  test(`verification rejects ${name}`, async () => {
+    const client = {
+      async getReportingStatus() {
+        return response();
+      },
+    };
+    await assert.rejects(
+      loadReportingLedgerVerificationScope(
+        client,
+        { account: { account_id: 'account-1' } },
+        previous,
+        { deliveryConfigId: 'billing-feed', period: { start: period.start, end: period.end } },
+        { maxPages: 12, maxLoadMs: 15_000 }
+      ),
+      error => error.code === 'SNAPSHOT_CHANGED'
+    );
+  });
+}
+
+for (const [name, ledgerAsOf, advances] of [
+  ['equal within one millisecond', '2026-09-02T00:00:00.000900Z', false],
+  ['reversed within one millisecond', '2026-09-02T00:00:00.000100Z', false],
+  ['advanced within one millisecond', '2026-09-02T00:00:00.000901Z', true],
+  ['advanced with a bare offset', '2026-09-02T00:00:00.000901+00', true],
+]) {
+  test(`verification ${advances ? 'accepts' : 'rejects'} ${name} timestamp`, async () => {
+    const client = {
+      async getReportingStatus() {
+        const page = response();
+        page.ledger_as_of = ledgerAsOf;
+        return page;
+      },
+    };
+    const load = loadReportingLedgerVerificationScope(
+      client,
+      { account: { account_id: 'account-1' } },
+      { accountId: 'account-1', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-09-02T00:00:00.000900Z' },
+      { deliveryConfigId: 'billing-feed', period: { start: period.start, end: period.end } },
+      { maxPages: 12, maxLoadMs: 15_000 }
+    );
+    if (advances) {
+      assert.equal((await load).ledgerAsOf, ledgerAsOf);
+    } else {
+      await assert.rejects(load, error => error.code === 'SNAPSHOT_CHANGED');
+    }
+  });
+}
+
+test('verification refuses an invalid previous calendar instant', async () => {
+  const client = {
+    async getReportingStatus() {
+      return response();
+    },
+  };
+  await assert.rejects(
+    loadReportingLedgerVerificationScope(
+      client,
+      { account: { account_id: 'account-1' } },
+      { accountId: 'account-1', ledgerSnapshotId: 'previous-snapshot', ledgerAsOf: '2026-02-30T00:00:00Z' },
+      { deliveryConfigId: 'billing-feed', period: { start: period.start, end: period.end } },
+      { maxPages: 12, maxLoadMs: 15_000 }
+    ),
+    TypeError
+  );
+});
 
 const period = {
   start: '2026-08-01T00:00:00Z',
@@ -338,6 +451,276 @@ function asLedger(raw) {
 }
 
 const reportingNow = new Date('2026-09-03T00:00:00Z');
+
+function deliveryOnlyPacingObligations(count) {
+  return Array.from({ length: count }, (_, index) => {
+    const periodStart = new Date(Date.UTC(2026, 0, 1, 0, index * 5)).toISOString();
+    const periodEnd = new Date(Date.UTC(2026, 0, 1, 0, (index + 1) * 5)).toISOString();
+    const item = {
+      ...obligation(`obligation-${index}`),
+      period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+      scope_resolved_at: periodEnd,
+      coverage: { ...structuredClone(coverage), evaluated_at: periodEnd },
+      expected_at: periodEnd,
+      required_finality: index % 2 === 0 ? 'snapshot' : 'official',
+      reconciliation_mode: 'delivery_only',
+      reconciliation_status: 'not_required',
+      production_status: 'pending',
+      revision_count: 0,
+      issues: [],
+    };
+    for (const field of [
+      'destination_ref',
+      'materialization_count',
+      'successful_materialization_count',
+      'receipt_count',
+      'accepted_receipt_count',
+    ]) {
+      delete item[field];
+    }
+    return item;
+  });
+}
+
+test('matches staging-sized reporting histories with bounded period comparisons', () => {
+  const periodCount = 2_000;
+  let periodStartReads = 0;
+  let consumerStatusPeriodStartReads = 0;
+  const obligations = [];
+  const consumerStatuses = [];
+  const expectedPeriods = [];
+  for (let index = 0; index < periodCount; index += 1) {
+    const periodStart = new Date(Date.UTC(2025, 0, 1, 0, index * 5)).toISOString();
+    const periodEnd = new Date(Date.UTC(2025, 0, 1, 0, (index + 1) * 5)).toISOString();
+    const obligationPeriod = { end: periodEnd, source_timezone: 'UTC' };
+    Object.defineProperty(obligationPeriod, 'start', {
+      enumerable: true,
+      get() {
+        periodStartReads += 1;
+        return periodStart;
+      },
+    });
+    const reportingStatusId = `reporting-status-${index}`;
+    obligations.push({
+      ...obligation(`obligation-${index}`),
+      destination_ref: 'destination-ledger',
+      period: obligationPeriod,
+      current_consumer_status_id: reportingStatusId,
+      scope_resolved_at: periodEnd,
+      expected_at: periodEnd,
+      revision_count: 0,
+      materialization_count: 0,
+      successful_materialization_count: 0,
+    });
+    const consumerStatusPeriod = { end: periodEnd, source_timezone: 'UTC' };
+    Object.defineProperty(consumerStatusPeriod, 'start', {
+      enumerable: true,
+      get() {
+        consumerStatusPeriodStartReads += 1;
+        return periodStart;
+      },
+    });
+    consumerStatuses.push({
+      reporting_status_id: reportingStatusId,
+      delivery_config_id: 'billing-feed',
+      delivery_config_version: 1,
+      report_definition_id: 'billing-v1',
+      period: consumerStatusPeriod,
+      consumer_status: 'revision_missing',
+      status_as_of: periodEnd,
+    });
+    expectedPeriods.push(
+      expectedPeriod({
+        destinationRef: 'destination-ledger',
+        periodStart,
+        periodEnd,
+      })
+    );
+  }
+  const raw = response([]);
+  const ledger = {
+    ...asLedger(raw),
+    obligations,
+    revisions: [],
+    materializations: [],
+    consumerStatuses,
+  };
+
+  const result = evaluateReportingLedger(ledger, expectedPeriods, reportingNow);
+
+  assert.equal(result.missingExpectedPeriods.length, 0);
+  assert.equal(result.consumerStatuses.length, periodCount);
+  assert.ok(
+    periodStartReads <= periodCount * 20,
+    `expected at most ${periodCount * 20} period-start reads, got ${periodStartReads}`
+  );
+  assert.ok(
+    consumerStatusPeriodStartReads <= periodCount * 10,
+    `expected at most ${periodCount * 10} consumer-status period-start reads, got ${consumerStatusPeriodStartReads}`
+  );
+});
+
+test('preserves mixed-finality slice selection and result order', () => {
+  const raw = response([]);
+  const snapshotObligation = raw.periods[0];
+  Object.assign(snapshotObligation, {
+    reporting_obligation_id: 'obligation-snapshot',
+    required_finality: 'snapshot',
+    reconciliation_mode: 'delivery_only',
+    reconciliation_status: 'not_required',
+    revision_count: 1,
+  });
+  for (const field of [
+    'destination_ref',
+    'materialization_count',
+    'successful_materialization_count',
+    'receipt_count',
+    'accepted_receipt_count',
+  ]) {
+    delete snapshotObligation[field];
+  }
+  const officialObligation = {
+    ...structuredClone(snapshotObligation),
+    reporting_obligation_id: 'obligation-official',
+    required_finality: 'official',
+  };
+  const officialRevision = raw.revisions[0];
+  const snapshotRevision = {
+    ...structuredClone(officialRevision),
+    reporting_revision_id: 'revision-august-snapshot',
+    finality: 'snapshot',
+  };
+  delete snapshotRevision.finality_basis;
+  delete snapshotRevision.finality_policy_id;
+  delete snapshotRevision.finalized_at;
+  raw.periods = [snapshotObligation, officialObligation];
+  raw.revisions = [snapshotRevision, officialRevision];
+  raw.materializations = [];
+  raw.pagination.total_count = raw.periods.length + raw.revisions.length;
+
+  const result = evaluateReportingLedger(asLedger(raw), undefined, reportingNow);
+
+  assert.deepEqual(
+    result.obligations.map(item => [item.reportingObligationId, item.reportingRevisionId]),
+    [
+      ['obligation-snapshot', 'revision-august-snapshot'],
+      ['obligation-official', 'revision-august-official'],
+    ]
+  );
+  assert.deepEqual(
+    result.totalsByRevision.map(item => item.reportingRevisionId),
+    ['revision-august-snapshot', 'revision-august-official']
+  );
+});
+
+test('selects current revisions from 7,000 mixed-finality slices within one event-loop budget', () => {
+  const obligations = deliveryOnlyPacingObligations(7_000);
+  const raw = response([]);
+  const ledger = {
+    ...asLedger(raw),
+    obligations,
+    revisions: [],
+    materializations: [],
+    receipts: [],
+  };
+
+  const startedAt = performance.now();
+  const result = evaluateReportingLedger(ledger, undefined, reportingNow);
+  const elapsedMilliseconds = performance.now() - startedAt;
+
+  assert.equal(result.obligations.length, obligations.length);
+  assert.ok(
+    elapsedMilliseconds < 1_000,
+    `expected 7,000 obligations in under 1,000ms, took ${elapsedMilliseconds.toFixed(1)}ms`
+  );
+});
+
+test('yields to the event loop while reconciling a long obligation batch', async () => {
+  const raw = response([]);
+  raw.periods = deliveryOnlyPacingObligations(512);
+  raw.revisions = [];
+  raw.materializations = [];
+  raw.receipts = [];
+  raw.pagination.total_count = raw.periods.length;
+  let eventLoopTurnObserved = false;
+  const eventLoopTurn = new Promise(resolve =>
+    setImmediate(() => {
+      eventLoopTurnObserved = true;
+      resolve();
+    })
+  );
+
+  await reconcileReporting({
+    client: {
+      async getReportingStatus() {
+        return raw;
+      },
+    },
+    request: { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } },
+    expectedPeriods: [],
+    inspect: async () => assert.fail('delivery-only obligations must not be inspected'),
+    now: reportingNow,
+  });
+
+  assert.equal(eventLoopTurnObserved, true);
+  await eventLoopTurn;
+});
+
+test('preserves declared and inferred consumer-status leaf semantics', () => {
+  const statement = (id, overrides = {}) => ({
+    reporting_status_id: id,
+    delivery_config_id: 'billing-feed',
+    delivery_config_version: 1,
+    report_definition_id: 'billing-v1',
+    period: structuredClone(period),
+    consumer_status: 'unreadable',
+    failure_code: 'resource_unavailable',
+    status_as_of: '2026-09-02T00:00:00Z',
+    ...overrides,
+  });
+  const first = statement('status-first');
+  const second = statement('status-second', { supersedes_reporting_status_id: first.reporting_status_id });
+  const fork = statement('status-fork');
+  const cases = [
+    {
+      name: 'declared leaf',
+      declaredLeafId: first.reporting_status_id,
+      consumerStatuses: [first, second],
+      expectedSupersedes: first.reporting_status_id,
+    },
+    {
+      name: 'missing declared leaf',
+      declaredLeafId: 'status-undisclosed',
+      consumerStatuses: [first],
+      expectedSupersedes: 'status-undisclosed',
+      expectedSuppression: 'leaf_undisclosed',
+    },
+    {
+      name: 'single inferred leaf',
+      consumerStatuses: [first, second],
+      expectedSupersedes: second.reporting_status_id,
+    },
+    {
+      name: 'fork',
+      consumerStatuses: [first, fork],
+      expectedSuppression: 'leaf_undisclosed',
+    },
+  ];
+
+  for (const leafCase of cases) {
+    const raw = response([]);
+    if (leafCase.declaredLeafId) raw.periods[0].current_consumer_status_id = leafCase.declaredLeafId;
+    const result = evaluateReportingLedger(
+      { ...asLedger(raw), consumerStatuses: leafCase.consumerStatuses },
+      [expectedPeriod({ automatedRecoveryWindowSeconds: 3_600 })],
+      reportingNow
+    );
+    const plan = result.consumerStatuses[0];
+
+    assert.equal(plan.supersedesReportingStatusId, leafCase.expectedSupersedes, leafCase.name);
+    assert.equal(plan.suppressed, leafCase.expectedSuppression, leafCase.name);
+  }
+});
 
 async function evaluateBothWithoutEffects(raw, expected) {
   const before = structuredClone(raw);
@@ -1042,6 +1425,60 @@ test('runtime response validation requires the current reporting evidence overla
   );
 });
 
+for (const failure of [
+  {
+    failure_kind: 'operational',
+    errors: [{ code: 'HISTORY_UNAVAILABLE', message: 'Reporting history is temporarily unavailable.' }],
+  },
+  {
+    failure_kind: 'lookup_unavailable',
+    errors: [{ code: 'NOT_FOUND', message: 'Reporting status resource is unavailable.' }],
+  },
+]) {
+  test(`preserves ${failure.failure_kind} status failure details during reconciliation`, async () => {
+    let reads = 0;
+    await assert.rejects(
+      loadReportingLedger(
+        {
+          async getReportingStatus() {
+            reads += 1;
+            return { status: 'failed', view: 'periods', ...failure };
+          },
+        },
+        { account: { account_id: 'account-1' } }
+      ),
+      error => {
+        assert.equal(error.code, 'STATUS_READ_FAILED');
+        assert.equal(error.failure_kind, failure.failure_kind);
+        assert.deepEqual(error.errors, failure.errors);
+        assert.equal(error.retryable, true);
+        return true;
+      }
+    );
+    assert.equal(reads, 1);
+  });
+}
+
+test('keeps a completed non-periods status response as a generic status read failure', async () => {
+  await assert.rejects(
+    loadReportingLedger(
+      {
+        async getReportingStatus() {
+          return { status: 'completed', view: 'summary' };
+        },
+      },
+      { account: { account_id: 'account-1' } }
+    ),
+    error => {
+      assert.equal(error.code, 'STATUS_READ_FAILED');
+      assert.equal(error.failure_kind, undefined);
+      assert.equal(error.errors, undefined);
+      assert.equal(error.retryable, undefined);
+      return true;
+    }
+  );
+});
+
 test('rejects out-of-scope and orphan records before evaluating ledger completeness', async () => {
   const variants = [
     raw => {
@@ -1254,6 +1691,99 @@ test('rejects unbounded ledger loading and snapshot restart policies', async () 
   }
 });
 
+test('reuses MCP discovery across pages only within one reporting ledger walk', async t => {
+  const { createMcpHandler, McpServer } = require('@modelcontextprotocol/server');
+  const { tryCallModernMCPTool } = require('../dist/lib/protocols/mcp-modern.js');
+  const { z } = require('zod');
+  const cursors = [];
+  const handler = createMcpHandler(() => {
+    const server = new McpServer({ name: 'reporting', version: '1.0.0' });
+    const inputSchema = { pagination: z.object({ cursor: z.string().optional() }) };
+    server.registerTool('get_reporting_status', { inputSchema }, async ({ pagination }) => {
+      cursors.push(pagination.cursor);
+      const page = response();
+      if (!pagination.cursor) page.pagination = { ...page.pagination, has_more: true, cursor: 'second' };
+      return { content: [], structuredContent: page };
+    });
+    return server;
+  });
+  t.after(() => handler.close());
+  let discoveries = 0;
+  const transport = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.method === 'POST' && (await request.clone().json()).method === 'server/discover') discoveries++;
+    return handler.fetch(request);
+  };
+  const client = {
+    getReportingStatus(args, { signal }) {
+      // Each SDK task owns a scope unless the caller supplies one.
+      return withMCPConnectionScope(async () => {
+        const result = await tryCallModernMCPTool(
+          'https://seller.example/mcp',
+          'get_reporting_status',
+          args,
+          undefined,
+          [],
+          undefined,
+          {
+            fetchFn: transport,
+            signal,
+          }
+        );
+        return result.response.structuredContent;
+      });
+    },
+  };
+  const load = () => loadReportingLedger(client, { account: { account_id: 'account-1' } });
+  await load();
+  assert.equal(discoveries, 1);
+  await withMCPConnectionScope(async () => {
+    await load();
+    await load();
+  });
+  assert.equal(discoveries, 3);
+  assert.deepEqual(cursors, [undefined, 'second', undefined, 'second', undefined, 'second']);
+});
+
+test('keeps the last complete page across repeated ledger deadlines without saving every page', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const pages = [];
+  const saves = [];
+  const walk = {
+    async save(checkpoint) {
+      saves.push(checkpoint?.pageCount);
+      this.checkpoint = structuredClone(checkpoint);
+    },
+  };
+  const client = {
+    async getReportingStatus({ pagination }) {
+      const page = Number(pagination.cursor ?? 1);
+      pages.push(page);
+      now += 10;
+      return {
+        ...response(),
+        pagination: { total_count: 7255, has_more: page < 128, ...(page < 128 ? { cursor: String(page + 1) } : {}) },
+      };
+    },
+  };
+  const load = () =>
+    loadReportingLedger(client, { account: { account_id: 'account-1' } }, 0, { maxLoadMs: 630, maxPages: 128 }, walk);
+
+  for (const completed of [63, 126]) {
+    await assert.rejects(load(), error => error.code === 'LEDGER_LIMIT_EXCEEDED');
+    assert.equal(walk.checkpoint.pageCount, completed);
+    assert.equal(walk.checkpoint.cursor, String(completed + 1));
+  }
+  const ledger = await load();
+  assert.equal(ledger.revisions.length, 1);
+  assert.deepEqual(
+    pages,
+    Array.from({ length: 128 }, (_, index) => index + 1)
+  );
+  assert.deepEqual(saves, [1, 63, 64, 126, 127, undefined]);
+});
+
 test('aborts a hung reporting-status request at the ledger deadline', async () => {
   let aborted = false;
   const client = {
@@ -1317,6 +1847,54 @@ test('aborts a hung receipt write at the reporting request deadline', async () =
     error => error.code === 'RECEIPT_WRITE_FAILED'
   );
   assert.equal(aborted, true);
+});
+
+test('reads a fresh snapshot after posting receipts while retaining the validated retry cursor', async () => {
+  const cursors = [];
+  let retained;
+  let receipt;
+  const result = await reconcileReporting({
+    client: {
+      async getReportingStatus({ pagination }) {
+        cursors.push(pagination.cursor);
+        if (receipt) return response([receipt]);
+        if (pagination.cursor) return { ...response(), periods: [] };
+        return {
+          ...response(),
+          revisions: [],
+          materializations: [],
+          pagination: { has_more: true, cursor: 'before-receipt', total_count: 3 },
+        };
+      },
+      async syncReportingReceipts(request) {
+        receipt = { ...request.receipts[0], received_at: '2026-09-02T00:01:00Z' };
+        return { status: 'completed', results: [{ result: 'recorded', receipt }] };
+      },
+    },
+    ledgerWalk: {
+      async save(checkpoint) {
+        retained = checkpoint;
+      },
+      async validated(checkpoint) {
+        retained = checkpoint;
+      },
+    },
+    request: { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } },
+    expectedPeriods: [expectedPeriod()],
+    now: new Date('2026-09-03T00:00:00Z'),
+    async inspect() {
+      return {
+        rowCount: 7,
+        controlTotals: totals,
+        canonicalContentDigest: digest,
+        consumerCommitRef: 'buyer-ledger-42',
+      };
+    },
+  });
+  assert.deepEqual(cursors, [undefined, 'before-receipt', undefined]);
+  assert.equal(retained?.cursor, 'before-receipt');
+  assert.equal(result.ledger.ledgerSnapshotId, 'snapshot-after-receipt');
+  assert.equal(result.definitive, true);
 });
 
 test('reconciles a closed billing period, retries inspection, and records a matching receipt', async () => {
@@ -2462,6 +3040,13 @@ function fixtureExpectedPeriod() {
   });
 }
 
+test('ledger evaluation stays byte-identical for the reporting reconciliation fixture', () => {
+  const evaluated = evaluateReportingLedger(asLedger(fixtureLedgerResponse()), [fixtureExpectedPeriod()], reportingNow);
+  const outputDigest = crypto.createHash('sha256').update(JSON.stringify(evaluated)).digest('hex');
+
+  assert.equal(outputDigest, 'c724bf6cc95badc722530624e6fcb6b73ac0b95f76fd20d910118bebcb76e0aa');
+});
+
 test('rejects file-transfer manifests without immutable manifest pins', () => {
   const raw = fixtureLedgerResponse();
   delete raw.materializations[0].resource.manifest_sha256;
@@ -2898,6 +3483,26 @@ test('accepts report definitions at contract_version 1.1 and 1.2 and enforces th
   for (const mutate of invalid) {
     await assert.rejects(inspectWithOverrides({}, mutate), error => error.code === 'REPORT_DEFINITION_INVALID');
   }
+});
+
+test('accepts a schedule_timezone calendar and refuses a timezone beside it', async () => {
+  await inspectWithOverrides({}, definition => {
+    definition.calendar = { timezone_basis: 'schedule_timezone' };
+  });
+  for (const timezone_basis of ['utc', 'account_timezone', 'schedule_timezone']) {
+    await assert.rejects(
+      inspectWithOverrides({}, definition => {
+        definition.calendar = { timezone_basis, timezone: 'America/New_York' };
+      }),
+      error => error.code === 'REPORT_DEFINITION_INVALID'
+    );
+  }
+  await assert.rejects(
+    inspectWithOverrides({}, definition => {
+      definition.calendar = { timezone_basis: 'local_timezone' };
+    }),
+    error => error.code === 'REPORT_DEFINITION_INVALID'
+  );
 });
 
 test('rejects a synchronous calculator overrun before calling the consumer commit callback', async () => {
@@ -4214,4 +4819,271 @@ test('the HTTPS reader refuses an object read that names a native version', asyn
     error => error instanceof ReportingInspectionError && error.code === 'RESOURCE_READ_FAILED'
   );
   assert.equal(fetchCalls, 0);
+});
+
+const BILLING_REQUEST = { account: { account_id: 'account-1' }, period: { start: period.start, end: period.end } };
+const billingObservation = {
+  rowCount: 7,
+  controlTotals: totals,
+  canonicalContentDigest: digest,
+  consumerCommitRef: 'buyer-ledger-42',
+};
+
+function refusingWalk(options = {}) {
+  const walk = {
+    cursors: [],
+    refusals: 0,
+    refuseFirstPage: false,
+    code: 'CURSOR_SNAPSHOT_MISMATCH',
+    status: undefined,
+    receipts: [],
+    ...options,
+  };
+  walk.reply = args => {
+    const cursor = args.pagination?.cursor;
+    walk.cursors.push(cursor);
+    if ((cursor || walk.refuseFirstPage) && walk.refusals > 0) {
+      walk.refusals -= 1;
+      return { refusal: { code: walk.code, status: walk.status } };
+    }
+    const page = response(walk.receipts);
+    page.scope.period_start = args.period.start;
+    page.scope.period_end = args.period.end;
+    if (cursor) {
+      page.periods = [];
+    } else {
+      page.revisions = [];
+      page.materializations = [];
+      page.pagination = { ...page.pagination, has_more: true, cursor: 'page-2' };
+      if (walk.refusals > 0) {
+        page.periods.push(obligation('obligation-abandoned'));
+        page.ledger_snapshot_id = 'snapshot-abandoned';
+      }
+    }
+    return { page };
+  };
+  return walk;
+}
+
+async function refusingAgent(t, protocol, walk) {
+  const seller = await startRefusingSeller(protocol, walk.reply);
+  t.after(() => seller.close());
+  return new AgentClient(
+    { id: `refusing-${protocol}`, name: 'Refusing seller', protocol, agent_uri: seller.agentUri },
+    { transport: { allowPrivateIp: true } }
+  );
+}
+
+function recordReceipt(walk, request) {
+  const receipt = { ...request.receipts[0], received_at: '2026-09-02T00:01:00Z' };
+  walk.receipts = [receipt];
+  return { status: 'completed', results: [{ result: 'recorded', receipt }] };
+}
+
+function plainReader(agent, sync) {
+  return {
+    getReportingStatus: async params => (await agent.getReportingStatus(params)).data,
+    syncReportingReceipts: sync,
+  };
+}
+
+function reconcileThroughAdapter(agent, { sync, ...options } = {}) {
+  const completed = data => ({ success: true, status: 'completed', data });
+  const subscription = {
+    subscription_id: 'billing-feed',
+    subscription_version: 1,
+    accepted_at: period.start,
+    configuration: {
+      subscription_id: 'billing-feed',
+      subscription_version: 1,
+      selector: {},
+      scope: { all_authorized_accounts: true },
+    },
+  };
+  return new ReportingClient({
+    getPrincipal: async () => completed({ result: { configuration: { reporting_subscriptions: [subscription] } } }),
+    getAdcpCapabilities: async () => completed({ media_buy: { reporting_delivery: { offerings: [] } } }),
+    listAccounts: async () => completed({ accounts: [{ account_id: 'account-1' }] }),
+    getMediaBuys: async () => completed({ media_buys: [] }),
+    getReportingStatus: async params =>
+      params.view === 'summary' ? completed({ status: 'completed' }) : agent.getReportingStatus(params),
+    syncReportingReceipts: async request => completed(await sync(request)),
+  }).reconcile({ from: period.start, now: period.end, ...options });
+}
+
+const receiptPolicy = {
+  mode: 'verified',
+  inspect: async () => billingObservation,
+  commit: async () => ({ commitRef: 'buyer-ledger-42' }),
+};
+const ONE_WALK = [undefined, 'page-2'];
+const walks = count => Array.from({ length: count }, () => ONE_WALK).flat();
+
+for (const protocol of ['mcp', 'a2a']) {
+  for (const [shape, status] of [
+    ['without a status', undefined],
+    ['with a failed status', 'failed'],
+  ]) {
+    test(`plain reader restarts a refused cursor over ${protocol} ${shape} and drops the abandoned rows`, async t => {
+      const walk = refusingWalk({ refusals: 1, status });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      const ledger = await loadReportingLedger(plainReader(agent), BILLING_REQUEST);
+
+      assert.deepEqual(walk.cursors, walks(2));
+      assert.equal(ledger.ledgerSnapshotId, 'snapshot-before-receipt');
+      assert.deepEqual(
+        ledger.obligations.map(item => item.reporting_obligation_id),
+        ['obligation-billing']
+      );
+    });
+
+    test(`built-in adapter restarts a refused cursor over ${protocol} ${shape}`, async t => {
+      const walk = refusingWalk({ refusals: 1, status });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      const report = await reconcileThroughAdapter(agent);
+
+      assert.deepEqual(walk.cursors, walks(2));
+      assert.equal(report.accounts[0].status, 'reconciled', report.accounts[0].error?.message);
+    });
+
+    test(`refusals past the restart limit end in SNAPSHOT_CHANGED over ${protocol} ${shape}`, async t => {
+      const walk = refusingWalk({ refusals: Infinity, status });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST), { code: 'SNAPSHOT_CHANGED' });
+      assert.deepEqual(walk.cursors.splice(0), walks(3));
+
+      await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST, 0), { code: 'SNAPSHOT_CHANGED' });
+      assert.deepEqual(walk.cursors.splice(0), walks(1));
+
+      const report = await reconcileThroughAdapter(agent);
+      assert.deepEqual(walk.cursors, walks(3));
+      assert.equal(report.accounts[0].status, 'failed');
+      assert.equal(report.accounts[0].error.task, 'get_reporting_status');
+      assert.equal(report.accounts[0].error.code, 'SNAPSHOT_CHANGED');
+    });
+  }
+
+  test(`a refused reload after a receipt submit restarts only the read over ${protocol}`, async t => {
+    const walk = refusingWalk();
+    const agent = await refusingAgent(t, protocol, walk);
+    let submits = 0;
+    const reconcile = refusals =>
+      reconcileReporting({
+        client: plainReader(agent, async request => {
+          submits += 1;
+          walk.refusals = refusals;
+          return recordReceipt(walk, request);
+        }),
+        request: BILLING_REQUEST,
+        expectedPeriods: [expectedPeriod()],
+        now: reportingNow,
+        inspect: async () => billingObservation,
+      });
+
+    const result = await reconcile(1);
+    assert.equal(submits, 1);
+    assert.deepEqual(walk.cursors.splice(0), walks(3));
+    assert.equal(result.definitive, true);
+    assert.equal(result.ledger.ledgerSnapshotId, 'snapshot-after-receipt');
+
+    walk.receipts = [];
+    await assert.rejects(reconcile(Infinity), { code: 'SNAPSHOT_CHANGED' });
+    assert.equal(submits, 2);
+    assert.deepEqual(walk.cursors, walks(4));
+  });
+
+  test(`the adapter's receipt policy submits once across a refused reload over ${protocol}`, async t => {
+    const walk = refusingWalk();
+    const agent = await refusingAgent(t, protocol, walk);
+    let submits = 0;
+    const reconcile = refusals =>
+      reconcileThroughAdapter(agent, {
+        receipts: receiptPolicy,
+        sync: async request => {
+          submits += 1;
+          walk.refusals = refusals;
+          return recordReceipt(walk, request);
+        },
+      });
+
+    const restarted = await reconcile(1);
+    assert.equal(submits, 1);
+    assert.deepEqual(walk.cursors.splice(0), walks(3));
+    assert.equal(restarted.accounts[0].status, 'reconciled', restarted.accounts[0].error?.message);
+
+    walk.receipts = [];
+    const exhausted = await reconcile(Infinity);
+    assert.equal(submits, 2);
+    assert.deepEqual(walk.cursors, walks(4));
+    assert.equal(exhausted.accounts[0].error.code, 'SNAPSHOT_CHANGED');
+  });
+
+  test(`a mismatch on a first page is not restarted over ${protocol}`, async t => {
+    const walk = refusingWalk({ refusals: Infinity, refuseFirstPage: true });
+    const agent = await refusingAgent(t, protocol, walk);
+
+    await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST), { code: 'STATUS_READ_FAILED' });
+    assert.deepEqual(walk.cursors.splice(0), [undefined]);
+
+    const report = await reconcileThroughAdapter(agent);
+    assert.deepEqual(walk.cursors, [undefined]);
+    assert.equal(report.accounts[0].error.code, 'TASK_FAILED');
+    assert.match(report.accounts[0].error.message, /CURSOR_SNAPSHOT_MISMATCH/);
+  });
+
+  for (const code of ['CURSOR_REVISION_MISMATCH', 'cursor_snapshot_mismatch', 'CURSOR_SNAPSHOT_MISMATCH_2']) {
+    test(`${code} is not restarted over ${protocol}`, async t => {
+      const walk = refusingWalk({ refusals: Infinity, code });
+      const agent = await refusingAgent(t, protocol, walk);
+
+      await assert.rejects(loadReportingLedger(plainReader(agent), BILLING_REQUEST), { code: 'STATUS_READ_FAILED' });
+      assert.deepEqual(walk.cursors.splice(0), walks(1));
+
+      const report = await reconcileThroughAdapter(agent);
+      assert.deepEqual(walk.cursors, walks(1));
+      assert.equal(report.accounts[0].error.code, 'TASK_FAILED');
+      assert.match(report.accounts[0].error.message, new RegExp(code));
+    });
+  }
+}
+
+test('a refusal carried only in adcp_error restarts the walk', async () => {
+  const walk = refusingWalk();
+  let refused = false;
+  const client = {
+    async getReportingStatus({ pagination }) {
+      if (pagination.cursor && !refused) {
+        refused = true;
+        walk.cursors.push(pagination.cursor);
+        return { adcp_error: { code: 'CURSOR_SNAPSHOT_MISMATCH', message: 'restart the walk' } };
+      }
+      return walk.reply({ pagination, period: BILLING_REQUEST.period }).page;
+    },
+  };
+
+  await loadReportingLedger(client, BILLING_REQUEST);
+
+  assert.deepEqual(walk.cursors, walks(2));
+});
+
+test('a client that raises SNAPSHOT_CHANGED for its own refusal still restarts', async () => {
+  const walk = refusingWalk();
+  let refused = false;
+  const client = {
+    async getReportingStatus({ pagination }) {
+      if (pagination.cursor && !refused) {
+        refused = true;
+        walk.cursors.push(pagination.cursor);
+        throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'the seller refused the cursor');
+      }
+      return walk.reply({ pagination, period: BILLING_REQUEST.period }).page;
+    },
+  };
+
+  await loadReportingLedger(client, BILLING_REQUEST);
+
+  assert.deepEqual(walk.cursors, walks(2));
 });

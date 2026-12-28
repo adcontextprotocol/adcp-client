@@ -403,6 +403,19 @@ export interface ProposalVerificationIssue {
 export interface ProposalVerificationResult {
   ok: boolean;
   issues: ProposalVerificationIssue[];
+  /**
+   * Terms of finalized proposals that the selected release has no form for.
+   * The seller sent them as it committed them, and their digest verifies. Read
+   * them with `readableIn`, the oldest release that defines what they use.
+   */
+  newerTerms?: ProposalNewerTerms[];
+}
+
+export interface ProposalNewerTerms {
+  /** Where the terms are in the response, such as `results[0].proposal.commercial_terms`. */
+  path: string;
+  proposal_id: string;
+  readableIn: string;
 }
 
 export type ProposalCommercialTermsMismatch =

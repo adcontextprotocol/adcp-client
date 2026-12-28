@@ -38,6 +38,7 @@ import {
   createReportingStatusHandler,
   createSyncReportingStatusHandler,
   createReportingIssueEventDispatcherV1,
+  isReportingLedgerOwedSetV1,
   supportsReportingIssueEventsV1,
   type CreateReportingProducerOptionsV1,
   type ReportingConsumerMismatchEscalationV1,
@@ -60,9 +61,16 @@ import {
   reportingSchedulerDelay,
   rotateReportingRoster,
 } from './scheduler-support';
+import { installReportingConfigurationInCallerTransactionV1, reserveReportingBoundaries } from '../ledger/producer';
 import type { InlineReportingReplayRetentionV1 } from '../source';
 import { listedReportingSourceProductIdsV1 } from '../source/applicability';
-import { assertReportingCalendarDaySource, reportingCalendarDayOrigin } from '../ledger/schedule';
+import {
+  assertReportingCalendarDaySource,
+  assertReportingLocalSubdaySchedule,
+  assertReportingUtcAlignedSourceTimezone,
+  isReportingCalendarDay,
+  reportingCalendarDayOrigin,
+} from '../ledger/schedule';
 import {
   ReportingCoverageConstituentIdentityV1Schema,
   SOURCE_BATCH_MANIFEST_MAX_METRIC_AVAILABILITY_V1,
@@ -79,7 +87,7 @@ import {
   type ReportingSourceOfferingV1,
 } from '../source';
 
-import { reportingLocalDayStartDateV1 } from '../subscriptions/calendar';
+import { createReportingPeriodCalendarV1, reportingLocalDayStartDateV1 } from '../subscriptions/calendar';
 import type { ReportingSubscriptionFrozenOwedSetV1 } from '../subscriptions/engine';
 import type { PrincipalRef } from '../../server/principal/types';
 import type { PrincipalLifecycleRuntime } from '../../server/principal/runtime';
@@ -224,6 +232,7 @@ type LedgerInstallInput = Omit<
   | 'calendarRules'
   | 'historyStart'
   | 'historyStartOrdinal'
+  | 'planningEnd'
   | 'subscription'
   | 'owedSet'
   | 'account'
@@ -263,6 +272,57 @@ export interface ReliableReportingInstallContextV1<TCtxMeta = Record<string, unk
    * supplied another way.
    */
   servedAdcpVersion?: string;
+}
+
+export type ReliableReportingCallerConfigurationV1 = Omit<
+  ReportingLedgerConfigurationV1,
+  'historyStart' | 'historyStartOrdinal' | 'planningEnd' | 'subscription' | 'owedSet'
+> & {
+  historyStart?: never;
+  historyStartOrdinal?: never;
+  planningEnd?: never;
+  subscription?: never;
+  owedSet?: never;
+};
+
+export type ReliableReportingCallerInstallContextV1<TCtxMeta = Record<string, unknown>> = Omit<
+  ReliableReportingInstallContextV1<TCtxMeta>,
+  'historyStart'
+> & {
+  historyStart?: never;
+};
+
+export interface ReliableReportingCallerConfigurationRecordV1 {
+  data: ReportingLedgerConfigurationV1;
+}
+
+export interface ReliableReportingCallerAuthorityV1<TCtxMeta = Record<string, unknown>> {
+  resolveSource(
+    account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
+    configuration: Readonly<ReliableReportingConfigurationInputV1>
+  ): ReliableReportingSourceRouteV1 | Promise<ReliableReportingSourceRouteV1>;
+  resolveCurrency(
+    account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
+    configuration: Readonly<ReliableReportingConfigurationInputV1>
+  ): string | Promise<string>;
+  resolveCoverage(
+    account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
+    configuration: Readonly<ReliableReportingConfigurationInputV1>
+  ): ReliableReportingCoverageV1 | Promise<ReliableReportingCoverageV1>;
+}
+
+export interface ReliableReportingCallerAuthorizationV1 {
+  accountId: string;
+  projectionId: string;
+  fenceRevision: string;
+}
+
+export interface ReliableReportingCallerTransactionPortV1 {
+  listConfigurations(accountId: string): Promise<readonly ReliableReportingCallerConfigurationRecordV1[]>;
+  putConfiguration(
+    configuration: ReliableReportingCallerConfigurationV1,
+    authorization: ReliableReportingCallerAuthorizationV1
+  ): Promise<{ inserted: boolean; record: ReliableReportingCallerConfigurationRecordV1 }>;
 }
 
 interface ReliableReportingSchedulerBaseOptionsV1 {
@@ -584,11 +644,23 @@ export interface ReliableReportingServiceV1<TCtxMeta = Record<string, unknown>> 
     configuration: ReliableReportingConfigurationInputV1,
     context: ReliableReportingInstallContextV1<TCtxMeta>
   ): Promise<ReportingLedgerConfigurationV1>;
+  installConfigurationInCallerTransaction(
+    configuration: ReliableReportingConfigurationInputV1,
+    context: ReliableReportingCallerInstallContextV1<TCtxMeta>,
+    authority: ReliableReportingCallerAuthorityV1<TCtxMeta>,
+    port: ReliableReportingCallerTransactionPortV1,
+    authorization: ReliableReportingCallerAuthorizationV1
+  ): Promise<ReportingLedgerConfigurationV1>;
   /** Trusted host operation; does not change the generation version or installedAt. */
   extendConfigurationHistory(input: {
     configurationId: string;
     historyStart: string;
   }): Promise<ReportingLedgerConfigurationV1>;
+  endConfigurationPlanning(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): ReturnType<ReportingProducerV1['endConfigurationPlanning']>;
   /**
    * Returns the same platform object, narrowed to also carry `reporting`.
    * The input type is preserved: widening to `DecisioningPlatform` would erase
@@ -600,6 +672,17 @@ export interface ReliableReportingServiceV1<TCtxMeta = Record<string, unknown>> 
   install<TPlatform extends DecisioningPlatform<any, TCtxMeta>>(
     platform: TPlatform
   ): TPlatform & { reporting: ReliableReportingPlatform<TCtxMeta> };
+  /** Publish only the latest elapsed period of each matching sub-day definition. */
+  runLatestClosedSubdayPeriods(options: { now: Date; accountId?: string; definitionIds?: readonly string[] }): Promise<{
+    planned: number;
+    claimed: number;
+    revisionsCommitted: number;
+    notReady: number;
+    failed: number;
+    reconcilesDeferred: number;
+    configurationFailures: Array<{ configurationId: string; error: unknown }>;
+    lockContendedConfigurationIds?: string[];
+  }>;
   runCycle(options: ReliableReportingCycleOptionsV1): Promise<{
     planned: number;
     claimed: number;
@@ -1058,22 +1141,36 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
   async function prepareGeneration(
     configuration: ReliableReportingConfigurationInputV1,
     account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
-    ownership: 'account' | 'owed_set'
+    ownership: 'account' | 'owed_set',
+    configurations?: readonly ReportingLedgerConfigurationV1[],
+    authority: ReliableReportingCallerAuthorityV1<TCtxMeta> = options,
+    authorityExecution: 'parallel' | 'serial' = 'parallel'
   ) {
     assertNoUntrustedLineageFields(configuration as unknown as Record<string, unknown>);
     if (Object.prototype.hasOwnProperty.call(configuration.sourceSettings, 'currency')) {
       throw new TypeError('Reporting configuration must not supply trusted lineage field sourceSettings.currency');
     }
     const frozenInput = structuredClone(configuration);
-    const offering = offerings.get(configuration.offeringId);
+    const authorityAccount = Object.freeze({ id: account.id, ctx_metadata: account.ctx_metadata });
+    const offering = offerings.get(frozenInput.offeringId);
     if (!offering) throw new TypeError('Reporting configuration selected an unknown offering');
     const deliveryOffering = deliveryOfferings.find(value => value.offering_id === offering.offeringId)!;
     validateConfigurationAgainstDeliveryOffering(frozenInput, deliveryOffering, options.automatedRecoveryWindowSeconds);
-    const [route, currency, coverage] = await Promise.all([
-      options.resolveSource(account, frozenInput),
-      options.resolveCurrency(account, frozenInput),
-      options.resolveCoverage(account, frozenInput),
-    ]);
+    const resolvedAuthority =
+      authorityExecution === 'serial'
+        ? ([
+            await authority.resolveSource(authorityAccount, structuredClone(frozenInput)),
+            await authority.resolveCurrency(authorityAccount, structuredClone(frozenInput)),
+            await authority.resolveCoverage(authorityAccount, structuredClone(frozenInput)),
+          ] as const)
+        : await Promise.all([
+            Promise.resolve().then(() => authority.resolveSource(authorityAccount, structuredClone(frozenInput))),
+            Promise.resolve().then(() => authority.resolveCurrency(authorityAccount, structuredClone(frozenInput))),
+            Promise.resolve().then(() => authority.resolveCoverage(authorityAccount, structuredClone(frozenInput))),
+          ] as const);
+    const [resolvedRoute, currency, resolvedCoverage] = resolvedAuthority;
+    const route = structuredClone(resolvedRoute);
+    const coverage = structuredClone(resolvedCoverage);
     if (!route || typeof route !== 'object' || !route.sourceScope || typeof route.sourceScope !== 'object') {
       throw new TypeError('resolveSource must return an adapter, sourceScope, and sourceTimezone');
     }
@@ -1090,13 +1187,10 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     }
     const normalizedCurrency = trustedCurrency(currency);
     const normalizedTimezone = trustedTimezone(route.sourceTimezone);
-    if (configuration.expectedCurrency !== undefined && configuration.expectedCurrency !== normalizedCurrency) {
+    if (frozenInput.expectedCurrency !== undefined && frozenInput.expectedCurrency !== normalizedCurrency) {
       throw new TypeError('Trusted reporting currency conflicts with the configuration currency assertion');
     }
-    if (
-      configuration.expectedSourceTimezone !== undefined &&
-      configuration.expectedSourceTimezone !== normalizedTimezone
-    ) {
+    if (frozenInput.expectedSourceTimezone !== undefined && frozenInput.expectedSourceTimezone !== normalizedTimezone) {
       throw new TypeError('Trusted reporting timezone conflicts with the configuration timezone assertion');
     }
     if (ownership === 'account') {
@@ -1110,10 +1204,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     ) {
       throw new TypeError('Inline package reporting requires package_id in requestedDimensions');
     }
-    if (
-      configuration.expectedMediaBuyIds !== undefined &&
-      !sameIdMembers(configuration.expectedMediaBuyIds, mediaBuyIds)
-    ) {
+    if (frozenInput.expectedMediaBuyIds !== undefined && !sameIdMembers(frozenInput.expectedMediaBuyIds, mediaBuyIds)) {
       throw new TypeError('Trusted reporting coverage conflicts with the configuration media-buy assertion');
     }
     if (Object.prototype.hasOwnProperty.call(route.sourceScope, ADAPTER_SCOPE_KEY)) {
@@ -1128,7 +1219,12 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       [ADAPTER_SCOPE_KEY]: route.adapterId,
     });
     const predecessor =
-      ownership === 'account' ? await predecessorGeneration(options.store, account.id, frozenInput) : undefined;
+      ownership === 'account'
+        ? predecessorGeneration(
+            configurations ?? (await options.store.listConfigurations(authorityAccount.id)),
+            frozenInput
+          )
+        : undefined;
     const sourceScope = keylessPredecessorScope(predecessor, route.sourceScope, sources.size) ?? routedScope;
     // A generation installed before the identity was stored keeps its shape,
     // or replaying it would change the semantic fingerprint.
@@ -1159,7 +1255,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       input: {
         ...ledgerInput,
         schedule: { ...ledgerInput.schedule, ...scheduleIdentity },
-        account: { account_id: account.id },
+        account: { account_id: authorityAccount.id },
         sourceScope,
         sourceTimezone: normalizedTimezone,
         sourceSettings: { ...sourceSettings, currency: normalizedCurrency },
@@ -1251,7 +1347,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
         throw new TypeError('Subscription obligation names a report definition its offering does not publish');
       }
       if (generation.input.schedule.alignment === 'account_timezone' && owed.stub !== true) {
-        assertWholeSourceLocalDays(owed, generation.input.sourceTimezone);
+        assertSourceLocalOwedPeriod(owed, generation.input.sourceTimezone, generation.input.schedule.periodDuration);
       }
       const owedBuys = new Set(owed.media_buy_ids);
       // Each obligation freezes its own denominator: the host-authorized constituents of exactly
@@ -1408,6 +1504,88 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     };
   }
 
+  async function prepareCycle(cycle: ReliableReportingCycleOptionsV1) {
+    const accountId = cycleAccountId(cycle);
+    const planningNow = cycle.now ?? new Date();
+    simulatedNow = cycle.now;
+    cycle.signal?.throwIfAborted();
+    await checkSchema();
+    await checkIssueEvents();
+    // The boundary sweep: reconcile every subscribed principal before planning, so each elapsed
+    // period is frozen by the cycle that follows its end.
+    const sweepFailures = managed ? await managed.sweep(cycle.signal) : [];
+    // Subscription obligations first: the engine's frozen owed sets, never grid-filled.
+    const subscriptionPlanning = subscriptionOptions
+      ? await planSubscriptionCycle(subscriptionOptions, accountId, planningNow, cycle.signal)
+      : undefined;
+    const planned = (
+      await producer.planObligations(planningNow.toISOString(), {
+        ...(accountId !== undefined ? { account_id: accountId } : {}),
+        ...(cycle.maxObligations !== undefined ? { maxObligations: cycle.maxObligations } : {}),
+        ...(cycle.maxHistoryObligationsPerSource !== undefined
+          ? { maxHistoryObligationsPerSource: cycle.maxHistoryObligationsPerSource }
+          : {}),
+      })
+    ).length;
+
+    return async () => {
+      cycle.signal?.throwIfAborted();
+      const result = await producer.runWorker({
+        ...(cycle.signal ? { signal: cycle.signal } : {}),
+        ...(cycle.now ? { now: () => cycle.now! } : {}),
+        ...(accountId !== undefined ? { account_id: accountId } : {}),
+        ...(cycle.maxWorkerIterations !== undefined ? { maxIterations: cycle.maxWorkerIterations } : {}),
+        ...(cycle.maxHistorySlicesPerSource !== undefined
+          ? { maxHistorySlicesPerSource: cycle.maxHistorySlicesPerSource }
+          : {}),
+        ...(cycle.retryDelayMilliseconds !== undefined ? { retryDelayMilliseconds: cycle.retryDelayMilliseconds } : {}),
+        ...(cycle.executionDeadlineMilliseconds !== undefined
+          ? { executionDeadlineMilliseconds: cycle.executionDeadlineMilliseconds }
+          : {}),
+        ...(cycle.settlementGraceMilliseconds !== undefined
+          ? { settlementGraceMilliseconds: cycle.settlementGraceMilliseconds }
+          : {}),
+      });
+      // After the worker, so a revision it committed has already recorded its events. Observer and store
+      // failures come back in `errors`; they never reject the cycle.
+      const issueDelivery =
+        issueEvents && !cycle.signal?.aborted
+          ? await issueEvents.runOnce({
+              ...(accountId !== undefined ? { accountId } : {}),
+              ...(cycle.signal ? { signal: cycle.signal } : {}),
+            })
+          : undefined;
+      if (subscriptionPlanning?.failures.length) {
+        if (subscriptionOptions!.onPlanningError) {
+          for (const failure of subscriptionPlanning.failures) {
+            await subscriptionOptions!.onPlanningError(failure.error, failure.context);
+          }
+        } else {
+          throw new AggregateError(
+            subscriptionPlanning.failures.map(failure => failure.error),
+            `Reporting subscription obligations could not be written for ${subscriptionPlanning.failures.length} subscription(s)`
+          );
+        }
+      }
+      return {
+        planned: planned + (subscriptionPlanning?.planned ?? 0),
+        ...result,
+        ...(issueDelivery ? { issueEvents: issueDelivery } : {}),
+        ...(managed
+          ? {
+              subscriptionPlanningFailures: [
+                ...sweepFailures,
+                ...(subscriptionPlanning?.failures ?? []).map(failure => ({
+                  ...failure.context,
+                  error: failure.error,
+                })),
+              ],
+            }
+          : {}),
+      };
+    };
+  }
+
   const service: ReliableReportingServiceV1<TCtxMeta> = {
     setup: Object.freeze({
       component: 'reliable-reporting-core',
@@ -1438,8 +1616,115 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       });
     },
 
+    async installConfigurationInCallerTransaction(configuration, context, authority, port, authorization) {
+      const capturedConfiguration = structuredClone(configuration);
+      assertNoUntrustedLineageFields(capturedConfiguration as unknown as Record<string, unknown>);
+      if (!context?.account?.id) throw new TypeError('Reporting configuration requires a framework-resolved account');
+      if (Object.hasOwn(context, 'historyStart')) {
+        throw new TypeError('Caller transaction cannot install reporting history ownership');
+      }
+      if (
+        !authority ||
+        typeof authority.resolveSource !== 'function' ||
+        typeof authority.resolveCurrency !== 'function' ||
+        typeof authority.resolveCoverage !== 'function'
+      ) {
+        throw new TypeError('Caller transaction must provide reporting authority resolvers');
+      }
+      if (!port || typeof port.listConfigurations !== 'function' || typeof port.putConfiguration !== 'function') {
+        throw new TypeError('Caller transaction must provide reporting configuration read and write operations');
+      }
+      if (
+        !authorization ||
+        typeof authorization.accountId !== 'string' ||
+        typeof authorization.projectionId !== 'string' ||
+        typeof authorization.fenceRevision !== 'string'
+      ) {
+        throw new TypeError('Caller transaction must provide reporting projection authorization');
+      }
+      const account = {
+        id: context.account.id,
+        ctx_metadata: context.account.ctx_metadata,
+      };
+      const servedAdcpVersion = context.servedAdcpVersion;
+      const capturedAuthorization = Object.freeze({
+        accountId: authorization.accountId,
+        projectionId: authorization.projectionId,
+        fenceRevision: authorization.fenceRevision,
+      });
+      if (capturedAuthorization.accountId !== account.id) {
+        throw new TypeError('Caller transaction authorization names another reporting account');
+      }
+      const resolveSource = authority.resolveSource.bind(authority);
+      const resolveCurrency = authority.resolveCurrency.bind(authority);
+      const resolveCoverage = authority.resolveCoverage.bind(authority);
+      const listConfigurations = port.listConfigurations.bind(port);
+      const putConfiguration = port.putConfiguration.bind(port);
+      const adcp33OnlyReason = adcp33OnlyOfferings.get(capturedConfiguration.offeringId);
+      if (adcp33OnlyReason !== undefined && !acceptsReportDefinition12(servedAdcpVersion)) {
+        throw reportingOfferingRequiresAdcp33Error(capturedConfiguration.offeringId, adcp33OnlyReason);
+      }
+      const records = await listConfigurations(account.id);
+      const configurations = records.map(record => {
+        const stored = structuredClone(record.data);
+        if (stored?.account?.account_id !== account.id) {
+          throw new TypeError('Caller transaction returned a reporting configuration for another account');
+        }
+        return stored;
+      });
+      const { input } = await prepareGeneration(
+        capturedConfiguration,
+        account,
+        'account',
+        configurations,
+        {
+          resolveSource,
+          resolveCurrency,
+          resolveCoverage,
+        },
+        'serial'
+      );
+      return installReportingConfigurationInCallerTransactionV1(
+        producer,
+        input,
+        {},
+        {
+          async listConfigurations(accountId) {
+            if (accountId !== account.id) {
+              throw new TypeError('Caller transaction cannot read reporting configurations for another account');
+            }
+            return structuredClone(configurations);
+          },
+          async putConfiguration(candidate) {
+            if (
+              Object.hasOwn(candidate, 'historyStart') ||
+              Object.hasOwn(candidate, 'historyStartOrdinal') ||
+              Object.hasOwn(candidate, 'planningEnd') ||
+              Object.hasOwn(candidate, 'subscription') ||
+              Object.hasOwn(candidate, 'owedSet')
+            ) {
+              throw new TypeError('Caller transaction cannot install reporting lifecycle metadata');
+            }
+            const result = await putConfiguration(
+              candidate as ReliableReportingCallerConfigurationV1,
+              capturedAuthorization
+            );
+            const stored = structuredClone(result.record.data);
+            if (stored?.account?.account_id !== account.id) {
+              throw new TypeError('Caller transaction stored a reporting configuration for another account');
+            }
+            return { inserted: result.inserted, value: stored };
+          },
+        }
+      );
+    },
+
     extendConfigurationHistory(input) {
       return producer.extendConfigurationHistory(input);
+    },
+
+    endConfigurationPlanning(input) {
+      return producer.endConfigurationPlanning(input);
     },
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1503,81 +1788,56 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       return platform as TPlatform & { reporting: ReliableReportingPlatform<TCtxMeta> };
     },
 
-    async runCycle(cycle) {
-      const accountId = cycleAccountId(cycle);
-      const planningNow = cycle.now ?? new Date();
-      simulatedNow = cycle.now;
-      cycle.signal?.throwIfAborted();
+    async runLatestClosedSubdayPeriods(runOptions) {
+      if (!Number.isFinite(runOptions.now.getTime())) throw new TypeError('now must be a valid Date');
       await checkSchema();
-      await checkIssueEvents();
-      // The boundary sweep: reconcile every subscribed principal before planning, so each elapsed
-      // period is frozen by the cycle that follows its end.
-      const sweepFailures = managed ? await managed.sweep(cycle.signal) : [];
-      // Subscription obligations first: the engine's frozen owed sets, never grid-filled.
-      const subscriptionPlanning = subscriptionOptions
-        ? await planSubscriptionCycle(subscriptionOptions, accountId, planningNow, cycle.signal)
-        : undefined;
-      const planned = await producer.planObligations(planningNow.toISOString(), {
-        ...(accountId !== undefined ? { account_id: accountId } : {}),
-        ...(cycle.maxObligations !== undefined ? { maxObligations: cycle.maxObligations } : {}),
-        ...(cycle.maxHistoryObligationsPerSource !== undefined
-          ? { maxHistoryObligationsPerSource: cycle.maxHistoryObligationsPerSource }
-          : {}),
-      });
-      cycle.signal?.throwIfAborted();
-      const result = await producer.runWorker({
-        ...(cycle.signal ? { signal: cycle.signal } : {}),
-        ...(cycle.now ? { now: () => cycle.now! } : {}),
-        ...(accountId !== undefined ? { account_id: accountId } : {}),
-        ...(cycle.maxWorkerIterations !== undefined ? { maxIterations: cycle.maxWorkerIterations } : {}),
-        ...(cycle.maxHistorySlicesPerSource !== undefined
-          ? { maxHistorySlicesPerSource: cycle.maxHistorySlicesPerSource }
-          : {}),
-        ...(cycle.retryDelayMilliseconds !== undefined ? { retryDelayMilliseconds: cycle.retryDelayMilliseconds } : {}),
-        ...(cycle.executionDeadlineMilliseconds !== undefined
-          ? { executionDeadlineMilliseconds: cycle.executionDeadlineMilliseconds }
-          : {}),
-        ...(cycle.settlementGraceMilliseconds !== undefined
-          ? { settlementGraceMilliseconds: cycle.settlementGraceMilliseconds }
-          : {}),
-      });
-      // After the worker, so a revision it committed has already recorded its events. Observer and store
-      // failures come back in `errors`; they never reject the cycle.
-      const issueDelivery =
-        issueEvents && !cycle.signal?.aborted
-          ? await issueEvents.runOnce({
-              ...(accountId !== undefined ? { accountId } : {}),
-              ...(cycle.signal ? { signal: cycle.signal } : {}),
-            })
-          : undefined;
-      if (subscriptionPlanning?.failures.length) {
-        if (subscriptionOptions!.onPlanningError) {
-          for (const failure of subscriptionPlanning.failures) {
-            await subscriptionOptions!.onPlanningError(failure.error, failure.context);
-          }
-        } else {
-          throw new AggregateError(
-            subscriptionPlanning.failures.map(failure => failure.error),
-            `Reporting subscription obligations could not be written for ${subscriptionPlanning.failures.length} subscription(s)`
-          );
+      const definitionIds = runOptions.definitionIds ? new Set(runOptions.definitionIds) : undefined;
+      const configurations = (await options.store.listConfigurations(runOptions.accountId)).filter(
+        configuration =>
+          !isReportingLedgerOwedSetV1(configuration) &&
+          configuration.schedule.periodMilliseconds > 0 &&
+          configuration.schedule.periodMilliseconds < DAY_MILLISECONDS &&
+          (!definitionIds || definitionIds.has(configuration.report_definition_id))
+      );
+      const aggregate = {
+        planned: 0,
+        claimed: 0,
+        revisionsCommitted: 0,
+        notReady: 0,
+        failed: 0,
+        reconcilesDeferred: 0,
+        configurationFailures: [] as Array<{ configurationId: string; error: unknown }>,
+      };
+      const lockContendedConfigurationIds = new Set<string>();
+      for (const configuration of configurations) {
+        try {
+          const result = await producer.runLatestClosedPeriod({
+            configurationId: configuration.configurationId,
+            now: runOptions.now,
+          });
+          aggregate.planned += result.planned;
+          aggregate.claimed += result.claimed;
+          aggregate.revisionsCommitted += result.revisionsCommitted;
+          aggregate.notReady += result.notReady;
+          aggregate.failed += result.failed;
+          aggregate.reconcilesDeferred += result.reconcilesDeferred;
+          for (const id of result.lockContendedConfigurationIds ?? []) lockContendedConfigurationIds.add(id);
+        } catch (error) {
+          aggregate.failed += 1;
+          aggregate.configurationFailures.push({ configurationId: configuration.configurationId, error });
         }
       }
       return {
-        planned: planned.length + (subscriptionPlanning?.planned ?? 0),
-        ...result,
-        ...(issueDelivery ? { issueEvents: issueDelivery } : {}),
-        ...(managed
-          ? {
-              subscriptionPlanningFailures: [
-                ...sweepFailures,
-                ...(subscriptionPlanning?.failures ?? []).map(failure => ({
-                  ...failure.context,
-                  error: failure.error,
-                })),
-              ],
-            }
+        ...aggregate,
+        ...(lockContendedConfigurationIds.size
+          ? { lockContendedConfigurationIds: [...lockContendedConfigurationIds] }
           : {}),
       };
+    },
+
+    async runCycle(cycle) {
+      const execute = await prepareCycle(cycle);
+      return execute();
     },
 
     async runMaintenance(maintenanceOptions) {
@@ -1603,7 +1863,15 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
                   reportReportingSchedulerError(scheduler, signal, error, { phase: 'maintenance' })
                 ),
             };
-      schedulerPromise = schedulerLoop(service, scheduler, signal, options.store, scheduledMaintenance).finally(() => {
+      schedulerPromise = schedulerLoop(
+        service,
+        prepareCycle,
+        scheduler,
+        signal,
+        options.store,
+        options.subscribers,
+        scheduledMaintenance
+      ).finally(() => {
         schedulerPromise = undefined;
         schedulerAbort = undefined;
       });
@@ -1652,9 +1920,13 @@ function routeSource(
 
 async function schedulerLoop<TCtxMeta>(
   service: ReliableReportingServiceV1<TCtxMeta>,
+  prepareCycle: (
+    cycle: ReliableReportingCycleOptionsV1
+  ) => Promise<() => ReturnType<ReliableReportingServiceV1<TCtxMeta>['runCycle']>>,
   options: ReliableReportingSchedulerOptionsV1,
   signal: AbortSignal,
   store: ReportingLedgerStore,
+  subscribers: CreateReportingProducerOptionsV1['subscribers'],
   maintenance?: { intervalMilliseconds: number; run: () => Promise<unknown> }
 ): Promise<void> {
   // Rotation cursor. Without it the same ledger order runs every interval, so a
@@ -1725,6 +1997,45 @@ async function schedulerLoop<TCtxMeta>(
     })().finally(() => generationRetries.delete(key));
     generationRetries.set(key, task);
   };
+  async function forAccount(accountId: string | undefined, action: () => Promise<void>) {
+    try {
+      await action();
+    } catch (error) {
+      if (accountId !== undefined && isReportingProducerLockContention(error)) {
+        const configurationId = (error as Error & { configurationId?: unknown }).configurationId;
+        if (typeof configurationId === 'string') {
+          scheduleGenerationRetry(accountId, configurationId);
+          return;
+        }
+      }
+      // One tenant's cycle failure must not starve the tenants queued behind
+      // it: a persistently failing account would otherwise skip every later
+      // account on every interval, indefinitely.
+      await reportReportingSchedulerError(options, signal, error, { phase: 'cycle', accountId });
+    }
+  }
+
+  async function planDuringPublication(since: number, until: AbortSignal) {
+    let offset = 0;
+    while (!until.aborted) {
+      await reportingSchedulerDelay(options.intervalMilliseconds, until);
+      if (until.aborted) break;
+      let accounts: string[];
+      try {
+        accounts = rotateReportingRoster(await reportingDeploymentWideAccountIds(store), offset++);
+      } catch (error) {
+        await reportReportingSchedulerError(options, signal, error, { phase: 'roster' });
+        continue;
+      }
+      for (const accountId of accounts) {
+        if (until.aborted) break;
+        await forAccount(accountId, () =>
+          reserveReportingBoundaries(store, accountId, since, until, subscribers, options.maxObligationsPerAccount)
+        );
+      }
+    }
+  }
+
   while (!signal.aborted) {
     let accountIds: Array<string | undefined> = [];
     try {
@@ -1745,10 +2056,14 @@ async function schedulerLoop<TCtxMeta>(
       await reportReportingSchedulerError(options, signal, error, { phase: 'roster' });
     }
     rotation += 1;
+    // Reserve open periods across the deployment before a slow source can
+    // carry later accounts past their period boundary without an obligation.
+    const planningStartedAt = Date.now();
+    const workers: Array<() => Promise<void>> = [];
     for (const accountId of accountIds) {
       if (signal.aborted) break;
-      try {
-        const cycle = await service.runCycle({
+      await forAccount(accountId, async () => {
+        const cycleOptions: ReliableReportingCycleOptionsV1 = {
           ...(accountId === undefined ? { deploymentWide: true as const } : { accountId }),
           signal,
           ...(options.maxHistoryObligationsPerSource !== undefined
@@ -1772,29 +2087,38 @@ async function schedulerLoop<TCtxMeta>(
           ...(options.settlementGraceMilliseconds !== undefined
             ? { settlementGraceMilliseconds: options.settlementGraceMilliseconds }
             : {}),
-        });
-        if (accountId !== undefined) {
-          for (const configurationId of cycle.lockContendedConfigurationIds ?? []) {
-            scheduleGenerationRetry(accountId, configurationId);
+        };
+        const execute = options.deploymentWide
+          ? await prepareCycle(cycleOptions)
+          : () => service.runCycle(cycleOptions);
+        const run = async () => {
+          const cycle = await execute();
+          if (accountId !== undefined) {
+            for (const configurationId of cycle.lockContendedConfigurationIds ?? []) {
+              scheduleGenerationRetry(accountId, configurationId);
+            }
           }
-        }
-        // The issue observer's failures never fail the cycle; each still reaches onError.
-        for (const error of cycle.issueEvents?.errors ?? []) {
-          await reportReportingSchedulerError(options, signal, error, { phase: 'issue_observer', accountId });
-        }
-      } catch (error) {
-        if (accountId !== undefined && isReportingProducerLockContention(error)) {
-          const configurationId = (error as Error & { configurationId?: unknown }).configurationId;
-          if (typeof configurationId === 'string') {
-            scheduleGenerationRetry(accountId, configurationId);
-            continue;
+          // The issue observer's failures never fail the cycle; each still reaches onError.
+          for (const error of cycle.issueEvents?.errors ?? []) {
+            await reportReportingSchedulerError(options, signal, error, { phase: 'issue_observer', accountId });
           }
-        }
-        // One tenant's cycle failure must not starve the tenants queued behind
-        // it: a persistently failing account would otherwise skip every later
-        // account on every interval, indefinitely.
-        await reportReportingSchedulerError(options, signal, error, { phase: 'cycle', accountId });
+        };
+        if (options.deploymentWide) workers.push(() => forAccount(accountId, run));
+        else await run();
+      });
+    }
+    const published = new AbortController();
+    const planning = options.deploymentWide
+      ? planDuringPublication(planningStartedAt, AbortSignal.any([signal, published.signal]))
+      : undefined;
+    try {
+      for (const run of workers) {
+        if (signal.aborted) break;
+        await run();
       }
+    } finally {
+      published.abort();
+      await planning;
     }
     // Maintenance is paced independently of the cycle interval: it runs on the
     // first pass and then at most once per its own interval, after the tenants'
@@ -1870,12 +2194,11 @@ function cycleAccountId(cycle: ReliableReportingCycleOptionsV1): string | undefi
  * be created here because only an existing record is ever reused.
  */
 /** The stored generation this install would replay, if any. */
-async function predecessorGeneration(
-  store: ReportingLedgerStore,
-  accountId: string,
+function predecessorGeneration(
+  configurations: readonly ReportingLedgerConfigurationV1[],
   configuration: Pick<ReliableReportingConfigurationInputV1, 'delivery_config_id' | 'delivery_config_version'>
-): Promise<ReportingLedgerConfigurationV1 | undefined> {
-  return (await store.listConfigurations(accountId)).find(
+): ReportingLedgerConfigurationV1 | undefined {
+  return configurations.find(
     value =>
       value.subscription === undefined &&
       value.delivery_config_id === configuration.delivery_config_id &&
@@ -1961,7 +2284,7 @@ function validateDeliveryOffering(
   } else if (delivery.schedule.alignment !== 'utc' && delivery.schedule.alignment !== 'source_timezone') {
     throw new TypeError(
       `ReliableReportingService cannot honor '${delivery.schedule.alignment}' period alignment; ` +
-        'it generates fixed-length periods from the utc and source_timezone origins'
+        'it generates periods only for utc and source_timezone alignments'
     );
   }
   assertOfferingScheduleShape(delivery);
@@ -1969,11 +2292,7 @@ function validateDeliveryOffering(
   // P1M is published happily and then throws `Invalid reporting duration` on
   // every install, because only the official branch parsed the SLA.
   const advertisedSla = parseAdvertisedDuration(delivery.schedule.delivery_sla, 'delivery_sla');
-  parseAdvertisedDuration(delivery.schedule.period_duration, 'period_duration');
-  const calendarDay =
-    delivery.schedule.period_duration === 'P1D' &&
-    delivery.schedule.alignment === 'source_timezone' &&
-    /^PT/.test(delivery.schedule.delivery_sla);
+  const advertisedPeriod = parseAdvertisedDuration(delivery.schedule.period_duration, 'period_duration');
   if (delivery.supported_finality.includes('official') && source.publicationClass !== 'AUTHORITATIVE') {
     throw new TypeError('Official delivery finality requires an authoritative source offering');
   }
@@ -2017,84 +2336,71 @@ function validateDeliveryOffering(
       );
     }
   }
-  // Decide pinned-zone feasibility before advertising the offering. Civil
-  // P1D uses the shared resolver; elapsed grids still require a stable offset.
+  // Decide pinned-zone feasibility before advertising the offering. Civil P1D
+  // and source-local sub-day periods use the shared calendar resolver;
+  // day-sized elapsed grids require a stable offset.
   const pinnedTimezone =
     delivery.schedule.period_timezone_policy === 'fixed'
       ? delivery.schedule.period_timezone
       : source.sourceTimezone.ianaTimezone;
-  if (pinnedTimezone && calendarDay) {
-    assertReportingCalendarDaySource(
-      {
+  const pinnedSchedule = pinnedTimezone
+    ? {
         anchor: new Date(reportingCalendarDayOrigin(pinnedTimezone)).toISOString(),
-        periodMilliseconds: DAY_MILLISECONDS,
+        periodMilliseconds: advertisedPeriod,
         deliverySlaMilliseconds: advertisedSla,
         recoveryWindowMilliseconds: DAY_MILLISECONDS,
-        periodDuration: 'P1D',
-        alignment: 'source_timezone',
+        periodDuration: delivery.schedule.period_duration,
+        alignment: delivery.schedule.alignment,
         periodTimezone: pinnedTimezone,
         deliverySlaDuration: delivery.schedule.delivery_sla,
-      },
-      pinnedTimezone,
-      source,
-      Date.now()
-    );
+      }
+    : undefined;
+  if (pinnedTimezone && pinnedSchedule && isReportingCalendarDay(pinnedSchedule, pinnedTimezone)) {
+    assertReportingCalendarDaySource(pinnedSchedule, pinnedTimezone, source, Date.now());
   } else if (pinnedTimezone) {
     const now = Date.now();
-    if (delivery.schedule.alignment === 'utc' && reportingUtcOffsetMinutesV1(pinnedTimezone, now) !== 0) {
-      throw new TypeError('UTC-aligned reporting requires a source timezone whose UTC offset is zero');
-    }
-    // Boundaries are derived from the protocol origin, so the zone has to hold
-    // one offset all the way from 1970 — not merely today. Asia/Singapore
-    // (+07:30 to +08:00) and Asia/Kathmandu (+05:30 to +05:45) are rock stable
-    // now, yet their 1970 grid is half an hour off local midnight, so no P1D
-    // anchor is installable and the offering must not be advertised.
-    //
-    // That is a comparison of two instants, not a scan of the whole span:
-    // Asia/Shanghai and Asia/Seoul each ran DST in the 1980s and returned to
-    // the offset they had in 1970, so their grid still lands on local midnight
-    // and a recent generation installs fine. Scanning from the origin refused
-    // them for history no obligation will ever be generated in. Stability is
-    // then checked over the same operational horizon installation uses.
-    const originMs = reportingScheduleOriginV1(
-      delivery.schedule.alignment === 'utc' ? 'utc' : 'source_timezone',
-      pinnedTimezone
-    );
-    if (reportingUtcOffsetMinutesV1(pinnedTimezone, originMs) !== reportingUtcOffsetMinutesV1(pinnedTimezone, now)) {
-      throw new TypeError(
-        'Reporting source timezone no longer observes its schedule-origin offset; no anchor derived from the ' +
-          'protocol origin can land on source-local midnight'
+    if (delivery.schedule.alignment === 'utc') assertReportingUtcAlignedSourceTimezone(pinnedTimezone, now);
+    if (
+      delivery.schedule.alignment === 'source_timezone' &&
+      advertisedPeriod < DAY_MILLISECONDS &&
+      /^PT/.test(delivery.schedule.period_duration)
+    ) {
+      createReportingPeriodCalendarV1({
+        period_duration: delivery.schedule.period_duration,
+        alignment: 'source_timezone',
+        timezone: pinnedTimezone,
+      });
+    } else if (advertisedPeriod >= DAY_MILLISECONDS) {
+      // Boundaries are derived from the protocol origin, so the zone has to hold
+      // one offset all the way from 1970 — not merely today. Asia/Singapore
+      // (+07:30 to +08:00) and Asia/Kathmandu (+05:30 to +05:45) are rock stable
+      // now, yet their 1970 grid is half an hour off local midnight, so no P1D
+      // anchor is installable and the offering must not be advertised.
+      //
+      // That is a comparison of two instants, not a scan of the whole span:
+      // Asia/Shanghai and Asia/Seoul each ran DST in the 1980s and returned to
+      // the offset they had in 1970, so their grid still lands on local midnight
+      // and a recent generation installs fine. Scanning from the origin refused
+      // them for history no obligation will ever be generated in. Stability is
+      // then checked over the same operational horizon installation uses.
+      const originMs = reportingScheduleOriginV1(
+        delivery.schedule.alignment === 'utc' ? 'utc' : 'source_timezone',
+        pinnedTimezone
+      );
+      if (reportingUtcOffsetMinutesV1(pinnedTimezone, originMs) !== reportingUtcOffsetMinutesV1(pinnedTimezone, now)) {
+        throw new TypeError(
+          'Reporting source timezone no longer observes its schedule-origin offset; no anchor derived from the ' +
+            'protocol origin can land on source-local midnight'
+        );
+      }
+      assertConstantUtcOffset(
+        pinnedTimezone,
+        now - OFFSET_BACKWARD_HORIZON_DAYS * DAY_MILLISECONDS,
+        now + OFFSET_FORWARD_HORIZON_DAYS * DAY_MILLISECONDS
       );
     }
-    assertConstantUtcOffset(
-      pinnedTimezone,
-      now - OFFSET_BACKWARD_HORIZON_DAYS * DAY_MILLISECONDS,
-      now + OFFSET_FORWARD_HORIZON_DAYS * DAY_MILLISECONDS
-    );
   }
-  const period = reportingIsoDurationMillisecondsV1(delivery.schedule.period_duration);
-  const min = reportingIsoDurationMillisecondsV1(source.windowing.minimumWindow);
-  const max = reportingIsoDurationMillisecondsV1(source.windowing.maximumWindow);
-  if (period < min || period > max) throw new TypeError('Delivery schedule is outside source window bounds');
-  // Installation requires whole source-local days, so an advertised duration
-  // such as PT25H would be published to every buyer and then rejected by every
-  // install. Gate it where the capability is built, not only at install.
-  if (period % 86_400_000 !== 0) {
-    throw new TypeError(
-      `Delivery schedule period '${delivery.schedule.period_duration}' is not a whole number of source-local ` +
-        'days; the service generates period boundaries only on source-local midnight'
-    );
-  }
-  // The offering's declared window bounds and the executor's per-request
-  // ceiling are separate limits. A period inside the window but over the
-  // request ceiling would install cleanly and then fail on every execution.
-  const executorCeiling = source.sourceExecution.maximumWindowDaysPerRequest * 86_400_000;
-  if (period > executorCeiling) {
-    throw new TypeError(
-      'Delivery schedule period exceeds the source executor maximumWindowDaysPerRequest; ' +
-        'no single request could cover one period'
-    );
-  }
+  validateDeliveryWindow(source, delivery, advertisedPeriod);
   if (delivery.reporting_profile.primary_keys.length === 0) {
     throw new TypeError('Delivery offering requires at least one reporting primary key');
   }
@@ -2116,13 +2422,66 @@ function validateDeliveryOffering(
   }
 }
 
+function validateDeliveryWindow(
+  source: ReportingSourceOfferingV1,
+  delivery: ReportingDeliveryOffering,
+  period: number
+): void {
+  const min = reportingIsoDurationMillisecondsV1(source.windowing.minimumWindow);
+  const max = reportingIsoDurationMillisecondsV1(source.windowing.maximumWindow);
+  if (period < min || period > max) throw new TypeError('Delivery schedule is outside source window bounds');
+  // Day-sized elapsed grids still need source-local midnight boundaries.
+  // Sub-day source windows carry exact instants and remain representable
+  // across an offset transition inside the source-local day.
+  if (period >= DAY_MILLISECONDS && period % DAY_MILLISECONDS !== 0) {
+    throw new TypeError(
+      `Delivery schedule period '${delivery.schedule.period_duration}' is not a whole number of source-local ` +
+        'days; the service generates period boundaries only on source-local midnight'
+    );
+  }
+  // The offering's declared window bounds and the executor's per-request
+  // ceiling are separate limits. A period inside the window but over the
+  // request ceiling would install cleanly and then fail on every execution.
+  const executorCeiling = source.sourceExecution.maximumWindowDaysPerRequest * 86_400_000;
+  if (period > executorCeiling) {
+    throw new TypeError(
+      'Delivery schedule period exceeds the source executor maximumWindowDaysPerRequest; ' +
+        'no single request could cover one period'
+    );
+  }
+}
+
 /**
  * An `account_timezone` period is asked of the source as whole local dates in the zone
  * resolveSource returned, so its boundaries must start local days there (midnight, or the instant
  * a midnight DST gap advances to). Refusing here names the cause, where the source would only
  * refuse the window.
  */
-function assertWholeSourceLocalDays(owed: { period_start: string; period_end: string }, sourceTimezone: string): void {
+function assertSourceLocalOwedPeriod(
+  owed: { period_start: string; period_end: string },
+  sourceTimezone: string,
+  periodDuration: string | undefined
+): void {
+  if (
+    periodDuration &&
+    /^PT/.test(periodDuration) &&
+    reportingIsoDurationMillisecondsV1(periodDuration) < DAY_MILLISECONDS
+  ) {
+    const calendar = createReportingPeriodCalendarV1({
+      period_duration: periodDuration,
+      alignment: 'account_timezone',
+      timezone: sourceTimezone,
+    });
+    const start = Date.parse(owed.period_start);
+    const end = Date.parse(owed.period_end);
+    if (calendar.floor(start) !== start || calendar.next(start) !== end) {
+      throw new TypeError(
+        `Subscription owes the account_timezone period [${owed.period_start}, ${owed.period_end}), which is not ` +
+          `a ${periodDuration} source-local period in ${sourceTimezone}`
+      );
+    }
+    return;
+  }
   if (
     reportingLocalDayStartDateV1(Date.parse(owed.period_start), sourceTimezone) === undefined ||
     reportingLocalDayStartDateV1(Date.parse(owed.period_end), sourceTimezone) === undefined
@@ -2287,20 +2646,20 @@ const OFFSET_FORWARD_HORIZON_DAYS = 400;
 /**
  * Refuse a schedule the installed executor could never satisfy.
  *
- * The explicit P1D source-calendar path resolves each civil boundary and checks
- * source feasibility. Other supported schedules retain the elapsed grid
- * `anchor + n * periodMilliseconds` and its two existing constraints:
+ * The P1D and source-local sub-day calendar paths resolve civil boundaries and
+ * check source feasibility. Other supported schedules retain the elapsed grid
+ * `anchor + n * periodMilliseconds` and its phase constraint:
  *
  *  - **Phase.** `core/reporting-schedule.json` fixes interval zero: `utc` uses
  *    1970-01-01T00:00:00Z, `source_timezone` uses local midnight on that date
  *    in the period timezone. A compliant generation anchors on that origin, so
  *    the anchor is validated as "sits on a protocol boundary", not as "is
  *    recent" — a 1970 origin is the compliant case, not a suspect one.
- *  - **Offset stability.** The spec generates calendar durations with local
- *    civil-time arithmetic across DST; this service multiplies fixed
- *    milliseconds. The two agree only while the zone's UTC offset holds still,
- *    so a zone that moves its offset is refused rather than silently drifting
- *    to 23:00 local.
+ * Day-sized elapsed grids additionally require offset stability. The spec
+ *    generates calendar durations with local civil-time arithmetic across DST;
+ *    this service multiplies fixed milliseconds. The two agree only while the
+ *    zone's UTC offset holds still, so a zone that moves its offset is refused
+ *    rather than silently drifting to 23:00 local.
  *
  * Both checks are bounded: the phase test is arithmetic, and the offset scan
  * covers only the operational window around now, never the whole span back to
@@ -2329,38 +2688,41 @@ function assertSupportedScheduleSemantics(
   if (offering.schedule.period_timezone_policy === 'fixed' && offering.schedule.period_timezone !== sourceTimezone) {
     throw new TypeError('Reporting offering pins a period timezone that is not the resolved source timezone');
   }
-  if (schedule.periodMilliseconds % DAY_MILLISECONDS !== 0) {
-    throw new TypeError(
-      'Reporting periods must be whole source-local days; a sub-day window has no source-local midnight boundary'
-    );
+  if (schedule.periodMilliseconds >= DAY_MILLISECONDS && schedule.periodMilliseconds % DAY_MILLISECONDS !== 0) {
+    throw new TypeError('Reporting periods at least one day long must be a whole number of source-local days');
   }
   const anchorMs = Date.parse(schedule.anchor);
   if (!Number.isFinite(anchorMs)) throw new TypeError('Reporting configuration anchor must be a valid instant');
 
-  if (
-    alignment === 'source_timezone' &&
-    offering.schedule.period_duration === 'P1D' &&
-    /^PT/.test(offering.schedule.delivery_sla)
-  ) {
-    assertReportingCalendarDaySource(
-      {
-        ...schedule,
-        periodDuration: 'P1D',
-        alignment,
-        periodTimezone: sourceTimezone,
-        deliverySlaDuration: offering.schedule.delivery_sla,
-      },
-      sourceTimezone,
-      sourceOffering,
-      Date.now()
-    );
+  const calendarDaySchedule = {
+    ...schedule,
+    periodDuration: offering.schedule.period_duration,
+    alignment,
+    periodTimezone: sourceTimezone,
+    deliverySlaDuration: offering.schedule.delivery_sla,
+  };
+  if (isReportingCalendarDay(calendarDaySchedule, sourceTimezone)) {
+    assertReportingCalendarDaySource(calendarDaySchedule, sourceTimezone, sourceOffering, Date.now());
     return;
   }
 
-  // A property of the alignment/zone pairing rather than of this anchor, so it
-  // is reported before any phase or boundary arithmetic derived from it.
-  if (alignment === 'utc' && reportingUtcOffsetMinutesV1(sourceTimezone, anchorMs) !== 0) {
-    throw new TypeError('UTC-aligned reporting requires a source timezone whose UTC offset is zero');
+  const now = Date.now();
+  if (alignment === 'utc') assertReportingUtcAlignedSourceTimezone(sourceTimezone, now);
+
+  if (schedule.periodMilliseconds < DAY_MILLISECONDS && /^PT/.test(offering.schedule.period_duration)) {
+    if (alignment === 'source_timezone') {
+      assertReportingLocalSubdaySchedule(
+        {
+          ...schedule,
+          periodDuration: offering.schedule.period_duration,
+          alignment,
+          periodTimezone: sourceTimezone,
+          deliverySlaDuration: offering.schedule.delivery_sla,
+        },
+        sourceTimezone
+      );
+    }
+    return;
   }
 
   const originMs = reportingScheduleOriginV1(alignment, sourceTimezone);
@@ -2386,7 +2748,6 @@ function assertSupportedScheduleSemantics(
   // anchor, which is the same schedule. Validate the operational span instead,
   // and confirm separately that the grid the anchor sits on still lands on
   // source-local midnight today.
-  const now = Date.now();
   const spanStartMs = Math.max(anchorMs, now - OFFSET_BACKWARD_HORIZON_DAYS * DAY_MILLISECONDS);
   const spanEndMs = Math.max(now, anchorMs) + OFFSET_FORWARD_HORIZON_DAYS * DAY_MILLISECONDS;
   if (reportingUtcOffsetMinutesV1(sourceTimezone, originMs) !== reportingUtcOffsetMinutesV1(sourceTimezone, now)) {
@@ -2505,8 +2866,13 @@ function trustedTimezone(value: string): string {
 function assertNoUntrustedLineageFields(configuration: Record<string, unknown>): void {
   for (const field of [
     'account',
+    'configurationId',
+    'installedAt',
+    'semanticFingerprint',
+    'calendarRules',
     'historyStart',
     'historyStartOrdinal',
+    'planningEnd',
     'sourceScope',
     'sourceTimezone',
     'contract',

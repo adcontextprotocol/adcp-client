@@ -172,15 +172,40 @@ export interface ComplianceResult {
    * without that timeout, including `unreachable` and `auth_required` outcomes.
    */
   completeness?: 'complete' | 'timed_out';
+  /**
+   * The `maxWebhookWindowSeconds` cap this run applied. Present whenever the
+   * caller set one; such a run omits `bundle_results`, because capped
+   * webhook windows do not establish a full-window verdict.
+   */
+  max_webhook_window_seconds?: number;
   agent_profile: AgentProfile;
   /** Machine-readable overall status */
   overall_status: OverallStatus;
+  /**
+   * Present when the run executed but could not grade the agent, with
+   * `overall_status: 'auth_required'`. `needs_credentials`: the run carried
+   * no credentials, the agent answered anonymous discovery but refused every
+   * protected call it was sent (HTTP 401/403, or an AUTH_REQUIRED /
+   * AUTH_MISSING / AUTH_INVALID error), and served none. Those steps carry
+   * `skip_reason: 'needs_credentials'`, and `notices` carries a
+   * `needs_credentials` notice. A run where the agent served some protected
+   * calls keeps its grade; its refused steps are still skipped and noticed.
+   * Same name and value as the hosted registry's `not_graded_reason`
+   * (adcontextprotocol/adcp#9701).
+   */
+  not_graded_reason?: 'needs_credentials';
   /** Per-track results — every applicable track is run */
   tracks: TrackResult[];
   /** Reference-only entries for tracks that were tested (status is pass/fail/partial/silent) */
   tested_tracks: TestedTrackEntry[];
-  /** Tracks skipped because no storyboards produced results */
-  skipped_tracks: Array<{ track: ComplianceTrack; label: string; reason: string }>;
+  /**
+   * Tracks that did not run: no storyboard produced results, or every step
+   * was skipped. `skip_reason` is the detailed skip reason most of the
+   * track's skipped scenarios share (e.g. `sandbox_unsupported`), or
+   * `no_results` when no step says why; absent on results produced before
+   * it was added.
+   */
+  skipped_tracks: Array<{ track: ComplianceTrack; label: string; reason: string; skip_reason?: string }>;
   /** Quick summary: how many tracks pass/fail/skip */
   summary: ComplianceSummary;
   /** Advisory observations across all tracks */
@@ -197,7 +222,9 @@ export interface ComplianceResult {
   /**
    * Authoritative verdicts for the exact universal, protocol, and specialism
    * bundles selected from the compliance cache. Omitted for explicit targeted
-   * storyboard runs, which do not establish complete bundle coverage.
+   * storyboard runs, which do not establish complete bundle coverage, and for
+   * runs with `max_webhook_window_seconds`, which do not observe full webhook
+   * windows.
    */
   bundle_results?: ComplianceBundleResult[];
   /** Storyboard IDs graded not-applicable because the agent's declared major version predates the storyboard */
@@ -256,7 +283,23 @@ export interface ComplianceSummary {
    * over-crediting silent tracks as real protection.
    */
   tracks_silent: number;
-  /** One-line status */
+  /**
+   * Of `tracks_skipped`, the tracks whose dominant skip reason means the
+   * track does not apply to this agent (canonical `not_applicable`, e.g.
+   * `sandbox_unsupported` or `capability_unsupported`, or no storyboard
+   * produced results). Present when `tracks_skipped > 0`.
+   */
+  tracks_not_applicable?: number;
+  /**
+   * `tracks_skipped` counted by each track's dominant detailed skip reason
+   * (`no_results` when no step says why). Present when `tracks_skipped > 0`.
+   */
+  tracks_skipped_by_reason?: Record<string, number>;
+  /**
+   * One-line status. Counts the tracks that ran, then the tracks that did
+   * not, with their reason when one dominates, e.g. "1 passing, 1 partial,
+   * 6 not applicable (the agent declares no sandbox accounts)".
+   */
   headline: string;
   /** Total storyboard steps executed (per the runner-output contract). */
   total_steps?: number;

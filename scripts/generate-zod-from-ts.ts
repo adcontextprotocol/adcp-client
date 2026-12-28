@@ -1128,6 +1128,34 @@ function postProcessUnionStringLengthConstraints(content: string): string {
   );
 }
 
+/**
+ * JSDoc stating that the webhook result union is structural.
+ *
+ * `core/async-response-data.json` is untagged, and the source says a
+ * terminal result MUST also be validated against its task's own schema. A
+ * Zod union keeps the first arm that parses, so the parsed `result` does not
+ * identify the task that sent it (adcp-client#3846). The schemas stay a 1:1
+ * projection of the source; the docs point to the dispatching helper.
+ */
+function postProcessWebhookResultUnionDocs(content: string): string {
+  const docs: ReadonlyArray<readonly [string, string]> = [
+    [
+      'AdCPAsyncResponseDataSchema',
+      "/**\n * Structural union of every async task result. It keeps the first arm that parses, so it cannot tell\n * which task sent a result. Validate webhooks with `parseMCPWebhookPayload` from `@adcp/sdk/webhooks`,\n * which checks a terminal result against the schema of the envelope's `task_type`.\n */\n",
+    ],
+    [
+      'MCPWebhookPayloadSchema',
+      '/**\n * MCP webhook envelope. `result` is the structural {@link AdCPAsyncResponseDataSchema} union: a parsed\n * result is not dispatched by `task_type` and must not be used to tell the task apart. Validate webhooks\n * with `parseMCPWebhookPayload` from `@adcp/sdk/webhooks` instead.\n */\n',
+    ],
+  ];
+  return docs.reduce((result, [schemaName, doc]) => {
+    const declaration = `export const ${schemaName} = `;
+    const start = result.indexOf(declaration);
+    if (start < 0) throw new Error(`postProcessWebhookResultUnionDocs: unable to locate ${schemaName}.`);
+    return result.slice(0, start) + doc + result.slice(start);
+  }, content);
+}
+
 /** TypeScript's string[] preserves the element type but loses its wire length bounds. */
 function postProcessRejectedProductSuggestions(content: string): string {
   for (const [name, file] of [
@@ -2574,6 +2602,38 @@ function reportingStatusClosedStructures(source: unknown): ReportingStatusClosed
     requiredByView[view] = required;
   }
   return { scope, deliveryConfigGeneration, obligationCounts, pagination, paginationRequiredByView: requiredByView };
+}
+
+/** The installment allOf arm tightens spend and gates proof of publication. */
+function postProcessInstallmentDeliveryMetrics(content: string): string {
+  const file = 'core/installment-delivery-metrics.json';
+  const arm = sourceSchemaAt(file, '/allOf/1');
+  const statuses = sourceSchemaAt(file, '/allOf/1/if/properties/installment_status').enum;
+  if (
+    !Array.isArray(arm.required) ||
+    !arm.required.includes('spend') ||
+    !Array.isArray(statuses) ||
+    !statuses.every(status => typeof status === 'string') ||
+    !isDeepStrictEqual(arm.if, {
+      properties: { installment_status: { enum: statuses } },
+      required: ['installment_status'],
+    }) ||
+    !isDeepStrictEqual(arm.then, { not: { required: ['publication'] } })
+  ) {
+    throw new Error('Unexpected installment delivery constraints in the source schema.');
+  }
+  const target = findSchemaExportExpressions(content).find(entry => entry.name === 'InstallmentDeliveryMetricsSchema');
+  if (!target) throw new Error('InstallmentDeliveryMetricsSchema was not generated.');
+  const refinement = `.superRefine((row, ctx) => {
+        if (row.spend === undefined) {
+            ctx.addIssue({ code: "custom", path: ["spend"], message: "Installment spend is required" });
+        }
+        if (row.publication !== undefined && row.installment_status !== undefined &&
+            ${JSON.stringify(statuses)}.includes(row.installment_status)) {
+            ctx.addIssue({ code: "custom", path: ["publication"], message: "Publication is not allowed for this installment status" });
+        }
+    })`;
+  return content.slice(0, target.expressionEnd) + refinement + content.slice(target.expressionEnd);
 }
 
 /** Restore required fields lost when ts-to-zod projects reporting view allOf arms. */
@@ -6856,6 +6916,8 @@ async function generateZodSchemas() {
     // richer/conflicting intersections alone so future schema changes do not weaken checks.
     zodSchemas = postProcessObjectIntersections(zodSchemas);
 
+    zodSchemas = postProcessInstallmentDeliveryMetrics(zodSchemas);
+
     // The reporting-status response composes a shared result object with a
     // view-specific allOf arm. Recover the arm required fields from the signed
     // bundle, then restore the audit-evidence boundaries the source closes,
@@ -6922,6 +6984,7 @@ async function generateZodSchemas() {
 
     zodSchemas = postProcessNonemptyArrays(zodSchemas);
     zodSchemas = postProcessRejectedProductSuggestions(zodSchemas);
+    zodSchemas = postProcessWebhookResultUnionDocs(zodSchemas);
     zodSchemas = `import { nonemptyArray } from '../validation/nonempty-array';\n` + zodSchemas;
 
     // Post-process: Add explicit z.ZodType annotations to schemas that trip TS7056.

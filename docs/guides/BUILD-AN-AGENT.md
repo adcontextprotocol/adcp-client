@@ -650,13 +650,13 @@ createAdcpServerFromPlatform(platform, {
   name: 'my-seller',
   version: '1.0.0',
   validation: {
-    requests: 'strict', // reject malformed requests with VALIDATION_ERROR
+    requests: 'strict', // reject malformed requests with INVALID_REQUEST
     responses: 'warn', // log handler drift, return response unchanged
   },
 });
 ```
 
-Modes per side: `'strict' | 'warn' | 'off'`. Default is `'off'` — enable explicitly. `VALIDATION_ERROR` envelopes carry the full issue list (pointer, message, keyword, schema path) at the top level `adcp_error.issues` (and mirrored at `details.issues` for spec-convention compatibility) so buyers can surface each offending field without drilling into nested metadata.
+Modes per side: `'strict' | 'warn' | 'off'`. Both sides default to `'off'` when `NODE_ENV=production` and to `'strict'` otherwise. `sync_reporting_status` validates its envelope strictly in every mode. A request that fails its schema is rejected with `INVALID_REQUEST`, the spec's code for a schema violation; a handler response that fails its schema is a `VALIDATION_ERROR`. Both envelopes carry the full issue list (pointer, message, keyword, schema path) at the top level `adcp_error.issues` (and mirrored at `details.issues` for spec-convention compatibility) so buyers can surface each offending field without drilling into nested metadata.
 
 **Note on MCP `tools/list` introspection**: `@adcp/sdk` agents register framework tools with a passthrough input schema by default so the framework AJV validator is authoritative on both MCP and A2A (see [#909](https://github.com/adcontextprotocol/adcp-client/issues/909)). Outside the active AdCP 3.2 media-buy profile, MCP `tools/list` therefore publishes `{ type: 'object', properties: {}, additionalProperties: {} }` rather than the per-tool parameter schema. Generic MCP discovery clients can opt in with `exposeToolSchemas: true`; known AdCP tools then publish shallow top-level key hints while unknown surfaces fall back to passthrough. Active 3.2 profile discovery is the exception: it projects the exact self-contained draft-2020-12 request schema into `tools/list` without changing the passthrough registration or framework validation path. Output schemas remain framework-validated because current MCP clients also apply a declared success schema to structured error results. AdCP-native discovery via `get_adcp_capabilities` is unaffected; upstream [adcp#3057](https://github.com/adcontextprotocol/adcp/issues/3057) proposes a `get_schema` capability tool for per-tool shape discovery across transports.
 

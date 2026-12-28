@@ -87,6 +87,108 @@ test('history extension preserves an existing daily-to-hourly straddling handoff
   assert.deepEqual(await store.listObligations(), []);
 });
 
+test('planning bounds do not release retained debt to successor history', async () => {
+  const store = new MemoryLedgerStore();
+  const predecessor = {
+    configurationId: 'bounded-history-predecessor',
+    account: { account_id: 'bounded-history-account' },
+    delivery_config_id: 'bounded-history-family',
+    delivery_config_version: 1,
+    sourceTimezone: 'UTC',
+    installedAt: '2026-01-01T00:00:00.000Z',
+    semanticFingerprint: `sha256:${'c'.repeat(64)}`,
+    schedule: { anchor: '2026-01-01T00:00:00.000Z', periodMilliseconds: 300_000 },
+  };
+  const successor = {
+    ...predecessor,
+    configurationId: 'bounded-history-successor',
+    delivery_config_version: 2,
+    installedAt: '2026-01-01T00:30:00.000Z',
+    semanticFingerprint: `sha256:${'d'.repeat(64)}`,
+  };
+  await store.putConfiguration(predecessor);
+  await store.putObligation({
+    ...healthObligation(),
+    reporting_obligation_id: 'bounded-history-retained-debt',
+    configurationId: predecessor.configurationId,
+    account: predecessor.account,
+    delivery_config_id: predecessor.delivery_config_id,
+    delivery_config_version: predecessor.delivery_config_version,
+    periodOrdinal: 3,
+    period: {
+      start: '2026-01-01T00:15:00.000Z',
+      end: '2026-01-01T00:20:00.000Z',
+      sourceTimezone: 'UTC',
+    },
+    semanticFingerprint: `sha256:${'e'.repeat(64)}`,
+  });
+  await store.endConfigurationPlanning({
+    account_id: predecessor.account.account_id,
+    configurationId: predecessor.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+
+  await assert.rejects(
+    store.putConfiguration({
+      ...successor,
+      historyStart: '2026-01-01T00:10:00.000Z',
+      historyStartOrdinal: 2,
+    }),
+    /overlaps/
+  );
+  await store.putConfiguration(successor);
+  await assert.rejects(
+    store.extendConfigurationHistory({
+      configurationId: successor.configurationId,
+      historyStart: '2026-01-01T00:10:00.000Z',
+      historyStartOrdinal: 2,
+    }),
+    /overlaps/
+  );
+  assert.equal((await store.listObligations()).at(-1).reporting_obligation_id, 'bounded-history-retained-debt');
+});
+
+test('reserves every fifth claim for overdue history across single-iteration worker passes', async () => {
+  const store = new MemoryLedgerStore();
+  const producer = createReportingProducer({
+    store,
+    source: createInlineReportingSourceExecutor(() => [], redactedReportingSourceOfferingV1),
+    offerings: [redactedReportingSourceOfferingV1],
+    contact: { name: 'Reporting operations' },
+  });
+  const now = new Date('2026-12-15T12:00:00.000Z');
+  const base = healthObligation();
+  const history = {
+    ...base,
+    reporting_obligation_id: 'obligation-starved-history',
+    history: true,
+    semanticFingerprint: 'sha256:starved-history',
+  };
+  store.obligations.set(history.reporting_obligation_id, history);
+  for (let index = 0; index < 5; index += 1) {
+    const obligation = {
+      ...base,
+      reporting_obligation_id: `obligation-continuous-live-${index}`,
+      periodOrdinal: index + 1,
+      semanticFingerprint: `sha256:continuous-live-${index}`,
+    };
+    store.obligations.set(obligation.reporting_obligation_id, obligation);
+  }
+
+  for (let pass = 0; pass < 5; pass += 1) {
+    const result = await producer.runWorker({ now: () => now, maxIterations: 1, omitLifecycleSweeps: true });
+    assert.equal(result.claimed, 1);
+  }
+
+  const retainedHistory = await store.getObligation('obligation-starved-history');
+  assert.equal(retainedHistory.state, 'terminal', 'the reserved claim must drain history despite continuing live work');
+  assert.equal(
+    (await store.listObligations()).filter(obligation => !obligation.history && obligation.state === 'pending').length,
+    1,
+    'fresh work retains the other four claims'
+  );
+});
+
 function sha(value) {
   return createHash('sha256').update(canonicalJsonV1(value)).digest('hex');
 }
@@ -206,6 +308,57 @@ async function withdrawnHistoryBudgetFixture(t) {
 }
 
 describe('seller reporting ledger', () => {
+  test('caps summary issues by severity and recency', async () => {
+    const store = new MemoryLedgerStore();
+    const first = healthObligation();
+    const day = 86_400_000;
+    const anchor = Date.parse(first.schedule.anchor);
+    const ledgerAsOf = new Date(anchor + 102 * day).toISOString();
+    store.ledgerAsOf = ledgerAsOf;
+    store.configurations.set(first.configurationId, {
+      ...first,
+      installedAt: new Date(anchor).toISOString(),
+    });
+    for (let ordinal = 0; ordinal < 102; ordinal += 1) {
+      const start = new Date(anchor + ordinal * day).toISOString();
+      const end = new Date(anchor + (ordinal + 1) * day).toISOString();
+      const reportingObligationId = `obligation-issue-cap-${ordinal.toString().padStart(3, '0')}`;
+      store.obligations.set(reportingObligationId, {
+        ...first,
+        reporting_obligation_id: reportingObligationId,
+        periodOrdinal: ordinal,
+        period: { start, end, sourceTimezone: 'UTC' },
+        scopeResolvedAt: end,
+        expectedAt: end,
+        recoveryDeadlineAt:
+          ordinal < 2
+            ? new Date(Date.parse(end) + day).toISOString()
+            : new Date(Date.parse(ledgerAsOf) + day).toISOString(),
+        createdAt: end,
+      });
+    }
+
+    const summary = await createReportingStatusHandler(store)(
+      { account: first.account, view: 'summary' },
+      { account: { account_id: first.account.account_id } }
+    );
+
+    assert.equal(summary.obligation_counts.total, 102, 'the issue cap does not change aggregate counts');
+    assert.equal(summary.issues.length, 100);
+    assert.equal(GetReportingStatusResponseSchema.safeParse(summary).success, true);
+    assert.deepEqual(
+      summary.issues.map(issue => issue.reporting_obligation_id),
+      [
+        'obligation-issue-cap-001',
+        'obligation-issue-cap-000',
+        ...Array.from(
+          { length: 98 },
+          (_, index) => `obligation-issue-cap-${(101 - index).toString().padStart(3, '0')}`
+        ),
+      ]
+    );
+  });
+
   test('publishes an installed generation under its declared frozen contract', async t => {
     const installed = structuredClone(redactedReportingSourceOfferingV1);
     const current = structuredClone(installed);
@@ -1316,6 +1469,26 @@ describe('seller reporting ledger', () => {
       sourceSettings: request.sourceSettings,
       contract: request.contract,
     };
+    for (const [field, value] of [
+      ['configurationId', 'caller-id'],
+      ['installedAt', '2026-03-08T06:55:00.000Z'],
+      ['semanticFingerprint', 'caller-fingerprint'],
+      [
+        'calendarRules',
+        {
+          canonicalTimezone: 'America/New_York',
+          tzdbVersion: 'caller',
+          icuVersion: 'caller',
+          firstOwnedOrdinal: 0,
+          firstOwnedBoundary: '2026-03-08T05:00:00.000Z',
+        },
+      ],
+    ]) {
+      await assert.rejects(
+        () => producer.installConfiguration({ ...valid, [field]: value }),
+        new RegExp(`must not supply derived field ${field}`)
+      );
+    }
     await assert.rejects(() =>
       producer.installConfiguration({ ...valid, schedule: { ...valid.schedule, anchor: 'bad' } })
     );
@@ -2063,14 +2236,19 @@ describe('seller reporting ledger', () => {
     assert.equal(revisions[0].binding.rowCount, 2);
     assert.equal(revisions[0].rows[0].impressions, 3);
     assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').value, '1.25');
-    assert.equal(
-      Object.hasOwn(
-        revisions[0].wireRevision.control_totals.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').unit, 'USD');
     assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'impressions').unit, undefined);
+    const legacyContent = canonicalJsonV1({
+      reporting_revision_id: revisions[0].reporting_revision_id,
+      row_count: revisions[0].rows.length,
+      control_totals: [
+        { name: 'impressions', value: '3', value_type: 'integer' },
+        { name: 'spend', value: '1.25', value_type: 'decimal', unit: 'USD' },
+      ],
+      reporting_rows: revisions[0].rows,
+    });
+    const legacyDigest = createHash('sha256').update(legacyContent).digest('hex');
+    assert.equal(revisions[0].binding.sha256, legacyDigest);
     assert.equal(completeNotificationAttempts, 2);
     assert.equal((await store.listPendingTransitions()).length, 0);
 
@@ -2079,6 +2257,7 @@ describe('seller reporting ledger', () => {
     replayObligation.state = 'pending';
     replayObligation.nextAttemptAt = new Date(anchor + 86_400_000).toISOString();
     await producer.runWorker({ now: () => new Date(anchor + 86_400_000 + 120_000), maxIterations: 1 });
+    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id))[0].binding.sha256, legacyDigest);
     assert.equal(
       (await store.listTransitions(planned[0].reporting_obligation_id)).at(-1).health,
       'complete',
@@ -2317,8 +2496,468 @@ describe('seller reporting ledger', () => {
     assert.equal(malformedCursor.failure_kind, 'lookup_unavailable');
     assert.equal(validateResponse('get_reporting_status', malformedCursor, '3.2.1').valid, true);
     const restatement = await producer.runWorker({ now: () => new Date(anchor + 3 * 86_400_000), maxIterations: 1 });
-    assert.equal(restatement.revisionsCommitted, 1);
-    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id)).length, 2);
+    assert.equal(restatement.failed, 0);
+    assert.equal(restatement.claimed, 1);
+    assert.equal(restatement.revisionsCommitted, 0);
+    assert.equal((await store.listRevisions(planned[0].reporting_obligation_id)).length, 1);
+  });
+
+  const residual = (spend, impressions = 0) => [{ media_buy_id: 'fixture-media-buy', impressions, spend }];
+  for (const { name, reads, commits } of [
+    {
+      name: 'records an unchanged day-nine check once',
+      reads: [residual('1.65', 135), residual('1.65', 135)],
+      commits: [1, 0],
+    },
+    { name: 'publishes the first empty day only', reads: [[], []], commits: [1, 0] },
+    {
+      name: 'publishes a negative residual after a late movement',
+      reads: [residual('1.65', 135), residual('-0.003048')],
+      commits: [1, 1],
+    },
+    {
+      name: 'publishes a spend-only correction with zero impressions',
+      reads: [residual('0.00'), residual('0.0489792')],
+      commits: [1, 1],
+    },
+    {
+      name: 'compares against the latest content after an unchanged read and a restart',
+      reads: [residual('0.01'), residual('0.01'), residual('-0.01'), residual('-0.01'), residual('0.01')],
+      commits: [1, 0, 1, 0, 1],
+    },
+  ]) {
+    test(`P1D snapshot ${name}`, async () => {
+      const day = 86_400_000;
+      const store = new MemoryLedgerStore();
+      const request = redactedReportingSourceRequestV1();
+      const offering = redactedReportingSourceOfferingV1;
+      const producerFor = rows =>
+        createReportingProducer({
+          store,
+          source: createInlineReportingSourceExecutor(() => rows, offering),
+          offerings: [offering],
+          contact: { name: 'Reporting operations' },
+        });
+      const producer = producerFor(reads[0]);
+      await producer.installConfiguration({
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: request.delivery_config_id,
+        delivery_config_version: request.delivery_config_version,
+        offeringId: request.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'pacing',
+        requiredFinality: 'snapshot',
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: {
+          anchor: request.period.start,
+          periodMilliseconds: day,
+          periodDuration: 'P1D',
+          alignment: 'source_timezone',
+          periodTimezone: 'UTC',
+          deliverySlaDuration: 'P8D',
+          deliverySlaMilliseconds: 8 * day,
+          recoveryWindowMilliseconds: day,
+          restatementMilliseconds: reads.slice(1).map((_, index) => (9 + index) * day),
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      });
+      [...store.configurations.values()][0].installedAt = request.period.start;
+      const [period] = await producer.planObligations(request.period.end);
+      const id = period.reporting_obligation_id;
+      const expected = [];
+      let lastPublication;
+      for (const [index, rows] of reads.entries()) {
+        const now = () => new Date(Date.parse(period.period.end) + (8 + index) * day);
+        const worker = producerFor(rows);
+        const check = await worker.runWorker({ now, maxIterations: 1 });
+        assert.equal(check.failed, 0);
+        assert.equal(check.claimed, 1);
+        assert.equal(check.revisionsCommitted, commits[index]);
+        if (commits[index]) expected.push(rows.map(row => row.spend));
+        const revisions = await store.listRevisions(id);
+        assert.deepEqual(
+          revisions.map(r => r.rows.map(row => row.spend)),
+          expected
+        );
+        const saved = await store.getObligation(id);
+        assert.equal(saved.publicationReadCount, index + 1);
+        assert.equal(saved.committedPublicationCountAtLastRead, expected.length);
+        assert.equal(saved.state, index + 1 === reads.length ? 'terminal' : 'pending');
+        assert.notEqual(saved.lastSourceRead.sourcePublicationId, lastPublication);
+        lastPublication = saved.lastSourceRead.sourcePublicationId;
+        assert.equal(saved.lastSourceRead.sourceContentFingerprint, revisions.at(-1).sourceContentFingerprint);
+        assert.equal((await worker.runWorker({ now, maxIterations: 1 })).claimed, 0);
+      }
+    });
+  }
+
+  test('publishes only changed PT5M re-reads and recovers a committed revision without duplication', async () => {
+    const store = new MemoryLedgerStore();
+    const request = redactedReportingSourceRequestV1();
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT5M';
+    offering.windowing.maximumWindow = 'PT5M';
+    offering.cadence.fastestSafeCadence = 'PT5M';
+    let fetches = 0;
+    const source = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive sub-day periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => {
+          fetches += 1;
+          if (fetches < 3) return [];
+          return [{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 1, spend: '0.10' }];
+        },
+      }
+    );
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const anchor = Date.parse(request.period.start);
+    const period = 5 * 60_000;
+    await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'pacing',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: period,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 60 * 60_000,
+        restatementMilliseconds: [10 * 60_000, 15 * 60_000],
+        periodDuration: 'PT5M',
+        alignment: 'source_timezone',
+        periodTimezone: 'UTC',
+        deliverySlaDuration: 'PT0S',
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+    [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+    const [obligation] = await producer.planObligations(new Date(anchor + period - 1).toISOString());
+
+    const initial = await producer.runWorker({ now: () => new Date(anchor + period + 1), maxIterations: 1 });
+    assert.equal(initial.revisionsCommitted, 1, 'the first zero-row snapshot is a committed revision');
+    const storedInitial = [...store.revisions.values()][0];
+    delete storedInitial.sourceContentFingerprint;
+    const unchanged = await producer.runWorker({
+      now: () => new Date(anchor + period + 10 * 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(unchanged.revisionsCommitted, 0);
+    assert.equal((await store.listRevisions(obligation.reporting_obligation_id)).length, 1);
+
+    const successfulRead = structuredClone(store.obligations.get(obligation.reporting_obligation_id).lastSourceRead);
+    store.obligations.get(obligation.reporting_obligation_id).lastSourceRead.observedAt = new Date(
+      anchor + period + 60 * 60_000
+    ).toISOString();
+    const regressed = await producer.runWorker({
+      now: () => new Date(anchor + period + 15 * 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(regressed.failed, 1, 'a changed read cannot regress behind a suppressed successful read');
+    assert.equal((await store.listRevisions(obligation.reporting_obligation_id)).length, 1);
+    store.obligations.get(obligation.reporting_obligation_id).lastSourceRead = successfulRead;
+
+    const commitRevision = store.commitRevision.bind(store);
+    let interruptAfterCommit = true;
+    store.commitRevision = async (...args) => {
+      const committed = await commitRevision(...args);
+      if (interruptAfterCommit) {
+        interruptAfterCommit = false;
+        throw new Error('fixture worker interruption after durable commit');
+      }
+      return committed;
+    };
+    const interrupted = await producer.runWorker({
+      now: () => new Date(anchor + period + 15 * 60_000 + 30_000),
+      maxIterations: 1,
+    });
+    assert.equal(interrupted.failed, 1);
+    store.commitRevision = commitRevision;
+
+    await producer.runWorker({
+      now: () => new Date(anchor + period + 16 * 60_000),
+      maxIterations: 1,
+    });
+    const revisions = await store.listRevisions(obligation.reporting_obligation_id);
+    assert.equal(revisions.length, 2);
+    assert.equal(revisions[0].binding.rowCount, 0);
+    assert.equal(revisions[1].binding.rowCount, 1);
+    assert.equal(fetches, 3, 'a durable commit does not repeat the source execution');
+  });
+
+  test('compares change-only re-reads with a revision committed before worker recovery', async () => {
+    const store = new MemoryLedgerStore();
+    const request = redactedReportingSourceRequestV1();
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT5M';
+    offering.windowing.maximumWindow = 'PT5M';
+    offering.cadence.fastestSafeCadence = 'PT5M';
+    let fetches = 0;
+    const source = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive sub-day periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => {
+          fetches += 1;
+          return fetches === 1
+            ? []
+            : [{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 1, spend: '0.10' }];
+        },
+      }
+    );
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const anchor = Date.parse(request.period.start);
+    const period = 5 * 60_000;
+    await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'pacing',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: period,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 60 * 60_000,
+        restatementMilliseconds: [10 * 60_000, 15 * 60_000],
+        periodDuration: 'PT5M',
+        alignment: 'source_timezone',
+        periodTimezone: 'UTC',
+        deliverySlaDuration: 'PT0S',
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+    [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+    const [obligation] = await producer.planObligations(new Date(anchor + period - 1).toISOString());
+    await producer.runWorker({ now: () => new Date(anchor + period + 1), maxIterations: 1 });
+
+    const commitRevision = store.commitRevision.bind(store);
+    let interruptAfterCommit = true;
+    store.commitRevision = async (...args) => {
+      const committed = await commitRevision(...args);
+      if (interruptAfterCommit) {
+        interruptAfterCommit = false;
+        throw new Error('fixture worker interruption after durable commit');
+      }
+      return committed;
+    };
+    const interrupted = await producer.runWorker({
+      now: () => new Date(anchor + period + 10 * 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(interrupted.failed, 1);
+    store.commitRevision = commitRevision;
+    assert.equal((await store.listRevisions(obligation.reporting_obligation_id)).length, 2);
+
+    const unchanged = await producer.runWorker({
+      now: () => new Date(anchor + period + 15 * 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(unchanged.revisionsCommitted, 0);
+    assert.equal((await store.listRevisions(obligation.reporting_obligation_id)).length, 2);
+    assert.equal(fetches, 3, 'the later scheduled read still executes once');
+  });
+
+  test('advances an hourly read key after a suppressed read and a committed crash', async () => {
+    const store = new MemoryLedgerStore();
+    const request = redactedReportingSourceRequestV1();
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.grain = 'source_interval';
+    offering.windowing.minimumWindow = 'PT1H';
+    offering.windowing.maximumWindow = 'PT1H';
+    offering.cadence.fastestSafeCadence = 'PT1H';
+    const row = impressions => ({
+      media_buy_id: request.coverage.mediaBuyIds[0],
+      impressions,
+      spend: '0.10',
+    });
+    let firstReads = 0;
+    const source = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive hourly periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => [row(++firstReads < 3 ? 1 : 2)],
+      }
+    );
+    const producer = createReportingProducer({
+      store,
+      source,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const anchor = Date.parse(request.period.start);
+    const hour = 60 * 60_000;
+    await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'pacing',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: hour,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 4 * hour,
+        restatementMilliseconds: [hour, 2 * hour, 3 * hour],
+        periodDuration: 'PT1H',
+        alignment: 'source_timezone',
+        periodTimezone: 'UTC',
+        deliverySlaDuration: 'PT0S',
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+    [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+    const [obligation] = await producer.planObligations(new Date(anchor + hour - 1).toISOString());
+    const obligationId = obligation.reporting_obligation_id;
+
+    const initial = await producer.runWorker({ now: () => new Date(anchor + hour + 1), maxIterations: 1 });
+    const suppressed = await producer.runWorker({ now: () => new Date(anchor + 2 * hour), maxIterations: 1 });
+    assert.equal(initial.revisionsCommitted, 1);
+    assert.equal(suppressed.revisionsCommitted, 0);
+    assert.equal(store.obligations.get(obligationId).publicationReadCount, 2);
+
+    const commitRevision = store.commitRevision.bind(store);
+    store.commitRevision = async (...args) => {
+      await commitRevision(...args);
+      throw new Error('fixture worker interruption after durable commit');
+    };
+    const interrupted = await producer.runWorker({
+      now: () => new Date(anchor + 3 * hour),
+      maxIterations: 1,
+      retryDelayMilliseconds: 1,
+    });
+    assert.equal(interrupted.failed, 1);
+    store.commitRevision = commitRevision;
+    assert.equal((await store.listRevisions(obligationId)).length, 2);
+
+    let freshReads = 0;
+    const freshSource = createInlineReportingSourceExecutor(
+      () => {
+        throw new Error('The date fetch must not receive hourly periods');
+      },
+      offering,
+      {
+        windowDeliveryFetch: () => {
+          freshReads += 1;
+          return [row(3)];
+        },
+      }
+    );
+    const recoveredProducer = createReportingProducer({
+      store,
+      source: freshSource,
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+    const recovered = await recoveredProducer.runWorker({
+      now: () => new Date(anchor + 3 * hour + 60_000),
+      maxIterations: 1,
+    });
+    assert.equal(recovered.failed, 0);
+    assert.equal(recovered.revisionsCommitted, 0);
+    assert.equal(freshReads, 0, 'the committed read is already complete');
+    assert.equal(store.obligations.get(obligationId).nextAttemptAt, new Date(anchor + 4 * hour).toISOString());
+
+    const next = await recoveredProducer.runWorker({ now: () => new Date(anchor + 4 * hour), maxIterations: 1 });
+    assert.equal(next.revisionsCommitted, 1);
+    assert.equal(freshReads, 1);
+    assert.deepEqual(
+      (await store.listRevisions(obligationId)).map(value => value.rows[0].impressions),
+      [1, 2, 3]
+    );
+  });
+
+  test('keeps UTC-aligned daily producer installations in stable non-UTC source zones', async () => {
+    const request = redactedReportingSourceRequestV1();
+    const offering = structuredClone(redactedReportingSourceOfferingV1);
+    offering.sourceTimezone.ianaTimezone = 'Asia/Kolkata';
+    const producer = createReportingProducer({
+      store: new MemoryLedgerStore(),
+      source: createInlineReportingSourceExecutor(() => [], offering),
+      offerings: [offering],
+      contact: { name: 'Reporting operations' },
+    });
+
+    const installed = await producer.installConfiguration({
+      account: request.account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: request.delivery_config_id,
+      delivery_config_version: request.delivery_config_version,
+      offeringId: request.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'Asia/Kolkata',
+      schedule: {
+        anchor: request.period.start,
+        periodMilliseconds: 86_400_000,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: 86_400_000,
+        periodDuration: 'P1D',
+        alignment: 'utc',
+        deliverySlaDuration: 'PT0S',
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    });
+
+    assert.equal(installed.sourceTimezone, 'Asia/Kolkata');
   });
 
   describe('conditional (partial-support) metrics', () => {
@@ -2731,13 +3370,7 @@ describe('seller reporting ledger', () => {
     const adjustments = await store.listAdjustments(obligation.reporting_obligation_id);
     assert.equal(revisions.length, 1);
     assert.equal(revisions[0].finality, 'official');
-    assert.equal(
-      Object.hasOwn(
-        revisions[0].wireRevision.control_totals.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(revisions[0].wireRevision.control_totals.find(value => value.name === 'spend').unit, 'USD');
     assert.equal(revisions[0].supersedes_reporting_revision_id, undefined);
     const canonicalRowsDigest = createHash('sha256').update(canonicalJsonV1(revisions[0].rows)).digest('hex');
     assert.equal(revisions[0].wireRevision.canonical_content_digest.value, canonicalRowsDigest);
@@ -2745,13 +3378,7 @@ describe('seller reporting ledger', () => {
     assert.equal(adjustments.length, 1);
     assert.equal(adjustments[0].adjusts_reporting_revision_id, revisions[0].reporting_revision_id);
     assert.equal(adjustments[0].binding.rowCount, 1);
-    assert.equal(
-      Object.hasOwn(
-        adjustments[0].wireAdjustment.control_total_deltas.find(value => value.name === 'spend'),
-        'unit'
-      ),
-      false
-    );
+    assert.equal(adjustments[0].wireAdjustment.control_total_deltas.find(value => value.name === 'spend').unit, 'USD');
     const { canonical_adjustment_sha256: adjustmentDigest, ...unsignedAdjustment } = adjustments[0].wireAdjustment;
     assert.equal(adjustmentDigest, sha(unsignedAdjustment));
     assert.equal(
@@ -2810,7 +3437,7 @@ describe('seller reporting ledger', () => {
     assert.equal(validateResponse('get_reporting_status', exact, '3.2.1').valid, true);
   });
 
-  test('a zero-buy official obligation is source-free while a later obligation publishes', async () => {
+  test('publishes and repairs zero-buy official revisions without changing buy-bearing output', async () => {
     const store = new MemoryLedgerStore();
     const request = redactedReportingSourceRequestV1();
     const { cadence, ...offeringBase } = redactedReportingSourceOfferingV1;
@@ -2841,8 +3468,8 @@ describe('seller reporting ledger', () => {
       }),
       offering
     );
-    const execute = source.execute.bind(source);
     let emptyAcquisitions = 0;
+    const execute = source.execute.bind(source);
     source.execute = async (slice, executionOptions) => {
       if (slice.coverage.mediaBuyIds.length === 0) {
         emptyAcquisitions += 1;
@@ -2883,11 +3510,35 @@ describe('seller reporting ledger', () => {
       sourceSettings: request.sourceSettings,
       contract: request.contract,
     };
+    await assert.rejects(
+      () =>
+        producer.installConfiguration({
+          ...configuration,
+          delivery_config_id: 'unsupported-stabilized',
+          constituents: [],
+          mediaBuyIds: [],
+          finalityPolicy: { policyId: 'fixture-stabilized-v1', basis: 'stabilized' },
+        }),
+      /supports only source_final and contractual_cutoff finality policies/
+    );
     await producer.installConfiguration({
       ...configuration,
-      delivery_config_id: 'zero-buy-official',
+      delivery_config_id: 'zero-buy-source-final',
       constituents: [],
       mediaBuyIds: [],
+      schedule: { ...configuration.schedule, officialAfterMilliseconds: 1_000 },
+    });
+    await producer.installConfiguration({
+      ...configuration,
+      delivery_config_id: 'zero-buy-contractual-cutoff',
+      constituents: [],
+      mediaBuyIds: [],
+      finalityPolicy: {
+        policyId: 'fixture-contractual-cutoff-v1',
+        basis: 'contractual_cutoff',
+        durationAfterPeriodEndMilliseconds: 2_000,
+      },
+      schedule: { ...configuration.schedule, officialAfterMilliseconds: 2_000 },
     });
     await producer.installConfiguration({
       ...configuration,
@@ -2897,62 +3548,90 @@ describe('seller reporting ledger', () => {
     });
     for (const stored of store.configurations.values()) stored.installedAt = new Date(anchor).toISOString();
     const obligations = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
-    assert.equal(obligations.length, 2);
-    const empty = obligations.find(value => value.mediaBuyIds.length === 0);
+    assert.equal(obligations.length, 3);
+    const sourceFinal = obligations.find(value => value.delivery_config_id === 'zero-buy-source-final');
+    const contractual = obligations.find(value => value.delivery_config_id === 'zero-buy-contractual-cutoff');
     const active = obligations.find(value => value.mediaBuyIds.length > 0);
-    assert.ok(empty && active);
+    assert.ok(sourceFinal && contractual && active);
 
-    const outcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
-    assert.equal(outcome.claimed, 2);
-    assert.equal(outcome.failed, 0);
-    assert.equal(outcome.revisionsCommitted, 1);
+    const afterPeriodClose = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 3 });
+    assert.equal(afterPeriodClose.claimed, 3);
+    assert.equal(afterPeriodClose.failed, 0);
+    assert.equal(afterPeriodClose.revisionsCommitted, 2);
     assert.equal(emptyAcquisitions, 0);
-    assert.deepEqual(await store.listRevisions(empty.reporting_obligation_id), []);
-    const [revision] = await store.listRevisions(active.reporting_obligation_id);
-    assert.equal(revision.finality, 'official');
+    const [emptyRevision] = await store.listRevisions(sourceFinal.reporting_obligation_id);
+    assert.equal(emptyRevision.finality, 'official');
+    assert.deepEqual(emptyRevision.rows, []);
+    assert.equal(emptyRevision.wireRevision.row_count, 0);
+    assert.equal(emptyRevision.wireRevision.finality_basis, 'source_final');
+    assert.equal(emptyRevision.wireRevision.finality_policy_id, 'fixture-source-final-v1');
+    assert.equal(emptyRevision.wireRevision.finalized_at, new Date(anchor + 86_400_000).toISOString());
+    assert.deepEqual(await store.listRevisions(contractual.reporting_obligation_id), []);
+
+    const beforeContractualCutoff = await producer.runWorker({
+      now: () => new Date(anchor + 86_401_000),
+      maxIterations: 2,
+    });
+    assert.equal(beforeContractualCutoff.claimed, 0);
+    assert.equal(beforeContractualCutoff.revisionsCommitted, 0);
+
+    const atContractualCutoff = await producer.runWorker({
+      now: () => new Date(anchor + 86_402_000),
+      maxIterations: 2,
+    });
+    assert.equal(atContractualCutoff.claimed, 1);
+    assert.equal(atContractualCutoff.failed, 0);
+    assert.equal(atContractualCutoff.revisionsCommitted, 1);
+    const [contractualRevision] = await store.listRevisions(contractual.reporting_obligation_id);
+    assert.equal(contractualRevision.finality, 'official');
+    assert.deepEqual(contractualRevision.rows, []);
+    assert.equal(contractualRevision.wireRevision.finality_basis, 'contractual_cutoff');
+    assert.equal(contractualRevision.wireRevision.finality_policy_id, 'fixture-contractual-cutoff-v1');
+    assert.equal(contractualRevision.wireRevision.finalized_at, new Date(anchor + 86_402_000).toISOString());
+    const [activeRevision] = await store.listRevisions(active.reporting_obligation_id);
+    assert.equal(activeRevision.finality, 'official');
+    assert.equal(activeRevision.rows.length, 1);
+    assert.equal(activeRevision.rows[0].media_buy_id, request.coverage.mediaBuyIds[0]);
     assert.equal(
-      (await store.listObligations()).find(value => value.reporting_obligation_id === empty.reporting_obligation_id)
-        .state,
+      (await store.listObligations()).find(
+        value => value.reporting_obligation_id === sourceFinal.reporting_obligation_id
+      ).state,
       'terminal'
     );
+
+    // Model a terminal obligation whose required revision is absent. The next
+    // ordinary worker pass repairs it without changing the obligation row.
+    store.revisions.delete(emptyRevision.reporting_revision_id);
+    const repaired = await producer.runWorker({ now: () => new Date(anchor + 86_402_001), maxIterations: 2 });
+    assert.equal(repaired.claimed, 1);
+    assert.equal(repaired.failed, 0);
+    assert.equal(repaired.revisionsCommitted, 1);
+    assert.equal((await store.listRevisions(sourceFinal.reporting_obligation_id)).length, 1);
+    assert.equal((await store.listRevisions(contractual.reporting_obligation_id)).length, 1);
+    assert.equal((await store.listRevisions(active.reporting_obligation_id)).length, 1);
+
+    const replay = await producer.runWorker({ now: () => new Date(anchor + 86_402_002), maxIterations: 2 });
+    assert.equal(replay.claimed, 0);
+    assert.equal(replay.revisionsCommitted, 0);
   });
 
-  test('correction deltas retain the unit of an immutable earlier official revision', async () => {
+  test('control totals use declared currency units rather than metric names', async () => {
     const store = new MemoryLedgerStore();
-    const request = redactedReportingSourceRequestV1();
-    const { cadence, ...base } = redactedReportingSourceOfferingV1;
+    const baseRequest = redactedReportingSourceRequestV1();
+    const spend = redactedReportingSourceOfferingV1.metrics.find(metric => metric.name === 'spend');
     const offering = {
-      ...base,
-      publicationClass: 'AUTHORITATIVE',
-      revisionSemantics: 'official_with_declared_correction_policy',
-      finalization: {
-        schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
-        expectedAvailabilityLag: 'PT0S',
-        worstCaseAvailabilityLag: 'P1D',
-        triggerSupport: cadence.triggerSupport,
-        correctionWindow: 'P3D',
-        correctionPolicy: 'immutable_correction',
-      },
+      ...redactedReportingSourceOfferingV1,
+      metrics: [
+        { ...spend, name: 'media_cost', unit: 'currency' },
+        { ...spend, name: 'spend', unit: 'events' },
+        { ...spend, name: 'spend_events', unit: 'events' },
+      ],
     };
-    const anchor = Date.parse(request.period.start);
-    let publication = 0;
-    const source = createInlineReportingSourceExecutor(input => {
-      publication += 1;
-      return {
-        reporting_period: { start: input.start_date, end: input.end_date },
-        currency: 'USD',
-        media_buy_deliveries: [
-          {
-            media_buy_id: request.coverage.mediaBuyIds[0],
-            totals: { impressions: publication, spend: `0.${publication}0` },
-          },
-        ],
-        data_through: input.end_date,
-        observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
-        is_final: true,
-        notification_type: publication === 1 ? 'final' : 'adjusted',
-      };
-    }, offering);
+    const request = { ...baseRequest, requestedMetrics: ['media_cost', 'spend', 'spend_events'] };
+    const source = createInlineReportingSourceExecutor(
+      () => [{ media_buy_id: 'fixture-media-buy', media_cost: '1.25', spend: 2, spend_events: 3 }],
+      offering
+    );
     const producer = createReportingProducer({
       store,
       source,
@@ -2964,21 +3643,10 @@ describe('seller reporting ledger', () => {
       sourceScope: request.sourceScope,
       delivery_config_id: request.delivery_config_id,
       delivery_config_version: request.delivery_config_version,
-      offeringId: offering.offeringId,
+      offeringId: request.offeringId,
       report_definition_id: request.report_definition_id,
-      feedPurpose: 'billing',
-      requiredFinality: 'official',
-      finalityPolicy: {
-        policyId: 'fixture-source-final-v1',
-        basis: 'source_final',
-        sourceSignal: 'get_media_buy_delivery.is_final',
-      },
-      canonicalization: {
-        id: 'fixture-jcs-v1',
-        uri: request.contract.schemaUri,
-        sha256: request.contract.schemaSha256,
-        primaryKeys: ['media_buy_id'],
-      },
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
       requestedMetrics: request.requestedMetrics,
       requestedDimensions: request.requestedDimensions,
       constituents: request.coverage.constituents,
@@ -2988,47 +3656,141 @@ describe('seller reporting ledger', () => {
         anchor: request.period.start,
         periodMilliseconds: 86_400_000,
         deliverySlaMilliseconds: 0,
-        recoveryWindowMilliseconds: 3 * 86_400_000,
-        officialAfterMilliseconds: 0,
-        restatementMilliseconds: [2 * 86_400_000],
+        recoveryWindowMilliseconds: 86_400_000,
       },
       sourceSettings: request.sourceSettings,
       contract: request.contract,
     });
+    const anchor = Date.parse(request.period.start);
     [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
     const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
-    const officialOutcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
-    assert.equal(officialOutcome.revisionsCommitted, 1);
+    const outcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+    assert.equal(outcome.revisionsCommitted, 1);
+    const [revision] = await store.listRevisions(obligation.reporting_obligation_id);
+    const totals = Object.fromEntries(revision.wireRevision.control_totals.map(total => [total.name, total]));
+    assert.equal(totals.media_cost.unit, 'USD');
+    assert.equal(totals.spend.unit, undefined);
+    assert.equal(totals.spend_events.unit, undefined);
+  });
 
-    // The persisted official revision defines the correction unit. Its EUR
-    // value also proves the source's USD currency is not substituted.
-    const official = [...store.revisions.values()][0];
-    official.wireRevision.control_totals.find(total => total.name === 'spend').unit = 'EUR';
-    const content = canonicalJsonV1({
-      reporting_revision_id: official.reporting_revision_id,
-      row_count: official.rows.length,
-      control_totals: official.wireRevision.control_totals,
-      reporting_rows: official.rows,
-    });
-    const digest = createHash('sha256').update(content).digest('hex');
-    official.binding.sha256 = digest;
-    official.binding.byteCount = Buffer.byteLength(content);
-    official.wireRevision.revision_content_sha256 = digest;
+  test('correction deltas retain both unitless and currency-stamped official revisions', async () => {
+    for (const priorUnit of ['EUR', undefined]) {
+      const store = new MemoryLedgerStore();
+      const request = redactedReportingSourceRequestV1();
+      const { cadence, ...base } = redactedReportingSourceOfferingV1;
+      const offering = {
+        ...base,
+        publicationClass: 'AUTHORITATIVE',
+        revisionSemantics: 'official_with_declared_correction_policy',
+        finalization: {
+          schedule: { sourceLocalReadyTime: '00:00', daysAfterPeriodEnd: 0 },
+          expectedAvailabilityLag: 'PT0S',
+          worstCaseAvailabilityLag: 'P1D',
+          triggerSupport: cadence.triggerSupport,
+          correctionWindow: 'P3D',
+          correctionPolicy: 'immutable_correction',
+        },
+      };
+      const anchor = Date.parse(request.period.start);
+      let publication = 0;
+      const source = createInlineReportingSourceExecutor(input => {
+        publication += 1;
+        return {
+          reporting_period: { start: input.start_date, end: input.end_date },
+          currency: 'USD',
+          media_buy_deliveries: [
+            {
+              media_buy_id: request.coverage.mediaBuyIds[0],
+              totals: { impressions: publication, spend: `0.${publication}0` },
+            },
+          ],
+          data_through: input.end_date,
+          observed_at: publication === 1 ? input.end_date : new Date(anchor + 3 * 86_400_000 + 1).toISOString(),
+          is_final: true,
+          notification_type: publication === 1 ? 'final' : 'adjusted',
+        };
+      }, offering);
+      const producer = createReportingProducer({
+        store,
+        source,
+        offerings: [offering],
+        contact: { name: 'Reporting operations' },
+      });
+      await producer.installConfiguration({
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: request.delivery_config_id,
+        delivery_config_version: request.delivery_config_version,
+        offeringId: offering.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'billing',
+        requiredFinality: 'official',
+        finalityPolicy: {
+          policyId: 'fixture-source-final-v1',
+          basis: 'source_final',
+          sourceSignal: 'get_media_buy_delivery.is_final',
+        },
+        canonicalization: {
+          id: 'fixture-jcs-v1',
+          uri: request.contract.schemaUri,
+          sha256: request.contract.schemaSha256,
+          primaryKeys: ['media_buy_id'],
+        },
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone: 'UTC',
+        schedule: {
+          anchor: request.period.start,
+          periodMilliseconds: 86_400_000,
+          deliverySlaMilliseconds: 0,
+          recoveryWindowMilliseconds: 3 * 86_400_000,
+          officialAfterMilliseconds: 0,
+          restatementMilliseconds: [2 * 86_400_000],
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      });
+      [...store.configurations.values()][0].installedAt = new Date(anchor).toISOString();
+      const [obligation] = await producer.planObligations(new Date(anchor + 86_400_000).toISOString());
+      const officialOutcome = await producer.runWorker({ now: () => new Date(anchor + 86_400_001), maxIterations: 2 });
+      assert.equal(officialOutcome.revisionsCommitted, 1);
 
-    const correctionOutcome = await producer.runWorker({
-      now: () => new Date(anchor + 3 * 86_400_000),
-      maxIterations: 2,
-    });
-    assert.equal(correctionOutcome.revisionsCommitted, 1);
-    const [adjustment] = await store.listAdjustments(obligation.reporting_obligation_id);
-    assert.equal(adjustment.wireAdjustment.control_total_deltas.find(total => total.name === 'spend').unit, 'EUR');
+      const official = [...store.revisions.values()][0];
+      const spendTotal = official.wireRevision.control_totals.find(total => total.name === 'spend');
+      if (priorUnit === undefined) delete spendTotal.unit;
+      else spendTotal.unit = priorUnit;
+      const content = canonicalJsonV1({
+        reporting_revision_id: official.reporting_revision_id,
+        row_count: official.rows.length,
+        control_totals: official.wireRevision.control_totals,
+        reporting_rows: official.rows,
+      });
+      const digest = createHash('sha256').update(content).digest('hex');
+      official.binding.sha256 = digest;
+      official.binding.byteCount = Buffer.byteLength(content);
+      official.wireRevision.revision_content_sha256 = digest;
+
+      const correctionOutcome = await producer.runWorker({
+        now: () => new Date(anchor + 3 * 86_400_000),
+        maxIterations: 2,
+      });
+      assert.equal(correctionOutcome.revisionsCommitted, 1);
+      const [adjustment] = await store.listAdjustments(obligation.reporting_obligation_id);
+      assert.equal(
+        adjustment.wireAdjustment.control_total_deltas.find(total => total.name === 'spend').unit,
+        priorUnit
+      );
+      assert.equal((await store.listRevisions(obligation.reporting_obligation_id))[0].binding.sha256, digest);
+    }
   });
 });
 test('obligation claims can isolate and exclude a contended configuration generation', async () => {
   const store = new MemoryLedgerStore();
   const now = '2026-12-08T00:00:00.000Z';
   for (const configurationId of ['contended-generation', 'ready-generation']) {
-    await store.putObligation({
+    const obligation = {
       reporting_obligation_id: `obligation-${configurationId}`,
       configurationId,
       account: { account_id: 'one-account' },
@@ -3037,7 +3799,8 @@ test('obligation claims can isolate and exclude a contended configuration genera
       state: 'pending',
       nextAttemptAt: now,
       semanticFingerprint: configurationId,
-    });
+    };
+    store.obligations.set(obligation.reporting_obligation_id, obligation);
   }
   const ready = await store.claimObligation({
     owner: 'worker',
@@ -3114,4 +3877,904 @@ test('lock contention defers only its generation while another generation publis
     value => value.configurationId === ready.configurationId
   );
   assert.equal((await store.listRevisions(readyObligation.reporting_obligation_id)).length, 1);
+});
+
+function subdayProducerFixture({
+  anchor = '2026-01-01T00:00:00.000Z',
+  periodMilliseconds = 300_000,
+  deliverySlaMilliseconds = 0,
+  sourceTimezone = 'UTC',
+  beforeExecute,
+} = {}) {
+  const store = new MemoryLedgerStore();
+  const request = redactedReportingSourceRequestV1();
+  const offering = structuredClone(redactedReportingSourceOfferingV1);
+  offering.offeringId = `fixture-subday-${periodMilliseconds}`;
+  offering.windowing.minimumWindow =
+    periodMilliseconds === 300_000 ? 'PT5M' : periodMilliseconds === 86_400_000 ? 'P1D' : 'PT1H';
+  offering.windowing.maximumWindow = offering.windowing.minimumWindow;
+  offering.cadence.fastestSafeCadence = offering.windowing.minimumWindow;
+  offering.sourceTimezone.ianaTimezone = sourceTimezone;
+  const calls = [];
+  let stagedBytes;
+  const source = {
+    capabilities: reportingSourceCapabilitiesV1([offering]),
+    async execute(input) {
+      calls.push(structuredClone(input));
+      await beforeExecute?.(input, calls.length);
+      stagedBytes = Buffer.from(
+        `${JSON.stringify({ media_buy_id: input.coverage.mediaBuyIds[0], impressions: 1, spend: '0.01' })}\n`
+      );
+      const object = {
+        ordinal: 0,
+        objectRef: `subday-object-${calls.length}`,
+        objectGeneration: `subday-generation-${calls.length}`,
+        mediaType: 'application/x-ndjson',
+        compression: 'none',
+        sha256: createHash('sha256').update(stagedBytes).digest('hex'),
+        byteCount: stagedBytes.length,
+        rowCount: 1,
+      };
+      const built = buildReportingSourceManifestV1({
+        level: 'basic',
+        request: input,
+        stagedCommitRef: `subday-manifest-${calls.length}`,
+        objects: [object],
+        metricAvailability: input.coverage.constituents.flatMap(constituent =>
+          input.requestedMetrics.map(metric => {
+            const declaration = offering.metrics.find(value => value.name === metric);
+            return {
+              constituentId: constituent.constituentId,
+              metric,
+              semanticContractId: declaration.semanticContractId,
+              semanticContractVersion: declaration.semanticContractVersion,
+              semanticContractSha256: declaration.semanticContractSha256,
+              status: 'present',
+              dataThrough: input.period.end,
+            };
+          })
+        ),
+        coverage: {
+          status: 'full',
+          constituents: input.coverage.constituents.map(constituent => ({
+            ...constituent,
+            status: 'present',
+            dataThrough: input.period.end,
+          })),
+        },
+        observedAt: input.period.end,
+        dataThrough: input.period.end,
+        finalityEvidence: { owner: 'adapter', basis: 'provisional_observation', observedAt: input.period.end },
+        acquiredAt: input.period.end,
+        explicitZero: false,
+        eventTimeRange: { start: input.period.start, end: input.period.end },
+        completeness: { terminal: true, rowsComplete: true, requestedGroupsComplete: true },
+      });
+      return {
+        ok: true,
+        response: completedReportingSourceResponseV1({ request: input, manifest: built.reference }),
+        manifestBytes: built.manifestBytes,
+      };
+    },
+    async read() {
+      return stagedBytes;
+    },
+  };
+  const producer = createReportingProducer({
+    store,
+    source,
+    offerings: [offering],
+    contact: { name: 'Reporting operations' },
+  });
+  const install = async ({ historyStart, restatementMilliseconds, deliveryConfigVersion = 1 } = {}) => {
+    const configuration = await producer.installConfiguration(
+      {
+        account: request.account,
+        sourceScope: request.sourceScope,
+        delivery_config_id: `subday-${periodMilliseconds}`,
+        delivery_config_version: deliveryConfigVersion,
+        offeringId: offering.offeringId,
+        report_definition_id: request.report_definition_id,
+        feedPurpose: 'analytics',
+        requiredFinality: 'snapshot',
+        requestedMetrics: request.requestedMetrics,
+        requestedDimensions: request.requestedDimensions,
+        constituents: request.coverage.constituents,
+        mediaBuyIds: request.coverage.mediaBuyIds,
+        sourceTimezone,
+        schedule: {
+          anchor,
+          periodMilliseconds,
+          deliverySlaMilliseconds,
+          recoveryWindowMilliseconds: 86_400_000,
+          ...(restatementMilliseconds ? { restatementMilliseconds } : {}),
+        },
+        sourceSettings: request.sourceSettings,
+        contract: request.contract,
+      },
+      historyStart ? { historyStart } : undefined
+    );
+    store.configurations.get(configuration.configurationId).installedAt = anchor;
+    configuration.installedAt = anchor;
+    return configuration;
+  };
+  return { calls, install, offering, producer, request, store };
+}
+
+test('planning end records once and distinguishes generation and integrity conflicts', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const input = {
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  };
+
+  const recorded = await fixture.producer.endConfigurationPlanning(input);
+  assert.equal(recorded.outcome, 'recorded');
+  assert.equal(recorded.configuration.planningEnd, input.planningEnd);
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...input, planningEnd: '2026-01-01T00:10:00.001Z' }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT'
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...input, planningEnd: '2026-01-01T00:05:00.0000Z' }),
+    /millisecond precision/
+  );
+  await assert.rejects(
+    fixture.store.endConfigurationPlanning({ ...input, planningEnd: '2026-01-01T00:05:00.0000Z' }),
+    /millisecond precision/
+  );
+
+  await fixture.install({ deliveryConfigVersion: 2 });
+  const unchanged = await fixture.producer.endConfigurationPlanning(input);
+  assert.equal(unchanged.outcome, 'unchanged');
+  assert.equal(unchanged.configuration.configurationId, configuration.configurationId);
+
+  const changed = subdayProducerFixture();
+  const predecessor = await changed.install();
+  await changed.install({ deliveryConfigVersion: 2 });
+  await assert.rejects(
+    changed.producer.endConfigurationPlanning({
+      account_id: predecessor.account.account_id,
+      configurationId: predecessor.configurationId,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+  );
+});
+
+test('planning end is trusted metadata and ordinary configuration replay preserves immutable identity', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  await fixture.producer.endConfigurationPlanning({
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+
+  const replay = await fixture.install();
+  assert.equal(replay.configurationId, configuration.configurationId);
+  assert.equal(replay.installedAt, configuration.installedAt);
+  assert.equal(replay.semanticFingerprint, configuration.semanticFingerprint);
+  assert.equal(replay.planningEnd, '2026-01-01T00:05:00.000Z');
+  const ordinaryInput = structuredClone(configuration);
+  for (const field of ['configurationId', 'installedAt', 'semanticFingerprint', 'calendarRules', 'planningEnd']) {
+    delete ordinaryInput[field];
+  }
+  await assert.rejects(
+    fixture.producer.installConfiguration({
+      ...ordinaryInput,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    /trusted operations/
+  );
+});
+
+test('planning end allows zero new periods and rejects unaligned or pre-coverage bounds', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const base = { account_id: configuration.account.account_id, configurationId: configuration.configurationId };
+
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2025-12-31T23:55:00.000Z' }),
+    /precedes owned coverage/
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:05:00.001Z' }),
+    /frozen schedule boundary/
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:05:00.0001Z' }),
+    /millisecond precision/
+  );
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:04:59.000Z' }),
+    /frozen schedule boundary/
+  );
+  assert.equal(
+    (await fixture.producer.endConfigurationPlanning({ ...base, planningEnd: '2026-01-01T00:00:00.000Z' })).outcome,
+    'recorded'
+  );
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-03T00:00:00.000Z'), []);
+});
+
+test('planning end bounds extended history without removing valid earlier periods', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const stored = fixture.store.configurations.get(configuration.configurationId);
+  stored.historyStart = '2025-12-31T23:50:00.000Z';
+  stored.historyStartOrdinal = -2;
+  await fixture.producer.endConfigurationPlanning({
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+
+  const planned = await fixture.producer.planObligations('2026-01-03T00:00:00.000Z');
+  assert.deepEqual(planned.map(value => value.period.start).sort(), [
+    '2025-12-31T23:50:00.000Z',
+    '2025-12-31T23:55:00.000Z',
+    '2026-01-01T00:00:00.000Z',
+  ]);
+});
+
+test('the store fence suppresses an obligation from a stale planner snapshot', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const putObligation = fixture.store.putObligation.bind(fixture.store);
+  let fenced = false;
+  fixture.store.putObligation = async obligation => {
+    if (!fenced) {
+      fenced = true;
+      await fixture.store.endConfigurationPlanning({
+        account_id: configuration.account.account_id,
+        configurationId: configuration.configurationId,
+        planningEnd: '2026-01-01T00:00:00.000Z',
+      });
+    }
+    return putObligation(obligation);
+  };
+
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:10:00.000Z'), []);
+  assert.deepEqual(await fixture.store.listObligations(), []);
+});
+
+test('pending projections pause a family across successors until every projection completes', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const [existing] = await fixture.producer.planObligations('2026-01-01T00:01:00.000Z', { maxObligations: 1 });
+  const first = await fixture.store.recordConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-first',
+    families: [
+      {
+        deliveryConfigId: configuration.delivery_config_id,
+        expectedConfigurationId: configuration.configurationId,
+        expectedPlanningEnd: null,
+      },
+    ],
+  });
+  const second = await fixture.store.recordConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-second',
+    families: [{ deliveryConfigId: configuration.delivery_config_id }],
+  });
+  assert.equal(
+    (
+      await fixture.store.recordConfigurationPlanningProjection({
+        account_id: configuration.account.account_id,
+        projectionId: 'projection-first',
+        families: [
+          {
+            deliveryConfigId: configuration.delivery_config_id,
+            expectedConfigurationId: configuration.configurationId,
+            expectedPlanningEnd: null,
+          },
+        ],
+      })
+    ).inserted,
+    false
+  );
+  await assert.rejects(
+    fixture.store.recordConfigurationPlanningProjection({
+      account_id: configuration.account.account_id,
+      projectionId: 'projection-first',
+      families: [{ deliveryConfigId: configuration.delivery_config_id }],
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT'
+  );
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:11:00.000Z'), []);
+  const recovered = await fixture.producer.runWorker({
+    now: () => new Date('2026-01-01T00:11:00.000Z'),
+    maxIterations: 1,
+  });
+  assert.equal(recovered.revisionsCommitted, 1);
+  assert.equal((await fixture.store.listRevisions(existing.reporting_obligation_id)).length, 1);
+  assert.equal((await fixture.store.putObligation(existing)).inserted, false);
+  const subscription = {
+    ...configuration,
+    configurationId: 'projection-owed-set-generation',
+    semanticFingerprint: `sha256:${'1'.repeat(64)}`,
+    subscription: {
+      tenantId: 'projection-tenant',
+      principalId: 'projection-principal',
+      subscriptionId: 'projection-subscription',
+      offeringId: configuration.offeringId,
+      ownership: 'owed_set',
+    },
+  };
+  await fixture.store.putConfiguration(subscription);
+  assert.equal(
+    (
+      await fixture.store.putObligation({
+        ...existing,
+        reporting_obligation_id: 'projection-owed-set-obligation',
+        configurationId: subscription.configurationId,
+        semanticFingerprint: `sha256:${'2'.repeat(64)}`,
+      })
+    ).inserted,
+    true
+  );
+
+  const successor = await fixture.install({ deliveryConfigVersion: 2 });
+  await fixture.store.completeConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-first',
+    fenceRevision: first.fenceRevision,
+  });
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:16:00.000Z'), []);
+  await fixture.store.completeConfigurationPlanningProjection({
+    account_id: configuration.account.account_id,
+    projectionId: 'projection-second',
+    fenceRevision: second.fenceRevision,
+  });
+  const resumed = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z');
+  assert.ok(resumed.some(obligation => obligation.configurationId === successor.configurationId));
+});
+
+test('an absent-generation projection fence pauses the first installed generation', async () => {
+  const fixture = subdayProducerFixture();
+  const accountId = fixture.request.account.account_id;
+  const deliveryConfigId = 'subday-300000';
+  const pending = await fixture.store.recordConfigurationPlanningProjection({
+    account_id: accountId,
+    projectionId: 'projection-before-install',
+    families: [{ deliveryConfigId }],
+  });
+  await assert.rejects(
+    fixture.store.putObligation({
+      ...healthObligation(),
+      reporting_obligation_id: 'projection-before-install-obligation',
+      configurationId: 'projection-before-install-configuration',
+      account: { account_id: accountId },
+      delivery_config_id: deliveryConfigId,
+      delivery_config_version: 1,
+      semanticFingerprint: `sha256:${'3'.repeat(64)}`,
+    }),
+    { name: 'ReportingLedgerPlanningEndedError' }
+  );
+  await fixture.install();
+  assert.deepEqual(await fixture.producer.planObligations('2026-01-01T00:06:00.000Z'), []);
+  await fixture.store.completeConfigurationPlanningProjection({
+    account_id: accountId,
+    projectionId: 'projection-before-install',
+    fenceRevision: pending.fenceRevision,
+  });
+  assert.equal((await fixture.producer.planObligations('2026-01-01T00:06:00.000Z')).length, 2);
+});
+
+test('a paused family does not consume another family planning budget', async () => {
+  const fixture = subdayProducerFixture();
+  const paused = await fixture.install();
+  const ready = {
+    ...paused,
+    configurationId: `${paused.configurationId}-ready`,
+    delivery_config_id: `${paused.delivery_config_id}-ready`,
+    semanticFingerprint: `sha256:${'9'.repeat(64)}`,
+  };
+  await fixture.store.putConfiguration(ready);
+  await fixture.store.recordConfigurationPlanningProjection({
+    account_id: paused.account.account_id,
+    projectionId: 'paused-family-budget',
+    families: [{ deliveryConfigId: paused.delivery_config_id }],
+  });
+
+  const planned = await fixture.producer.planObligations('2026-01-01T00:06:00.000Z', { maxObligations: 1 });
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].configurationId, ready.configurationId);
+});
+
+test('planning caps tighten only against the expected family generation and cap', async () => {
+  const fixture = subdayProducerFixture();
+  const predecessor = await fixture.install();
+  const middle = await fixture.install({ deliveryConfigVersion: 2 });
+  fixture.store.configurations.get(middle.configurationId).installedAt = '2026-01-01T00:30:00.000Z';
+  middle.installedAt = '2026-01-01T00:30:00.000Z';
+  const successor = await fixture.install({ deliveryConfigVersion: 3 });
+  fixture.store.configurations.get(successor.configurationId).installedAt = '2026-01-01T00:45:00.000Z';
+  successor.installedAt = '2026-01-01T00:45:00.000Z';
+  const base = {
+    account_id: predecessor.account.account_id,
+    configurationId: predecessor.configurationId,
+    expectedFamilyConfigurationId: successor.configurationId,
+  };
+  const recorded = await fixture.store.tightenConfigurationPlanning({
+    ...base,
+    expectedPlanningEnd: null,
+    planningEnd: '2026-01-01T00:20:00.000Z',
+  });
+  assert.equal(recorded.outcome, 'recorded');
+  const unchanged = await fixture.store.tightenConfigurationPlanning({
+    ...base,
+    expectedPlanningEnd: '2026-01-01T00:20:00.000Z',
+    planningEnd: '2026-01-01T00:20:00.000Z',
+  });
+  assert.equal(unchanged.outcome, 'unchanged');
+  await assert.rejects(
+    fixture.store.tightenConfigurationPlanning({
+      ...base,
+      expectedPlanningEnd: null,
+      planningEnd: '2026-01-01T00:10:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT'
+  );
+  const tightened = await fixture.store.tightenConfigurationPlanning({
+    ...base,
+    expectedPlanningEnd: '2026-01-01T00:20:00.000Z',
+    planningEnd: '2026-01-01T00:10:00.000Z',
+  });
+  assert.equal(tightened.configuration.planningEnd, '2026-01-01T00:10:00.000Z');
+  await assert.rejects(
+    fixture.store.tightenConfigurationPlanning({
+      ...base,
+      expectedPlanningEnd: '2026-01-01T00:10:00.000Z',
+      planningEnd: '2026-01-01T00:15:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT'
+  );
+  const middleCut = await fixture.store.tightenConfigurationPlanning({
+    account_id: middle.account.account_id,
+    configurationId: middle.configurationId,
+    expectedFamilyConfigurationId: successor.configurationId,
+    expectedPlanningEnd: null,
+    planningEnd: '2026-01-01T00:40:00.000Z',
+  });
+  assert.equal(middleCut.configuration.planningEnd, '2026-01-01T00:40:00.000Z');
+});
+
+test('planning end re-evaluates the generation after a concurrent successor install', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+  const endConfigurationPlanning = fixture.store.endConfigurationPlanning.bind(fixture.store);
+  fixture.store.endConfigurationPlanning = async input => {
+    const successor = await fixture.install({ deliveryConfigVersion: 2 });
+    fixture.store.configurations.get(successor.configurationId).installedAt = '2025-12-31T23:55:00.000Z';
+    return endConfigurationPlanning(input);
+  };
+
+  await assert.rejects(
+    fixture.producer.endConfigurationPlanning({
+      account_id: configuration.account.account_id,
+      configurationId: configuration.configurationId,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+  );
+  assert.equal(fixture.store.configurations.get(configuration.configurationId).planningEnd, undefined);
+});
+
+test('planning end suppresses only future inserts and preserves existing debt beyond it', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install({ restatementMilliseconds: [60_000] });
+  const [beyond] = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z', { maxObligations: 1 });
+  assert.equal(beyond.period.start, '2026-01-01T00:15:00.000Z');
+  const publicationOffsets = [...beyond.publicationOffsets];
+
+  await fixture.producer.endConfigurationPlanning({
+    account_id: configuration.account.account_id,
+    configurationId: configuration.configurationId,
+    planningEnd: '2026-01-01T00:05:00.000Z',
+  });
+  const planned = await fixture.producer.planObligations('2026-01-04T00:00:00.000Z');
+  assert.deepEqual(
+    planned.map(value => value.period.start),
+    ['2026-01-01T00:00:00.000Z']
+  );
+  assert.deepEqual(
+    (await fixture.store.getObligation(beyond.reporting_obligation_id)).publicationOffsets,
+    publicationOffsets
+  );
+  fixture.store.ledgerAsOf = '2026-01-04T00:00:00.000Z';
+  const statusHandler = createReportingStatusHandler(fixture.store);
+  const overdue = await statusHandler(
+    {
+      account: configuration.account,
+      view: 'periods',
+      period: { start: '2026-01-01T00:00:00.000Z', end: '2026-01-01T00:20:00.000Z' },
+    },
+    { account: configuration.account }
+  );
+  assert.equal(
+    overdue.periods.find(value => value.reporting_obligation_id === beyond.reporting_obligation_id).health,
+    'action_required'
+  );
+
+  const recovered = await fixture.producer.runWorker({
+    now: () => new Date('2026-01-04T00:00:00.000Z'),
+    maxIterations: 10,
+  });
+  assert.equal(recovered.failed, 0);
+  assert.equal((await fixture.store.listRevisions(beyond.reporting_obligation_id)).length, 1);
+  const status = await statusHandler(
+    {
+      account: configuration.account,
+      view: 'periods',
+      period: { start: '2026-01-01T00:00:00.000Z', end: '2026-01-01T00:20:00.000Z' },
+    },
+    { account: configuration.account }
+  );
+  assert.deepEqual(status.periods.map(value => value.period.start).sort(), [
+    '2026-01-01T00:00:00.000Z',
+    '2026-01-01T00:15:00.000Z',
+  ]);
+  assert.equal(status.scope.coverage_complete, true);
+});
+
+test('unsupported stores refuse the trusted planning operation explicitly', async () => {
+  const store = new MemoryLedgerStore();
+  store.endConfigurationPlanning = undefined;
+  const producer = createReportingProducer({
+    store,
+    source: createInlineReportingSourceExecutor(() => [], redactedReportingSourceOfferingV1),
+    offerings: [redactedReportingSourceOfferingV1],
+    contact: { name: 'Reporting operations' },
+  });
+  await assert.rejects(
+    producer.endConfigurationPlanning({
+      account_id: 'unsupported-account',
+      configurationId: 'unsupported-configuration',
+      planningEnd: '2026-01-01T00:00:00.000Z',
+    }),
+    /does not support planning end updates/
+  );
+});
+
+test('memory store refuses planning bounds for subscription generations', async () => {
+  const store = new MemoryLedgerStore();
+  const configuration = {
+    configurationId: 'subscription-planning-target',
+    account: { account_id: 'subscription-planning-account' },
+    delivery_config_id: 'subscription-planning-family',
+    delivery_config_version: 1,
+    offeringId: 'subscription-planning-offering',
+    sourceTimezone: 'UTC',
+    installedAt: '2026-01-01T00:00:00.000Z',
+    semanticFingerprint: `sha256:${'f'.repeat(64)}`,
+    schedule: { anchor: '2026-01-01T00:00:00.000Z', periodMilliseconds: 300_000 },
+    subscription: {
+      tenantId: 'subscription-planning-tenant',
+      principalId: 'subscription-planning-principal',
+      subscriptionId: 'subscription-planning-family',
+      offeringId: 'subscription-planning-offering',
+      ownership: 'owed_set',
+    },
+  };
+  await store.putConfiguration(configuration);
+  await assert.rejects(
+    store.endConfigurationPlanning({
+      account_id: configuration.account.account_id,
+      configurationId: configuration.configurationId,
+      planningEnd: '2026-01-01T00:05:00.000Z',
+    }),
+    error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+  );
+});
+
+test('planning before a PT5M boundary keeps the periods view continuous after close', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+
+  await fixture.producer.planObligations('2026-01-01T00:04:59.000Z');
+  assert.equal(fixture.calls.length, 0, 'the source is not executed before the period closes');
+  const obligations = await fixture.store.listObligations();
+  assert.equal(obligations.length, 1);
+  assert.equal(obligations[0].period.end, '2026-01-01T00:05:00.000Z');
+  assert.equal(obligations[0].nextAttemptAt, '2026-01-01T00:05:00.000Z');
+
+  fixture.store.ledgerAsOf = '2026-01-01T00:05:00.001Z';
+  const response = await createReportingStatusHandler(fixture.store)(
+    {
+      account: configuration.account,
+      view: 'periods',
+      period: {
+        start: '2026-01-01T00:00:00.000Z',
+        end: '2026-01-01T00:05:00.000Z',
+      },
+    },
+    { account: configuration.account }
+  );
+  assert.equal(response.status, 'completed');
+});
+
+test('scheduled planning reserves the open PT5M period before an elapsed backlog', async () => {
+  const fixture = subdayProducerFixture();
+  const configuration = await fixture.install();
+
+  const planned = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z', {
+    maxObligations: 1,
+  });
+
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].configurationId, configuration.configurationId);
+  assert.equal(planned[0].period.start, '2026-01-01T00:15:00.000Z');
+  assert.equal(planned[0].period.end, '2026-01-01T00:20:00.000Z');
+  assert.equal(fixture.calls.length, 0);
+});
+
+describe('latest closed sub-day production', () => {
+  test('publishes stored post-cutoff debt without inventing absent periods', async () => {
+    for (const mode of ['latest', 'exact']) {
+      const fixture = subdayProducerFixture();
+      const configuration = await fixture.install();
+      const [stored] = await fixture.producer.planObligations('2026-01-01T00:16:00.000Z', {
+        maxObligations: 1,
+      });
+      await fixture.producer.endConfigurationPlanning({
+        account_id: configuration.account.account_id,
+        configurationId: configuration.configurationId,
+        planningEnd: '2026-01-01T00:05:00.000Z',
+      });
+
+      const published =
+        mode === 'latest'
+          ? await fixture.producer.runLatestClosedPeriod({
+              configurationId: configuration.configurationId,
+              now: new Date('2026-01-01T00:20:00.000Z'),
+            })
+          : await fixture.producer.runSubdayPeriod({
+              configurationId: configuration.configurationId,
+              periodContaining: new Date('2026-01-01T00:16:00.000Z'),
+              now: new Date('2026-01-01T00:20:00.000Z'),
+            });
+      assert.equal(published.planned, 0);
+      assert.equal(published.revisionsCommitted, 1);
+      assert.equal((await fixture.store.listRevisions(stored.reporting_obligation_id)).length, 1);
+
+      const absent = await fixture.producer.runSubdayPeriod({
+        configurationId: configuration.configurationId,
+        periodContaining: new Date('2026-01-01T00:11:00.000Z'),
+        now: new Date('2026-01-01T00:20:00.000Z'),
+      });
+      assert.equal(absent.planned, 0);
+      assert.equal(absent.revisionsCommitted, 0);
+      assert.equal(
+        (await fixture.store.listObligations()).some(value => value.period.start === '2026-01-01T00:10:00.000Z'),
+        false
+      );
+    }
+  });
+
+  test('publishes the period containing an observation only when its 20-minute SLA is due', async () => {
+    const fixture = subdayProducerFixture({ deliverySlaMilliseconds: 1_200_000 });
+    const configuration = await fixture.install();
+    const older = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:02:00.000Z'),
+      now: new Date('2026-01-01T00:24:59.999Z'),
+    });
+    assert.equal(older.planned, 1);
+    assert.equal(older.claimed, 0);
+
+    const early = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:07:00.000Z'),
+      now: new Date('2026-01-01T00:29:59.999Z'),
+    });
+
+    assert.deepEqual(
+      { planned: early.planned, claimed: early.claimed, revisionsCommitted: early.revisionsCommitted },
+      { planned: 1, claimed: 0, revisionsCommitted: 0 }
+    );
+    assert.equal(fixture.calls.length, 0, 'the source remains untouched before period_end plus delivery_sla');
+    const obligation = (await fixture.store.listObligations()).find(
+      value => value.period.start === '2026-01-01T00:05:00.000Z'
+    );
+    assert.deepEqual(obligation.period, {
+      start: '2026-01-01T00:05:00.000Z',
+      end: '2026-01-01T00:10:00.000Z',
+      sourceTimezone: 'UTC',
+    });
+    assert.equal(obligation.nextAttemptAt, '2026-01-01T00:30:00.000Z');
+
+    const due = await fixture.producer.runSubdayPeriod({
+      configurationId: configuration.configurationId,
+      periodContaining: new Date('2026-01-01T00:07:00.000Z'),
+      now: new Date('2026-01-01T00:30:00.000Z'),
+    });
+
+    assert.equal(due.claimed, 1);
+    assert.equal(due.revisionsCommitted, 1);
+    assert.deepEqual(
+      fixture.calls.map(call => [call.period.start, call.period.end]),
+      [['2026-01-01T00:05:00.000Z', '2026-01-01T00:10:00.000Z']]
+    );
+    assert.equal(
+      (await fixture.store.listObligations()).length,
+      2,
+      'the older due obligation remains pending while the selected period publishes'
+    );
+  });
+
+  test('does not run daily configurations through the exact sub-day path', async () => {
+    const fixture = subdayProducerFixture({ periodMilliseconds: 86_400_000 });
+    const configuration = await fixture.install();
+
+    await assert.rejects(
+      fixture.producer.runSubdayPeriod({
+        configurationId: configuration.configurationId,
+        periodContaining: new Date('2026-01-01T12:00:00.000Z'),
+        now: new Date('2026-01-02T00:00:00.000Z'),
+      }),
+      /requires a sub-day reporting configuration/
+    );
+    assert.equal(fixture.calls.length, 0);
+  });
+
+  test('makes the current obligation durable before its period closes', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+
+    const beforeBoundary = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:04:59.000Z'),
+    });
+
+    assert.equal(beforeBoundary.planned, 1);
+    assert.equal(beforeBoundary.claimed, 0);
+    assert.equal(fixture.calls.length, 0, 'the source is not executed before the period boundary');
+    const [obligation] = await fixture.store.listObligations();
+    assert.equal(obligation.period.end, '2026-01-01T00:05:00.000Z');
+    fixture.store.ledgerAsOf = '2026-01-01T00:05:00.001Z';
+    const response = await createReportingStatusHandler(fixture.store)(
+      {
+        account: configuration.account,
+        view: 'summary',
+        period: {
+          start: '2026-01-01T00:00:00.000Z',
+          end: '2026-01-01T00:05:00.000Z',
+        },
+      },
+      { account: configuration.account }
+    );
+
+    assert.equal(response.failure_kind, undefined, 'the just-closed period has continuous obligation coverage');
+  });
+
+  test('reads only the target period instead of obligation or tombstone history', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+    fixture.store.listObligations = async () => {
+      throw new Error('latest-period production must not scan obligation history');
+    };
+    fixture.store.listRetiredObligationOrdinals = async () => {
+      throw new Error('latest-period production must not scan tombstone history');
+    };
+
+    const result = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:05:01.000Z'),
+    });
+
+    assert.equal(result.revisionsCommitted, 1);
+    assert.equal(fixture.calls.length, 1);
+  });
+
+  test('publishes only the latest elapsed UTC period without traversing history or corrections', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install({
+      restatementMilliseconds: [420_000],
+    });
+    fixture.store.configurations.get(configuration.configurationId).historyStart = '2025-12-31T00:00:00.000Z';
+    fixture.store.configurations.get(configuration.configurationId).historyStartOrdinal = -288;
+
+    const first = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T03:17:00.000Z'),
+    });
+    assert.deepEqual(
+      { planned: first.planned, claimed: first.claimed, revisionsCommitted: first.revisionsCommitted },
+      { planned: 2, claimed: 1, revisionsCommitted: 1 }
+    );
+    const obligations = await fixture.store.listObligations();
+    assert.equal(obligations.length, 2, 'the current period is durable without being published');
+    const obligation = obligations.find(value => value.period.end === '2026-01-01T03:15:00.000Z');
+    assert.deepEqual(obligation.period, {
+      start: '2026-01-01T03:10:00.000Z',
+      end: '2026-01-01T03:15:00.000Z',
+      sourceTimezone: 'UTC',
+    });
+    assert.equal(obligation.history, undefined);
+    assert.equal(fixture.calls.length, 1);
+
+    const replay = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T03:19:00.000Z'),
+    });
+    assert.equal(replay.revisionsCommitted, 0, 'the latest-period runner never publishes a correction');
+    assert.equal(fixture.calls.length, 1);
+    assert.equal((await fixture.store.listObligations()).length, 2);
+  });
+
+  test('selects the period immediately before an exact UTC boundary', async () => {
+    const fixture = subdayProducerFixture();
+    const configuration = await fixture.install();
+    await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-02T00:00:00.000Z'),
+    });
+    assert.deepEqual(
+      fixture.calls.map(call => [call.period.start, call.period.end]),
+      [['2026-01-01T23:55:00.000Z', '2026-01-02T00:00:00.000Z']]
+    );
+  });
+
+  test('keeps distinct elapsed periods across the repeated DST hour', async () => {
+    const fixture = subdayProducerFixture({
+      anchor: '2026-11-01T04:00:00.000Z',
+      periodMilliseconds: 3_600_000,
+      sourceTimezone: 'America/New_York',
+    });
+    const configuration = await fixture.install();
+    await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-11-01T06:00:00.000Z'),
+    });
+    await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-11-01T07:00:00.000Z'),
+    });
+    assert.deepEqual(
+      fixture.calls.map(call => [call.period.start, call.period.end]),
+      [
+        ['2026-11-01T05:00:00.000Z', '2026-11-01T06:00:00.000Z'],
+        ['2026-11-01T06:00:00.000Z', '2026-11-01T07:00:00.000Z'],
+      ]
+    );
+  });
+
+  test('shares the exact obligation lease with the ordinary worker and retries a failed attempt', async () => {
+    let releaseFirstExecution;
+    const firstExecution = new Promise(resolve => {
+      releaseFirstExecution = resolve;
+    });
+    const fixture = subdayProducerFixture({
+      beforeExecute: async (_input, callNumber) => {
+        if (callNumber === 1) await firstExecution;
+        if (callNumber === 2) throw new Error('source stopped during the period attempt');
+      },
+    });
+    const configuration = await fixture.install();
+    const now = new Date('2026-01-01T00:05:01.000Z');
+    const latest = fixture.producer.runLatestClosedPeriod({ configurationId: configuration.configurationId, now });
+    while (fixture.calls.length === 0) await new Promise(resolve => setImmediate(resolve));
+    const overlapping = await fixture.producer.runWorker({ now: () => now, maxIterations: 1 });
+    assert.equal(overlapping.claimed, 0, 'runCycle workers use the same period lease');
+    releaseFirstExecution();
+    assert.equal((await latest).revisionsCommitted, 1);
+
+    const nextNow = new Date('2026-01-01T00:10:01.000Z');
+    const failed = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: nextNow,
+    });
+    assert.equal(failed.failed, 1);
+    assert.equal((await fixture.store.listObligations()).length, 3);
+    const retry = await fixture.producer.runLatestClosedPeriod({
+      configurationId: configuration.configurationId,
+      now: new Date('2026-01-01T00:10:31.000Z'),
+    });
+    assert.equal(retry.revisionsCommitted, 1);
+    assert.equal((await fixture.store.listObligations()).length, 3, 'a failed attempt retries the same period');
+  });
 });

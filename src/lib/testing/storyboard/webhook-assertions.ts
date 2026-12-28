@@ -45,6 +45,7 @@ import type {
   StoryboardStepResult,
   ValidationResult,
   WebhookAssertionErrorCode,
+  WebhookWindowCap,
 } from './types';
 import { WEBHOOK_IDEMPOTENCY_KEY_PATTERN } from './types';
 import type { CapturedWebhook, RetryReplayPolicy, WebhookFilter, WebhookReceiver } from './webhook-receiver';
@@ -130,6 +131,42 @@ const ALLOWED_RETRY_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 500, 502,
 function clampTimeoutSeconds(raw: number | undefined, fallback: number): number {
   const resolved = typeof raw === 'number' && raw > 0 ? raw : fallback;
   return Math.min(resolved, MAX_TIMEOUT_SECONDS);
+}
+
+const DEFAULT_WINDOW_SECONDS_BY_TASK: Readonly<Record<string, number>> = {
+  expect_webhook: DEFAULT_TIMEOUT_SECONDS,
+  expect_no_webhook: DEFAULT_NO_WEBHOOK_TIMEOUT_SECONDS,
+  expect_webhook_retry_keys_stable: DEFAULT_RETRY_REPLAY_TIMEOUT_SECONDS,
+  expect_webhook_signature_valid: DEFAULT_TIMEOUT_SECONDS,
+};
+
+/**
+ * Throw when `maxWebhookWindowSeconds` is set to anything but a positive,
+ * finite number of seconds. Called by every run entry point before any
+ * agent contact, so a bad cap never produces a partially capped run.
+ */
+export function assertValidWebhookWindowCap(options: { maxWebhookWindowSeconds?: unknown }): void {
+  const cap = options.maxWebhookWindowSeconds;
+  if (cap === undefined) return;
+  if (typeof cap !== 'number' || !Number.isFinite(cap) || cap <= 0) {
+    throw new ConfigurationError(
+      `maxWebhookWindowSeconds must be a positive, finite number of seconds; got ${typeof cap === 'string' ? `"${cap}"` : String(cap)}.`,
+      'maxWebhookWindowSeconds'
+    );
+  }
+}
+
+/**
+ * The observation window for a webhook-assertion step: the step's own
+ * window (`timeout_seconds`, else the task default, clamped), and the window
+ * the runner applies after the run's `maxWebhookWindowSeconds` cap.
+ */
+function observationWindow(step: StoryboardStep, cap: number | undefined): WebhookWindowCap {
+  const declared = clampTimeoutSeconds(
+    step.timeout_seconds,
+    DEFAULT_WINDOW_SECONDS_BY_TASK[step.task] ?? DEFAULT_TIMEOUT_SECONDS
+  );
+  return { declared_seconds: declared, applied_seconds: cap === undefined ? declared : Math.min(declared, cap) };
 }
 
 function clampRetryPolicy(spec: { count?: number; http_status?: number } | undefined): {
@@ -566,6 +603,9 @@ export async function executeWebhookAssertionStep(
 
   let validations: ValidationResult[];
   let passed: boolean;
+  const window = observationWindow(step, options.maxWebhookWindowSeconds);
+  const timeoutMs = window.applied_seconds * 1000;
+  const capped = !subscriptionFailure && window.applied_seconds < window.declared_seconds;
 
   if (subscriptionFailure) {
     validations = subscriptionFailure.validations;
@@ -573,7 +613,7 @@ export async function executeWebhookAssertionStep(
   } else
     switch (step.task) {
       case 'expect_webhook': {
-        const outcome = await runExpectWebhook(step, filter, receiver, options.adcpVersion ?? ADCP_VERSION);
+        const outcome = await runExpectWebhook(step, filter, receiver, timeoutMs, options.adcpVersion ?? ADCP_VERSION);
         validations = outcome.validations;
         passed = outcome.passed;
         let changeKey: string | undefined;
@@ -621,19 +661,19 @@ export async function executeWebhookAssertionStep(
         break;
       }
       case 'expect_no_webhook': {
-        const outcome = await runExpectNoWebhook(step, filter, receiver);
+        const outcome = await runExpectNoWebhook(step, filter, receiver, timeoutMs);
         validations = outcome.validations;
         passed = outcome.passed;
         break;
       }
       case 'expect_webhook_retry_keys_stable': {
-        const outcome = await runExpectRetryKeysStable(step, filter, receiver);
+        const outcome = await runExpectRetryKeysStable(step, filter, receiver, timeoutMs);
         validations = outcome.validations;
         passed = outcome.passed;
         break;
       }
       case 'expect_webhook_signature_valid': {
-        const outcome = await runExpectSignatureValid(step, filter, receiver, options, runnerVars);
+        const outcome = await runExpectSignatureValid(step, filter, receiver, timeoutMs, options, runnerVars);
         validations = outcome.validations;
         passed = outcome.passed;
         // When the verifier isn't configured, the spec says not_applicable
@@ -667,6 +707,7 @@ export async function executeWebhookAssertionStep(
     validations,
     context,
     ...(next && { next }),
+    ...(capped && { webhook_window_capped: window }),
     request: requestRecord,
     extraction,
   };
@@ -743,9 +784,9 @@ function buildFilter(step: StoryboardStep, context: StoryboardContext, runnerVar
 async function runExpectNoWebhook(
   step: StoryboardStep,
   filter: WebhookFilter,
-  receiver: WebhookReceiver
+  receiver: WebhookReceiver,
+  timeoutMs: number
 ): Promise<{ validations: ValidationResult[]; passed: boolean }> {
-  const timeoutMs = clampTimeoutSeconds(step.timeout_seconds, DEFAULT_NO_WEBHOOK_TIMEOUT_SECONDS) * 1000;
   const outcome = await receiver.wait(filter, timeoutMs);
 
   if (!outcome.timed_out && outcome.webhook) {
@@ -791,9 +832,9 @@ async function runExpectWebhook(
   step: StoryboardStep,
   filter: WebhookFilter,
   receiver: WebhookReceiver,
+  timeoutMs: number,
   adcpVersion: string
 ): Promise<{ validations: ValidationResult[]; passed: boolean; webhook?: CapturedWebhook }> {
-  const timeoutMs = clampTimeoutSeconds(step.timeout_seconds, DEFAULT_TIMEOUT_SECONDS) * 1000;
   const checkIdempotency = step.expect_idempotency_key !== false;
   const capCount = step.expect_max_deliveries_per_logical_event;
 
@@ -872,9 +913,9 @@ async function runExpectWebhook(
 async function runExpectRetryKeysStable(
   step: StoryboardStep,
   filter: WebhookFilter,
-  receiver: WebhookReceiver
+  receiver: WebhookReceiver,
+  timeoutMs: number
 ): Promise<{ validations: ValidationResult[]; passed: boolean }> {
-  const timeoutMs = clampTimeoutSeconds(step.timeout_seconds, DEFAULT_RETRY_REPLAY_TIMEOUT_SECONDS) * 1000;
   const minDeliveries = step.expect_min_deliveries ?? DEFAULT_MIN_DELIVERIES;
 
   const matches = await receiver.wait_all(filter, timeoutMs);
@@ -950,6 +991,7 @@ async function runExpectSignatureValid(
   step: StoryboardStep,
   filter: WebhookFilter,
   receiver: WebhookReceiver,
+  timeoutMs: number,
   options: StoryboardRunOptions,
   runnerVars: RunnerVariables
 ): Promise<{ validations: ValidationResult[]; passed: boolean; skipped?: boolean; skipReason?: string }> {
@@ -965,7 +1007,6 @@ async function runExpectSignatureValid(
     };
   }
 
-  const timeoutMs = clampTimeoutSeconds(step.timeout_seconds, DEFAULT_TIMEOUT_SECONDS) * 1000;
   const wait = await receiver.wait(filter, timeoutMs);
   if (wait.timed_out || !wait.webhook) {
     return singleFailure(

@@ -502,7 +502,8 @@ export interface SubmittedContinuation<T> {
 }
 
 /**
- * A single validation failure from an AdCP VALIDATION_ERROR response.
+ * A single validation failure from an AdCP `INVALID_REQUEST` or
+ * `VALIDATION_ERROR` response.
  *
  * `pointer` uses RFC 6901 JSON Pointer format (e.g. `/packages/0/targeting`),
  * which differs from the top-level `AdcpErrorInfo.field` that uses JSONPath-lite
@@ -547,8 +548,8 @@ export interface AdcpErrorInfo {
   /** Additional error details. Untrusted agent-controlled content — sanitize before rendering. **Sellers:** do not embed tokens, account IDs, or internal paths — this field is forwarded to `ComplianceResult.failures[].adcp_error` and is grader-visible beyond the request lifetime. */
   details?: Record<string, unknown>;
   /**
-   * Structured validation failures. Present on `VALIDATION_ERROR` when the seller
-   * identifies multiple offending fields. Each item's `pointer` is RFC 6901 format
+   * Structured validation failures. Present on `INVALID_REQUEST` and
+   * `VALIDATION_ERROR` when the seller identifies offending fields. Each item's `pointer` is RFC 6901 format
    * (e.g. `/packages/0/targeting`) — differs from the top-level `field` which uses
    * JSONPath-lite. For LLM self-correction, read `keyword` first: `'required'` → add
    * the field, `'enum'` → pick a valid value, `'type'` → fix the value type.
@@ -806,6 +807,14 @@ export interface TaskResultFailure<T> extends TaskResultBase<T> {
    * `challenge`, `oauthMetadata` and `responseBody`) are untrusted text.
    */
   errorInstance?: import('../errors').ADCPError;
+  /**
+   * HTTP status of the transport response that failed the call, when the
+   * transport reported one: the MCP SDK's `StreamableHTTPError.code`, or the
+   * status in the A2A SDK's `HTTP error ... Status: <n>` error. Absent for a
+   * tool-level error delivered on a successful response, and whenever no
+   * status is known.
+   */
+  httpStatus?: number;
   /** Correlation ID from the error response context, for tracing across agents */
   correlationId?: string;
   deferred?: undefined;

@@ -9,12 +9,15 @@ export type {
 export {
   ReportingReconciliationError,
   ReportingRevisionContentRejectedError,
+  ReportingRevisionReadDeferredError,
   buildReportingAdjustmentReceipt,
   buildReportingReceipt,
   evaluateReportingLedger,
   isReportingCoverageEvidence,
   isReportingRevisionContentRejectedError,
+  isReportingRevisionReadDeferredError,
   loadReportingLedger,
+  loadReportingLedgerVerificationScope,
   reconcileReporting,
 } from './reconciliation';
 export {
@@ -48,6 +51,8 @@ export type {
   ReportingChangesCheckpointV1,
   ReportingConsumerPostgresQueryable,
   ReportingConsumerNotificationStoreV1,
+  ReportingRevisionReadStateStoreV1,
+  ReportingRevisionReadStateV1,
   ReportingConsumerWorkLeaseStoreV1,
   ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';
@@ -57,6 +62,7 @@ export type {
   DrainReportingChangesResultV1,
   ReliableReportingConsumerAccountV1,
   ReliableReportingConsumerErrorContextV1,
+  ReliableReportingConsumerLogContextV1,
   ReliableReportingConsumerPersistenceV1,
   ReliableReportingConsumerRunReasonV1,
   ReliableReportingConsumerRunResultV1,
@@ -103,6 +109,8 @@ export type {
   ReportingCoverageLimitation,
   ReportingInspectionContext,
   ReportingLedger,
+  ReportingLedgerWalkCheckpointV1,
+  ReportingLedgerWalkPersistenceV1,
   ReportingLedgerLimits,
   ReportingObservation,
   ReportingConsumerStatusPlanV1,
@@ -111,6 +119,8 @@ export type {
   ReportingRevisionReadObligation,
   ReportingReconciliationResult,
   ReportingRevisionContentRejectionCodeV1,
+  ReportingRevisionReadPositionV1,
+  ReportingRevisionReadRotationV1,
   ReportingRevisionReadTiming,
 } from './reconciliation';
 export type {

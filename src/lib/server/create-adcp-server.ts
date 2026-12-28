@@ -8,6 +8,16 @@ import {
   upgradeRequest,
   type VersionDrift,
 } from '../adapters/version';
+import { DRAFT_TOOLS } from '../adapters/version/as-hashed';
+import { hasRoomFor } from '../adapters/version/schema-projection';
+import { withStandIns } from '../adapters/version/as-hashed';
+import { mayWithholdTerms, type ServedResponse } from '../adapters/version/translate';
+import type { WithheldNotice } from '../adapters/version/readers';
+import {
+  noteStoredTaskResult,
+  projectTaskResultForRelease,
+  storedTaskResultOf,
+} from './decisioning/runtime/task-result-release';
 import {
   isIdentity33SchemaScope,
   withIdentity33SchemaScope,
@@ -2074,7 +2084,11 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * Called each time the framework converts a request up from, or a
    * handler's response down to, a buyer's older release. `drifts` lists every
    * field the conversion removed or moved, with JSON paths, so a seller can
-   * record what an older buyer did not receive. The same events are logged
+   * record what an older buyer did not receive. Terms a digest covers are never
+   * among the removed fields: they are sent as they were hashed, or withheld
+   * and reported as `version_hashed_terms_withheld`. Committed terms the
+   * buyer's release does not accept are sent all the same, and reported as
+   * `version_hashed_terms_sent_unaccepted`. The same events are logged
    * at `debug` (requests) and `info` (responses). A throwing callback is
    * logged and ignored.
    */
@@ -2429,22 +2443,26 @@ export interface AdcpServerConfig<TAccount = unknown> {
   /**
    * Schema-driven validation of requests and responses against the bundled
    * AdCP JSON schemas. When enabled, the dispatcher rejects bad requests
-   * with `VALIDATION_ERROR` before the handler runs and catches drift in
-   * handler-returned responses before they leave the server.
+   * with `INVALID_REQUEST` before the handler runs and catches drift in
+   * handler-returned responses (`VALIDATION_ERROR`) before they leave the
+   * server.
    *
    * Defaults:
    *   - When `NODE_ENV === 'production'` → both sides `'off'` (zero overhead
    *     in prod; trust the handler after its test suite has exercised it).
-   *   - Otherwise (dev, test, CI) → `responses: 'strict'`, `requests: 'warn'`.
+   *   - Otherwise (dev, test, CI) → both sides `'strict'`.
    *     Strict on responses turns handler-returned drift into a
    *     `VALIDATION_ERROR` with the offending field path — surfaces the
    *     "handler returned a sparse object that fails the wire schema" class
    *     of bug at development time instead of letting it ship and surface
    *     downstream as a cryptic `SERVICE_UNAVAILABLE` or `oneOf`
-   *     discriminator failure. Warn on requests logs incoming payloads that
-   *     don't match the bundled AdCP schema but still dispatches, so
-   *     upstream schema tightenings show up as diagnostics without breaking
-   *     clients that haven't caught up.
+   *     discriminator failure. Strict on requests rejects a payload that
+   *     doesn't match the bundled AdCP schema with `INVALID_REQUEST` before
+   *     the handler runs. Set `requests: 'warn'` to log those payloads and
+   *     still dispatch, so upstream schema tightenings show up as
+   *     diagnostics without breaking clients that haven't caught up.
+   *   - `sync_reporting_status` always validates its envelope strictly,
+   *     whatever `requests` says.
    *
    * Pass an explicit `validation: { requests: 'off', responses: 'off' }` to
    * override the dev-mode default. Set `responses: 'warn'` to keep the
@@ -2455,7 +2473,9 @@ export interface AdcpServerConfig<TAccount = unknown> {
    * `VALIDATION_ERROR` envelope.)
    *
    * Per-side modes:
-   *   - `requests: 'strict'` — reject malformed requests with VALIDATION_ERROR.
+   *   - `requests: 'strict'` — reject malformed requests with INVALID_REQUEST,
+   *     the spec's code for a schema violation (`VALIDATION_ERROR` is for
+   *     failures beyond the schema).
    *     `'warn'` — log a warning, allow the handler to run.
    *     `'off'` — skip.
    *   - `responses: 'strict'` — handler-returned drift throws (dev/test canary).
@@ -3365,13 +3385,20 @@ function compareProtocolTaskItems(
   return result === 0 ? left.task_id.localeCompare(right.task_id) * multiplier : result * multiplier;
 }
 
-function parseTaskListCursor(cursor: unknown): number | undefined {
-  if (cursor === undefined) return undefined;
-  if (typeof cursor !== 'string' || !/^(0|[1-9]\d*)$/.test(cursor)) {
-    throw new Error('Invalid task list cursor');
-  }
-  return Number.parseInt(cursor, 10);
+/**
+ * A position in the list and, for a caller whose release may not carry every
+ * draft, how the page before was made: `a` when all statuses were worked out
+ * first, `p` when only the page's were. A number alone says nothing about that.
+ */
+function parseTaskListCursor(cursor: unknown): { offset: number; mode?: string } {
+  if (cursor === undefined) return { offset: 0 };
+  const [, mode, offset] = (typeof cursor === 'string' && /^([ap]?)(0|[1-9]\d*)$/.exec(cursor)) || [];
+  if (offset === undefined) throw new Error('Invalid task list cursor');
+  return { offset: Number.parseInt(offset, 10), ...(mode && { mode }) };
 }
+
+/** How many task results one `list_tasks` call converts at most to learn how they read at the caller's release. */
+const MAX_TASK_RESULTS_READ_PER_LIST = 200;
 
 function taskListPageSize(pagination: unknown): number {
   if (!isPlainObject(pagination) || typeof pagination.max_results !== 'number') return 50;
@@ -3503,8 +3530,10 @@ function accountNotificationFailureRows(
       row = rejectedSyncAccountRow(entry);
       rows.set(index, row);
     }
+    // The event type failed the request schema's enum, so it carries the
+    // same code as a request-level schema rejection (#3674).
     (row.errors as Record<string, unknown>[]).push({
-      code: 'VALIDATION_ERROR',
+      code: 'INVALID_REQUEST',
       recovery: 'correctable',
       message: issue.message,
       field: `notification_configs[${configIndex}].event_types[${eventIndex}]`,
@@ -3656,6 +3685,21 @@ function validateFrameworkPayload(
     schemaId: '/schemas/media-buy/refine-proposals-response.json',
     variant: undefined,
   };
+}
+
+/**
+ * Code for a request the framework rejects in `validateFrameworkPayload`.
+ * The spec reserves `VALIDATION_ERROR` for failures beyond schema validation,
+ * so a request-schema failure is `INVALID_REQUEST` (#3674). `refine_proposals`
+ * runs the SDK's refinement validator instead of the schema; it mixes shape
+ * checks with business rules, so its failures keep the code it assigns.
+ */
+function frameworkRequestRejectionCode(
+  outcome: ReturnType<typeof validateFrameworkPayload>
+): 'INVALID_REQUEST' | 'VALIDATION_ERROR' {
+  // UNSUPPORTED_FEATURE refinement errors are answered before this point.
+  if ('refinementError' in outcome && outcome.refinementError !== undefined) return 'VALIDATION_ERROR';
+  return 'INVALID_REQUEST';
 }
 
 function fieldPathToPointer(path: string | undefined): string {
@@ -5484,6 +5528,33 @@ function bundledReleasesForMajors(majors: readonly number[], configured: ParsedA
   return [...releases.values()];
 }
 
+/**
+ * The releases a server serves: those it advertises, up to its own, with a
+ * major it lists meaning every packaged release of it. `undefined` stands for
+ * an advertised release that cannot be read.
+ */
+function servedAdcpReleases(
+  capConfig: AdcpCapabilitiesConfig | undefined,
+  configured: ParsedAdcpRelease
+): ParsedAdcpRelease[] | undefined {
+  const advertised = capConfig?.supported_versions?.length
+    ? capConfig.supported_versions.flatMap(value => {
+        // SDK <=13 and early 3.x adopters sometimes placed a major-only
+        // string in supported_versions. Interpret it like major_versions so
+        // an SDK 14 server can still negotiate 3.0/3.1 wire bundles.
+        if (/^v?\d+$/.test(value.trim())) {
+          return bundledReleasesForMajors([Number.parseInt(value.replace(/^v/, ''), 10)], configured);
+        }
+        return [parseAdcpRelease(value)];
+      })
+    : bundledReleasesForMajors(
+        capConfig?.major_versions?.length ? capConfig.major_versions : [configured.major],
+        configured
+      );
+  if (advertised.some(value => value === undefined)) return undefined;
+  return (advertised as ParsedAdcpRelease[]).filter(candidate => compareAdcpRelease(candidate, configured) <= 0);
+}
+
 function selectServedAdcpRelease(
   params: Record<string, unknown>,
   capConfig: AdcpCapabilitiesConfig | undefined,
@@ -5498,29 +5569,13 @@ function selectServedAdcpRelease(
     });
   }
 
-  const advertisedValues = capConfig?.supported_versions?.length ? capConfig.supported_versions : undefined;
-  const advertised = advertisedValues
-    ? advertisedValues.flatMap(value => {
-        // SDK <=13 and early 3.x adopters sometimes placed a major-only
-        // string in supported_versions. Interpret it like major_versions so
-        // an SDK 14 server can still negotiate 3.0/3.1 wire bundles.
-        if (/^v?\d+$/.test(value.trim())) {
-          return bundledReleasesForMajors([Number.parseInt(value.replace(/^v/, ''), 10)], configured);
-        }
-        return [parseAdcpRelease(value)];
-      })
-    : capConfig?.major_versions?.length
-      ? bundledReleasesForMajors(capConfig.major_versions, configured)
-      : bundledReleasesForMajors([configured.major], configured);
-  if (advertised.some(value => value === undefined)) {
+  const supported = servedAdcpReleases(capConfig, configured);
+  if (!supported) {
     return adcpError('VERSION_UNSUPPORTED', {
       message: 'Seller capabilities contain an invalid supported_versions release.',
       details: { supported_versions: buildSupportedVersionsList(capConfig, serverPin) },
     });
   }
-  const supported = (advertised as ParsedAdcpRelease[]).filter(
-    candidate => compareAdcpRelease(candidate, configured) <= 0
-  );
   if (supported.length === 0) {
     return adcpError('VERSION_UNSUPPORTED', {
       message: 'Seller capabilities do not include a release this server can serve.',
@@ -5845,6 +5900,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   const toolVersionRanges = parseToolVersionRanges(config.toolVersions);
   const toolAvailableForRelease = (toolName: string, release: string): boolean =>
     toolIsAvailableInRelease(toolVersionRanges, toolName, release);
+  /** The releases a caller can ask for `toolName` at. */
+  const servedReleasesForTool = (toolName: string): string[] => {
+    const configured = parseAdcpRelease(adcpVersion);
+    return ((configured && servedAdcpReleases(capConfig, configured)) ?? [])
+      .map(release => release.value)
+      .filter(release => toolAvailableForRelease(toolName, release));
+  };
   const movingSupportedVersion = capConfig?.supported_versions?.find(isMovingAdcpPrereleaseFamilyAlias);
   if (movingSupportedVersion) {
     throw new Error(
@@ -6521,11 +6583,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
    * older release. A failed or rejected task's result is converted too: its
    * `errors[]` go through `core/error.json`, which covers a task type whose
    * schema has no Error arm, as does the failed task's `error` summary.
+   *
+   * A completed task whose drafts this buyer's release cannot carry reads as
+   * failed. `stored` is the task's result when the poll does not ask for it,
+   * so that both kinds of poll say the same.
    */
   const downgradeTaskStatusResult = (
     toolName: string,
     response: McpToolResponse,
-    servedVersion: string
+    servedVersion: string,
+    stored: unknown
   ): McpToolResponse => {
     if (toolName !== 'get_task_status' && toolName !== 'tasks_get') return response;
     if (response.isError === true) return response;
@@ -6536,12 +6603,18 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     const drifts: VersionDrift[] = [];
     const changes: Record<string, unknown> = {};
     if (body.result && typeof body.result === 'object') {
-      const converted = downgradeResponse(body.task_type, body.result, range);
-      const errors = projectErrorsForRelease(converted.data, { toolName: body.task_type, ...range });
-      drifts.push(...converted.drifts, ...errors.drifts);
-      if (errors.data !== body.result) changes.result = errors.data;
+      const converted = projectTaskResultForRelease(body.task_type, body.result, range, {
+        status: String(body.status),
+        servedReleases: servedReleasesForTool(body.task_type),
+      });
+      drifts.push(...converted.drifts);
+      if (converted.data !== body.result) changes.result = converted.data;
+      if (converted.refused) Object.assign(changes, { status: 'failed', error: converted.refused });
+    } else {
+      const refused = unreadableTaskResult(body.task_type, String(body.status), stored, servedVersion);
+      if (refused) Object.assign(changes, { status: 'failed', error: refused });
     }
-    if (isPlainObject(body.error)) {
+    if (changes.error === undefined && isPlainObject(body.error)) {
       const converted = convertErrorToRelease(body.task_type, body.error, range);
       drifts.push(...converted.drifts);
       if (converted.data !== body.error) changes.error = converted.data;
@@ -6561,7 +6634,51 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     const nextBody = { ...(next.structuredContent as Record<string, unknown>), ...changes };
     next.structuredContent = nextBody;
     syncContentJsonText(next, nextBody, mirrors);
+    if (toolName === 'tasks_get' && changes.status !== undefined) {
+      next.content = [{ type: 'text', text: `Task ${String(body.task_id)} status: ${String(changes.status)}` }];
+    }
     return next;
+  };
+
+  /** Whether a task's result has to be converted to know how the task reads at `servedVersion`. */
+  const mayReadAsFailed = (taskType: string, status: string, servedVersion: string): boolean =>
+    status === 'completed' && DRAFT_TOOLS.has(taskType) && mayWithholdTerms(taskType, adcpVersion, servedVersion);
+
+  /**
+   * Why a completed task reads as failed at `servedVersion`: it made drafts and
+   * that release can carry none of them. `undefined` for any other task.
+   */
+  const unreadableTaskResult = (
+    taskType: string,
+    status: string,
+    result: unknown,
+    servedVersion: string
+  ): WithheldNotice | undefined => {
+    if (!mayReadAsFailed(taskType, status, servedVersion) || !result || typeof result !== 'object') return undefined;
+    return projectTaskResultForRelease(
+      taskType,
+      result,
+      { fromVersion: adcpVersion, toVersion: servedVersion },
+      { status, servedReleases: servedReleasesForTool(taskType) }
+    ).refused;
+  };
+
+  /**
+   * Whether `unreadableTaskResult` applies to a listed task. A finished task's
+   * answer never changes, so the last ones are kept for the next page or list.
+   */
+  const unreadableTasks = new Map<string, boolean>();
+  const readsAsFailed = (task: TaskRecord, servedVersion: string): boolean => {
+    const type = readRegistryTaskType(task);
+    if (type === undefined || !mayReadAsFailed(type, task.status, servedVersion)) return false;
+    const key = JSON.stringify([servedVersion, task.accountId, task.ownerScope, task.taskId, task.updatedAt]);
+    let unreadable = unreadableTasks.get(key);
+    if (unreadable === undefined) {
+      unreadable = unreadableTaskResult(type, task.status, task.result, servedVersion) !== undefined;
+      if (unreadableTasks.size >= 10_000) unreadableTasks.delete(unreadableTasks.keys().next().value!);
+      unreadableTasks.set(key, unreadable);
+    }
+    return unreadable;
   };
 
   const reportVersionTranslation = (event: AdcpVersionTranslationEvent): void => {
@@ -6631,12 +6748,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       validationVersion: selectedDefault.validationVersion,
       ...(servedAdcpVersion !== undefined && { wireVersion: servedAdcpVersion }),
     };
+    const stored = storedTaskResultOf(response);
     sanitizeAdcpErrorEnvelope(response);
     response = downgradeResponseErrors(response, toolName, release.validationVersion);
     enrichErrorTwoLayer(response, toolName, release.validationVersion);
     // A failed or rejected task's poll is error-classified by its status, and
     // its result still needs the served release's shape.
-    response = downgradeTaskStatusResult(toolName, response, release.validationVersion);
+    response = downgradeTaskStatusResult(toolName, response, release.validationVersion, stored);
     if (!isErrorResponse(response)) {
       normalizeMediaBuyStatusCollision(response, toolName, release.validationVersion);
       injectEnvelopeStatusIntoResponse(response, toolName, release.validationVersion);
@@ -6695,7 +6813,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     if (issues.length === 0) return undefined;
     if (validationMode === 'strict' || accountIssues.length > 0) {
       return adcpError(
-        'VALIDATION_ERROR',
+        'INVALID_REQUEST',
         buildAdcpValidationErrorPayload(toolName, 'request', issues, {
           exposeSchemaPath: exposeErrorDetails,
           rootSchemaId: outcome.schemaId,
@@ -7686,7 +7804,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
                   exposeSchemaPath: exposeErrorDetails,
                   rootSchemaId: outcome.schemaId,
                 });
-                return finalize(adcpError('VALIDATION_ERROR', payload));
+                return finalize(adcpError(frameworkRequestRejectionCode(outcome), payload));
               }
               logger.warn(
                 `Schema validation warning (request) for ${toolName}: ${formatIssues(issues, 3, { rootSchemaId: outcome.schemaId })}`,
@@ -9222,30 +9340,79 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // Error-classified bodies (an `errors[]` arm, a failed, rejected or
           // canceled status) are converted too; the envelope `adcp_error` is
           // left to `finalize`, which converts every error the same way.
+          let unaccepted: ServedResponse['unaccepted'];
           if (translatesRelease && formatted.structuredContent) {
-            const downgraded = downgradeResponse(toolName, formatted.structuredContent, {
+            const answered = downgradeResponse(toolName, formatted.structuredContent, {
               fromVersion: adcpVersion,
               toVersion: requestRelease.validationVersion,
+              servedReleases: servedReleasesForTool(toolName),
+              failed: handlerFailed,
             });
-            if (downgraded.data !== formatted.structuredContent) {
+            if (answered.data !== formatted.structuredContent) {
               const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
               formatted = cloneFormattedResponse(formatted);
-              formatted.structuredContent = downgraded.data;
-              syncContentJsonText(formatted, downgraded.data, mirrors);
+              formatted.structuredContent = answered.data;
+              syncContentJsonText(formatted, answered.data, mirrors);
             }
-            if (downgraded.drifts.length > 0) {
+            if (answered.drifts.length > 0) {
               logger.info(`Converted ${toolName} response down to AdCP ${requestRelease.validationVersion}`, {
                 tool: toolName,
-                drifts: downgraded.drifts,
+                drifts: answered.drifts,
               });
               reportVersionTranslation({
                 tool: toolName,
                 direction: 'response',
                 fromVersion: adcpVersion,
                 toVersion: requestRelease.validationVersion,
-                drifts: downgraded.drifts,
+                drifts: answered.drifts,
               });
             }
+            // A read of one thing that the served release cannot carry as it
+            // was hashed, or drafts of which it can carry none.
+            if (answered.refused) {
+              const { code, ...first } = answered.refused[0]!;
+              const unread: McpToolResponse = adcpError(code, first);
+              // The rest of what was refused, and what the seller reported itself, where this release has a place for it.
+              const { errors } = answered.data as { errors: unknown[] };
+              const { validationVersion } = requestRelease;
+              const hasPlace =
+                getErrorArmDescriptor(toolName, validationVersion) !== undefined ||
+                hasRoomFor(toolName, 'sync', validationVersion, { errors }, 'errors');
+              if (errors.length > 1 && hasPlace) {
+                unread.structuredContent = { ...unread.structuredContent, errors };
+                syncContentJsonText(unread, unread.structuredContent, true);
+              } else if (errors.length > 1) {
+                logger.warn(`${toolName} errors were left out of a refused answer`, {
+                  tool: toolName,
+                  errors: errors.slice(1),
+                });
+              }
+              const refusal = finalize(unread);
+              if (!idempotencyCheck || !idempotency || !(toolIsMutating || requestIsStateChanging)) {
+                return rejectHandlerResponse(refusal);
+              }
+              // The seller made the drafts. A retry with the same key has to get
+              // this answer again, never a second set, so it is stored like a
+              // success rather than fenced as an unknown outcome.
+              try {
+                await idempotency.save({
+                  principal: idempotencyCheck.principal,
+                  key: idempotencyCheck.key,
+                  payloadHash: idempotencyCheck.payloadHash,
+                  claimToken: idempotencyCheck.claimToken,
+                  response: stripEnvelopeEcho(refusal),
+                  extraScope: idempotencyCheck.extraScope,
+                });
+              } catch (err) {
+                logger.warn('Idempotency save failed — a refused draft answer will not be replayed', {
+                  tool: toolName,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                return rejectHandlerResponse(refusal);
+              }
+              return refusal;
+            }
+            unaccepted = answered.unaccepted;
           }
           // The status above was stamped at the server's release. Restamp it at
           // the served release before validating, as `finalize` will, so the
@@ -9259,8 +9426,12 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // Runs on the structured payload the handler produced. Errors
           // have their own envelope (`adcp_error`) and are skipped here —
           // their shape is enforced by the adcpError() builder.
+          // Committed terms the served release cannot carry were sent as they
+          // were hashed: the check looks past exactly those objects.
           if (responseValidationMode !== 'off' && !handlerFailed) {
-            const payload = formatted.structuredContent;
+            const payload = unaccepted
+              ? withStandIns(formatted.structuredContent, unaccepted)
+              : formatted.structuredContent;
             const outcome = validateFrameworkPayload(
               toolName,
               'response',
@@ -9729,7 +9900,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
         return finalizeProtocolTaskToolResponse(
           'get_task_status',
           params ?? {},
-          genericResponse('get_task_status', response)
+          noteStoredTaskResult(genericResponse('get_task_status', response), task.result)
         );
       }) as Parameters<typeof server.registerTool>[2]
     );
@@ -9765,10 +9936,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           requestRelease.validationVersion
         );
         if (error) return finalizeProtocolTaskToolResponse('list_tasks', params ?? {}, error);
-        let cursorStart = 0;
+        let cursor: ReturnType<typeof parseTaskListCursor>;
         try {
-          cursorStart =
-            parseTaskListCursor(isPlainObject(params?.pagination) ? params.pagination.cursor : undefined) ?? 0;
+          cursor = parseTaskListCursor(isPlainObject(params?.pagination) ? params.pagination.cursor : undefined);
         } catch (err) {
           return finalizeProtocolTaskToolResponse(
             'list_tasks',
@@ -9798,35 +9968,65 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
             })
           );
         }
-        const filteredTasks = listed.tasks.filter(
-          task =>
-            accountId !== undefined &&
-            taskBelongsToCaller(task, accountId, ownerScope) &&
-            taskMatchesFilters(task, params?.filters)
+        // A task has the status here that `get_task_status` gives it to this
+        // caller. That can take a conversion of its result, so a list with many
+        // such tasks converts only what the page needs, up to a limit.
+        const { validationVersion } = requestRelease;
+        const matches = (task: TaskRecord): boolean => taskMatchesFilters(task, params?.filters);
+        const asFailed = (task: TaskRecord): TaskRecord => ({ ...task, status: 'failed' });
+        const asRead = (task: TaskRecord): TaskRecord =>
+          readsAsFailed(task, validationVersion) ? asFailed(task) : task;
+        const openTypes = [...DRAFT_TOOLS].filter(type => mayReadAsFailed(type, 'completed', validationVersion));
+        const isOpen = (task: TaskRecord): boolean => task.status === 'completed' && openTypes.includes(task.tool);
+        const ownTasks = listed.tasks.filter(
+          task => accountId !== undefined && taskBelongsToCaller(task, accountId, ownerScope)
         );
-        const sortedTasks = filteredTasks
-          .map(toProtocolTaskListItem)
-          .filter((task): task is ListTasksResponse['tasks'][number] => task !== undefined)
+        // Tasks finish between two pages, so a list that began in one way goes
+        // on in it. One that read all results may have grown to twice the limit.
+        const readAll =
+          cursor.mode !== 'p' &&
+          ownTasks.filter(isOpen).length <= MAX_TASK_RESULTS_READ_PER_LIST * (cursor.mode === 'a' ? 2 : 1);
+        // The cursor counts the same tasks either way: those that match in a status they may have.
+        const candidates = ownTasks.filter(task => matches(task) || (isOpen(task) && matches(asFailed(task))));
+        const sortedTasks = (readAll ? candidates.map(asRead) : candidates)
+          .flatMap(task => {
+            const item = toProtocolTaskListItem(task);
+            return item ? [{ ...item, task }] : [];
+          })
           .sort((left, right) => compareProtocolTaskItems(left, right, params?.sort));
         const pageSize = taskListPageSize(params?.pagination);
-        const tasks = sortedTasks.slice(cursorStart, cursorStart + pageSize);
-        const nextOffset = cursorStart + tasks.length;
+        const tasks: ListTasksResponse['tasks'] = [];
+        let nextOffset = cursor.offset;
+        // Until the first task of the next page, or as many as one list may
+        // convert: the page is then short, or empty, and its cursor goes on.
+        for (let read = 0; nextOffset < sortedTasks.length; nextOffset++) {
+          const { task } = sortedTasks[nextOffset]!;
+          if (!readAll && isOpen(task) && ++read > MAX_TASK_RESULTS_READ_PER_LIST) break;
+          const shown = asRead(task);
+          if (!matches(shown)) continue;
+          if (tasks.length === pageSize) break;
+          tasks.push(toProtocolTaskListItem(shown)!);
+        }
         const hasMore = nextOffset < sortedTasks.length;
-        const status_breakdown = sortedTasks.reduce<Record<string, number>>((counts, task) => {
+        const matching = readAll ? sortedTasks.filter(({ task }) => matches(task)) : sortedTasks;
+        // Whether every task that is counted matches, whatever its status turns out to be.
+        const counted =
+          readAll || sortedTasks.every(({ task }) => !isOpen(task) || matches(task) === matches(asFailed(task)));
+        const status_breakdown = matching.reduce<Record<string, number>>((counts, task) => {
           counts[task.status] = (counts[task.status] ?? 0) + 1;
           return counts;
         }, {});
-        const domain_breakdown = sortedTasks.reduce<Record<string, number>>((counts, task) => {
+        const domain_breakdown = matching.reduce<Record<string, number>>((counts, task) => {
           counts[task.domain] = (counts[task.domain] ?? 0) + 1;
           return counts;
         }, {});
         const response: ListTasksResponse = {
           status: 'completed',
           query_summary: {
-            total_matching: sortedTasks.length,
+            ...(counted && { total_matching: matching.length }),
             returned: tasks.length,
-            domain_breakdown,
-            status_breakdown,
+            ...(counted && { domain_breakdown }),
+            ...(readAll && { status_breakdown }),
             filters_applied: isPlainObject(params?.filters) ? Object.keys(params.filters) : [],
             sort_applied: {
               field:
@@ -9837,8 +10037,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           tasks,
           pagination: {
             has_more: hasMore,
-            ...(hasMore && { cursor: String(nextOffset) }),
-            total_count: sortedTasks.length,
+            ...(hasMore && {
+              cursor: `${openTypes.length === 0 ? '' : readAll ? 'a' : 'p'}${nextOffset}`,
+            }),
+            ...(counted && { total_count: matching.length }),
           },
         };
         if (isPlainObject(params?.context)) response.context = params.context;
@@ -9886,8 +10088,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // The framework's own polling tool: its stored result and errors
           // are in the server's release, like `get_task_status`'s.
           if (taskRelease !== undefined) {
+            const stored = storedTaskResultOf(response);
             response = downgradeResponseErrors(response, customName, taskRelease.validationVersion);
-            response = downgradeTaskStatusResult(customName, response, taskRelease.validationVersion);
+            response = downgradeTaskStatusResult(customName, response, taskRelease.validationVersion, stored);
           }
           injectVersionIntoResponse(response, taskRelease?.wireVersion ?? servedAdcpVersion);
         }
@@ -10405,7 +10608,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           if (callRequestValidationMode === 'strict') {
             return finalizeCapabilityResponse(
               adcpError(
-                'VALIDATION_ERROR',
+                'INVALID_REQUEST',
                 buildAdcpValidationErrorPayload('get_adcp_capabilities', 'request', requestOutcome.issues, {
                   exposeSchemaPath: exposeErrorDetails,
                   rootSchemaId: requestOutcome.schemaId,

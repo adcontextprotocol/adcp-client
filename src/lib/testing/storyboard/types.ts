@@ -2391,6 +2391,22 @@ export interface StoryboardRunOptions extends TestOptions {
     required_tag?: string;
   };
   /**
+   * Cap, in seconds, on every webhook observation window in this run. Each
+   * `expect_webhook*` step waits `min(step window, cap)`, where the step
+   * window is its `timeout_seconds` or the task default. Intended for local
+   * and CI runs against agents that deliver within seconds, where windows
+   * sized for certification leave the runner idle.
+   *
+   * Default: no cap; every step keeps its storyboard window. Must be a
+   * positive, finite number; any other value throws `ConfigurationError`
+   * before the agent is contacted. A capped run is not a full-window result:
+   * `StoryboardResult.max_webhook_window_seconds` records the cap, each
+   * shortened step carries `webhook_window_capped`, and `comply()` omits
+   * `bundle_results` so the run cannot stand in for hosted grading or
+   * certification, which keep the full windows.
+   */
+  maxWebhookWindowSeconds?: number;
+  /**
    * Cancel the run when this signal aborts. Threaded down to the per-phase
    * and per-step loops inside `executeStoryboardPass` so an abort fires
    * between any two steps, not only between storyboards. Without it,
@@ -2619,6 +2635,18 @@ export type RunnerDetailedSkipReason =
    */
   | 'capability_unsupported'
   /**
+   * The agent declares `account.sandbox: false` in `get_adcp_capabilities`
+   * and this storyboard, or this phase, needs a sandbox account: its fixtures
+   * provision one, a step targets one (`sandbox: true`), or it calls
+   * `comply_test_controller`, which only operates on sandbox accounts. A
+   * seller without sandbox accounts correctly refuses those requests, so the
+   * storyboard or phase is out of scope rather than failed. Emitted instead
+   * of `capability_unsupported` so reports can tell "declares no sandbox
+   * accounts" apart from an unclaimed capability. Maps to canonical
+   * `not_applicable`, exactly like `capability_unsupported`.
+   */
+  | 'sandbox_unsupported'
+  /**
    * A preceding phase was skipped because the agent explicitly does not
    * support its required capability, so this step's prerequisite state cannot
    * exist. This is a neutral applicability outcome, unlike an ordinary
@@ -2636,7 +2664,19 @@ export type RunnerDetailedSkipReason =
    * runner-output-contract: `universal/runner-output-contract.yaml` >
    * `skip_result.reasons.force_scenario_unsupported`.
    */
-  | 'force_scenario_unsupported';
+  | 'force_scenario_unsupported'
+  /**
+   * The run carried no credentials, and the agent refused this call to a
+   * non-discovery tool (or the pre-flight `comply_test_controller` seeding)
+   * as unauthenticated: HTTP 401/403, or an `AUTH_REQUIRED`, `AUTH_MISSING`
+   * or `AUTH_INVALID` error. The refusal says nothing about the agent's
+   * protocol behaviour, so the step is not graded rather than failed. Maps to
+   * canonical `requirement_unmet` with `skip.requirement: 'credentials'`: the
+   * run lacked something the operator can supply, which never reads as a pass
+   * or as not applicable. A run that did carry credentials still grades a
+   * 401/403 as a failure.
+   */
+  | 'needs_credentials';
 
 /**
  * Map detailed grader skip reasons onto the canonical spec values so
@@ -2670,15 +2710,19 @@ export const DETAILED_SKIP_TO_CANONICAL: Record<RunnerDetailedSkipReason, Runner
   fixture_unsatisfied: 'fixture_unsatisfied',
   session_probe_ungradable: 'not_applicable',
   capability_unsupported: 'not_applicable',
+  sandbox_unsupported: 'not_applicable',
   capability_prerequisite_unavailable: 'not_applicable',
   rate_abuse_opt_out: 'unsatisfied_contract',
   missing_test_kit_contract: 'unsatisfied_contract',
   live_side_effect_opt_in_required: 'unsatisfied_contract',
   operator_skip: 'unsatisfied_contract',
   controller_seeding_failed: 'prerequisite_failed',
+  needs_credentials: 'requirement_unmet',
 };
 
 export interface RunnerSkipResult {
+  /** Scenario that blocked the whole seed batch, including other skipped calls. */
+  unsupported_seed_scenario?: string;
   reason: RunnerSkipReason;
   detail: string;
   /**
@@ -2796,7 +2840,13 @@ export type NoticeCode =
   /** Runner stripped request fields missing from the agent's advertised tool input schema. */
   | 'input_schema_field_stripped'
   /** The preflight get_adcp_capabilities response failed schema validation. */
-  | 'capabilities_response_schema_invalid';
+  | 'capabilities_response_schema_invalid'
+  /**
+   * The run carried no credentials and the agent refused protected calls as
+   * unauthenticated, so those steps were skipped as `needs_credentials`
+   * instead of failing.
+   */
+  | 'needs_credentials';
 
 /**
  * Severity of a runner notice. Deliberately separate from `ObservationSeverity`
@@ -2993,6 +3043,14 @@ export interface StoryboardStepPreview {
   sample_request?: Record<string, unknown>;
 }
 
+/** A webhook observation window shortened by `StoryboardRunOptions.maxWebhookWindowSeconds`. */
+export interface WebhookWindowCap {
+  /** The step's own window: `timeout_seconds`, or the task default, after the runner's clamp. */
+  declared_seconds: number;
+  /** The window the runner observed: `min(declared_seconds, maxWebhookWindowSeconds)`. */
+  applied_seconds: number;
+}
+
 export interface StoryboardStepResult {
   /** Storyboard that produced this step result. */
   storyboard_id?: string;
@@ -3088,10 +3146,24 @@ export interface StoryboardStepResult {
   fixture_resolutions?: FixtureResolutionRecord[];
   /** Historical producer evidence; excluded from consumer grading and JUnit counts. */
   fixture_preparation?: StoryboardPhaseResult;
+  /**
+   * Present only on a webhook-assertion step whose observation window the
+   * run's `maxWebhookWindowSeconds` cap shortened.
+   */
+  webhook_window_capped?: WebhookWindowCap;
   /** Exact request the runner sent (contract-required on failures). */
   request?: RunnerRequestRecord;
   /** Exact response observed, including transport, status, headers. */
   response_record?: RunnerResponseRecord;
+  /**
+   * HTTP status of the transport response, when the transport surfaced one:
+   * the probe's status for HTTP probe steps, or the status of a failed MCP
+   * (`StreamableHTTPError.code`) or A2A call. Mirrors
+   * `response_record.status`. Absent when no status was observed, for
+   * example on a successful SDK tool call, whose 200 the transport does not
+   * report.
+   */
+  http_status?: number;
   /** Explicit logical wholesale view with separately retained actual pages. */
   product_page_collection?: ProductPageCollectionRecord;
   /** Which extraction path produced the parsed response (required per contract). */
@@ -3637,6 +3709,12 @@ export interface StoryboardResult {
   validations_not_applicable?: number;
   /** Semver capability used to evaluate advisory validation expiry gates. */
   runner_capability_version?: string;
+  /**
+   * The `maxWebhookWindowSeconds` cap this run applied. Present whenever the
+   * caller set one, so a capped result is never read as a full-window
+   * result. Steps the cap shortened carry `webhook_window_capped`.
+   */
+  max_webhook_window_seconds?: number;
   tested_at: string;
   /**
    * Schemas applied during this run. Per the runner-output contract, runners
