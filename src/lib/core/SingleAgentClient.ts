@@ -18,6 +18,7 @@ import {
   withIdentity33SchemaScope,
   bindIdentity33SchemaScope,
 } from '../validation/schema-loader';
+import { buildRequestValidationError } from '../validation/schema-errors';
 function loadWebBotAuth(): typeof import('../signing/web-bot-auth') {
   return require('../signing/web-bot-auth') as typeof import('../signing/web-bot-auth');
 }
@@ -1456,6 +1457,12 @@ const PRINCIPAL_IDENTITY_INPUT_FIELDS = ['buyer_agent_url', 'agent_url', 'princi
 function zodPathToPointer(path: readonly PropertyKey[]): string {
   if (path.length === 0) return '/';
   return '/' + path.map(segment => String(segment).replace(/~/g, '~0').replace(/\//g, '~1')).join('/');
+}
+
+/** Whether two JSON Pointers name the same place, or one a place inside the other. */
+function pointersOverlap(left: string, right: string): boolean {
+  const [outer, inner] = [left, right].map(pointer => pointer.replace(/\/*$/, '/')).sort((a, b) => a.length - b.length);
+  return inner!.startsWith(outer!);
 }
 
 function assertNoPrincipalIdentityInput(taskType: string, params: unknown): void {
@@ -14341,12 +14348,24 @@ export class SingleAgentClient {
 
     const result = schema.safeParse(this.executor.requestInTypedShape(taskType, params));
     if (!result.success) {
-      const issues = result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
+      // The generated schemas describe the SDK's newest release only: 4.0 takes
+      // `status_filter` as a list, 3.3 as a single value too. A request the
+      // client's own release accepts goes out as written, and a refusal names
+      // what that release objects to.
+      const verdict = this.executor.releaseVerdict(taskType, params);
+      if (verdict?.valid) return;
+      const refused = result.error.issues.filter(
+        issue =>
+          !verdict || verdict.issues.some(({ pointer }) => pointersOverlap(pointer, zodPathToPointer(issue.path)))
+      );
+      if (verdict && refused.length === 0) throw buildRequestValidationError(taskType, verdict.issues);
+
+      const issues = refused.map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
       // Typed so callers can tell a local refusal from an agent failure
       // without matching this message, which is kept verbatim for those that do.
       throw new RequestValidationError(
         taskType,
-        result.error.issues.map(i => zodPathToPointer(i.path)),
+        refused.map(i => zodPathToPointer(i.path)),
         `${taskType}: ${issues}`,
         `Request validation failed for ${taskType}: ${issues}`
       );

@@ -56,8 +56,8 @@ import {
   type ValidationHookConfig,
   type ValidationMode,
 } from '../validation/client-hooks';
-import { formatIssues } from '../validation/schema-validator';
-import { hasSchemaBundle, withServedValidationVersion } from '../validation/schema-loader';
+import { formatIssues, validateRequest, type ValidationOutcome } from '../validation/schema-validator';
+import { getValidator, hasSchemaBundle, withServedValidationVersion } from '../validation/schema-loader';
 import {
   ADCP_FINAL_MINOR_BY_MAJOR,
   ADCP_MAJOR_VERSION,
@@ -1387,6 +1387,18 @@ export class TaskExecutor {
       toVersion: this.config.adcpVersion ?? ADCP_VERSION,
       forValidation: true,
     }).params;
+  }
+
+  /**
+   * What the client's own release says about a request, or `undefined` when
+   * that release publishes no request schema for the task. The SDK's generated
+   * types describe only {@link ADCP_VERSION}, so for a client pinned to an
+   * older release this, not they, decides whether a request is valid.
+   */
+  releaseVerdict(taskName: string, params: unknown): ValidationOutcome | undefined {
+    const { adcpVersion } = this.config;
+    if (!getValidator(taskName, 'request', adcpVersion)) return undefined;
+    return validateRequest(taskName, this.requestInTypedShape(taskName, params), adcpVersion);
   }
 
   /**
