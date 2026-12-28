@@ -82,7 +82,7 @@ function transport(options = {}) {
       ]);
     }
     if (sql.startsWith('INSERT INTO adcp_reporting_configurations')) {
-      const [id, account, family, version, fingerprint, data, history, subscription] = values;
+      const [id, account, family, version, fingerprint, data, history, planningEnd, subscription] = values;
       const conflict = rows.some(
         row =>
           row.configuration_id === id ||
@@ -100,6 +100,7 @@ function transport(options = {}) {
         semantic_fingerprint: fingerprint,
         subscription_key: subscription,
         history_start: history,
+        planning_end: planningEnd,
         created_at: '2026-12-24T00:00:00.123456Z',
         data: JSON.parse(data),
       };
@@ -229,7 +230,23 @@ describe('inactive configuration transaction scope', () => {
     assert.equal(state.durable.length, 1);
   });
 
-  for (const field of ['historyStart', 'historyStartOrdinal', 'subscription', 'owedSet']) {
+  test('replays immutable configuration content after trusted planning metadata is recorded', async () => {
+    const state = transport();
+    await state.store.withConfigurationScope(request(), scope => scope.putConfiguration(configuration()), validate);
+    state.durable[0].planning_end = '2026-12-25T00:00:00.000000Z';
+    state.durable[0].data.planningEnd = '2026-12-25T00:00:00.000Z';
+
+    const replay = await state.store.withConfigurationScope(
+      request(),
+      scope => scope.putConfiguration(configuration()),
+      validate
+    );
+    assert.equal(replay.value.inserted, false);
+    assert.equal(replay.value.record.data.planningEnd, '2026-12-25T00:00:00.000Z');
+    assert.equal(replay.value.record.semantic_fingerprint, configuration().semanticFingerprint);
+  });
+
+  for (const field of ['historyStart', 'historyStartOrdinal', 'planningEnd', 'subscription', 'owedSet']) {
     test(`refuses explicitly present undefined ${field} and poisons caught failures`, async () => {
       const state = transport();
       await assert.rejects(

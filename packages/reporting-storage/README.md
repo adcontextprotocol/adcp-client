@@ -102,9 +102,12 @@ SDK's `python -m adcp migrate` uses), so concurrent runners serialize. `migrate(
 | 0015    | `reporting_consumer_status_snapshot_scope`    | concurrent index for consumer status snapshot reads (`REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION`)                 |
 | 0016    | `reporting_revision_slice_history_trigger`    | a trigger for 0.4.0 to 0.5.3 workers, only where their table exists (`REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION`) |
 | 0017    | `reporting_obligation_tombstone_period_scope` | concurrent index of retired obligations by account and period (`REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION`)    |
+| 0018    | `reporting_configuration_planning_end`        | trusted exclusive configuration planning bounds (`REPORTING_CONFIGURATION_PLANNING_END_MIGRATION`)                         |
 
 A schema set up by applying those constants by hand migrates cleanly: the statements are idempotent, re-run as no-ops,
 and the versions are recorded. The constants stay exported as deprecated re-exports for one beta.
+
+The planning-end capability is absent from storage 0.3.7. It requires the paired SDK/storage release built from storage 0.7.0 source and the complete ordered migration path through 0018. For a 0.3.7 schema recorded through 0012, run 0013, 0014, 0015, 0016, 0017, and 0018 with the versioned migrator; 0018 alone does not upgrade 0.3.7. Migration 0018 adds and validates its constraint in one transaction, so its table locks remain held until that transaction commits. Apply the concurrent-index and older-worker requirements below before enabling `endConfigurationPlanning`. Startup schema checks refuse a database missing any shipped version.
 
 If you apply the SQL yourself, include `REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION` with the ledger (`store.migrations`
 and `service.setup.migrations` list it), and run the concurrent index statements of `0015` and `0017` outside a

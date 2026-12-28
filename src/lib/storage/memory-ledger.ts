@@ -14,6 +14,7 @@ import {
   assertReportingLedgerHistoryDoesNotOverlap,
   evaluateReportingLedgerCoverageV1,
   mergeReportingLedgerOwedSetV1,
+  reportingLedgerConfigurationPlanningEnd,
   reportingLedgerCoverageClosedV1,
   reportingLedgerScopeClosed,
   reportingLedgerSubscriptionKeyV1,
@@ -36,10 +37,13 @@ import {
 import { reportingPeriodSchedule } from '../reporting/ledger/schedule';
 import {
   ReportingConsumerStatusConflictError,
+  ReportingConfigurationGenerationChangedError,
+  ReportingConfigurationPlanningEndConflictError,
+  ReportingLedgerPlanningEndedError,
   ReportingLedgerSnapshotUnavailableError,
   type ReportingLedgerStore,
 } from '../reporting/ledger/types';
-import { canonicalJsonV1 } from '../reporting/source/manifest';
+import { canonicalJsonV1, ReportingInstantV1Schema } from '../reporting/source/manifest';
 
 type Row = any;
 
@@ -97,6 +101,9 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
   }
 
   async putConfiguration(value: Row): Promise<{ inserted: boolean; value: Row }> {
+    if (value.planningEnd !== undefined) {
+      throw new TypeError('Reporting planningEnd must be supplied through endConfigurationPlanning');
+    }
     if (value.historyStart !== undefined) {
       const schedule = reportingPeriodSchedule(value);
       if (
@@ -155,6 +162,53 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
     return clone(value);
   }
 
+  async endConfigurationPlanning(input: { account_id: string; configurationId: string; planningEnd: string }) {
+    const stored = this.configurations.get(input.configurationId);
+    if (!stored || stored.account.account_id !== input.account_id || reportingLedgerSubscriptionKeyV1(stored) !== '') {
+      throw new ReportingConfigurationGenerationChangedError({
+        accountId: input.account_id,
+        configurationId: input.configurationId,
+      });
+    }
+    const planningEnd = new Date(ReportingInstantV1Schema.parse(input.planningEnd)).toISOString();
+    if (stored.planningEnd !== undefined) {
+      if (stored.planningEnd !== planningEnd) {
+        throw new ReportingConfigurationPlanningEndConflictError({
+          accountId: input.account_id,
+          configurationId: input.configurationId,
+        });
+      }
+      return { outcome: 'unchanged' as const, configuration: clone(stored) };
+    }
+    const configurations = [...this.configurations.values()];
+    const newerGeneration = configurations.some(
+      value =>
+        value.configurationId !== stored.configurationId &&
+        value.account.account_id === stored.account.account_id &&
+        value.delivery_config_id === stored.delivery_config_id &&
+        reportingLedgerSubscriptionKeyV1(value) === '' &&
+        value.delivery_config_version > stored.delivery_config_version
+    );
+    if (newerGeneration || reportingLedgerConfigurationPlanningEnd(stored, configurations) < Number.POSITIVE_INFINITY) {
+      throw new ReportingConfigurationGenerationChangedError({
+        accountId: input.account_id,
+        configurationId: input.configurationId,
+      });
+    }
+    const schedule = reportingPeriodSchedule(stored);
+    const planningEndOrdinal = schedule.ceil(Date.parse(planningEnd));
+    const firstOwnedOrdinal =
+      stored.historyStartOrdinal ??
+      Math.max(0, schedule.ceil(Math.max(Date.parse(stored.schedule.anchor), Date.parse(stored.installedAt))));
+    if (schedule.boundary(planningEndOrdinal) !== Date.parse(planningEnd)) {
+      throw new RangeError('Reporting planningEnd must match a frozen schedule boundary');
+    }
+    if (planningEndOrdinal < firstOwnedOrdinal) throw new RangeError('Reporting planningEnd precedes owned coverage');
+    const configuration = { ...stored, planningEnd };
+    this.configurations.set(input.configurationId, clone(configuration));
+    return { outcome: 'recorded' as const, configuration: clone(configuration) };
+  }
+
   async recordOwedSetProgress({ configurationId, account_id, ...progress }: Row): Promise<Row> {
     const stored = this.configurations.get(configurationId);
     if (!stored || stored.account.account_id !== account_id || !stored.subscription) {
@@ -194,6 +248,11 @@ export class MemoryReportingLedgerStore implements ReportingLedgerStore, Reporti
       item => item.configurationId === value.configurationId && item.periodOrdinal === value.periodOrdinal
     );
     if (existing && existing.semanticFingerprint !== value.semanticFingerprint) throw new Error('immutable conflict');
+    if (existing) return { inserted: false, value: clone(existing) };
+    const configuration = this.configurations.get(value.configurationId);
+    if (configuration?.planningEnd && Date.parse(value.period.start) >= Date.parse(configuration.planningEnd)) {
+      throw new ReportingLedgerPlanningEndedError();
+    }
     if (!existing) this.obligations.set(value.reporting_obligation_id, clone(value));
     return { inserted: !existing, value: clone(existing ?? value) };
   }

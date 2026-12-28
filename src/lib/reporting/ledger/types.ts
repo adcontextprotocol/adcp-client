@@ -152,6 +152,7 @@ export interface ReportingLedgerConfigurationV1 {
   historyStart?: string;
   /** Frozen ordinal for historyStart, including ordinals before the schedule anchor. */
   historyStartOrdinal?: number;
+  planningEnd?: string;
   supersededAt?: string;
   semanticFingerprint: string;
   /**
@@ -1024,6 +1025,42 @@ export class ReportingConfigurationImmutableError extends Error {
   }
 }
 
+export class ReportingConfigurationGenerationChangedError extends Error {
+  readonly code = 'REPORTING_CONFIGURATION_GENERATION_CHANGED' as const;
+  readonly accountId: string;
+  readonly configurationId: string;
+  constructor(details: { accountId: string; configurationId: string }) {
+    super('Reporting configuration generation changed');
+    this.name = 'ReportingConfigurationGenerationChangedError';
+    this.accountId = details.accountId;
+    this.configurationId = details.configurationId;
+  }
+}
+
+export class ReportingConfigurationPlanningEndConflictError extends Error {
+  readonly code = 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT' as const;
+  readonly accountId: string;
+  readonly configurationId: string;
+  constructor(details: { accountId: string; configurationId: string }) {
+    super('Reporting configuration planning end conflicts with stored lifecycle metadata');
+    this.name = 'ReportingConfigurationPlanningEndConflictError';
+    this.accountId = details.accountId;
+    this.configurationId = details.configurationId;
+  }
+}
+
+export class ReportingLedgerPlanningEndedError extends Error {
+  constructor() {
+    super('Reporting obligation period begins at or after the configuration planning end');
+    this.name = 'ReportingLedgerPlanningEndedError';
+  }
+}
+
+export interface ReportingConfigurationPlanningEndResultV1 {
+  outcome: 'recorded' | 'unchanged';
+  configuration: ReportingLedgerConfigurationV1;
+}
+
 /** Whether an error is a {@link ReportingConfigurationImmutableError}, including one from another SDK copy. */
 export function isReportingConfigurationImmutableError(error: unknown): error is ReportingConfigurationImmutableError {
   return (
@@ -1089,6 +1126,7 @@ export function isReportingLedgerErrorNamed(
     | 'ReportingLedgerIssueIntegrityError'
     | 'ReportingLedgerLeaseLostError'
     | 'ReportingLedgerPeriodRetiredError'
+    | 'ReportingLedgerPlanningEndedError'
     | 'ReportingLedgerContinuityError'
 ): boolean {
   return error instanceof Error && error.name === name;
@@ -1164,6 +1202,11 @@ export interface ReportingLedgerStore {
     historyStart: string;
     historyStartOrdinal: number;
   }): Promise<ReportingLedgerConfigurationV1>;
+  endConfigurationPlanning?(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): Promise<ReportingConfigurationPlanningEndResultV1>;
   /**
    * Merge owed-set progress into a subscription generation's mutable `owedSet`, under the same
    * account fence as generation writes, and return the stored generation. Refuse an unknown
@@ -1463,6 +1506,7 @@ export type ReportingSubscriptionConfigurationInputV1 = Omit<
   | 'calendarRules'
   | 'historyStart'
   | 'historyStartOrdinal'
+  | 'planningEnd'
   | 'owedSet'
   | 'constituents'
   | 'mediaBuyIds'
@@ -1527,6 +1571,7 @@ export interface ReportingProducerV1 {
       | 'calendarRules'
       | 'historyStart'
       | 'historyStartOrdinal'
+      | 'planningEnd'
       | 'subscription'
       | 'owedSet'
     >,
@@ -1537,6 +1582,11 @@ export interface ReportingProducerV1 {
     configurationId: string;
     historyStart: string;
   }): Promise<ReportingLedgerConfigurationV1>;
+  endConfigurationPlanning(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): Promise<ReportingConfigurationPlanningEndResultV1>;
   planObligations(
     now?: string,
     options?: {

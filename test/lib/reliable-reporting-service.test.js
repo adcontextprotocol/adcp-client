@@ -536,6 +536,7 @@ describe('ReliableReportingService', () => {
       { applicability: { products: { kind: 'host_attested' } } },
       { products: { kind: 'host_attested' } },
       { productIds: ['other-product'] },
+      { planningEnd: '2026-01-02T00:00:00.000Z' },
     ]) {
       const { service } = serviceFixture({ adapters: { fixture: reportingAdapter } });
       await assert.rejects(

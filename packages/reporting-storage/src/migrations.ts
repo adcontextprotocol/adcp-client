@@ -20,6 +20,7 @@ import { REPORTING_ISSUE_EVENTS_MIGRATION } from './issue-events';
 import { REPORTING_OBJECT_WRITE_AUTHORITY_MIGRATION, REPORTING_OBJECT_WRITE_MIGRATION } from './object-writes';
 import {
   REPORTING_CONSUMER_STATUS_SNAPSHOT_INDEX_MIGRATION,
+  REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
   REPORTING_LEDGER_FINALITY_WRITER_FENCE_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
   REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
@@ -220,6 +221,12 @@ const MIGRATIONS: readonly Migration[] = Object.freeze([
         statement: REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION,
       },
     ]
+  ),
+  migration(
+    '0018',
+    'reporting_configuration_planning_end',
+    'Trusted exclusive planning bounds for exact reporting configuration generations. Adding and validating the constraint holds table locks for the migration transaction.',
+    [REPORTING_CONFIGURATION_PLANNING_END_MIGRATION]
   ),
 ]);
 
