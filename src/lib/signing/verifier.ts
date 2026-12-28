@@ -3,6 +3,7 @@ import {
   buildSignatureBase,
   canonicalAuthority,
   canonicalTargetUri,
+  declaresRequestBody,
   getHeaderValue,
   rejectNonAsciiHost,
   type RequestLike,
@@ -795,6 +796,19 @@ function carriesWebhookAuthentication(body: string | undefined): boolean {
   return containsWebhookAuthentication(parsed, WEBHOOK_AUTH_TRAVERSAL_DEPTH);
 }
 
+const BODYLESS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/**
+ * Whether the request may carry a body the caller did not hand over: the caller
+ * or the headers say there is one, or `body` is missing on a method that may
+ * take one. Callers that pass `rawBody ?? ''` without capturing the raw bytes
+ * would otherwise have a body-bearing request verified as bodyless.
+ */
+function mayHaveUnseenBody(request: RequestLike): boolean {
+  if (request.bodyUncaptured || declaresRequestBody(request.headers)) return true;
+  return request.body === undefined && !BODYLESS_METHODS.has(request.method.toUpperCase());
+}
+
 function validateCoveredComponents(components: string[], capability: VerifierCapability, request: RequestLike): void {
   for (const mandatory of MANDATORY_COMPONENTS) {
     if (!components.includes(mandatory)) {
@@ -814,7 +828,9 @@ function validateCoveredComponents(components: string[], capability: VerifierCap
     );
   }
   const includesDigest = components.includes('content-digest');
-  if (capability.covers_content_digest === 'required' && !includesDigest) {
+  // Only a request without a body may leave content-digest out of a signature
+  // the verifier requires it on. Whitespace is a body: its bytes can change.
+  if (capability.covers_content_digest === 'required' && !includesDigest && (hasBody || mayHaveUnseenBody(request))) {
     throw new RequestSignatureError(
       'request_signature_components_incomplete',
       6,

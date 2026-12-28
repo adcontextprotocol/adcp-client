@@ -39,7 +39,7 @@ import { getWebBotAuthLegacyOriginGate } from '../signing/web-bot-auth';
  * `serve()` buffers `req.rawBody` before authentication runs.
  */
 import type { IncomingMessage } from 'http';
-import type { RequestLike } from '../signing/canonicalize';
+import { hasHttp2Body, type RequestLike } from '../signing/canonicalize';
 import { RequestSignatureError } from '../signing/errors';
 import {
   advertisesOnlyWebBotAuth,
@@ -208,13 +208,16 @@ export function verifySignatureAsAuthenticator(options: VerifySignatureAsAuthent
   const authenticator: Authenticator = async req => {
     if (!hasSignatureHeader(req)) return null;
 
-    const body = (req as IncomingMessage & { rawBody?: string }).rawBody ?? '';
+    // Never pass `''` for a body nobody captured: where content-digest is
+    // required, the verifier would treat the request as bodyless.
+    const body = (req as IncomingMessage & { rawBody?: string }).rawBody ?? undefined;
     const url = options.getUrl ? options.getUrl(req as IncomingMessage & { rawBody?: string }) : defaultUrl(req);
     const requestLike: RequestLike = {
       method: req.method ?? 'GET',
       url,
       headers: req.headers,
       body,
+      bodyUncaptured: body === undefined && hasHttp2Body(req),
     };
 
     let result: VerifyResult;

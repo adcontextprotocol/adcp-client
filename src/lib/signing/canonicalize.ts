@@ -5,7 +5,18 @@ export interface RequestLike {
   method: string;
   url: string;
   headers: Record<string, string | string[] | undefined>;
+  /**
+   * The exact body, `''` when you know there is none. Leave it `undefined` when
+   * you did not capture it: a verifier that requires `content-digest` then still
+   * requires it on every method but GET, HEAD and OPTIONS.
+   */
   body?: string;
+  /**
+   * Set when the request has a body that `body` does not hold, for example an
+   * HTTP/2 stream with data that nobody buffered. A verifier that requires
+   * `content-digest` then requires it whatever the method.
+   */
+  bodyUncaptured?: boolean;
 }
 
 /**
@@ -389,4 +400,28 @@ export function rejectNonAsciiHost(rawUrl: string): void {
       );
     }
   }
+}
+
+/**
+ * A `Content-Length` that is present and non-zero, or unparseable, or any
+ * `Transfer-Encoding`. `00`, `+0`, and `0.0` are all legitimately zero;
+ * anything `Number` cannot read is treated as a body so the failure direction
+ * stays closed.
+ */
+export function declaresRequestBody(headers: RequestLike['headers']): boolean {
+  const length = getHeaderValue(headers, 'content-length');
+  if (length !== undefined) {
+    const parsed = Number(length);
+    if (!Number.isFinite(parsed)) return true;
+    if (parsed !== 0) return true;
+  }
+  return getHeaderValue(headers, 'transfer-encoding') !== undefined;
+}
+
+/**
+ * Whether an incoming HTTP/2 request came with DATA frames. HTTP/2 needs neither
+ * `Content-Length` nor `Transfer-Encoding`, so only the stream can tell.
+ */
+export function hasHttp2Body(req: unknown): boolean {
+  return (req as { stream?: { endAfterHeaders?: unknown } }).stream?.endAfterHeaders === false;
 }
