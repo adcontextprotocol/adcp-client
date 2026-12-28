@@ -8,6 +8,8 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { generateKeyPairSync, sign } = require('node:crypto');
+const { once } = require('node:events');
+const http2 = require('node:http2');
 
 const {
   InMemoryReplayStore,
@@ -124,6 +126,7 @@ for (const [name, pin, encoding] of PINS) {
     for (const [label, method, body, extra] of [
       ['POST, body undefined', 'POST', undefined, {}],
       ['lower-case post, body undefined', 'post', undefined, {}],
+      ['QUERY, body undefined', 'QUERY', undefined, {}],
       ['Content-Length says otherwise', 'POST', '', { 'content-length': '27' }],
       ['unreadable Content-Length', 'POST', '', { 'content-length': 'nope' }],
       ['chunked', 'POST', '', { 'transfer-encoding': 'chunked' }],
@@ -146,6 +149,11 @@ describe('verifySignatureAsAuthenticator, content-digest required', () => {
     assert.strictEqual(principal.principal, 'signing:request-key');
   });
 
+  it('takes a null rawBody for a missing one', async () => {
+    const req = { method: 'GET', url: '/mcp', headers: signWithoutDigest('GET', ''), rawBody: null };
+    assert.strictEqual((await authenticate(req)).principal, 'signing:request-key');
+  });
+
   for (const [label, extra] of [
     ['with Content-Length', { 'content-length': String(BODY.length) }],
     ['chunked', { 'transfer-encoding': 'chunked' }],
@@ -162,6 +170,54 @@ describe('verifySignatureAsAuthenticator, content-digest required', () => {
       };
       await assert.rejects(authenticate(req), incomplete);
       assert.strictEqual(req.verifiedSigner, undefined);
+    });
+  }
+});
+
+describe('over HTTP/2, where no header has to announce a body', () => {
+  const verifiers = {
+    verifySignatureAsAuthenticator: async req => {
+      const authenticate = verifySignatureAsAuthenticator(
+        options({ resolveOperation: () => undefined, getUrl: () => URL_ })
+      );
+      return authenticate(req).then(
+        () => 'verified',
+        err => err.cause.code
+      );
+    },
+    createExpressVerifier: req =>
+      new Promise(resolve => {
+        const res = { status: () => ({ set: () => ({ json: body => resolve(body.error) }) }) };
+        createExpressVerifier(options({ resolveOperation: () => undefined, getUrl: () => URL_ }))(req, res, () =>
+          resolve('verified')
+        );
+      }),
+  };
+
+  for (const [name, verify] of Object.entries(verifiers)) {
+    it(`${name} verifies a GET without a body and refuses one with a body nobody captured`, async () => {
+      const outcomes = [];
+      const server = http2.createServer(async (req, res) => {
+        outcomes.push(await verify(req));
+        res.end();
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+      try {
+        for (const body of [undefined, BODY]) {
+          const stream = client.request(
+            { ':method': 'GET', ':path': '/mcp', ...signWithoutDigest('GET', '') },
+            { endStream: body === undefined }
+          );
+          if (body !== undefined) stream.end(body);
+          stream.resume();
+          await once(stream, 'close');
+        }
+      } finally {
+        client.close();
+        server.close();
+      }
+      assert.deepStrictEqual(outcomes, ['verified', 'request_signature_components_incomplete']);
     });
   }
 });

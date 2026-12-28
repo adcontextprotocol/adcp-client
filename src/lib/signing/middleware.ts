@@ -1,5 +1,5 @@
 import type { RequestLike } from './canonicalize';
-import { BODY_BEARING_METHODS, declaresRequestBody } from './body-presence';
+import { declaresRequestBody, hasHttp2Body } from './canonicalize';
 import { RequestSignatureError } from './errors';
 import { InMemoryReplayStore } from './replay';
 import { InMemoryRevocationStore } from './revocation';
@@ -135,6 +135,7 @@ export function createExpressVerifier(options: ExpressMiddlewareOptions) {
         url,
         headers: req.headers,
         body,
+        bodyUncaptured: body === '' && req.rawBody === undefined && hasHttp2Body(req),
       };
       const result = await verifyRequestSignature(requestLike, {
         ...options,
@@ -170,6 +171,9 @@ export function createExpressVerifier(options: ExpressMiddlewareOptions) {
     }
   };
 }
+
+/** Methods that may carry a request body, so a missing `rawBody` is suspect. */
+const BODY_BEARING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 function resolveRawBody(req: ExpressLike): string {
   // The canonical raw-body recipe (`express.json({ verify })`, and this SDK's
