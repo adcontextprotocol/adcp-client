@@ -3,7 +3,7 @@ import { MAX_JSON_DEPTH } from '../utils/json-depth';
 import { canonicalize } from '../utils/jcs';
 import { getSchemaDocumentByRef, getSchemaValidatorByRef } from '../validation/schema-loader';
 import { ADCP_VERSION, toReleasePrecisionVersion } from '../version';
-import { withStandInTerms } from '../adapters/version/stand-ins';
+import { withStandInTerms } from '../adapters/version/as-hashed';
 import { translationSteps } from '../adapters/version/translate';
 import { ConfigurationError } from '../errors';
 import { compareProposalRefinementVersions, describeRefinementVersion, isProposalRefinementVersion } from './version';

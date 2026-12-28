@@ -2,8 +2,7 @@
 
 import { mapData, type CoveredPart } from './digests';
 import { jsonPath, jsonPointer, valueAt, type PayloadPath } from './payload-paths';
-import type { Readers } from './readers';
-import { lineOf, listed, readableIn, type WithheldNotice } from './withheld-notice';
+import { lineOf, listed, readableIn, type Readers, type WithheldNotice } from './readers';
 
 /** A list of drafts, and which of them are left out. */
 interface Gone {
