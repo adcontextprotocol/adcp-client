@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { MAX_JSON_DEPTH } from '../utils/json-depth';
 import { canonicalize } from '../utils/jcs';
 import { getSchemaDocumentByRef, getSchemaValidatorByRef } from '../validation/schema-loader';
-import { DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import { ADCP_VERSION, DEFAULT_ADCP_VERSION, toReleasePrecisionVersion } from '../version';
+import { withStandInTerms } from '../adapters/version/as-hashed';
+import { translationSteps } from '../adapters/version/translate';
 import { ConfigurationError } from '../errors';
 import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 import { compareProposalRefinementVersions, describeRefinementVersion, isProposalRefinementVersion } from './version';
@@ -16,6 +18,7 @@ export type {
   CanonicalProposal,
   ProposalCommercialTermsMismatch,
   ProposalCommercialTermsVerificationResult,
+  ProposalNewerTerms,
   ProposalVerificationIssue,
   ProposalVerificationResult,
   RefineProposalsCompletedResponse,
@@ -28,6 +31,7 @@ import type {
   ProposalCommercialTermsMismatch,
   ProposalCommercialTermsVerificationResult,
   ProposalConstraints,
+  ProposalNewerTerms,
   ProposalProductChanges,
   ProposalRefinement,
   ProposalRefinementReason,
@@ -371,6 +375,15 @@ export function isStrictDateTime(value: unknown): value is string {
 export type RefineProposalsVerificationRequest = Pick<RefineProposalsRequest, 'refinements'> &
   Partial<Pick<RefineProposalsRequest, 'adcp_version' | 'include_collections'>>;
 
+/**
+ * Verify a completed `refine_proposals` response against its request.
+ *
+ * A finalized proposal is a commitment, so a seller sends its terms as they
+ * were hashed even when the selected release has no form for something in them.
+ * Such terms pass when their digest verifies and a newer release this SDK
+ * packages accepts them, and `newerTerms` names them. Everything else about
+ * the proposal, and every draft, has to satisfy the selected release.
+ */
 export function verifyRefineProposalsResponse(
   request: RefineProposalsVerificationRequest,
   response: unknown,
@@ -381,7 +394,10 @@ export function verifyRefineProposalsResponse(
   // Untrusted wire values are shape-checked completely before any semantic
   // verification. This keeps discriminated-union access fail-closed.
   const adcpVersion = selectRefinementSchemaVersion(request.adcp_version, response, options, issues);
-  if (adcpVersion === undefined || !validateResponseShape(response, issues, adcpVersion)) return { ok: false, issues };
+  const newerTerms: ProposalNewerTerms[] = [];
+  if (adcpVersion === undefined || !validateResponseShape(response, issues, adcpVersion, undefined, newerTerms)) {
+    return { ok: false, issues };
+  }
   if (response.status === 'submitted') {
     push(issues, 'shape', 'status', 'semantic proposal verification requires a completed response');
     return { ok: false, issues };
@@ -435,7 +451,7 @@ export function verifyRefineProposalsResponse(
       'a successful finalize or extend_hold batch must succeed for every entry atomically'
     );
   }
-  return { ok: issues.length === 0, issues };
+  return { ok: issues.length === 0, issues, ...(newerTerms.length > 0 && { newerTerms }) };
 }
 
 export function assertRefineProposalsResponse(
@@ -603,7 +619,9 @@ function validateResponseShape(
   value: unknown,
   issues: ProposalVerificationIssue[],
   adcpVersion: string,
-  expectedVersion?: string
+  expectedVersion?: string,
+  /** Collects finalized terms that only a newer release accepts. Without it they are an issue. */
+  newerTerms?: ProposalNewerTerms[]
 ): value is RefineProposalsResponse {
   if (!isRecord(value)) {
     push(issues, 'shape', 'response', 'response must be an object');
@@ -708,7 +726,7 @@ function validateResponseShape(
     valid = shape(issues, 'results', 'results must be a non-empty array');
   } else {
     value.results.forEach((result, index) => {
-      if (!validateResultShape(result, `results[${index}]`, issues, adcpVersion)) valid = false;
+      if (!validateResultShape(result, `results[${index}]`, issues, adcpVersion, newerTerms)) valid = false;
     });
   }
   if (!Array.isArray(value.products)) {
@@ -767,7 +785,8 @@ function validateResultShape(
   value: unknown,
   path: string,
   issues: ProposalVerificationIssue[],
-  adcpVersion: string
+  adcpVersion: string,
+  newerTerms?: ProposalNewerTerms[]
 ): boolean {
   if (!isRecord(value)) return shape(issues, path, 'result must be an object');
   let valid = allowedKeys(value, RESULT_KEYS, path, issues);
@@ -808,7 +827,9 @@ function validateResultShape(
       'unsatisfied_product_changes',
       'unsatisfied_installment_changes',
     ]);
-    if (!validateCanonicalProposalShape(value.proposal, `${path}.proposal`, issues, adcpVersion)) valid = false;
+    if (!validateCanonicalProposalShape(value.proposal, `${path}.proposal`, issues, adcpVersion, newerTerms)) {
+      valid = false;
+    }
   } else {
     forbidden(['proposal', 'proposals']);
     if (!validateReason(value, path, issues)) valid = false;
@@ -921,25 +942,62 @@ function getRefinementSchemaValidator(schemaRef: string, adcpVersion: string) {
   }
 }
 
+/**
+ * The oldest release after `adcpVersion` that accepts terms `adcpVersion` has
+ * no form for. Undefined when the terms are not what is wrong with `proposal`,
+ * or are not what the seller hashed.
+ */
+function newerReleaseForTerms(
+  proposal: unknown,
+  adcpVersion: string,
+  acceptsProposal: (value: unknown) => boolean
+): string | undefined {
+  if (!isRecord(proposal) || !isRecord(proposal.commercial_terms)) return undefined;
+  if (!acceptsProposal(withStandInTerms(proposal))) return undefined;
+  try {
+    if (!verifyProposalTermsDigest(proposal as unknown as CanonicalProposal)) return undefined;
+  } catch {
+    return undefined;
+  }
+  return translationSteps(ADCP_VERSION, adcpVersion)
+    .map(step => step.upper)
+    .reverse()
+    .find(release =>
+      getRefinementSchemaValidator('media-buy/commercial-terms.json', release).validator?.(proposal.commercial_terms)
+    );
+}
+
 function validateCanonicalProposalShape(
   value: unknown,
   path: string,
   issues: ProposalVerificationIssue[],
-  adcpVersion: string
+  adcpVersion: string,
+  newerTerms?: ProposalNewerTerms[]
 ): value is CanonicalProposal {
   const { validator: validateCanonicalProposal, error: schemaError } = getRefinementSchemaValidator(
     'core/canonical-proposal.json',
     adcpVersion
   );
   if (!validateCanonicalProposal) return shape(issues, path, schemaError!);
+  let termsVersion = adcpVersion;
   if (!validateCanonicalProposal(value)) {
     const error = validateCanonicalProposal.errors?.[0];
-    const errorPath = error?.instancePath ? `${path}${error.instancePath.replaceAll('/', '.')}` : path;
-    return shape(
-      issues,
-      errorPath,
-      `proposal must satisfy the selected AdCP ${adcpVersion} schema${error?.message ? `: ${error.message}` : ''}`
-    );
+    const readableIn =
+      newerTerms && newerReleaseForTerms(value, adcpVersion, candidate => validateCanonicalProposal(candidate));
+    if (!readableIn) {
+      const errorPath = error?.instancePath ? `${path}${error.instancePath.replaceAll('/', '.')}` : path;
+      return shape(
+        issues,
+        errorPath,
+        `proposal must satisfy the selected AdCP ${adcpVersion} schema${error?.message ? `: ${error.message}` : ''}`
+      );
+    }
+    termsVersion = readableIn;
+    newerTerms!.push({
+      path: `${path}.commercial_terms`,
+      proposal_id: (value as { proposal_id: string }).proposal_id,
+      readableIn: toReleasePrecisionVersion(readableIn),
+    });
   }
   const proposal = value as Record<string, any>;
   let valid = true;
@@ -992,7 +1050,7 @@ function validateCanonicalProposalShape(
   if (proposal.proposal_status === 'committed' && !isStrictDateTime(proposal.expires_at)) {
     valid = shape(issues, `${path}.expires_at`, 'committed proposals require expires_at');
   }
-  if (!validateCommercialTerms(proposal.commercial_terms, `${path}.commercial_terms`, issues, adcpVersion))
+  if (!validateCommercialTerms(proposal.commercial_terms, `${path}.commercial_terms`, issues, termsVersion))
     valid = false;
   return valid;
 }

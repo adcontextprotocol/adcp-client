@@ -6,14 +6,19 @@
  * hashed, or the digest no longer verifies: a billing adjustment is rejected,
  * a proposal's terms look tampered with. So the step between AdCP 4.0 and 3.3
  * takes those parts out of the payload first and puts them back unchanged
- * afterwards. The steps between 3.x releases convert them, as they always have.
+ * afterwards. The step into an earlier 3.x release sends them as written where
+ * that release accepts them, and withholds them where it does not
+ * (`as-hashed.ts`).
  *
  * `DIGEST_FIELDS` classifies every digest, hash and signature field AdCP
  * defines by what it covers. `test/lib/digest-fields.test.js` reads the schemas
  * of every packaged release and fails on one that is not classified here.
  */
 
+import type { Direction } from '../../validation/schema-loader';
+import type { PayloadPath } from './payload-paths';
 import { isRecord } from './renames';
+import { propertyNamesOf, walkDeclared } from './schema-projection';
 
 /** What one digest field covers, and so what a conversion must leave alone. */
 export type DigestCoverage =
@@ -240,6 +245,86 @@ export function sealDigested(
   return { payload: open, restore: converted => (converted === open && !adjusted ? payload : restore(converted)) };
 }
 
+/** Whether anything in a payload is called what a digest is called. */
+export function mentionsDigest(payload: unknown, seen = new WeakSet<object>()): boolean {
+  if (payload === null || typeof payload !== 'object' || seen.has(payload)) return false;
+  seen.add(payload);
+  let found = false;
+  mapData(payload, (key, entry) => {
+    found ||= Object.hasOwn(DIGEST_FIELDS, key) || mentionsDigest(entry, seen);
+    return entry;
+  });
+  return found;
+}
+
+/** An object or list in a payload that a digest in the same payload covers. */
+export interface CoveredPart {
+  path: PayloadPath;
+  value: object;
+}
+
+/**
+ * The outermost parts of a payload in the release `from` that a digest covers,
+ * for the digests the release `to` has as well. A field counts as a digest
+ * only where `from` declares it: a seller's own member that happens to be
+ * called `content_digest` protects nothing, and must not hide the terms in
+ * the same object from the digest that does cover them.
+ */
+export function coveredParts(
+  toolName: string,
+  direction: Direction,
+  payload: unknown,
+  releases: { from: string; to: string }
+): CoveredPart[] {
+  const known = propertyNamesOf(toolName, direction, releases.to);
+  const digests = new Map<object, string[]>();
+  walkDeclared(toolName, direction, releases.from, payload, (value, _path, declares) => {
+    const held = Object.keys(value).filter(
+      name =>
+        Object.hasOwn(DIGEST_FIELDS, name) &&
+        value[name] !== undefined &&
+        value[name] !== null &&
+        known.has(name) &&
+        declares(name)
+    );
+    if (held.length > 0) digests.set(value, held);
+  });
+  if (digests.size === 0) return [];
+  const names = new Set<string>();
+  for (const field of new Set([...digests.values()].flat())) {
+    const coverage = DIGEST_FIELDS[field]!;
+    if (coverage.covers !== 'members' || (coverage.tools && !coverage.tools.includes(toolName))) continue;
+    if (coverage.requestsOnly && direction !== 'request') continue;
+    for (const name of coverage.members) names.add(name);
+  }
+  const holds = (value: object, covers: (coverage: DigestCoverage) => boolean): boolean =>
+    (digests.get(value) ?? []).some(field => covers(DIGEST_FIELDS[field]!));
+  const isCovered = (value: Record<string, unknown>): boolean =>
+    holds(value, coverage => coverage.covers === 'holder') ||
+    Object.entries(value).some(
+      ([member, held]) =>
+        held !== null &&
+        typeof held === 'object' &&
+        holds(
+          held,
+          coverage =>
+            coverage.covers === 'parent' && coverage.member === member && !coverage.exceptTools?.includes(toolName)
+        )
+    );
+  const parts: CoveredPart[] = [];
+  const visit = (value: unknown, path: PayloadPath): void => {
+    if (value === null || typeof value !== 'object') return;
+    const name = path.at(-1);
+    if ((typeof name === 'string' && names.has(name)) || (isRecord(value) && isCovered(value))) {
+      parts.push({ path, value });
+      return;
+    }
+    for (const [key, entry] of Object.entries(value)) visit(entry, [...path, Array.isArray(value) ? Number(key) : key]);
+  };
+  visit(payload, []);
+  return parts;
+}
+
 function isDigestHolder(value: object, holders: readonly string[]): boolean {
   return holders.some(field => {
     const held: unknown = Object.getOwnPropertyDescriptor(value, field)?.value;
@@ -248,7 +333,7 @@ function isDigestHolder(value: object, holders: readonly string[]): boolean {
 }
 
 /** Copy-on-write map over own data members or items, read without running a getter or an iterator. */
-function mapData(value: object, map: (key: string, entry: unknown) => unknown): unknown {
+export function mapData(value: object, map: (key: string, entry: unknown) => unknown): unknown {
   let copy: object | undefined;
   for (const key of Object.keys(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);

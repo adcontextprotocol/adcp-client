@@ -18,7 +18,7 @@
  * - Peers on AdCP 4.0, pinned clients and servers, webhooks and resumed tasks.
  *   See `release-conversions-e2e.test.js`.
  * - Whether digests still match what they cover: payloads here are not signed.
- *   See `digest-conversions.test.js`.
+ *   See `digest-conversions.test.js` and `hashed-terms-older-peers.test.js`.
  */
 
 process.env.NODE_ENV = 'test';
@@ -37,8 +37,9 @@ const { cases } = JSON.parse(gunzipSync(fs.readFileSync(path.join(FIXTURES, 'cas
 
 /**
  * Differences 3.x peers are meant to see. `matches` gets the place that
- * differs (list positions as `[]`), and what the baseline and this checkout
- * sent there. Each one has to occur, so an entry can't outlive its reason.
+ * differs (list positions as `[]`), what the baseline and this checkout sent
+ * there, the fields that now refuse the request, and the drafts that now fail
+ * the answer, if any. Each one has to occur, so an entry can't outlive its reason.
  */
 const BEFORE_3_3 = ['3.0', '3.1', '3.2'];
 const INTENDED = [
@@ -100,6 +101,59 @@ const INTENDED = [
       before === 'as written' &&
       now === 'removed',
   },
+  {
+    name: 'the channels a rights grant is limited to reach 3.0 to 3.2',
+    reason:
+      'They were removed, so the peer never learned of the limit, and on 3.2 the grant no longer matched its digest. ' +
+      'Every release accepts other fields in a rights constraint. `acquire_rights` and mutating requests are not in ' +
+      'these payloads with a grant that keeps them.',
+    matches: ({ place, release, baseline: before, now }) =>
+      /\/rights\[\]\/(?:excluded_)?channels$/.test(place) &&
+      BEFORE_3_3.includes(release) &&
+      before === 'removed' &&
+      now === 'as written',
+  },
+  {
+    name: 'an accepted proposal 3.2 cannot carry as hashed is left out, and named in errors',
+    reason:
+      'It was sent without the fields, values and dayparts 3.3 added, under the digest of the terms with them. ' +
+      'The three accepted_proposal members go together, because the 3.2 schema requires all or none.',
+    matches: ({ tool, place, release, now }) =>
+      tool === 'get_media_buys' &&
+      release === '3.2' &&
+      (/^\/media_buys\[\]\/accepted_proposal(?:_id|_terms_digest)?$/.test(place)
+        ? now === 'removed'
+        : place === '/errors[]'
+          ? now?.details?.readable_in === '3.3'
+          : place.startsWith('/media_buys[]/accepted_proposal/')),
+  },
+  {
+    name: 'check_governance is refused when 3.2 cannot carry the proposal as hashed',
+    reason:
+      'A 3.2 governance agent was asked to check terms that differ from the ones its digest names. The client now ' +
+      'refuses the call before sending it, as it does a state-changing one.',
+    matches: ({ tool, release, refused }) =>
+      tool === 'check_governance' && release === '3.2' && refused?.join() === 'proposal.commercial_terms',
+  },
+  {
+    name: 'committed terms 3.2 cannot carry are sent as they were hashed',
+    reason:
+      'They were sent changed, under the digest of the original. What was agreed cannot be left out, because the ' +
+      '3.2 answer requires the terms, so a strictly validating 3.2 buyer sees an error there and keeps the ids.',
+    matches: ({ tool, place, release, now }) =>
+      ['accept_proposal', 'buy_products', 'refine_proposals'].includes(tool) &&
+      release === '3.2' &&
+      /^\/(?:accepted_proposal|results\[\]\/proposal)\/commercial_terms\//.test(place) &&
+      now === 'as written',
+  },
+  {
+    name: 'request_proposals fails when 3.2 can carry none of the drafts',
+    reason:
+      'The only draft in the answer was sent changed, under the digest of the original. The whole answer is now a ' +
+      'VERSION_UNSUPPORTED error that names the draft, so every place in it differs.',
+    matches: ({ tool, release, unreadable }) =>
+      tool === 'request_proposals' && release === '3.2' && unreadable?.length > 0,
+  },
 ];
 
 const used = new Set();
@@ -143,6 +197,8 @@ describe(`3.x peers receive what ${baseline.package}@${baseline.version} sent th
               place: at.replace(/\/\d+(?=\/|$)/g, '[]'),
               baseline: before.has(at) ? (before.get(at) ?? 'removed') : 'as written',
               now: now.has(at) ? (now.get(at) ?? 'removed') : 'as written',
+              refused: payload?.refused,
+              unreadable: (payload?.adcp_error ?? payload?.errors?.[0])?.details?.proposal_ids,
             };
             if (!intended(difference)) unexpected.push(difference);
           }

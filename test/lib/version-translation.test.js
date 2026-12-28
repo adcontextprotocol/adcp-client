@@ -24,7 +24,9 @@ const {
   projectToolPayload,
   convertRequest,
   convertResponse,
+  downgradeResponse,
 } = require('../../dist/lib/adapters/version/index.js');
+const { commercialTerms, proposal } = require('../helpers/hashed-objects.js');
 
 const CLIENT_VERSION = '3.2.5';
 // The SDK's own 3.3 pin, as a bundle version.
@@ -208,6 +210,43 @@ describe('projectToolPayload', () => {
       assert.equal(projectToolPayload('validate_content_delivery', 'sync', response, release, release).value, response);
     }
   });
+});
+
+describe('downgradeResponse', () => {
+  // The older name has to reach the buyer also when nothing else in the answer changes.
+  const VERDICTS = [
+    ['calibrate_content', { verdict: 'passed' }, { verdict: 'pass' }],
+    [
+      'validate_content_delivery',
+      {
+        summary: { total_records: 1, passed_records: 1, failed_records: 0 },
+        results: [{ record_id: 'r1', verdict: 'passed' }],
+      },
+      {
+        summary: { total_records: 1, passed_records: 1, failed_records: 0 },
+        results: [{ record_id: 'r1', verdict: 'pass' }],
+      },
+    ],
+    [
+      'get_media_buy_artifacts',
+      { artifacts: [{ record_id: 'r1', local_verdict: 'passed' }] },
+      { artifacts: [{ record_id: 'r1', local_verdict: 'pass' }] },
+    ],
+    [
+      'get_signals',
+      { signals: [{ onboarder: { match_keys: ['full_name', 'email'] } }] },
+      { signals: [{ onboarder: { match_keys: ['name', 'email'] } }] },
+    ],
+  ];
+  for (const [tool, answer, expected] of VERDICTS) {
+    for (const release of ['3.2', '3.1']) {
+      test(`${tool} answers a ${release} buyer with the value its release knows`, () => {
+        const { data } = downgradeResponse(tool, answer, { fromVersion: '3.3', toVersion: release });
+        assert.deepEqual(data, expected);
+        assert.equal(downgradeResponse(tool, answer, { fromVersion: '3.3', toVersion: '3.3' }).data, answer);
+      });
+    }
+  }
 });
 
 describe('convertRequest', () => {
@@ -541,6 +580,30 @@ describe('SingleAgentClient against an older seller', () => {
     });
     const drift = result.debug_logs.find(entry => entry.type === 'account_identity_reduced');
     assert.deepEqual(drift.strippedFields, ['accounts[0].brand.countries', 'accounts[0].currency']);
+  });
+
+  test('refuses terms a digest covers without advising to remove them', async t => {
+    const calls = captureDispatch(t);
+    const client = makeClient(caps(['3.2']), { adcpVersion: BETA_PIN });
+    const params = {
+      plan_id: 'plan-1',
+      caller: 'https://buyer.example',
+      proposal: proposal(
+        commercialTerms({
+          targeting: { daypart_targets: [{ days: ['monday'], start_time: '06:30', end_time: '09:30' }] },
+        })
+      ),
+    };
+    await assert.rejects(client.executeTask('check_governance', params), error => {
+      assert.ok(error instanceof ProtocolFeatureUnsupportedError, error?.message);
+      assert.equal(error.details.field, 'proposal.commercial_terms');
+      assert.equal(error.details.required_version, '3.3');
+      assert.match(error.message, /No request was sent/);
+      assert.match(error.adcpError.suggestion, /covered by a digest.*an agent that supports AdCP 3\.3/);
+      assert.doesNotMatch(error.message, /Remove/);
+      return true;
+    });
+    assert.equal(calls.length, 0);
   });
 
   test('refuses a buy whose spend cap 3.1 cannot express', async t => {

@@ -40,6 +40,8 @@ import {
   type AccountIdentityDowngrade,
   type RequestTranslation,
   type ResponseTranslation,
+  type ServedResponse,
+  type ServingContext,
 } from './translate';
 
 export type { VersionAdapter, VersionDrift } from './types';
@@ -201,9 +203,13 @@ export function upgradeRequest<T>(
 export function downgradeResponse<T>(
   toolName: string,
   data: T,
-  options: { fromVersion: string; toVersion: string }
-): { data: T; drifts: import('./types').VersionDrift[] } {
-  return convertResponseToRelease(toolName, data, { ...options, adapters: getVersionAdapter });
+  options: { fromVersion: string; toVersion: string } & ServingContext
+): ServedResponse<T> {
+  return convertResponseToRelease(toolName, data, {
+    ...options,
+    adapters: getVersionAdapter,
+    mutating: isMutatingTask(toolName),
+  });
 }
 
 /**
@@ -215,11 +221,11 @@ export function downgradeResponse<T>(
 export function responseInServedRelease<T>(
   toolName: string,
   data: T,
-  options: { serverVersion: string; servedVersion: string }
-): { data: T; drifts: import('./types').VersionDrift[]; fromVersion: string } {
-  const { serverVersion, servedVersion } = options;
+  options: { serverVersion: string; servedVersion: string } & ServingContext
+): ServedResponse<T> & { fromVersion: string } {
+  const { serverVersion, servedVersion, ...context } = options;
   if (!isAdcp4OrLater(servedVersion)) {
-    const range = { fromVersion: serverVersion, toVersion: servedVersion };
+    const range = { ...context, fromVersion: serverVersion, toVersion: servedVersion };
     return { ...downgradeResponse(toolName, data, range), fromVersion: serverVersion };
   }
   const fromVersion = `3.${ADCP_FINAL_MINOR_BY_MAJOR[3]}`;
