@@ -1,5 +1,5 @@
 // Generated Zod v4 schemas from TypeScript types
-// Generated at: 2026-12-27T10:45:03.954Z
+// Generated at: 2026-12-28T01:54:59.305Z
 // Sources:
 //   - core.generated.ts (core types)
 //   - tools.generated.ts (tool types)
@@ -559,7 +559,7 @@ export const ProvenanceSchema = /* @__PURE__ */ (() => (z.object({
     }).passthrough().optional(),
     human_oversight: z.union([z.literal("none"), z.literal("prompt_only"), z.literal("selected"), z.literal("edited"), z.literal("directed")]).optional(),
     declared_by: z.object({
-        agent_url: z.string().optional(),
+        agent_url: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
         role: z.union([z.literal("creator"), z.literal("advertiser"), z.literal("agency"), z.literal("platform"), z.literal("tool")])
     }).passthrough().optional(),
     declared_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
@@ -572,7 +572,7 @@ export const ProvenanceSchema = /* @__PURE__ */ (() => (z.object({
         standard: z.string().optional(),
         provider: z.string(),
         verify_agent: z.object({
-            agent_url: z.string(),
+            agent_url: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI"),
             feature_id: z.string().optional()
         }).passthrough().optional(),
         embedded_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional()
@@ -581,7 +581,7 @@ export const ProvenanceSchema = /* @__PURE__ */ (() => (z.object({
         media_type: WatermarkMediaTypeSchema,
         provider: z.string(),
         verify_agent: z.object({
-            agent_url: z.string(),
+            agent_url: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI"),
             feature_id: z.string().optional()
         }).passthrough().optional(),
         c2pa_action: C2PAWatermarkActionSchema.optional(),
@@ -1017,16 +1017,16 @@ export const DaastVersionsSchema = /* @__PURE__ */ (() => (nonemptyArray(DAASTVe
 
 export const MacroEncodingSchema = /* @__PURE__ */ (() => (z.object({}).passthrough().merge(z.object({}).passthrough()).merge(z.object({}).passthrough()).merge(z.object({
     kind: z.union([z.literal("none"), z.literal("rfc3986"), z.literal("iab_vast_uri")]),
-    depth: z.number()
+    depth: z.number().int().gte(0)
 }).passthrough()).merge(z.object({
     kind: z.union([z.literal("none"), z.literal("rfc3986"), z.literal("iab_vast_uri")]),
-    depth: z.number()
+    depth: z.number().int().gte(0)
 }).passthrough()).merge(z.object({
     kind: z.union([z.literal("none"), z.literal("rfc3986"), z.literal("iab_vast_uri")]),
-    depth: z.number()
+    depth: z.number().int().gte(0)
 }).passthrough()).merge(z.object({
     kind: z.union([z.literal("none"), z.literal("rfc3986"), z.literal("iab_vast_uri")]),
-    depth: z.number()
+    depth: z.number().int().gte(0)
 }).passthrough())))();
 
 export const MacroTranslationTargetSchema = /* @__PURE__ */ (() => (z.object({}).passthrough().merge(z.object({}).passthrough()).merge(z.object({}).passthrough()).merge(z.object({}).passthrough()).merge(z.object({}).passthrough()).merge(z.object({}).passthrough()).merge(z.object({}).passthrough()).merge(z.object({
@@ -1034,7 +1034,7 @@ export const MacroTranslationTargetSchema = /* @__PURE__ */ (() => (z.object({})
     dialect: MacroDialectFamilySchema,
     dialect_namespace: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
     dialect_revision: z.string().min(1).optional(),
-    dialect_semantic: z.string(),
+    dialect_semantic: z.string().min(1),
     mapping_status: MacroMappingStatusSchema,
     universal_semantic: UniversalMacroSchema.optional(),
     next_operation: z.literal("resolve_value"),
@@ -1048,7 +1048,7 @@ export const MacroProcessingCapabilitySchema = /* @__PURE__ */ (() => (z.object(
     dialect: MacroDialectFamilySchema,
     dialect_namespace: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
     dialect_revision: z.string().min(1).optional(),
-    dialect_semantic: z.string(),
+    dialect_semantic: z.string().min(1),
     mapping_status: z.union([z.literal("verified_universal"), z.literal("dialect_defined")]),
     universal_semantic: UniversalMacroSchema.optional(),
     operation: z.union([z.literal("translate_to_native"), z.literal("resolve_value")]),
@@ -1060,7 +1060,7 @@ export const MacroProcessingCapabilitySchema = /* @__PURE__ */ (() => (z.object(
     dialect: MacroDialectFamilySchema,
     dialect_namespace: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
     dialect_revision: z.string().min(1).optional(),
-    dialect_semantic: z.string(),
+    dialect_semantic: z.string().min(1),
     mapping_status: z.union([z.literal("verified_universal"), z.literal("dialect_defined")]),
     universal_semantic: UniversalMacroSchema.optional(),
     operation: z.union([z.literal("translate_to_native"), z.literal("resolve_value")]),
@@ -1147,8 +1147,8 @@ export const MediaBuyAvailableActionIDSchema = /* @__PURE__ */ (() => (z.union([
 export const CreativeReviewSLASchema = /* @__PURE__ */ (() => (z.object({}).passthrough().merge(z.object({
     clock: z.union([z.literal("elapsed"), z.literal("business")]).optional(),
     business_calendar_id: z.string().min(1).max(255).optional(),
-    response_max: z.string().optional(),
-    completion_max: z.string()
+    response_max: z.string().max(255).regex(new RegExp("^P(?!$)(\\d+Y)?(\\d+M)?(\\d+D)?(T(\\d+H)?(\\d+M)?(\\d+S)?)?$")).optional(),
+    completion_max: z.string().max(255).regex(new RegExp("^P(?!$)(\\d+Y)?(\\d+M)?(\\d+D)?(T(\\d+H)?(\\d+M)?(\\d+S)?)?$"))
 }).passthrough())))();
 
 export const MediaBuyChangeTermIDSchema = /* @__PURE__ */ (() => (z.string().regex(new RegExp("^[A-Za-z0-9_.:-]+$"))))();
@@ -1391,10 +1391,10 @@ export const PostalCountrySystemSchema = /* @__PURE__ */ (() => (z.union([z.obje
         country: z.literal("NL").optional(),
         system: z.union([z.literal("pc4"), z.literal("full"), z.literal("postal_code"), z.literal("custom")]).optional()
     }).passthrough(), z.object({
-        country: z.string().refine(country => !["US","GB","CA","DE","CH","AT","FR","AU","BR","IN","ZA","NL"].includes(country)).optional(),
+        country: z.string().regex(new RegExp("^[A-Z]{2}$")).refine(country => !["US","GB","CA","DE","CH","AT","FR","AU","BR","IN","ZA","NL"].includes(country)).optional(),
         system: z.union([z.literal("postal_code"), z.literal("custom")]).optional()
     }).passthrough()]).describe("Must also satisfy at least one of these alternatives.").and(z.object({
-    country: z.string(),
+    country: z.string().regex(new RegExp("^[A-Z]{2}$")),
     system: PostalCodeSystemSchema
 }).passthrough())))();
 
@@ -1726,7 +1726,7 @@ export const MacroDeclarationSchema = /* @__PURE__ */ (() => (z.object({}).passt
     dialect: MacroDialectFamilySchema,
     dialect_namespace: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
     dialect_revision: z.string().min(1).optional(),
-    dialect_semantic: z.string(),
+    dialect_semantic: z.string().min(1),
     mapping_status: MacroMappingStatusSchema,
     universal_semantic: UniversalMacroSchema.optional(),
     operation: MacroProcessingOperationSchema,
@@ -1820,8 +1820,8 @@ export const BrandReferenceSchema = /* @__PURE__ */ (() => (z.object({
     brand_kit_override: z.object({
         logo: ImageAssetSchema.optional(),
         colors: z.object({
-            primary: z.string().optional(),
-            secondary: z.string().optional(),
+            primary: z.string().regex(new RegExp("^#[0-9a-fA-F]{6}$")).optional(),
+            secondary: z.string().regex(new RegExp("^#[0-9a-fA-F]{6}$")).optional(),
             accent: z.string().regex(new RegExp("^#[0-9a-fA-F]{6}$")).optional()
         }).passthrough().optional(),
         fonts: z.object({
@@ -2920,7 +2920,7 @@ export const ErrorSchema = /* @__PURE__ */ (() => (z.object({
     message: z.string(),
     buyer_reason: z.object({
         code: z.string().min(1).max(64),
-        message: z.string()
+        message: z.string().min(1)
     }).passthrough().optional(),
     field: z.string().optional(),
     suggestion: z.string().optional(),
@@ -3048,7 +3048,7 @@ export const MacroResolutionResultSchema = /* @__PURE__ */ (() => (z.object({}).
     dialect: MacroDialectFamilySchema,
     dialect_namespace: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
     dialect_revision: z.string().min(1).optional(),
-    dialect_semantic: z.string(),
+    dialect_semantic: z.string().min(1),
     mapping_status: MacroMappingStatusSchema,
     universal_semantic: UniversalMacroSchema.optional(),
     operation: MacroProcessingOperationSchema,
@@ -4451,7 +4451,7 @@ export const CanonicalAudienceEvidenceSchema = /* @__PURE__ */ (() => (z.object(
     content_digest: z.string().regex(new RegExp("^sha256:[a-f0-9]{64}$")),
     audience: AudienceCharacteristicSchema,
     relationship: z.union([z.literal("composition"), z.literal("index"), z.literal("reach_estimate")]),
-    value: z.number(),
+    value: z.number().gte(0),
     unit: z.union([z.literal("fraction"), z.literal("ratio"), z.literal("count")]),
     baseline: z.object({
         system: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI"),
@@ -4478,7 +4478,7 @@ export const CanonicalAudienceEvidenceSchema = /* @__PURE__ */ (() => (z.object(
     content_digest: z.string().regex(new RegExp("^sha256:[a-f0-9]{64}$")),
     audience: AudienceCharacteristicSchema,
     relationship: z.union([z.literal("composition"), z.literal("index"), z.literal("reach_estimate")]),
-    value: z.number(),
+    value: z.number().gte(0),
     unit: z.union([z.literal("fraction"), z.literal("ratio"), z.literal("count")]),
     baseline: z.object({
         system: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI"),
@@ -4505,7 +4505,7 @@ export const CanonicalAudienceEvidenceSchema = /* @__PURE__ */ (() => (z.object(
     content_digest: z.string().regex(new RegExp("^sha256:[a-f0-9]{64}$")),
     audience: AudienceCharacteristicSchema,
     relationship: z.union([z.literal("composition"), z.literal("index"), z.literal("reach_estimate")]),
-    value: z.number(),
+    value: z.number().gte(0),
     unit: z.union([z.literal("fraction"), z.literal("ratio"), z.literal("count")]),
     baseline: z.object({
         system: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI"),
@@ -5333,7 +5333,7 @@ export const GetBrandIdentitySuccessSchema = /* @__PURE__ */ (() => (z.object({
     industries: z.array(z.string()).optional(),
     keller_type: z.union([z.literal("master"), z.literal("sub_brand"), z.literal("endorsed"), z.literal("independent")]).optional(),
     logos: z.array(z.object({
-        url: z.string(),
+        url: z.string().refine(adcpJsonSchemaUri, "Invalid URI"),
         orientation: z.union([z.literal("square"), z.literal("horizontal"), z.literal("vertical"), z.literal("stacked")]).optional(),
         background: z.union([z.literal("dark-bg"), z.literal("light-bg"), z.literal("transparent-bg")]).optional(),
         variant: z.union([z.literal("primary"), z.literal("secondary"), z.literal("icon"), z.literal("wordmark"), z.literal("full-lockup")]).optional(),
@@ -5400,7 +5400,7 @@ export const GetBrandIdentitySuccessSchema = /* @__PURE__ */ (() => (z.object({
     assets: z.array(z.object({
         asset_id: z.string(),
         asset_type: AssetContentTypeSchema,
-        url: z.string(),
+        url: z.string().refine(adcpJsonSchemaUri, "Invalid URI"),
         tags: z.array(z.string()).optional(),
         name: z.string().optional(),
         description: z.string().optional(),
@@ -5974,7 +5974,7 @@ export const AccountChangeSchema = /* @__PURE__ */ (() => (z.object({}).passthro
     occurred_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     batch_id: z.string().min(1).max(255).regex(new RegExp("^[A-Za-z0-9_.:-]{1,255}$")).optional(),
     resource: z.object({
-        type: z.string(),
+        type: z.string().min(1).max(100).regex(new RegExp("^[a-z][a-z0-9_.-]{0,99}$")),
         account_id: z.string().min(1).max(255),
         resource_id: z.string().min(1).max(255),
         parent_ids: z.record(z.string(), z.string()).optional()
@@ -6576,7 +6576,7 @@ export const CatchmentSchema = /* @__PURE__ */ (() => (z.object({
     }).passthrough().optional(),
     transport_mode: TransportModeSchema.optional(),
     radius: z.object({
-        value: z.number(),
+        value: z.number().gt(0),
         unit: DistanceUnitSchema
     }).passthrough().optional(),
     geometry: z.object({
@@ -6598,7 +6598,7 @@ export const CatchmentSchema = /* @__PURE__ */ (() => (z.object({
         label: z.string().optional(),
         transport_mode: TransportModeSchema.optional(),
         radius: z.object({
-            value: z.number(),
+            value: z.number().gt(0),
             unit: DistanceUnitSchema
         }).passthrough(),
         ext: ExtensionObjectSchema.optional()
@@ -7537,13 +7537,13 @@ export const ReportingSubscriptionSchema = /* @__PURE__ */ (() => (z.object({}).
     replace_account_configs: z.boolean().optional(),
     destination: z.object({
         destination_id: z.string().min(1).max(64).regex(new RegExp("^[A-Za-z0-9_.:-]{1,64}$")),
-        path_template: z.string().optional()
+        path_template: z.string().min(1).max(512).regex(new RegExp("^(?!/)(?!(?:.*/)?\\.{1,2}(?:/|$))[A-Za-z0-9_.=/{}-]+$")).optional()
     }).passthrough().optional(),
     destination_overrides: nonemptyArray(z.object({
         account_ids: nonemptyArray(z.string()).max(1000).optional(),
         operator_domains: nonemptyArray(z.string()).max(64).optional(),
         destination_id: z.string().min(1).max(64).regex(new RegExp("^[A-Za-z0-9_.:-]{1,64}$")),
-        path_template: z.string().optional()
+        path_template: z.string().min(1).max(512).regex(new RegExp("^(?!/)(?!(?:.*/)?\\.{1,2}(?:/|$))[A-Za-z0-9_.=/{}-]+$")).optional()
     }).passthrough()).max(64).optional()
 }).passthrough())))();
 
@@ -7879,7 +7879,7 @@ export const ReportingConsumerStatusSchema = /* @__PURE__ */ (() => ((() => {
       })()))();
 
 export const ReportingScheduleOfferingSchema = /* @__PURE__ */ (() => (z.object({}).passthrough().merge(z.object({}).passthrough()).merge(z.object({
-    period_duration: z.string(),
+    period_duration: z.string().max(64).regex(new RegExp("^P(?=.*[1-9])(?=\\d|T)(?:\\d+Y)?(?:\\d+M)?(?:\\d+D)?(?:T(?=\\d)(?:\\d+H)?(?:\\d+M)?(?:\\d+S)?)?$")),
     alignment: ReportingScheduleAlignmentSchema,
     period_anchor_policy: z.union([z.literal("fixed"), z.literal("configurable")]).optional(),
     period_timezone_policy: z.union([z.literal("fixed"), z.literal("account_resolved")]).optional(),
@@ -7966,7 +7966,7 @@ export const ReportingReliabilityStatisticsSchema = /* @__PURE__ */ (() => (z.ob
     obligations_due: z.number().int().gte(1),
     obligations_on_time: z.number().int().gte(0),
     official_revisions_published: z.number().int().gte(0),
-    official_revisions_adjusted: z.number(),
+    official_revisions_adjusted: z.number().int().gte(0),
     publication_latency_seconds: LatencyPercentilesSchema,
     adjustment_latency_seconds: LatencyPercentilesSchema.optional(),
     adjustment_magnitude: z.array(z.object({
@@ -8090,7 +8090,7 @@ export const ReportingVerificationSchema = /* @__PURE__ */ (() => (z.object({}).
 }).passthrough())))();
 
 export const ReportingScheduleSchema = /* @__PURE__ */ (() => (z.object({}).passthrough().merge(z.object({}).passthrough()).merge(z.object({
-    period_duration: z.string(),
+    period_duration: z.string().max(64).regex(new RegExp("^P(?=.*[1-9])(?=\\d|T)(?:\\d+Y)?(?:\\d+M)?(?:\\d+D)?(?:T(?=\\d)(?:\\d+H)?(?:\\d+M)?(?:\\d+S)?)?$")),
     alignment: ReportingScheduleAlignmentSchema,
     period_anchor: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     period_timezone: z.string().min(1).max(255).optional(),
@@ -8259,7 +8259,7 @@ export const ReportingRevisionSchema = /* @__PURE__ */ (() => (z.object({}).pass
     finality_policy_id: z.string().min(1).max(255).regex(new RegExp("^[A-Za-z0-9_.:-]{1,255}$")).optional(),
     finalized_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
     observed_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time"),
-    data_through: z.string().nullable(),
+    data_through: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").nullable(),
     data_through_precision: z.union([z.literal("exact"), z.literal("lower_bound"), z.literal("unknown")]),
     supersedes_reporting_revision_id: z.string().min(1).max(255).regex(new RegExp("^[A-Za-z0-9_.:-]{1,255}$")).optional(),
     row_count: z.number().int().gte(0),
@@ -8288,7 +8288,7 @@ export const ReportingStatusChangedWebhookSchema = /* @__PURE__ */ (() => (z.obj
 export const ReportingSubscriptionExclusionReasonSchema = /* @__PURE__ */ (() => (z.union([z.literal("offering_unsupported"), z.literal("capacity"), z.literal("overridden"), z.literal("excluded_by_buyer"), z.literal("action_required")])))();
 
 export const ReportingSubscriptionCoverageSchema = /* @__PURE__ */ (() => (z.object({}).passthrough().merge(z.object({
-    subscription_id: z.string(),
+    subscription_id: z.string().min(1).max(64).regex(new RegExp("^[A-Za-z0-9_.:-]{1,64}$")),
     subscription_version: z.number().int().gte(1),
     status: z.union([z.literal("active"), z.literal("excluded"), z.literal("action_required"), z.literal("inactive")]),
     deactivated_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
@@ -8854,7 +8854,7 @@ export const ValidateInputResultSchema = /* @__PURE__ */ (() => (z.object({}).pa
     }).passthrough()).optional(),
     warnings: z.array(z.object({
         rule: z.string(),
-        field: z.string(),
+        field: z.string().max(500),
         expected: z.unknown().optional(),
         predicted: z.unknown().optional()
     }).passthrough()).optional(),
@@ -9943,7 +9943,7 @@ export const AudienceEvidenceSchema: z.ZodType = /* @__PURE__ */ (() => (z.objec
     content_digest: z.string().regex(new RegExp("^sha256:[a-f0-9]{64}$")),
     audience: AudienceCharacteristicSchema,
     relationship: z.union([z.literal("composition"), z.literal("index"), z.literal("reach_estimate")]),
-    value: z.number(),
+    value: z.number().gte(0),
     unit: z.union([z.literal("fraction"), z.literal("ratio"), z.literal("count")]),
     baseline: z.object({
         system: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI"),
@@ -9976,7 +9976,7 @@ export const AudienceEvidenceSchema: z.ZodType = /* @__PURE__ */ (() => (z.objec
     content_digest: z.string().regex(new RegExp("^sha256:[a-f0-9]{64}$")),
     audience: AudienceCharacteristicSchema,
     relationship: z.union([z.literal("composition"), z.literal("index"), z.literal("reach_estimate")]),
-    value: z.number(),
+    value: z.number().gte(0),
     unit: z.union([z.literal("fraction"), z.literal("ratio"), z.literal("count")]),
     baseline: z.object({
         system: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI"),
@@ -10111,26 +10111,26 @@ export const PlacementForecastDimensionSchema = /* @__PURE__ */ (() => (z.object
 
 export const FrequencyCapIntervalConstraintsSchema = /* @__PURE__ */ (() => (z.object({
     unit: FrequencyCapDurationUnitSchema,
-    minimum_interval: z.number().optional(),
-    maximum_interval: z.number().optional(),
+    minimum_interval: z.number().int().gte(1).optional(),
+    maximum_interval: z.number().int().gte(1).optional(),
     allowed_intervals: nonemptyArray(z.number()).optional(),
     ext: ExtensionObjectSchema.optional()
 }).passthrough().and(z.union([z.object({}).passthrough(), z.object({}).passthrough()]).describe("Must also satisfy at least one of these alternatives.")).and(z.object({
     unit: FrequencyCapDurationUnitSchema,
-    minimum_interval: z.number().optional(),
-    maximum_interval: z.number().optional(),
+    minimum_interval: z.number().int().gte(1).optional(),
+    maximum_interval: z.number().int().gte(1).optional(),
     allowed_intervals: nonemptyArray(z.number()).optional(),
     ext: ExtensionObjectSchema.optional()
 }).passthrough()).and(z.union([z.object({}).passthrough(), z.object({}).passthrough()]).describe("Must also satisfy at least one of these alternatives.")).and(z.object({
     unit: FrequencyCapDurationUnitSchema,
-    minimum_interval: z.number().optional(),
-    maximum_interval: z.number().optional(),
+    minimum_interval: z.number().int().gte(1).optional(),
+    maximum_interval: z.number().int().gte(1).optional(),
     allowed_intervals: nonemptyArray(z.number()).optional(),
     ext: ExtensionObjectSchema.optional()
 }).passthrough()).and(z.union([z.object({}).passthrough(), z.object({}).passthrough()]).describe("Must also satisfy at least one of these alternatives.")).and(z.object({
     unit: FrequencyCapDurationUnitSchema,
-    minimum_interval: z.number().optional(),
-    maximum_interval: z.number().optional(),
+    minimum_interval: z.number().int().gte(1).optional(),
+    maximum_interval: z.number().int().gte(1).optional(),
     allowed_intervals: nonemptyArray(z.number()).optional(),
     ext: ExtensionObjectSchema.optional()
 }).passthrough()).and(z.union([z.object({}).passthrough(), z.object({}).passthrough()]).describe("Must also satisfy at least one of these alternatives."))))();
@@ -10937,17 +10937,17 @@ export const ReportingObligationSchema = /* @__PURE__ */ (() => (z.object({}).pa
     reconciliation_status: z.union([z.literal("not_required"), z.literal("pending"), z.literal("accepted"), z.literal("rejected")]),
     health: ReportingHealthSchema,
     production_status: z.union([z.literal("not_due"), z.literal("pending"), z.literal("published"), z.literal("failed")]),
-    revision_count: z.number(),
-    consumer_status_count: z.number().optional(),
+    revision_count: z.number().int().gte(0),
+    consumer_status_count: z.number().int().gte(0).optional(),
     current_consumer_status_id: z.string().min(16).max(255).regex(new RegExp("^[A-Za-z0-9_.:-]{16,255}$")).optional(),
     adjustment_count: z.number().int().gte(0).optional(),
-    materialization_count: z.number().optional(),
-    successful_materialization_count: z.number().optional(),
-    receipt_count: z.number().optional(),
-    accepted_receipt_count: z.number().optional(),
+    materialization_count: z.number().int().gte(0).optional(),
+    successful_materialization_count: z.number().int().gte(0).optional(),
+    receipt_count: z.number().int().gte(0).optional(),
+    accepted_receipt_count: z.number().int().gte(0).optional(),
     adjustment_receipt_count: z.number().int().gte(0).optional(),
     accepted_adjustment_receipt_count: z.number().int().gte(0).optional(),
-    pending_adjustment_count: z.number().optional(),
+    pending_adjustment_count: z.number().int().gte(0).optional(),
     issues: z.array(ReportingStatusIssueSchema).max(100),
     resource_retained_until: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional()
 }).passthrough())))();
@@ -12376,7 +12376,7 @@ export const PolicyEntrySchema = /* @__PURE__ */ (() => (z.object({
     source_name: z.string().optional(),
     issuer: z.object({
         domain: z.string().regex(new RegExp("^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$")),
-        name: z.string().optional()
+        name: z.string().min(1).optional()
     }).passthrough().optional(),
     acceptance_profile: AcceptancePolicyProfileSchema.optional(),
     policy: z.string().max(5000),
@@ -12898,7 +12898,7 @@ export const ReportPlanAdjustmentRequestSchema = /* @__PURE__ */ (() => (z.objec
     seller_adjustment_id: z.string().min(1).max(255).optional(),
     adjustment_type: z.union([z.literal("decommitment"), z.literal("refund"), z.literal("credit"), z.literal("makegood")]).optional(),
     amount: z.object({
-        amount: z.number(),
+        amount: z.number().gt(0),
         currency: z.string().regex(/^[A-Z]{3}$/)
     }).passthrough().optional(),
     reason: z.string().min(1).max(1000).optional(),
@@ -12932,7 +12932,7 @@ export const ReportPlanAdjustmentResponseSchema = /* @__PURE__ */ (() => (z.obje
     adjustment_state: z.union([z.literal("reported"), z.literal("verified"), z.literal("disputed")]),
     adjustment_type: z.union([z.literal("decommitment"), z.literal("refund"), z.literal("credit"), z.literal("makegood")]),
     amount: z.object({
-        amount: z.number(),
+        amount: z.number().gt(0),
         currency: z.string().regex(/^[A-Z]{3}$/)
     }).passthrough(),
     headroom_restored: z.number().min(0),
@@ -13077,7 +13077,7 @@ export const GetPlanAuditLogsResponseSchema = /* @__PURE__ */ (() => (z.object({
             seller_adjustment_id: z.string().max(255).optional(),
             adjustment_type: z.union([z.literal("decommitment"), z.literal("refund"), z.literal("credit"), z.literal("makegood")]).optional(),
             amount: z.object({
-                amount: z.number(),
+                amount: z.number().gt(0),
                 currency: z.string().regex(/^[A-Z]{3}$/)
             }).passthrough().optional(),
             headroom_restored: z.number().min(0).optional(),
@@ -15466,7 +15466,7 @@ export const ProductSchema: ProductSchemaObject<ProductSchemaShape> & z.ZodType<
     audience_activation: z.object({
         methods: nonemptyArray(AudienceActivationMethodSchema).max(32),
         preferred_method: AudienceActivationMethodSchema.optional(),
-        notes: z.string().optional()
+        notes: z.string().max(2000).optional()
     }).passthrough().optional(),
     material_submission: z.object({
         url: z.string().regex(new RegExp("^https://")).refine(adcpJsonSchemaUri, "Invalid URI").optional(),
@@ -16714,8 +16714,8 @@ export const FormatSchema: z.ZodObject<{ [K in keyof Format]-?: undefined extend
     renders: z.array(z.union([z.object({
             role: z.string(),
             dimensions: z.object({
-                width: z.number().optional(),
-                height: z.number().optional(),
+                width: z.number().gt(0).optional(),
+                height: z.number().gt(0).optional(),
                 min_width: z.number().gt(0).optional(),
                 min_height: z.number().gt(0).optional(),
                 max_width: z.number().gt(0).optional(),
@@ -20087,7 +20087,7 @@ export const AccountSchema = /* @__PURE__ */ (() => (z.object({
         currency: z.string().regex(new RegExp("^[A-Z]{3}$"))
     }).passthrough().optional(),
     setup: z.object({
-        url: z.string().optional(),
+        url: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
         message: z.string(),
         expires_at: z.string().refine(adcpJsonSchemaDateTime, "Invalid date-time").optional(),
         waiting_on: PendingActionPartySchema.optional(),
@@ -21572,8 +21572,8 @@ export const GetAdCPCapabilitiesResponseSchema: z.ZodObject<{ [K in keyof GetAdC
         per_principal_key_isolation: z.boolean().optional(),
         key_origins: z.object({
             governance_signing: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
-            request_signing: z.string().optional(),
-            webhook_signing: z.string().optional(),
+            request_signing: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
+            webhook_signing: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional(),
             tmp_signing: z.string().refine(adcpJsonSchemaUri, "Invalid URI").optional()
         }).passthrough().optional(),
         compromise_notification: z.object({

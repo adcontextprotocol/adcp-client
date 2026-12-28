@@ -56,8 +56,13 @@ import {
   type ValidationHookConfig,
   type ValidationMode,
 } from '../validation/client-hooks';
-import { formatIssues } from '../validation/schema-validator';
-import { hasSchemaBundle, withServedValidationVersion } from '../validation/schema-loader';
+import { formatIssues, validateRequest, type ValidationOutcome } from '../validation/schema-validator';
+import {
+  getToolSchemaDocument,
+  getValidator,
+  hasSchemaBundle,
+  withServedValidationVersion,
+} from '../validation/schema-loader';
 import {
   ADCP_FINAL_MINOR_BY_MAJOR,
   ADCP_MAJOR_VERSION,
@@ -1387,6 +1392,45 @@ export class TaskExecutor {
       toVersion: this.config.adcpVersion ?? ADCP_VERSION,
       forValidation: true,
     }).params;
+  }
+
+  /**
+   * What the client's own release says about a request, or `undefined` when
+   * that release publishes no request schema for the task or its schemas can't
+   * be used here: a bundled app may lack the files, and a runtime that forbids
+   * `eval` can't compile them. The SDK's generated types describe only
+   * {@link ADCP_VERSION}, so for a client pinned to an older release this, not
+   * they, decides whether a request is valid.
+   */
+  releaseVerdict(taskName: string, params: unknown): ValidationOutcome | undefined {
+    const { adcpVersion } = this.config;
+    const request = this.requestInTypedShape(taskName, params);
+    try {
+      if (!getValidator(taskName, 'request', adcpVersion)) return undefined;
+      return validateRequest(taskName, request, adcpVersion);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The members of a request, at any depth, that the client's own release does
+   * not define, as paths such as `packages[0].bidding`, or `undefined` when its
+   * schema can't tell. A member that only some variants of a union define counts
+   * as defined, unless a `const` shows that the request uses another variant.
+   */
+  membersUndefinedInRelease(taskName: string, params: unknown): ReadonlySet<string> | undefined {
+    const { adcpVersion } = this.config;
+    const request = this.requestInTypedShape(taskName, params);
+    try {
+      const { projectToDeclaredMembers } =
+        require('../adapters/version/schema-projection') as typeof import('../adapters/version/schema-projection');
+      const id = getToolSchemaDocument(taskName, 'request', adcpVersion)?.schema.$id;
+      const schemaRef = String(id).replace(/^.*?\/schemas\/[^/]+\//, '');
+      return new Set(projectToDeclaredMembers(schemaRef, request, adcpVersion).dropped.map(({ path }) => path));
+    } catch {
+      return undefined;
+    }
   }
 
   /**

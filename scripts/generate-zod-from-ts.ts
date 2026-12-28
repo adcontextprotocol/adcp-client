@@ -3702,6 +3702,38 @@ function postProcessCanonicalSharedConstraints(content: string): string {
   return content;
 }
 
+/** Zod calls that hold other schemas, and what each adds to the path of what it holds. */
+const ZOD_CHILD_PATH: Readonly<Record<string, string>> = {
+  object: '',
+  extend: '',
+  merge: '',
+  and: '',
+  or: '',
+  union: '',
+  intersection: '',
+  array: '/[]',
+  nonemptyArray: '/[]',
+  record: '/*',
+  catchall: '/*',
+};
+
+/** The call a Zod method chain starts from: `string` for `z.string().min(1).optional()`. */
+function zodBase(expression: ts.Expression): { method?: string; call?: ts.CallExpression } {
+  let node = expression;
+  while (ts.isCallExpression(node) || ts.isPropertyAccessExpression(node) || ts.isParenthesizedExpression(node)) {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === 'z'
+    ) {
+      return { method: node.expression.name.text, call: node };
+    }
+    node = node.expression;
+  }
+  return {};
+}
+
 type CanonicalPrimitiveConstraints = {
   integer?: true;
   minimum?: number;
@@ -3726,11 +3758,12 @@ type CanonicalPrimitiveConstraints = {
  * document's block. Array cardinality is reconciled separately by
  * `postProcessArrayMaxItems`.
  *
- * Constraints are applied by property name only when every occurrence of that
- * name inside the canonical document has the same constraint set. Ambiguous
- * nested names are deliberately left alone rather than applying a constraint
- * in the wrong context. Defaults are not materialized, and array cardinality
- * is handled by the dedicated source-aware pass.
+ * Constraints are applied by property name when every occurrence of that name
+ * inside the canonical document has the same constraint set, and by the path of
+ * the property when the document uses the name for more than one thing. A path
+ * whose union arms disagree is left alone rather than given a constraint one arm
+ * doesn't have. Defaults are not materialized, and array cardinality is handled
+ * by the dedicated source-aware pass.
  */
 export function postProcessCanonicalPrimitiveConstraints(content: string): string {
   const cacheRoot = path.join(__dirname, '../schemas/cache/latest');
@@ -3867,6 +3900,132 @@ export function postProcessCanonicalPrimitiveConstraints(content: string): strin
     return result;
   };
 
+  /**
+   * The constraints of every property called one of `names`, by its path from
+   * the root of `schema`: `/colors/primary`, with `[]` for a list item and `*`
+   * for a key the schema doesn't name.
+   *
+   * What the schema always declares at a path holds, whatever a conditional or
+   * a union arm adds there. A path declared only in arms is left out when they
+   * disagree, and so is one on which two copies of a titled schema disagree.
+   */
+  const constraintsByPath = (
+    schema: unknown,
+    names: ReadonlySet<string>
+  ): Map<string, CanonicalPrimitiveConstraints> => {
+    const agreed = new Map<string, CanonicalPrimitiveConstraints | null>();
+    const agree = (
+      into: Map<string, CanonicalPrimitiveConstraints | null>,
+      path: string,
+      constraints: CanonicalPrimitiveConstraints | null
+    ): void => {
+      const known = into.get(path);
+      into.set(path, known === undefined || isDeepStrictEqual(known, constraints) ? constraints : null);
+    };
+    for (const copy of Array.isArray(schema) ? schema : [schema]) {
+      const always = new Map<string, CanonicalPrimitiveConstraints>();
+      const inArms = new Map<string, CanonicalPrimitiveConstraints | null>();
+      const visit = (value: unknown, at: string, inArm: boolean, open: readonly string[]): void => {
+        if (Array.isArray(value)) {
+          for (const member of value) visit(member, at, inArm, open);
+          return;
+        }
+        if (!value || typeof value !== 'object') return;
+        const node = value as Record<string, unknown>;
+        // The TypeScript hop writes out a document's own definitions where they are used.
+        const local = typeof node.$ref === 'string' ? /^#\/(\$defs|definitions)\/([^/]+)$/.exec(node.$ref) : null;
+        if (local && !open.includes(node.$ref as string)) {
+          const definitions = (copy as Record<string, Record<string, unknown> | undefined>)[local[1]!];
+          visit(definitions?.[local[2]!], at, inArm, [...open, node.$ref as string]);
+        }
+        for (const [name, property] of Object.entries((node.properties ?? {}) as Record<string, unknown>)) {
+          if (!property || typeof property !== 'object' || Array.isArray(property)) continue;
+          const path = `${at}/${name}`;
+          if (names.has(name)) {
+            const constraints = constraintsFor(primitive(property as Record<string, unknown>)!);
+            if (inArm) agree(inArms, path, constraints);
+            else always.set(path, { ...always.get(path), ...constraints });
+          }
+          visit(property, path, inArm, open);
+        }
+        visit(node.items, `${at}/[]`, inArm, open);
+        visit(node.additionalProperties, `${at}/*`, inArm, open);
+        visit(Object.values((node.patternProperties ?? {}) as Record<string, unknown>), `${at}/*`, inArm, open);
+        visit(node.allOf, at, inArm, open);
+        for (const keyword of ['anyOf', 'oneOf', 'then', 'else']) visit(node[keyword], at, true, open);
+      };
+      visit(copy, '', false, []);
+      for (const path of new Set([...always.keys(), ...inArms.keys()])) {
+        agree(agreed, path, always.get(path) ?? inArms.get(path) ?? null);
+      }
+    }
+    return new Map([...agreed].filter((entry): entry is [string, CanonicalPrimitiveConstraints] => entry[1] !== null));
+  };
+
+  /** Apply `byPath` to the properties called one of `names` in one generated schema. */
+  const constrainPropertiesByPath = (
+    block: string,
+    names: ReadonlySet<string>,
+    byPath: ReadonlyMap<string, CanonicalPrimitiveConstraints>
+  ): string => {
+    const source = ts.createSourceFile('block.ts', block, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    const edits: Array<{ start: number; end: number; text: string }> = [];
+    const constrain = (value: ts.Expression, constraints: CanonicalPrimitiveConstraints): void => {
+      const { method, call } = zodBase(value);
+      if (method === 'union') {
+        // `type: ['string', 'null']` and a number with named values are unions of one constrained type.
+        const members = call?.arguments[0];
+        if (members && ts.isArrayLiteralExpression(members)) {
+          for (const member of members.elements) constrain(member, constraints);
+        }
+        return;
+      }
+      if (method !== 'string' && method !== 'number') return;
+      const text = value.getText(source);
+      const constrained = constrainExpression(text, constraints);
+      if (constrained !== text) edits.push({ start: value.getStart(source), end: value.getEnd(), text: constrained });
+    };
+    const visit = (expression: ts.Expression, at: string): void => {
+      for (let node: ts.Expression = expression; ; ) {
+        if (ts.isParenthesizedExpression(node)) node = node.expression;
+        else if (ts.isCallExpression(node)) {
+          const callee = node.expression;
+          const method = ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.getText(source);
+          const child = ZOD_CHILD_PATH[method];
+          if (child !== undefined) {
+            const members = method === 'record' ? node.arguments.slice(1) : node.arguments.slice(0, 1);
+            for (const member of members) {
+              if (ts.isArrayLiteralExpression(member)) member.elements.forEach(element => visit(element, at + child));
+              else if (!ts.isObjectLiteralExpression(member)) visit(member, at + child);
+              else {
+                for (const property of member.properties) {
+                  if (!ts.isPropertyAssignment(property)) continue;
+                  const name = propertyNameText(property.name);
+                  if (name === undefined) continue;
+                  const path = `${at}/${name}`;
+                  const constraints = names.has(name) ? byPath.get(path) : undefined;
+                  if (constraints) constrain(property.initializer, constraints);
+                  visit(property.initializer, path);
+                }
+              }
+            }
+          }
+          if (!ts.isPropertyAccessExpression(callee)) return;
+          node = callee.expression;
+        } else if (ts.isPropertyAccessExpression(node)) node = node.expression;
+        else return;
+      }
+    };
+    for (const statement of source.statements) {
+      if (!ts.isVariableStatement(statement)) continue;
+      for (const { initializer } of statement.declarationList.declarations) if (initializer) visit(initializer, '');
+    }
+    for (const { start, end, text } of edits.sort((left, right) => right.start - left.start)) {
+      block = block.slice(0, start) + text + block.slice(end);
+    }
+    return block;
+  };
+
   const generatedSchemaNames = new Set([...content.matchAll(/^export const (\w+)Schema\b/gm)].map(match => match[1]));
   const generatedSchemaName = (schema: Record<string, unknown>): string | undefined => {
     const rawSchemaName = typeof schema.title === 'string' ? schema.title.replace(/[^A-Za-z0-9]/g, '') : '';
@@ -3959,9 +4118,19 @@ export function postProcessCanonicalPrimitiveConstraints(content: string): strin
       });
     };
 
+    const reusedNames = new Set<string>();
     for (const [propertyName, bySignature] of occurrences) {
-      if (bySignature.size !== 1) continue;
-      constrainProperty(propertyName, bySignature.values().next().value as CanonicalPrimitiveConstraints);
+      if (bySignature.size === 1) {
+        constrainProperty(propertyName, bySignature.values().next().value as CanonicalPrimitiveConstraints);
+      } else {
+        reusedNames.add(propertyName);
+      }
+    }
+    // A name alone does not say which constraints apply when the schema declares
+    // it in several places with different ones: `colors.primary` is a hex string
+    // and `fonts.primary` a font. Those properties are matched by their path.
+    if (reusedNames.size > 0) {
+      block = constrainPropertiesByPath(block, reusedNames, constraintsByPath(schema, reusedNames));
     }
     // allOf/$ref inheritance disappears in the JSON Schema -> TypeScript
     // intermediary. Restore only the fields from the exact canonical envelope

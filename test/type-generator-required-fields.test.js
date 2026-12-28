@@ -166,6 +166,59 @@ writeFileSync(__OUTPUT__, JSON.stringify({ once, twice }));
   assert.match(result.once, /governance_context: z\.string\(\)\.min\(1\)\.max\(4096\)\.regex\(new RegExp/);
 });
 
+test('canonical primitive reconciliation matches a property name used twice in one schema by its path', () => {
+  const result = runGeneratorHarness(`
+import { writeFileSync } from 'node:fs';
+import { postProcessCanonicalPrimitiveConstraints } from __ZOD_GENERATOR__;
+
+const input = \`export const BrandReferenceSchema = z.object({
+    domain: z.string(),
+    brand_kit_override: z.object({
+        colors: z.object({
+            primary: z.string().optional(),
+            secondary: z.string().optional(),
+            accent: z.string().optional()
+        }).passthrough().optional(),
+        fonts: z.object({
+            primary: z.union([z.string(), z.object({
+                    family: z.string()
+                }).passthrough()]).optional()
+        }).passthrough().optional()
+    }).passthrough().optional()
+}).passthrough();
+
+export const ReportingRevisionSchema = z.object({
+    data_through: z.string().nullable()
+}).passthrough();
+
+export const ReportingObligationSchema = z.object({
+    revision_count: z.number()
+}).passthrough();
+
+export const TargetingModificationSchema = z.union([z.object({
+        path: z.string()
+    }).passthrough()]);
+\`;
+const once = postProcessCanonicalPrimitiveConstraints(input);
+const twice = postProcessCanonicalPrimitiveConstraints(once);
+writeFileSync(__OUTPUT__, JSON.stringify({ once, twice }));
+`);
+
+  assert.equal(result.twice, result.once, 'path reconciliation is idempotent');
+  const [colors, fonts] = result.once.split('fonts:');
+  for (const role of ['primary', 'secondary', 'accent']) {
+    assert.ok(colors.includes(`${role}: z.string().regex(new RegExp("^#[0-9a-fA-F]{6}$")).optional()`), role);
+  }
+  assert.match(fonts, /primary: z\.union\(\[z\.string\(\), z\.object/, 'a font keeps its own contract');
+  assert.match(result.once, /data_through: z\.string\(\)\.refine\(adcpJsonSchemaDateTime, "[^"]+"\)\.nullable\(\)/);
+  assert.match(
+    result.once,
+    /revision_count: z\.number\(\)\.int\(\)\.gte\(0\)/,
+    'a conditional does not erase the bound'
+  );
+  assert.match(result.once, /path: z\.string\(\)\n/, 'union arms that disagree leave the property alone');
+});
+
 test('issue #2674 array fields match their relaxed public Zod types', () => {
   const result = runGeneratorHarness(`
 import { writeFileSync } from 'node:fs';

@@ -5,6 +5,7 @@ import {
   type ReportingFacadeClient,
   type SyncPrincipalGuardOptions,
 } from '../principal/reporting-facade';
+import type { core } from 'zod';
 import type * as ToolTypes from '../types/tools.generated';
 import type * as CoreTypes from '../types/core.generated';
 import { shouldReuseMCPConnection, withMCPConnectionPolicy } from '../protocols/mcp-connection-policy';
@@ -18,6 +19,7 @@ import {
   withIdentity33SchemaScope,
   bindIdentity33SchemaScope,
 } from '../validation/schema-loader';
+import { buildRequestValidationError } from '../validation/schema-errors';
 function loadWebBotAuth(): typeof import('../signing/web-bot-auth') {
   return require('../signing/web-bot-auth') as typeof import('../signing/web-bot-auth');
 }
@@ -1458,6 +1460,61 @@ function zodPathToPointer(path: readonly PropertyKey[]): string {
   return '/' + path.map(segment => String(segment).replace(/~/g, '~0').replace(/\//g, '~1')).join('/');
 }
 
+/**
+ * Whether two JSON Pointers name the same place, or one a place inside the
+ * other. The root matches only itself: a schema reports it alongside the field
+ * at fault, so it would match every field.
+ */
+function pointersOverlap(left: string, right: string): boolean {
+  if (left === '/' || right === '/') return left === right;
+  const [outer, inner] = [left, right].map(pointer => pointer.replace(/\/*$/, '/')).sort((a, b) => a.length - b.length);
+  return inner!.startsWith(outer!);
+}
+
+/** A Zod issue path as `packages[0].bidding`, the form {@link TaskExecutor.membersUndefinedInRelease} uses. */
+function zodPathToMember(path: readonly PropertyKey[]): string {
+  return path.map(step => (typeof step === 'number' ? `[${step}]` : `.${String(step)}`)).join('');
+}
+
+/**
+ * The fields the generated schema refuses that the client's release does not
+ * define, given the members of the request that release leaves undefined.
+ * `certain` is false when each of them is only a possible cause: a union lists
+ * what every variant objects to, a rule across fields names the object that
+ * breaks it, and `undefinedMembers` is unknown when the schema can't be read.
+ */
+function refusedUndefinedFields(
+  issues: readonly core.$ZodIssue[],
+  undefinedMembers: ReadonlySet<string> | undefined
+): { fields: string[]; certain: boolean } {
+  if (!undefinedMembers) return { fields: [...new Set(issues.map(it => zodPathToPointer(it.path)))], certain: false };
+  const undefinedPaths = [...undefinedMembers].map(member => ({
+    member: `.${member}`,
+    pointer: `/${member.replace(/\[(\d+)\]/g, '.$1').replace(/\./g, '/')}`,
+  }));
+  const within = (inner: string, outer: string) =>
+    inner === outer || inner.startsWith(`${outer}.`) || inner.startsWith(`${outer}[`);
+  const fields = new Set<string>();
+  let certain = false;
+  const visit = (issue: core.$ZodIssue, at: readonly PropertyKey[], variant: boolean): void => {
+    const path = [...at, ...issue.path];
+    const places = issue.code === 'unrecognized_keys' ? issue.keys.map(key => [...path, key]) : [path];
+    for (const place of places) {
+      const member = zodPathToMember(place);
+      if (undefinedPaths.some(it => within(member, it.member))) {
+        fields.add(zodPathToPointer(place));
+        certain ||= !variant;
+      } else if (issue.code === 'invalid_union' && issue.errors.length > 0) {
+        for (const nested of issue.errors.flat()) visit(nested, place, true);
+      } else if (issue.code === 'custom' || issue.code === 'invalid_union') {
+        for (const it of undefinedPaths) if (within(it.member, member)) fields.add(it.pointer);
+      }
+    }
+  };
+  for (const issue of issues) visit(issue, [], false);
+  return { fields: [...fields], certain };
+}
+
 function assertNoPrincipalIdentityInput(taskType: string, params: unknown): void {
   if (
     (taskType !== 'get_principal' && taskType !== 'sync_principal') ||
@@ -2755,6 +2812,8 @@ export class SingleAgentClient {
   private readonly previewCreativeHandlersByTask = new Map<string, 'canonical' | 'legacy'>();
   private readonly canonicalLegacyRoutes = new Map<string, CanonicalLegacyRoute>();
   private readonly resolvedAdcpVersion!: string;
+  /** The warnings that {@link warnAboutUncheckedFields} gives only once. */
+  private readonly uncertainFieldWarnings = new Set<string>();
   private readonly webhookRegistrationStore!: WebhookRegistrationStore;
   private readonly webhookReplayStore!: ReplayStore;
   private readonly webhookRevocationStore!: RevocationStore;
@@ -14341,16 +14400,60 @@ export class SingleAgentClient {
 
     const result = schema.safeParse(this.executor.requestInTypedShape(taskType, params));
     if (!result.success) {
-      const issues = result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
+      // The generated schemas describe the SDK's newest release only: 4.0 takes
+      // `status_filter` as a list, 3.3 as a single value too. A request the
+      // client's own release accepts goes out as written, and a refusal names
+      // what that release objects to.
+      const verdict = this.executor.releaseVerdict(taskType, params);
+      if (verdict?.valid) {
+        this.warnAboutUncheckedFields(taskType, params, result.error.issues);
+        return;
+      }
+      const refused = result.error.issues.filter(
+        issue =>
+          !verdict || verdict.issues.some(({ pointer }) => pointersOverlap(pointer, zodPathToPointer(issue.path)))
+      );
+      const pinnedToOlderRelease =
+        toReleasePrecisionVersion(this.resolvedAdcpVersion) !== toReleasePrecisionVersion(ADCP_VERSION);
+      if (verdict && (pinnedToOlderRelease || refused.length === 0)) {
+        throw buildRequestValidationError(taskType, verdict.issues);
+      }
+
+      const issues = refused.map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
       // Typed so callers can tell a local refusal from an agent failure
       // without matching this message, which is kept verbatim for those that do.
       throw new RequestValidationError(
         taskType,
-        result.error.issues.map(i => zodPathToPointer(i.path)),
+        refused.map(i => zodPathToPointer(i.path)),
         `${taskType}: ${issues}`,
         `Request validation failed for ${taskType}: ${issues}`
       );
     }
+  }
+
+  /**
+   * Warn about values the generated schema refuses in fields this client's
+   * release doesn't define, so nothing has checked them. A form only that
+   * release has (one `status_filter`) is not worth a warning. When it isn't
+   * certain that such a field is at fault, the warning comes once for each task
+   * and set of fields.
+   */
+  private warnAboutUncheckedFields(taskType: string, params: unknown, issues: readonly core.$ZodIssue[]): void {
+    const { fields, certain } = refusedUndefinedFields(
+      issues,
+      this.executor.membersUndefinedInRelease(taskType, params)
+    );
+    if (fields.length === 0) return;
+    if (!certain) {
+      const key = [taskType, ...new Set(fields.map(field => field.replace(/\/\d+(?=\/|$)/g, '/*')))].sort().join(' ');
+      if (this.uncertainFieldWarnings.has(key)) return;
+      this.uncertainFieldWarnings.add(key);
+    }
+    console.warn(
+      `[AdCP] ${taskType}: AdCP ${this.resolvedAdcpVersion} ${certain ? 'does' : 'may'} not define ` +
+        `${fields.join(', ')}, so the request is not refused over them. Check their values: ` +
+        `the SDK's AdCP ${ADCP_VERSION} schema does not accept them.`
+    );
   }
 
   /**
