@@ -91,6 +91,11 @@ account, report definition, reporting profile, media-buy denominator, and
 period. A qualifying revision with `row_count: 0` satisfies its obligation;
 zero rows is explicit reporting, while no revision is a missing report.
 
+At PT5M cadence, one feed has 288 obligations per day. With three revisions
+per obligation, it reaches the buyer's default `maxRecords` budget of 100,000
+records in about 85 days. Drain the seller's `changes_after` feed from a durable
+checkpoint instead of repeatedly loading that whole history.
+
 `scope.coverage_complete` proves retention coverage, not that the seller emitted
 every obligation the buyer independently expected. Buyers that derive an
 expected-period denominator from an accepted schedule must compare that set to
@@ -236,7 +241,7 @@ Set `requiredMediaBuyIds` only to buys that unambiguously belong to the period: 
 
 When `inspect` is omitted, `resourceReader` enables the built-in manifest path. It verifies the exact manifest bytes before parsing, manifest identity and completeness, every object size and SHA-256, declared compression and format, the pinned row schema and report definition, row count and control totals, and the pinned RFC 8785 canonical-content contract. The bundled decoders cover JSONL and CSV with `none` or `gzip` compression. Configure format/compression decoders for Parquet, Avro, ORC, Zstandard, or Snappy. The aggregate inspection deadline covers credential lookup, reads, reference resolution, custom adapters, validation, and canonicalization.
 
-The HTTPS reader applies the SDK's DNS-pinned SSRF controls, refuses redirects and cross-origin `object_ref` values, and accepts short-lived headers only through the credential provider. `allowedOrigins` must come from the consumer's saved destination configuration; the reader refuses to send credentials to an origin named only by the seller's resource descriptor. For S3, GCS, or Azure, implement `ReportingResourceReader`; it receives the destination-bound context and opaque credentials without placing either in the ledger or receipt. Complex control totals can supply `controlTotalCalculator`; the default handles only report-definition metrics whose declared aggregation is `sum` and whose `source_expression` resolves to numeric row values.
+The HTTPS reader applies the SDK's DNS-pinned SSRF controls, refuses redirects and cross-origin `object_ref` values, and accepts short-lived headers only through the credential provider. `allowedOrigins` must come from the consumer's saved destination configuration; the reader refuses to send credentials to an origin named only by the seller's resource descriptor. For S3, GCS, or Azure, implement `ReportingResourceReader`; it receives the destination-bound context and opaque credentials without placing either in the ledger or receipt. When a manifest file entry carries `native_version_ref`, the object read request carries it unmodified as `nativeVersionRef`; a reader for a versioned store must read exactly that version, and the HTTPS reader refuses such a request because a GET cannot select one. Complex control totals can supply `controlTotalCalculator`; the default handles only report-definition metrics whose declared aggregation is `sum` and whose `source_expression` resolves to numeric row values.
 
 Keep `inspect` as the advanced override for native snapshots. A BigQuery adapter can inspect a table version, while Snowflake or Databricks adapters can verify a shared relation. `ReportingInspectionError.retryable` distinguishes transport/readiness failures from permanent digest, schema, or integrity failures, so permanent failures are never retried. Store receipts in a durable `checkpointStore` so a process restart does not repeat destination work. Set `checkpointScope` to a stable, non-secret seller-and-authenticated-principal identifier; revision checkpoint keys include account, obligation, revision, materialization, and destination. Adjustment checkpoint keys include account, adjustment, target revision, and any rejected receipt being superseded. Both preserve the receipt-write idempotency key and exact receipt body across uncertain retries.
 
@@ -371,6 +376,33 @@ a third argument. Without `onError`, the worker emits a structured warning for
 background failures. Warnings omit error messages and stacks because they may
 contain credentials or seller response bodies.
 
+Set `withLogContext` to bind host logging context around each consumer run and
+its page reads and durable cursor writes. The callback receives
+`{ consumerScope, accountId, reason, accountGenerationToken?, runId, phase,
+cursorId? }` and must run the supplied async function inside the host's logging
+scope. `runId` is a UUID for one account run. `phase` is `run` or `page`;
+`cursorId`, when present, is the first 16 hexadecimal characters of the
+cursor's HMAC-SHA-256 digest using a private random key generated for that run.
+The key and raw cursor never enter the hook context. The same cursor has the
+same ID within a run and a different ID across runs. A page context inherits
+the same `runId` as its enclosing run. Hosts that omit the hook keep the
+existing behavior and result shape.
+
+```ts
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const logContext = new AsyncLocalStorage<{
+  runId?: string;
+  cursorId?: string;
+}>();
+
+const consumer = createReliableReportingConsumerV1({
+  ...consumerOptions,
+  withLogContext: (context, work) =>
+    logContext.run({ ...logContext.getStore(), ...context }, work),
+});
+```
+
 See the [existing-app buyer worker](../../examples/reliable-reporting-buyer/README.md)
 for migration, PostgreSQL readiness, signature verification, metrics, and
 shutdown wiring using the public buyer import.
@@ -442,6 +474,49 @@ const client = {
   },
 };
 ```
+
+### Read order
+
+A run bounded by `ledgerLimits.maxLoadMs` may not reach every revision. Reads alternate between two
+sides, so a fresh report is not stuck behind a backlog and each kind of older work keeps a turn.
+
+- **Newest side.** Revisions waiting for a first read, latest period end first. If a waiting revision is
+  newer than the last one this side read, it starts at the newest; otherwise it continues just below
+  that one; if that one is no longer waiting, it starts at the newest again.
+- **Older side.** Six turns in a fixed order: backlog, backlog, unreadable retry, backlog, overdue
+  backlog, integrity re-check. A turn with nothing to read is skipped.
+  - _Backlog:_ revisions waiting for a first read. Daily reports open it. Then overdue revisions come
+    before ones not yet due, in deadline order, from the resume position, with sub-daily pacing feeds
+    taking turns with the others and never-posted pacing intervals first among them.
+  - _Overdue backlog:_ the same revisions in plain resume order, with neither daily reports nor
+    never-posted pacing intervals put first, so neither can take every backlog turn.
+  - _Unreadable retry:_ revisions last reported `unreadable`.
+  - _Integrity re-check:_ revisions already consumed.
+
+  Unreadable retries and integrity re-checks each rotate on their own, latest period end first, from
+  where each last stopped, so newly arrived reports do not jump ahead of older ones.
+
+The resume position moves only when the revision read is the next one in plain resume order, so a read
+taken ahead of that order skips nothing. A replaced revision still sorts after revisions that have never
+been posted, so while those arrive as fast as a run can read them, a replacement can wait.
+
+While every kind of work is waiting, each gets a turn within 12 reads: within 12 runs when a run has
+time for one read, and within 2 runs at six reads a run. No revision is read twice in a run. The
+overdue backlog turn moves past a revision whose read fails or is backing off, although a daily report
+or never-posted pacing interval that keeps failing can go on taking plain backlog turns. If the two
+newest revisions both keep failing, the newest side alternates between them and the older side still
+reaches the rest. A retry of an interrupted read takes no turn.
+
+A turn is taken when its first exact read starts. `reconcileReporting` returns `revisionReadAfter`,
+`revisionReadNewest` and `revisionReadRotation`; pass all three into the next call and treat their
+contents as opaque. `createReliableReportingConsumerV1` saves them in the revision read state.
+
+**A custom `revisionReadStateStore` must save and return the whole state object.** A store that keeps
+only the fields it knows drops the newest position and the next turn. Every run then starts on the first
+backlog turn, so a run with time for only one read never reaches the newest revision, an unreadable
+retry or a re-check. An older SDK version sharing the store drops the same two fields when it writes, and
+the next run on this version starts on the first backlog turn, so the limits above apply only once every
+worker runs a version that keeps them.
 
 ### Snapshot and official obligations for one period
 

@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { GetReportingStatusRequest } from '../types';
 import type {
   PrincipalChangedWebhook,
@@ -6,20 +7,26 @@ import type {
   ReportingStatusChangedWebhook,
   ReportingSubscriptionCoverage,
 } from '../types/core.generated';
-import type {
-  ReportingChangesCheckpointStoreV1,
-  ReportingConsumerNotificationStoreV1,
-  ReportingConsumerWorkLeaseStoreV1,
-  ReportingConsumerWorkLeaseV1,
+import {
+  ReportingConsumerPersistenceConflictError,
+  type ReportingChangesCheckpointStoreV1,
+  type ReportingConsumerNotificationStoreV1,
+  type ReportingRevisionReadStateStoreV1,
+  type ReportingRevisionReadStateV1,
+  type ReportingConsumerWorkLeaseStoreV1,
+  type ReportingConsumerWorkLeaseV1,
 } from './consumer-postgres';
 import { canonicalJsonSha256 } from '../utils/jcs';
+import { isAbortOrTimeoutError } from '../protocols/abort';
 import { reportingMaxPageSize } from './pagination';
 import {
   ReportingReconciliationError,
   reconcileReporting,
   type ReconcileReportingOptions,
+  type ReportingLedgerWalkCheckpointV1,
   type ReportingLedgerLimits,
   type ReportingPendingConsumerStatusStore,
+  type ReportingPendingConsumerStatusKey,
   type ReportingCheckpointStore,
   type ReportingReconciliationClient,
   type ReportingReconciliationResult,
@@ -30,6 +37,17 @@ const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const PRINCIPAL_CHANGED_DEDUPE_WINDOW = 1_024;
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_MAX_CONCURRENCY = 4;
+const CHANGE_DEADLINE_MESSAGE = 'reporting change walk exceeded time limit';
+// Give a slow snapshot up to three bounded turns before yielding to the rest of the roster.
+const MAX_LEDGER_CONTINUATIONS = 2;
+
+function isLedgerLoadDeadline(error: unknown): boolean {
+  return (
+    error instanceof ReportingReconciliationError &&
+    error.code === 'LEDGER_LIMIT_EXCEEDED' &&
+    error.message === 'get_reporting_status exceeded the reporting ledger load deadline'
+  );
+}
 
 type ReportingNotificationV1 =
   | ReportingDeliveryReadyWebhook
@@ -47,6 +65,9 @@ export interface ReliableReportingConsumerAccountV1<TCredential = unknown> {
   consumerScope: string;
   /** Must match `reconciliation.request.account.account_id`. */
   accountId: string;
+  /** Non-secret, caller-owned identity for this configuration; callbacks echo the run's original value. */
+  accountGenerationToken?: string;
+  continueLedgerWithinLease?: boolean;
   /** Full-snapshot reconciliation inputs. Durable stores are injected by this runtime. */
   reconciliation: Omit<ReconcileReportingOptions<TCredential>, DurableOptionKeys>;
   /**
@@ -80,6 +101,8 @@ export interface ReliableReportingConsumerPersistenceV1 {
   checkpointStore: ReportingCheckpointStore;
   pendingConsumerStatusStore: ReportingPendingConsumerStatusStore;
   changesCheckpointStore: ReportingChangesCheckpointStoreV1;
+  /** Durable restart position and interrupted-read priority. */
+  revisionReadStateStore?: ReportingRevisionReadStateStoreV1;
   workLeases: ReportingConsumerWorkLeaseStoreV1;
   /** Enables durable at-least-once notification deduplication across restarts. */
   notifications?: ReportingConsumerNotificationStoreV1;
@@ -108,6 +131,7 @@ export interface CreateReliableReportingConsumerOptionsV1<TCredential = unknown>
   maxConcurrentAccounts?: number;
   runOnStart?: boolean;
   onResult?: (result: ReliableReportingConsumerRunResultV1) => void | Promise<void>;
+  withLogContext?: <T>(context: ReliableReportingConsumerLogContextV1, work: () => Promise<T>) => Promise<T>;
   /** Called for an authenticated `principal.changed` before the scope's accounts are reconciled. */
   onPrincipalChanged?: (input: {
     consumerScope: string;
@@ -119,6 +143,8 @@ export interface CreateReliableReportingConsumerOptionsV1<TCredential = unknown>
     accountId: string,
     context: ReliableReportingConsumerErrorContextV1
   ) => void | Promise<void>;
+  /** Called once when a replaced account generation has no work or callbacks remaining. */
+  onAccountGenerationDrained?: (accountGenerationToken: string) => void | Promise<void>;
 }
 
 export type ReliableReportingConsumerRunReasonV1 =
@@ -132,6 +158,14 @@ export interface ReliableReportingConsumerErrorContextV1 {
   consumerScope: string;
   accountId: string;
   reason: ReliableReportingConsumerRunReasonV1;
+  /** The configured account generation used by this run, when supplied. */
+  accountGenerationToken?: string;
+}
+
+export interface ReliableReportingConsumerLogContextV1 extends ReliableReportingConsumerErrorContextV1 {
+  runId: string;
+  phase: 'run' | 'page';
+  cursorId?: string;
 }
 
 export type ReliableReportingConsumerRunResultV1 = ReliableReportingConsumerErrorContextV1 &
@@ -211,7 +245,8 @@ export async function drainReportingChangesV1(
 
 async function drainReportingChanges(
   options: DrainReportingChangesOptionsV1,
-  stopAfterChangeDetected: boolean
+  stopAfterChangeDetected: boolean,
+  startedAt = Date.now()
 ): Promise<DrainReportingChangesResultV1> {
   boundedString(options.changesAfter, 'changesAfter', 16 * 1024);
   const maxPages = options.limits?.maxPages ?? 1_000;
@@ -222,7 +257,7 @@ async function drainReportingChanges(
   boundedInteger(maxLoadMs, 'maxLoadMs', 1, 3_600_000);
   const requestedAccountId = options.expectedAccountId ?? accountIdFromRequest(options.request);
   if (requestedAccountId !== undefined) boundedString(requestedAccountId, 'expectedAccountId', 512);
-  const deadline = Date.now() + maxLoadMs;
+  const deadline = startedAt + maxLoadMs;
   const cursors = new Set<string>();
   let cursor: string | undefined;
   let page = 0;
@@ -335,6 +370,22 @@ function changePageRecordCount(response: Record<string, unknown>): number {
   ].reduce((count, field) => count + (Array.isArray(response[field]) ? response[field].length : 0), 0);
 }
 
+function accountRunContext<TCredential>(
+  account: ReliableReportingConsumerAccountV1<TCredential>,
+  reason: ReliableReportingConsumerRunReasonV1
+): ReliableReportingConsumerErrorContextV1 {
+  return {
+    consumerScope: account.consumerScope,
+    accountId: account.accountId,
+    reason,
+    ...(account.accountGenerationToken === undefined ? {} : { accountGenerationToken: account.accountGenerationToken }),
+  };
+}
+
+function reportingCursorId(cursor: string, key: Uint8Array): string {
+  return createHmac('sha256', key).update(cursor).digest('hex').slice(0, 16);
+}
+
 export function createReliableReportingConsumerV1<TCredential = unknown>(
   input: CreateReliableReportingConsumerOptionsV1<TCredential>
 ): ReliableReportingConsumerV1<TCredential> {
@@ -364,6 +415,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     );
   }
   const options = { ...input, persistence };
+  const withLogContext = <T>(context: ReliableReportingConsumerLogContextV1, work: () => Promise<T>): Promise<T> =>
+    options.withLogContext ? options.withLogContext(context, work) : work();
   boundedString(options.ownerToken, 'ownerToken', 255);
   if (options.ownerToken.length < 8) throw new TypeError('ownerToken must contain at least 8 characters');
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -374,7 +427,46 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   boundedInteger(maxConcurrentAccounts, 'maxConcurrentAccounts', 1, 256);
 
   const accounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
+  let queuedPollKeys = new Set<string>();
   const accountsById = new Map<string, ReliableReportingConsumerAccountV1<TCredential>[]>();
+  const completedWalkKeys = new Set<string>();
+  const pausedWalkKeys = new Set<string>();
+  const localRevisionReadStates = new Map<string, ReportingRevisionReadStateV1>();
+  const revisionReadStateStore: ReportingRevisionReadStateStoreV1 = options.persistence.revisionReadStateStore ?? {
+    async get(key) {
+      return structuredClone(localRevisionReadStates.get(runtimeAccountKey(key.consumerScope, key.accountId)));
+    },
+    async put(key, state) {
+      localRevisionReadStates.set(runtimeAccountKey(key.consumerScope, key.accountId), structuredClone(state));
+    },
+  };
+  const generationReferences = new Map<string, number>();
+  const retiredGenerations = new Set<string>();
+  const notifyGenerationDrained = (token: string): void => {
+    if (!retiredGenerations.has(token) || generationReferences.has(token)) return;
+    retiredGenerations.delete(token);
+    try {
+      const notification = options.onAccountGenerationDrained?.(token);
+      if (notification) {
+        void Promise.resolve(notification).catch(() => {
+          console.warn('[adcp/reporting] buyer consumer generation drain observer failed');
+        });
+      }
+    } catch {
+      console.warn('[adcp/reporting] buyer consumer generation drain observer failed');
+    }
+  };
+  const retainGeneration = (account: ReliableReportingConsumerAccountV1<TCredential>): (() => void) => {
+    const token = account.accountGenerationToken;
+    if (token === undefined) return () => undefined;
+    generationReferences.set(token, (generationReferences.get(token) ?? 0) + 1);
+    return () => {
+      const remaining = generationReferences.get(token)! - 1;
+      if (remaining === 0) generationReferences.delete(token);
+      else generationReferences.set(token, remaining);
+      notifyGenerationDrained(token);
+    };
+  };
   const replaceAccounts = (configured: readonly ReliableReportingConsumerAccountV1<TCredential>[]): void => {
     if (!Array.isArray(configured)) throw new TypeError('reporting consumer accounts must be an array');
     const nextAccounts = new Map<string, ReliableReportingConsumerAccountV1<TCredential>>();
@@ -382,21 +474,56 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     for (const account of configured) {
       boundedString(account.consumerScope, 'consumerScope', 4_096);
       boundedString(account.accountId, 'accountId', 512);
+      if (account.accountGenerationToken !== undefined) {
+        boundedString(account.accountGenerationToken, 'accountGenerationToken', 512);
+      }
       const inlineAccountId = accountIdFromRequest(account.reconciliation.request);
       if (inlineAccountId !== undefined && inlineAccountId !== account.accountId) {
         throw new TypeError(`reporting consumer account ${account.accountId} does not match its request account`);
       }
       const key = runtimeAccountKey(account.consumerScope, account.accountId);
       if (nextAccounts.has(key)) throw new TypeError(`duplicate reporting consumer account ${account.accountId}`);
+      const prior = accounts.get(key);
+      if (
+        !prior ||
+        prior.accountGenerationToken !== account.accountGenerationToken ||
+        (account.accountGenerationToken === undefined && prior !== account)
+      ) {
+        completedWalkKeys.delete(key);
+        pausedWalkKeys.delete(key);
+      }
+      if (account.continueLedgerWithinLease === false) pausedWalkKeys.delete(key);
       nextAccounts.set(key, account);
       const sameId = nextById.get(account.accountId) ?? [];
       sameId.push(account);
       nextById.set(account.accountId, sameId);
     }
+    const previousTokens = new Set([...accounts.values()].map(account => account.accountGenerationToken));
+    const nextTokens = new Set([...nextAccounts.values()].map(account => account.accountGenerationToken));
+    for (const key of queuedPollKeys) {
+      if (!nextAccounts.has(key)) queuedPollKeys.delete(key);
+    }
     accounts.clear();
     accountsById.clear();
     for (const [key, account] of nextAccounts) accounts.set(key, account);
     for (const [accountId, candidates] of nextById) accountsById.set(accountId, candidates);
+    for (const key of localRevisionReadStates.keys()) {
+      if (!nextAccounts.has(key)) localRevisionReadStates.delete(key);
+    }
+    for (const key of completedWalkKeys) {
+      if (!nextAccounts.has(key)) completedWalkKeys.delete(key);
+    }
+    for (const key of pausedWalkKeys) {
+      if (!nextAccounts.has(key)) pausedWalkKeys.delete(key);
+    }
+    for (const token of nextTokens) {
+      if (token !== undefined) retiredGenerations.delete(token);
+    }
+    for (const token of previousTokens) {
+      if (token === undefined || nextTokens.has(token)) continue;
+      retiredGenerations.add(token);
+      notifyGenerationDrained(token);
+    }
   };
   replaceAccounts(options.accounts);
 
@@ -405,19 +532,33 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   const shutdownAbort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let tickPromise: Promise<void> | undefined;
-  const active = new Map<string, Promise<ReliableReportingConsumerRunResultV1>>();
+  const active = new Map<
+    string,
+    {
+      account: ReliableReportingConsumerAccountV1<TCredential>;
+      work: Promise<ReliableReportingConsumerRunResultV1>;
+      runId?: string;
+      retryOwner: 'scheduler' | 'notification' | 'lease';
+      savedLedgerPage?: boolean;
+    }
+  >();
   let activeSlots = 0;
   const slotWaiters: Array<() => void> = [];
-  const withAccountSlot = async <T>(work: () => Promise<T>): Promise<T> => {
+  const resumeWaiters: Array<() => void> = [];
+  let nextQueue = resumeWaiters;
+  const withAccountSlot = async <T>(key: string, work: () => Promise<T>): Promise<T> => {
     if (activeSlots < maxConcurrentAccounts) {
       activeSlots += 1;
     } else {
-      await new Promise<void>(resolve => slotWaiters.push(resolve));
+      const queue = pausedWalkKeys.has(key) ? resumeWaiters : slotWaiters;
+      await new Promise<void>(resolve => queue.push(resolve));
     }
     try {
       return await work();
     } finally {
-      const next = slotWaiters.shift();
+      const resume = resumeWaiters.length > 0 && (nextQueue === resumeWaiters || slotWaiters.length === 0);
+      const next = (resume ? resumeWaiters : slotWaiters).shift();
+      nextQueue = resume ? slotWaiters : resumeWaiters;
       if (next) next();
       else activeSlots -= 1;
     }
@@ -427,11 +568,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     try {
       await options.onResult?.(result);
     } catch (error) {
-      await reportError(error, {
-        consumerScope: result.consumerScope,
-        accountId: result.accountId,
-        reason: result.reason,
-      });
+      await reportError(error, result);
     }
   };
 
@@ -453,7 +590,12 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       return;
     }
     try {
-      await options.onError(error, diagnostic.accountId, { ...diagnostic });
+      await options.onError(error, diagnostic.accountId, {
+        ...diagnostic,
+        ...(context.accountGenerationToken === undefined
+          ? {}
+          : { accountGenerationToken: context.accountGenerationToken }),
+      });
     } catch {
       // Observability must not turn a completed or failed reconciliation into
       // an unhandled rejection in the scheduler.
@@ -473,20 +615,40 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
   };
 
   const runAll = async (reason: 'startup' | 'poll'): Promise<void> => {
-    const queue = [...accounts.values()];
+    queuedPollKeys = new Set(accounts.keys());
+    const configured = [...accounts.values()];
+    const queued: Array<{ account: ReliableReportingConsumerAccountV1<TCredential>; prioritized: boolean }> = [];
+    let nextState = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(maxConcurrentAccounts, configured.length) }, async () => {
+        while (true) {
+          const index = nextState++;
+          const account = configured[index];
+          if (!account) return;
+          const state = await revisionReadStateStore
+            .get({ consumerScope: account.consumerScope, accountId: account.accountId })
+            .catch(async error => {
+              await reportError(error, accountRunContext(account, reason));
+              return undefined;
+            });
+          queued[index] = { account, prioritized: state?.retryRevisionId !== undefined };
+        }
+      })
+    );
+    const queue = queued
+      .sort((left, right) => Number(right.prioritized) - Number(left.prioritized))
+      .map(({ account }) => runtimeAccountKey(account.consumerScope, account.accountId));
     let next = 0;
     await Promise.all(
       Array.from({ length: Math.min(maxConcurrentAccounts, queue.length) }, async () => {
         while (!stopped) {
           const index = next++;
           if (index >= queue.length) return;
-          const queued = queue[index]!;
-          if (accounts.get(runtimeAccountKey(queued.consumerScope, queued.accountId)) !== queued) continue;
-          try {
-            await runSelectedAccount(queued, reason);
-          } catch (error) {
-            await reportError(error, { consumerScope: queued.consumerScope, accountId: queued.accountId, reason });
-          }
+          const key = queue[index]!;
+          if (!queuedPollKeys.delete(key)) continue;
+          const current = accounts.get(key);
+          if (!current) continue;
+          await runSelectedAccountAndReportError(current, reason, MAX_LEDGER_CONTINUATIONS);
         }
       })
     );
@@ -494,15 +656,35 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
 
   const execute = async (
     account: ReliableReportingConsumerAccountV1<TCredential>,
-    reason: ReliableReportingConsumerRunReasonV1
+    reason: ReliableReportingConsumerRunReasonV1,
+    continuingLedger: boolean,
+    runId?: string,
+    cursorIdKey?: Uint8Array,
+    accountGenerationToken?: string
   ): Promise<ReliableReportingConsumerRunResultV1> => {
     const key = { consumerScope: account.consumerScope, accountId: account.accountId };
+    const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
+    const context = accountRunContext(account, reason);
+    const withPageContext = <T>(cursor: string | undefined, work: () => Promise<T>): Promise<T> =>
+      runId === undefined || cursorIdKey === undefined
+        ? work()
+        : withLogContext(
+            {
+              ...context,
+              runId,
+              phase: 'page',
+              ...(cursor === undefined ? {} : { cursorId: reportingCursorId(cursor, cursorIdKey) }),
+            },
+            work
+          );
     const claimedLease = await options.persistence.workLeases.claim({
       key,
       ownerToken: options.ownerToken,
       leaseMilliseconds,
+      ...(accountGenerationToken === undefined ? {} : { accountGenerationToken }),
     });
-    if (!claimedLease) return { ...key, reason, state: 'busy' };
+    if (!claimedLease) return { ...context, state: 'busy' };
+    pausedWalkKeys.delete(accountKey);
     let lease: ReportingConsumerWorkLeaseV1 = claimedLease;
 
     const leaseAbort = new AbortController();
@@ -569,58 +751,181 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     );
     renewal.unref?.();
 
+    let probeTimedOut = false;
+    let revisionReadState: ReportingRevisionReadStateV1 | undefined;
+    let interruptedRevisionRead: string | undefined;
+    const persistRevisionReadState = async (state: ReportingRevisionReadStateV1): Promise<void> => {
+      revisionReadState = state;
+      try {
+        await (state.ledgerWalk
+          ? withPageContext(state.ledgerWalk.cursor, () => revisionReadStateStore.put(key, state, lease))
+          : revisionReadStateStore.put(key, state, lease));
+      } catch (error) {
+        if (isReportingConsumerPersistenceConflict(error)) markLeaseLost(error);
+        throw error;
+      }
+    };
+    const persistInterruptedRevisionRead = async (): Promise<void> => {
+      if (!interruptedRevisionRead || !accounts.has(accountKey) || leaseLost) return;
+      await persistRevisionReadState({
+        ...revisionReadPosition(revisionReadState),
+        ...(revisionReadState?.pendingStatusCursor
+          ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
+          : {}),
+        retryRevisionId: interruptedRevisionRead,
+        ...(revisionReadState?.ledgerWalk ? { ledgerWalk: revisionReadState.ledgerWalk } : {}),
+      });
+    };
+
     try {
       const previous = await options.persistence.changesCheckpointStore.get(key);
-      const incremental = reason === 'reporting.delivery_ready' || reason === 'reporting.ledger_changed';
+      revisionReadState = await revisionReadStateStore.get(key);
+      const incremental =
+        reason === 'reporting.delivery_ready' ||
+        reason === 'reporting.ledger_changed' ||
+        (reason === 'poll' &&
+          completedWalkKeys.has(accountKey) &&
+          !revisionReadState?.ledgerWalk &&
+          !revisionReadState?.retryRevisionId &&
+          !account.subscriptionExpectations);
       let cursorRecovered = false;
-      if (incremental && previous) {
-        try {
-          const delta = await drainReportingChanges(
-            {
-              client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
-              request: withoutChangesAfter(account.reconciliation.request),
-              changesAfter: previous.checkpoint,
-              limits: account.reconciliation.ledgerLimits,
-              expectedAccountId: account.accountId,
-            },
-            true
-          );
-          if (!delta.changed) {
-            if (leaseLost) return { ...key, reason, state: 'lease_lost' };
-            await advanceCheckpoint(
+      // A change probe may return empty while the authoritative snapshot it
+      // triggered is still incomplete. Finish that snapshot before settling.
+      if (
+        incremental &&
+        previous &&
+        !revisionReadState?.ledgerWalk?.validatedAgainst &&
+        !(continuingLedger && revisionReadState?.ledgerWalk)
+      ) {
+        const probe = {
+          client: abortableClient(
+            account.reconciliation.client,
+            runSignal,
+            account.accountId,
+            undefined,
+            withPageContext
+          ),
+          request: withoutChangesAfter(account.reconciliation.request),
+          changesAfter: previous.checkpoint,
+          limits: account.reconciliation.ledgerLimits,
+          expectedAccountId: account.accountId,
+        };
+        const startedAt = Date.now();
+        let delta: DrainReportingChangesResultV1 | undefined;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          assertLeaseCurrent();
+          try {
+            delta = await drainReportingChanges(probe, true, startedAt);
+            break;
+          } catch (error) {
+            assertLeaseCurrent();
+            const deadlineReached =
+              error instanceof ReportingReconciliationError &&
+              error.code === 'CHANGE_LIMIT_EXCEEDED' &&
+              error.message === CHANGE_DEADLINE_MESSAGE;
+            if (deadlineReached || isAbortOrTimeoutError(error)) {
+              const terminal = error && typeof error === 'object' && 'retryable' in error && error.retryable === false;
+              if (attempt === 0 && !deadlineReached && !terminal) continue;
+              probeTimedOut = true;
+              throw error;
+            }
+            cursorRecovered = true;
+            await reportError(error, context);
+            break;
+          }
+        }
+        if (delta && !delta.changed) {
+          if (leaseLost) return { ...context, state: 'lease_lost' };
+          await withPageContext(delta.changesCheckpoint, () =>
+            advanceCheckpoint(
               options.persistence.changesCheckpointStore,
               key,
               previous.checkpoint,
               delta.changesCheckpoint,
               lease,
               assertLeaseCurrent
-            );
-            const unchanged: ReliableReportingConsumerRunResultV1 = {
-              ...key,
-              reason,
-              state: 'unchanged',
-              changesCheckpoint: delta.changesCheckpoint,
-            };
-            await invokeHook(unchanged);
-            return unchanged;
-          }
-        } catch (error) {
-          if (leaseLost) return { ...key, reason, state: 'lease_lost' };
-          cursorRecovered = true;
-          await reportError(error, { ...key, reason });
+            )
+          );
+          const unchanged: ReliableReportingConsumerRunResultV1 = {
+            ...context,
+            state: 'unchanged',
+            changesCheckpoint: delta.changesCheckpoint,
+          };
+          await invokeHook(unchanged);
+          return unchanged;
         }
       }
 
       const subscriptionExpected = account.subscriptionExpectations
         ? await subscriptionExpectedPeriods(account, runSignal)
         : undefined;
-      const reconciliation = await reconcileReporting({
+      const expectedPeriods = subscriptionExpected
+        ? [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected]
+        : account.reconciliation.expectedPeriods;
+      const validationKey = () =>
+        canonicalJsonSha256({
+          previous: previous ?? null,
+          expectedPeriods: expectedPeriods?.map(periodValidationPins) ?? [],
+        });
+      const currentRequest = withoutChangesAfter(account.reconciliation.request);
+      const run = active.get(accountKey);
+      const saveWalk = async (checkpoint: ReportingLedgerWalkCheckpointV1 | undefined) => {
+        if (!accounts.has(accountKey) || leaseLost) return;
+        await persistRevisionReadState({
+          ...revisionReadPosition(revisionReadState),
+          ...(revisionReadState?.pendingStatusCursor
+            ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
+            : {}),
+          ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
+          ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
+        });
+        if (run) run.savedLedgerPage = checkpoint !== undefined && !checkpoint.validatedAgainst;
+      };
+      const saved = revisionReadState?.ledgerWalk;
+      if (
+        saved?.validatedAgainst &&
+        (saved.validatedAgainst !== validationKey() || saved.requestSha256 !== canonicalJsonSha256(currentRequest))
+      ) {
+        await saveWalk(undefined);
+      }
+      const request = saved?.validatedAgainst ? currentRequest : (saved?.request ?? currentRequest);
+      if (
+        run &&
+        !continuingLedger &&
+        account.continueLedgerWithinLease !== false &&
+        (run.retryOwner === 'notification' || (reason === 'manual' && revisionReadState?.ledgerWalk))
+      ) {
+        run.retryOwner = 'lease';
+      }
+      const reconciliationOptions = {
         ...account.reconciliation,
-        ...(subscriptionExpected
-          ? { expectedPeriods: [...(account.reconciliation.expectedPeriods ?? []), ...subscriptionExpected] }
-          : {}),
-        client: abortableClient(account.reconciliation.client, runSignal, account.accountId),
-        request: withoutChangesAfter(account.reconciliation.request),
+        expectedPeriods,
+        client: abortableClient(
+          account.reconciliation.client,
+          runSignal,
+          account.accountId,
+          {
+            interrupted(reportingRevisionId) {
+              interruptedRevisionRead ??= reportingRevisionId;
+            },
+          },
+          withPageContext
+        ),
+        revisionReadAfter: revisionReadState?.revisionReadAfter,
+        revisionReadNewest: revisionReadState?.revisionReadNewest,
+        revisionReadRotation: revisionReadState?.revisionReadRotation,
+        pendingStatusCursor: revisionReadState?.pendingStatusCursor,
+        revisionReadPriority: revisionReadState?.retryRevisionId,
+        revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
+        ledgerWalk: {
+          checkpoint: revisionReadState?.ledgerWalk,
+          save: saveWalk,
+          validated: async checkpoint => {
+            if (checkpoint.validatedAgainst) return;
+            await saveWalk({ ...checkpoint, validatedAgainst: validationKey() });
+          },
+        },
+        request,
         checkpointStore: leaseGuardedCheckpointStore(options.persistence.checkpointStore, assertLeaseCurrent),
         checkpointScope: account.consumerScope,
         pendingConsumerStatusStore: leaseGuardedPendingStatusStore(
@@ -629,62 +934,178 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           assertLeaseCurrent
         ),
         pendingConsumerStatusScope: account.consumerScope,
-      } as ReconcileReportingOptions<TCredential>);
-      if (shutdownAbort.signal.aborted) return { ...key, reason, state: 'stopping' };
-      if (leaseLost) return { ...key, reason, state: 'lease_lost' };
+      } as ReconcileReportingOptions<TCredential>;
+      const maxLoadMs = reconciliationOptions.ledgerLimits?.maxLoadMs ?? 60_000;
+      const deadline = Date.now() + maxLoadMs * (MAX_LEDGER_CONTINUATIONS + 1);
+      let reconciliation: ReportingReconciliationResult;
+      for (let turn = 0; ; turn++) {
+        try {
+          reconciliation = await reconcileReporting(reconciliationOptions);
+          break;
+        } catch (error) {
+          const current = accounts.get(accountKey);
+          const remaining = deadline - Date.now();
+          if (
+            run?.retryOwner !== 'lease' ||
+            !run.savedLedgerPage ||
+            !revisionReadState?.ledgerWalk ||
+            !reconciliationOptions.ledgerWalk ||
+            !isLedgerLoadDeadline(error) ||
+            turn >= MAX_LEDGER_CONTINUATIONS ||
+            remaining <= 0 ||
+            !current ||
+            (current !== account &&
+              (account.accountGenerationToken === undefined ||
+                current.accountGenerationToken !== account.accountGenerationToken))
+          ) {
+            throw error;
+          }
+          assertLeaseCurrent();
+          run.savedLedgerPage = false;
+          reconciliationOptions.ledgerWalk.checkpoint = revisionReadState.ledgerWalk;
+          reconciliationOptions.ledgerLimits = {
+            ...reconciliationOptions.ledgerLimits,
+            maxLoadMs: Math.min(maxLoadMs, remaining),
+          };
+        }
+      }
+      if (shutdownAbort.signal.aborted) {
+        await persistInterruptedRevisionRead();
+        return { ...context, state: 'stopping' };
+      }
+      if (leaseLost) return { ...context, state: 'lease_lost' };
       if (reconciliation.ledger.accountId !== account.accountId) {
         throw consumerError(
           'ACCOUNT_SCOPE_MISMATCH',
           'reporting reconciliation returned a different resolved account than the configured durable partition'
         );
       }
+      const pendingCommit = hasUnconfirmedEmptyCommit(reconciliation);
+      if (pendingCommit && reconciliation.consumerStatuses.some(plan => plan.emptyRevisionCommit === 'failed')) {
+        await reportError(
+          consumerError(
+            'EMPTY_REVISION_COMMIT_FAILED',
+            'one or more empty revision commits failed or returned no valid result'
+          ),
+          context
+        );
+        assertLeaseCurrent();
+      }
+      const finishRevisionReads = async (retainCheckpointState = false) => {
+        if (!accounts.has(accountKey)) return;
+        assertLeaseCurrent();
+        try {
+          await persistRevisionReadState({
+            ...((pendingCommit || retainCheckpointState) && revisionReadState?.ledgerWalk
+              ? { ledgerWalk: revisionReadState.ledgerWalk }
+              : {}),
+            ...(retainCheckpointState && revisionReadState?.retryRevisionId
+              ? { retryRevisionId: revisionReadState.retryRevisionId }
+              : {}),
+            ...((reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor)
+              ? { pendingStatusCursor: reconciliation.pendingStatusCursor ?? revisionReadState?.pendingStatusCursor }
+              : {}),
+            ...revisionReadPosition(reconciliation),
+          });
+        } catch (error) {
+          if (isReportingConsumerPersistenceConflict(error)) {
+            throw error;
+          }
+          await reportError(error, context);
+        }
+      };
+      const retainedWalk = revisionReadState?.ledgerWalk?.validatedAgainst;
+      if (!retainedWalk) await finishRevisionReads();
+      else if (reconciliation.pendingStatusCursor !== revisionReadState?.pendingStatusCursor)
+        await finishRevisionReads(true);
       const checkpoint = reconciliation.ledger.changesCheckpoint;
       let checkpointAdvanced = false;
-      if (checkpoint) {
+      if (checkpoint && !pendingCommit) {
         try {
-          await advanceCheckpoint(
-            options.persistence.changesCheckpointStore,
-            key,
-            previous?.checkpoint ?? null,
-            checkpoint,
-            lease,
-            assertLeaseCurrent
+          await withPageContext(checkpoint, () =>
+            advanceCheckpoint(
+              options.persistence.changesCheckpointStore,
+              key,
+              previous?.checkpoint ?? null,
+              checkpoint,
+              lease,
+              assertLeaseCurrent
+            )
           );
           checkpointAdvanced = true;
         } catch (error) {
-          await reportError(error, { ...key, reason });
+          if (retainedWalk) throw error;
+          await reportError(error, context);
         }
-      } else if (previous && options.persistence.changesCheckpointStore.clear) {
+      } else if (!pendingCommit && previous && options.persistence.changesCheckpointStore.clear) {
         try {
           assertLeaseCurrent();
-          await options.persistence.changesCheckpointStore.clear(key, previous.checkpoint, lease);
+          const cleared = await withPageContext(previous.checkpoint, () =>
+            options.persistence.changesCheckpointStore.clear!(key, previous.checkpoint, lease)
+          );
+          if (retainedWalk && !cleared)
+            throw consumerError(
+              'CHANGES_CHECKPOINT_CONFLICT',
+              'reporting changes checkpoint was concurrently advanced'
+            );
         } catch (error) {
-          await reportError(error, { ...key, reason });
+          if (retainedWalk) throw error;
+          await reportError(error, context);
         }
       }
+      if (retainedWalk) await finishRevisionReads();
       const completed: ReliableReportingConsumerRunResultV1 = {
-        ...key,
-        reason,
+        ...context,
         state: 'reconciled',
         ...(checkpoint && checkpointAdvanced ? { changesCheckpoint: checkpoint } : {}),
         cursorRecovered,
         reconciliation,
       };
+      if (accounts.get(accountKey) === account) {
+        if (
+          reconciliation.failedConsumerStatuses.length > 0 ||
+          reconciliation.consumerStatuses.some(
+            status =>
+              status.requiresConsumption ||
+              status.failureCode ||
+              status.suppressed === 'local_budget_exhausted' ||
+              status.suppressed === 'deferred'
+          )
+        ) {
+          completedWalkKeys.delete(accountKey);
+        } else {
+          completedWalkKeys.add(accountKey);
+        }
+      }
       await invokeHook(completed);
       return completed;
     } catch (error) {
+      if (!probeTimedOut && accounts.get(accountKey) === account) completedWalkKeys.delete(accountKey);
       if (shutdownAbort.signal.aborted) {
-        return { ...key, reason, state: 'stopping' };
+        await persistInterruptedRevisionRead().catch(async persistenceError => {
+          if (!isReportingConsumerPersistenceConflict(persistenceError)) {
+            await reportError(persistenceError, context);
+          }
+        });
+        return { ...context, state: 'stopping' };
       }
       if (leaseLost || leaseAbort.signal.aborted) {
-        return { ...key, reason, state: 'lease_lost' };
+        return { ...context, state: 'lease_lost' };
+      }
+      if (
+        account.continueLedgerWithinLease !== false &&
+        accounts.get(accountKey) === account &&
+        active.get(accountKey)?.savedLedgerPage &&
+        isLedgerLoadDeadline(error)
+      ) {
+        pausedWalkKeys.add(accountKey);
       }
       throw error;
     } finally {
       leaseFinished = true;
       clearInterval(renewal);
       if (expiryTimer) clearTimeout(expiryTimer);
-      await options.persistence.workLeases.release(lease).catch(error => reportError(error, { ...key, reason }));
+      await options.persistence.workLeases.release(lease).catch(error => reportError(error, context));
     }
   };
 
@@ -695,25 +1116,109 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     const key = runtimeAccountKey(account.consumerScope, account.accountId);
     if (stopped)
       return Promise.resolve({
-        consumerScope: account.consumerScope,
-        accountId: account.accountId,
-        reason,
+        ...accountRunContext(account, reason),
         state: 'stopping',
       });
     const existing = active.get(key);
-    if (existing) return existing;
-    const work = withAccountSlot(() =>
-      stopped
-        ? Promise.resolve({
-            consumerScope: account.consumerScope,
-            accountId: account.accountId,
-            reason,
-            state: 'stopping' as const,
-          })
-        : execute(account, reason)
-    ).finally(() => active.delete(key));
-    active.set(key, work);
+    if (existing) return existing.work;
+    const notification =
+      reason === 'reporting.delivery_ready' ||
+      reason === 'reporting.ledger_changed' ||
+      reason === 'reporting.status_changed';
+    const runId = options.withLogContext ? randomUUID() : undefined;
+    const cursorIdKey = options.withLogContext ? randomBytes(32) : undefined;
+    const run = () => runTurns(account, reason, runId, cursorIdKey);
+    const work = (
+      runId === undefined ? run() : withLogContext({ ...accountRunContext(account, reason), runId, phase: 'run' }, run)
+    ).finally(() => {
+      cursorIdKey?.fill(0);
+      active.delete(key);
+    });
+    active.set(key, { account, work, runId, retryOwner: notification ? 'notification' : 'scheduler' });
     return work;
+  };
+
+  const runSelectedAccountAndReportError = async (
+    account: ReliableReportingConsumerAccountV1<TCredential>,
+    reason: ReliableReportingConsumerRunReasonV1,
+    continuations = 0
+  ): Promise<ReliableReportingConsumerRunResultV1 | undefined> => {
+    const work = runSelectedAccount(account, reason);
+    const key = runtimeAccountKey(account.consumerScope, account.accountId);
+    const run = active.get(key);
+    const selected = run?.account ?? account;
+    const releaseGeneration = retainGeneration(selected);
+    try {
+      return await work;
+    } catch (error) {
+      const context = accountRunContext(selected, reason);
+      await (run?.runId
+        ? withLogContext({ ...context, runId: run.runId, phase: 'run' }, () => reportError(error, context))
+        : reportError(error, context));
+      // A saved cursor may expire while the roster drains. Resume under a fresh
+      // lease with the current account generation. Hard page and record limits
+      // share the deadline's error code but cannot benefit from another turn.
+      const current = accounts.get(key);
+      if (
+        continuations > 0 &&
+        !stopped &&
+        current &&
+        run?.savedLedgerPage &&
+        run.retryOwner === 'scheduler' &&
+        isLedgerLoadDeadline(error)
+      ) {
+        return runSelectedAccountAndReportError(current, reason, continuations - 1);
+      }
+      return undefined;
+    } finally {
+      releaseGeneration();
+    }
+  };
+
+  // A notification caller owns acknowledgement and must receive terminal
+  // errors. Give it the scheduled walk's bounded turns before queue redelivery.
+  const runTurns = async (
+    account: ReliableReportingConsumerAccountV1<TCredential>,
+    reason: ReliableReportingConsumerRunReasonV1,
+    runId?: string,
+    cursorIdKey?: Uint8Array
+  ): Promise<ReliableReportingConsumerRunResultV1> => {
+    const key = runtimeAccountKey(account.consumerScope, account.accountId);
+    let selected = account;
+    for (let turn = 0; ; turn++) {
+      // Only the caller that started a walk owns its retry budget. A joined
+      // poll can predate the notification and must keep its original reason.
+      const releaseGeneration = retainGeneration(selected);
+      const accountGenerationToken = selected.accountGenerationToken;
+      try {
+        return await withAccountSlot(key, () =>
+          stopped
+            ? Promise.resolve({
+                ...accountRunContext(selected, reason),
+                state: 'stopping' as const,
+              })
+            : execute(selected, reason, turn > 0, runId, cursorIdKey, accountGenerationToken)
+        );
+      } catch (error) {
+        const current = accounts.get(key);
+        const run = active.get(key);
+        if (
+          run?.retryOwner !== 'notification' ||
+          turn >= MAX_LEDGER_CONTINUATIONS ||
+          stopped ||
+          !current ||
+          !run.savedLedgerPage ||
+          !isLedgerLoadDeadline(error)
+        ) {
+          throw error;
+        }
+        selected = current;
+        run.account = current;
+        run.savedLedgerPage = false;
+      } finally {
+        releaseGeneration();
+      }
+    }
   };
 
   // principal.changed: a delivery retry carries the same idempotency_key and is dropped, and
@@ -736,15 +1241,9 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
     const scoped = [...accounts.values()].filter(account => account.consumerScope === consumerScope);
     const results: ReliableReportingConsumerRunResultV1[] = [];
     for (const account of scoped) {
-      try {
-        results.push(await runSelectedAccount(account, 'principal.changed'));
-      } catch (error) {
-        await reportError(error, {
-          consumerScope: account.consumerScope,
-          accountId: account.accountId,
-          reason: 'principal.changed',
-        });
-      }
+      if (accounts.get(runtimeAccountKey(account.consumerScope, account.accountId)) !== account) continue;
+      const result = await runSelectedAccountAndReportError(account, 'principal.changed');
+      if (result) results.push(result);
     }
     return results;
   };
@@ -855,7 +1354,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       shutdownAbort.abort(consumerError('WORK_STOPPING', 'reporting consumer is stopping'));
       if (timer) clearTimeout(timer);
       await tickPromise;
-      await Promise.allSettled([...active.values()]);
+      await Promise.allSettled([...active.values()].map(({ work }) => work));
     },
     replaceAccounts(configured) {
       if (stopped) throw new Error('Reliable reporting consumer is stopped');
@@ -914,44 +1413,49 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       };
       if (await options.persistence.notifications?.isProcessed(notificationIdentity)) {
         return {
-          consumerScope: account.consumerScope,
-          accountId: account.accountId,
-          reason: notification.notification_type,
+          ...accountRunContext(account, notification.notification_type),
           state: 'duplicate',
         };
       }
       const accountKey = runtimeAccountKey(account.consumerScope, account.accountId);
       const existing = active.get(accountKey);
       if (existing) {
+        const joinedAccount = existing.account;
+        const releaseGeneration = retainGeneration(joinedAccount);
         try {
-          await existing;
+          await existing.work;
         } catch (error) {
-          await reportError(error, {
-            consumerScope: account.consumerScope,
-            accountId: account.accountId,
-            reason: notification.notification_type,
-          });
+          await reportError(error, accountRunContext(joinedAccount, notification.notification_type));
+        } finally {
+          releaseGeneration();
         }
         // A concurrent delivery of this same logical notification may have
         // completed while we waited. Different notifications always receive a
         // follow-up read after the older in-flight snapshot settles.
         if (await options.persistence.notifications?.isProcessed(notificationIdentity)) {
           return {
-            consumerScope: account.consumerScope,
-            accountId: account.accountId,
-            reason: notification.notification_type,
+            ...accountRunContext(account, notification.notification_type),
             state: 'duplicate',
           };
         }
       }
       if (accounts.get(runtimeAccountKey(account.consumerScope, account.accountId)) !== account) return null;
       const result = await runSelectedAccount(account, notification.notification_type);
-      if (result.state === 'reconciled' || result.state === 'unchanged') {
+      if (
+        result.state === 'unchanged' ||
+        (result.state === 'reconciled' && !hasUnconfirmedEmptyCommit(result.reconciliation))
+      ) {
         await options.persistence.notifications?.markProcessed(notificationIdentity);
       }
       return result;
     },
   };
+}
+
+function hasUnconfirmedEmptyCommit(result: ReportingReconciliationResult): boolean {
+  return result.consumerStatuses.some(
+    plan => plan.emptyRevisionCommit === 'deferred' || plan.emptyRevisionCommit === 'failed'
+  );
 }
 
 function leaseGuardedCheckpointStore(
@@ -986,6 +1490,16 @@ function leaseGuardedPendingStatusStore(
 ): ReportingPendingConsumerStatusStore {
   return {
     get: key => store.get(key),
+    ...(store.findPending
+      ? {
+          async findPending(keys: ReportingPendingConsumerStatusKey[], after: string | undefined, limit: number) {
+            assertLeaseCurrent();
+            const found = await store.findPending!(keys, after, limit);
+            assertLeaseCurrent();
+            return found;
+          },
+        }
+      : {}),
     async put(key, pending) {
       assertLeaseCurrent();
       await store.put(key, pending, lease);
@@ -1014,6 +1528,49 @@ async function advanceCheckpoint(
   }
 }
 
+const periodValidationKeys = Object.keys({
+  deliveryConfigId: true,
+  deliveryConfigVersion: true,
+  reportDefinitionId: true,
+  feedPurpose: true,
+  reportingProfile: true,
+  destinationRef: true,
+  deliveryMethod: true,
+  requiredFinality: true,
+  reconciliationMode: true,
+  coverageRequirement: true,
+  reportDefinitionUri: true,
+  reportDefinitionSha256: true,
+  schemaVersion: true,
+  schemaUri: true,
+  schemaSha256: true,
+  schemaDialect: true,
+  schemaRefPolicy: true,
+  committedMetrics: true,
+  metricUnits: true,
+  automatedRecoveryWindowSeconds: true,
+  deliverySlaSeconds: true,
+  officialAfterSeconds: true,
+  periodSourceTimezone: true,
+  officialFinality: true,
+  periodStart: true,
+  periodEnd: true,
+  membership: true,
+  mediaBuyIds: true,
+  coverage: true,
+  verificationProfile: true,
+  canonicalization: true,
+} satisfies Record<keyof ExpectedReportingPeriod, true>) as (keyof ExpectedReportingPeriod)[];
+
+function periodValidationPins(period: ExpectedReportingPeriod): Record<string, unknown> {
+  const pins: Record<string, unknown> = {};
+  for (const key of periodValidationKeys) {
+    const value = period[key];
+    if (value !== undefined) pins[key] = value;
+  }
+  return pins;
+}
+
 function withoutChangesAfter(
   request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>
 ): Omit<GetReportingStatusRequest, 'view' | 'pagination' | 'changes_after'> {
@@ -1028,15 +1585,32 @@ function accountIdFromRequest(request: Pick<GetReportingStatusRequest, 'account'
   return accountId;
 }
 
+function revisionReadPosition(
+  source: Pick<ReportingRevisionReadStateV1, 'revisionReadAfter' | 'revisionReadNewest' | 'revisionReadRotation'> = {}
+): ReportingRevisionReadStateV1 {
+  return {
+    ...(source.revisionReadAfter ? { revisionReadAfter: source.revisionReadAfter } : {}),
+    ...(source.revisionReadNewest ? { revisionReadNewest: source.revisionReadNewest } : {}),
+    ...(source.revisionReadRotation ? { revisionReadRotation: source.revisionReadRotation } : {}),
+  };
+}
+
 function abortableClient(
   client: ReportingReconciliationClient,
   runtimeSignal: AbortSignal,
-  expectedAccountId: string
+  expectedAccountId: string,
+  revisionReadObserver?: {
+    interrupted(reportingRevisionId: string): void;
+  },
+  withPageContext?: <T>(cursor: string | undefined, work: () => Promise<T>) => Promise<T>
 ): ReportingReconciliationClient {
   const signal = (callSignal?: AbortSignal): AbortSignal => combineSignals(callSignal, runtimeSignal);
   return {
     getReportingStatus: async (params, options) => {
-      const response = await client.getReportingStatus(params, { ...options, signal: signal(options?.signal) });
+      const read = () => client.getReportingStatus(params, { ...options, signal: signal(options?.signal) });
+      const response = await (params.view === 'periods' && withPageContext
+        ? withPageContext(params.pagination?.cursor, read)
+        : read());
       if (response.account_id !== undefined && response.account_id !== expectedAccountId) {
         throw consumerError(
           'ACCOUNT_SCOPE_MISMATCH',
@@ -1055,12 +1629,38 @@ function abortableClient(
           ) => client.syncReportingStatus!(params, { ...options, signal: signal(options?.signal) }),
         }
       : {}),
+    ...(client.commitEmptyRevisions
+      ? {
+          commitEmptyRevisions: async (
+            entries: Parameters<NonNullable<typeof client.commitEmptyRevisions>>[0],
+            options: { signal: AbortSignal }
+          ) => {
+            try {
+              runtimeSignal.throwIfAborted();
+              const results = await client.commitEmptyRevisions!(entries, { signal: signal(options.signal) });
+              runtimeSignal.throwIfAborted();
+              return results;
+            } finally {
+              if (runtimeSignal.aborted && entries.length) {
+                revisionReadObserver?.interrupted(entries[0]!.revision.reporting_revision_id);
+              }
+            }
+          },
+        }
+      : {}),
     ...(client.getMediaBuyDelivery
       ? {
-          getMediaBuyDelivery: (
+          getMediaBuyDelivery: async (
             params: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[0],
             options?: Parameters<NonNullable<typeof client.getMediaBuyDelivery>>[1]
-          ) => client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) }),
+          ) => {
+            runtimeSignal.throwIfAborted();
+            try {
+              return await client.getMediaBuyDelivery!(params, { ...options, signal: signal(options?.signal) });
+            } finally {
+              if (runtimeSignal.aborted) revisionReadObserver?.interrupted(params.reporting_revision_id);
+            }
+          },
         }
       : {}),
   };
@@ -1073,12 +1673,12 @@ function combineSignals(left: AbortSignal | undefined, right: AbortSignal): Abor
 
 async function callWithDeadline<T>(operation: (signal: AbortSignal) => Promise<T>, deadline: number): Promise<T> {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) throw consumerError('CHANGE_LIMIT_EXCEEDED', 'reporting change walk exceeded time limit');
+  if (remaining <= 0) throw consumerError('CHANGE_LIMIT_EXCEEDED', CHANGE_DEADLINE_MESSAGE);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      const error = consumerError('CHANGE_LIMIT_EXCEEDED', 'reporting change walk exceeded time limit');
+      const error = consumerError('CHANGE_LIMIT_EXCEEDED', CHANGE_DEADLINE_MESSAGE);
       controller.abort(error);
       reject(error);
     }, remaining);
@@ -1087,7 +1687,7 @@ async function callWithDeadline<T>(operation: (signal: AbortSignal) => Promise<T
   try {
     const result = await Promise.race([operation(controller.signal), timeout]);
     if (Date.now() >= deadline) {
-      throw consumerError('CHANGE_LIMIT_EXCEEDED', 'reporting change walk exceeded time limit');
+      throw consumerError('CHANGE_LIMIT_EXCEEDED', CHANGE_DEADLINE_MESSAGE);
     }
     return result;
   } finally {
@@ -1137,6 +1737,15 @@ function runtimeAccountKey(consumerScope: string, accountId: string): string {
 
 function consumerError(code: string, message: string): ReportingReconciliationError {
   return new ReportingReconciliationError(code, message);
+}
+
+function isReportingConsumerPersistenceConflict(error: unknown): error is ReportingConsumerPersistenceConflictError {
+  return (
+    error instanceof Error &&
+    error.name === ReportingConsumerPersistenceConflictError.name &&
+    'code' in error &&
+    error.code === ReportingConsumerPersistenceConflictError.code
+  );
 }
 
 function boundedInteger(value: number, name: string, minimum: number, maximum: number): void {

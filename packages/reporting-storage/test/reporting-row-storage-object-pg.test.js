@@ -65,6 +65,7 @@ describe('object-storage revision rows', { skip: !DATABASE_URL && 'PostgreSQL UR
     await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
     pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
     await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await pool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
   });
 

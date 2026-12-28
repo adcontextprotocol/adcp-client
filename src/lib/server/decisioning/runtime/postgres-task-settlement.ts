@@ -590,15 +590,18 @@ export function createPostgresTaskSettlementCoordinator(
     // that is already checkpointed still succeeds, because the intent
     // fingerprint covers the source result rather than its conversion.
     let webhookResult = result;
+    // Set when the caller's release has no form for a completed result.
+    let refused: ReturnType<typeof projectBoundTaskResultForRelease>['refused'];
     let webhookResultError: unknown;
     if (resultAdcpVersion !== undefined && clonedPush.servedAdcpVersion !== undefined) {
       try {
-        webhookResult = projectBoundTaskResultForRelease(
+        ({ data: webhookResult, refused } = projectBoundTaskResultForRelease(
           observed.tool,
           result,
           resultAdcpVersion,
-          clonedPush.servedAdcpVersion
-        );
+          clonedPush.servedAdcpVersion,
+          { status: clonedTerminal.status }
+        ));
       } catch (cause) {
         webhookResultError = cause;
       }
@@ -632,7 +635,7 @@ export function createPostgresTaskSettlementCoordinator(
       operation_id: resolveOperationId(clonedPush, observed.tool, settlementRef.taskId),
       task_id: settlementRef.taskId,
       task_type: observed.tool,
-      status: clonedTerminal.status,
+      status: refused === undefined ? clonedTerminal.status : 'failed',
       timestamp: typeof existingTimestamp === 'string' ? existingTimestamp : new Date().toISOString(),
       protocol: protocolForTool(observed.tool),
       // An unconverted result is never checkpointed. Leave it out, so the
@@ -642,6 +645,7 @@ export function createPostgresTaskSettlementCoordinator(
       ...(clonedPush.token !== undefined && { token: clonedPush.token }),
       ...(clonedTerminal.status === 'failed' && { message: error!.message }),
       ...(clonedTerminal.status === 'rejected' && reason !== undefined && { message: reason }),
+      ...(refused !== undefined && { message: refused.message }),
     };
     let prepared: PreparedWebhookDeliverySnapshot;
     try {
@@ -662,7 +666,10 @@ export function createPostgresTaskSettlementCoordinator(
         cause,
       });
     }
-    const intentFingerprint = taskPushIntentFingerprint(prepared.snapshot, settlementRef, result);
+    // The fingerprint covers what was settled, which the caller's release does not change.
+    const intended =
+      refused === undefined ? prepared.snapshot : withPayloadStatus(prepared.snapshot, clonedTerminal.status);
+    const intentFingerprint = taskPushIntentFingerprint(intended, settlementRef, result);
 
     let client: PgTransactionClient | undefined;
     try {
@@ -725,7 +732,7 @@ export function createPostgresTaskSettlementCoordinator(
         const matchesCurrentIntent = existing.intent_fingerprint === intentFingerprint;
         const matchesLegacyArtifact =
           existing.intent_fingerprint !== null &&
-          existing.intent_fingerprint === taskPushLegacyIntentFingerprint(prepared.snapshot, row.result);
+          existing.intent_fingerprint === taskPushLegacyIntentFingerprint(intended, row.result);
         if (existing.intent_fingerprint !== null && !matchesCurrentIntent && !matchesLegacyArtifact) {
           throw new TaskPushSettlementConfigurationError(
             'Terminal webhook delivery identity is already bound to a conflicting route or payload'
@@ -1046,6 +1053,15 @@ function taskPushIntentFingerprint(
     payload.result = sanitizeTaskResultForWire(payload.result, ref);
   }
   return taskPushIntentFingerprintForPayload(snapshot, payload);
+}
+
+/** The snapshot as it is when the settled status goes out as it is, without a message about the release. */
+function withPayloadStatus(
+  snapshot: StoredWebhookDeliverySnapshot,
+  status: TerminalSettlement['status']
+): StoredWebhookDeliverySnapshot {
+  const { message: _aboutTheRelease, ...payload } = snapshot.payload;
+  return { ...snapshot, payload: { ...payload, status } };
 }
 
 function unconvertibleWebhookResult(cause: unknown): never {

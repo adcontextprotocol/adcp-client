@@ -52,6 +52,7 @@ export function reportingIsoDurationMillisecondsV1(value: string): number {
 export const ReportingMetricOrDimensionNameV1Schema = z.string().regex(/^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/);
 const metricCoverage = z.strictObject({
   name: ReportingMetricOrDimensionNameV1Schema,
+  unit: z.string().trim().min(1).max(32).optional(),
   support: z.enum(['exact', 'partial', 'unavailable']),
   reason: z.string().trim().min(1).max(512).optional(),
   semanticContractId: ReportingExternalIdV1Schema,

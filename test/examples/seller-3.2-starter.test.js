@@ -87,9 +87,9 @@ test('compact starter enforces pricing, account, and terminal lifecycle boundari
   for (const [name, targeting_overlay, code] of [
     ['empty-overlay', {}, 'UNSUPPORTED_FEATURE'],
     ['nonempty', { geo_countries: ['US'] }, 'UNSUPPORTED_FEATURE'],
-    ['empty-countries', { geo_countries: [] }, 'VALIDATION_ERROR'],
-    ['clear-countries', { geo_countries: null }, permitsClear ? 'UNSUPPORTED_FEATURE' : 'VALIDATION_ERROR'],
-    ['invalid-element', { geo_countries: [42] }, 'VALIDATION_ERROR'],
+    ['empty-countries', { geo_countries: [] }, 'INVALID_REQUEST'],
+    ['clear-countries', { geo_countries: null }, permitsClear ? 'UNSUPPORTED_FEATURE' : 'INVALID_REQUEST'],
+    ['invalid-element', { geo_countries: [42] }, 'INVALID_REQUEST'],
   ]) {
     await t.test(`targeting ${name} is rejected before snapshot creation`, async () => {
       const result = await client.callTool('buy_products', {
@@ -340,7 +340,7 @@ test('compact starter enforces pricing, account, and terminal lifecycle boundari
     idempotency_key: 'no-change-purchase-0001',
   });
   assert.equal(noChange.isError, true);
-  assert.equal(noChange.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+  assert.equal(noChange.structuredContent.adcp_error.code, 'INVALID_REQUEST');
   const invalidPause = await client.callTool('control_media_buy', {
     account,
     media_buy_id: bought.structuredContent.media_buy_id,

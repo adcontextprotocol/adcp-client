@@ -13,12 +13,12 @@ import {
   isReportingLedgerOwedSetV1,
   relevantReportingLedgerConfigurations,
   reportingLedgerConfigurationMatchesScope,
+  reportingLedgerConfigurationPlanningEnd,
   reportingLedgerConfigurationMediaBuyIdsV1,
   reportingLedgerCoverageClosedV1,
   reportingLedgerEffectivePeriod,
   reportingLedgerScopeClosed,
   reportingLedgerSubscriptionVisibleV1,
-  reportingLedgerSuccessor,
 } from './coverage';
 import {
   aggregateReportingHealthV1,
@@ -28,14 +28,19 @@ import {
   projectReportingObligationHealthV1,
   projectReportingUnreadableRevisionHealthV1,
 } from './health';
-import { compareReportingInstants } from './instant';
+import { canonicalReportingInstant, compareReportingInstants } from './instant';
 import { getRevisionMetadataFromStore, readRevisionRowsFromStore } from './revision-metadata';
 import { isReportingRowStoreError } from './row-storage-errors';
-import { reportingPeriodSchedule } from './schedule';
-import { isReportingLedgerErrorNamed } from './types';
+import { reportingDeliveryExpectedAt, reportingPeriodSchedule } from './schedule';
+import {
+  isReportingLedgerCapacityError,
+  isReportingLedgerErrorNamed,
+  REPORTING_LEDGER_CAPACITY_ERROR_CODE,
+} from './types';
 import type {
   ReportingConsumerMismatchEscalationV1,
   ReportingHealthV1,
+  ReportingLedgerCapacityError,
   ReportingLedgerConfigurationV1,
   ReportingLedgerAdjustmentSnapshotV1,
   ReportingLedgerConsumerStatementV1,
@@ -51,6 +56,9 @@ import type {
   ReportingDeliveryHandlerV1,
   ReportingStatusHandlerV1,
 } from './types';
+
+const REPORTING_STATUS_ISSUE_LIMIT = 100;
+const REPORTING_STATUS_ISSUE_SEVERITY_PRIORITY = { action_required: 0, delayed: 1 } as const;
 
 export interface ReportingStatusConsumerScopeOptionsV1<TContext = unknown> {
   resolveConsumerId(context: TContext): string | Promise<string>;
@@ -205,8 +213,10 @@ export function createReportingStatusHandler<TContext = unknown>(
       let snapshot = null;
       if (!snapshotId) {
         try {
-          snapshot = await store.createSnapshot(query);
+          snapshot = await store.createSnapshot(query, { signal: context.signal });
         } catch (error) {
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) return snapshotBusy(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -220,8 +230,12 @@ export function createReportingStatusHandler<TContext = unknown>(
       let page;
       if (view === 'periods' || view === 'revision') {
         try {
-          page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit);
+          page = await store.readSnapshotPage(snapshotId ?? snapshot!.snapshotId, accountId, cursor, limit, {
+            signal: context.signal,
+          });
         } catch (error) {
+          if (isReportingLedgerCapacityError(error)) return capacityExceeded(view, error);
+          if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) return snapshotBusy(view);
           if (
             isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError') ||
             error instanceof ReportingReadCapacityError
@@ -282,19 +296,76 @@ export function createReportingStatusHandler<TContext = unknown>(
         page.snapshot.coverageOrdinals,
         page.snapshot.ledgerAsOf
       );
+      const revisionsByObligation = recordsByReportingObligation(page.snapshot.revisions);
+      const issuesByObligation = recordsByReportingObligation(page.snapshot.issues);
+      const adjustmentsByObligation = recordsByReportingObligation(page.snapshot.adjustments);
+      const materializationsByObligation = recordsByReportingObligation(
+        page.snapshot.materializationProjection ?? page.snapshot.materializations ?? []
+      );
+      const materializationHistoryByObligation = recordsByReportingObligation(
+        page.snapshot.materializationHistoryProjection ?? page.snapshot.materializations ?? []
+      );
+      const receiptsByObligation = recordsByReportingObligation(
+        page.snapshot.receiptProjection ?? page.snapshot.receipts ?? []
+      );
+      const consumerStatusHistoryByPeriod = recordsByConsumerStatusPeriod(page.snapshot.consumerStatuses ?? []);
+      const consumerStatusProjectionByPeriod = recordsByConsumerStatusPeriod(
+        page.snapshot.consumerStatusProjection ?? page.snapshot.consumerStatuses ?? []
+      );
+      const managedBindingsByConfiguration = firstRecordBy(
+        page.snapshot.managedBindings ?? [],
+        value => value.configurationId
+      );
+      const adjustmentReceiptProjection =
+        page.snapshot.adjustmentReceiptProjection ?? page.snapshot.adjustmentReceipts ?? [];
+      const obligationIdsByAdjustment = recordsBy(
+        page.snapshot.adjustments,
+        value => value.reporting_adjustment_id,
+        value => value.reporting_obligation_id
+      );
+      const adjustmentReceiptsByObligation = new Map<string, ReportingAdjustmentReceipt[]>();
+      for (const receipt of adjustmentReceiptProjection) {
+        for (const obligationId of obligationIdsByAdjustment.get(receipt.reporting_adjustment_id) ?? []) {
+          appendRecord(adjustmentReceiptsByObligation, obligationId, receipt);
+        }
+      }
+      const obligationIdsByRevision = recordsBy(
+        page.snapshot.revisions,
+        value => value.reporting_revision_id,
+        value => value.reporting_obligation_id
+      );
+      const acceptedTombstonesByObligation = new Map<
+        string,
+        Array<{ kind: 'revision' | 'adjustment'; subjectId: string; consumerId: string }>
+      >();
+      for (const tombstone of page.snapshot.tombstonedAcceptedSubjects ?? []) {
+        const obligationIds =
+          tombstone.kind === 'revision'
+            ? obligationIdsByRevision.get(tombstone.subjectId)
+            : obligationIdsByAdjustment.get(tombstone.subjectId);
+        for (const obligationId of obligationIds ?? []) {
+          appendRecord(acceptedTombstonesByObligation, obligationId, tombstone);
+        }
+      }
+      const deliveredTombstonesByObligation = new Map<string, string[]>();
+      for (const revisionId of page.snapshot.tombstonedDeliveredRevisionIds ?? []) {
+        for (const obligationId of obligationIdsByRevision.get(revisionId) ?? []) {
+          appendRecord(deliveredTombstonesByObligation, obligationId, revisionId);
+        }
+      }
       const projected = page.snapshot.obligations.map(obligation => {
-        const revisions = page.snapshot.revisions.filter(
-          revision => revision.reporting_obligation_id === obligation.reporting_obligation_id
-        );
+        const obligationId = obligation.reporting_obligation_id;
+        const revisions = revisionsByObligation.get(obligationId) ?? [];
+        const obligationIssues = issuesByObligation.get(obligationId) ?? [];
+        const adjustments = adjustmentsByObligation.get(obligationId) ?? [];
         const projection = projectReportingObligationHealthV1(
           obligation,
           revisions,
           page.snapshot.ledgerAsOf,
           reportingLedgerScopeClosed(query, page.snapshot.ledgerAsOf, reportingLedgerCoverageClosedV1(ledgerCoverage))
         );
-        const persistedIssues = page.snapshot.issues.filter(
+        const persistedIssues = obligationIssues.filter(
           issue =>
-            issue.reporting_obligation_id === obligation.reporting_obligation_id &&
             !issue.resolvedAt &&
             // A CONSUMER_STATUS_MISMATCH is caller-scoped, but the issue
             // store is keyed by obligation alone and carries no consumer
@@ -319,17 +390,12 @@ export function createReportingStatusHandler<TContext = unknown>(
         const persistedHealth = projectReportingUnreadableRevisionHealthV1(
           obligation,
           revisions,
-          page.snapshot.issues,
+          obligationIssues,
           projection.health
         );
-        const consumerStatusHistory = (page.snapshot.consumerStatuses ?? []).filter(value =>
-          consumerStatusMatchesObligation(value, obligation)
-        );
-        const consumerStatusProjection = (
-          page.snapshot.consumerStatusProjection ??
-          page.snapshot.consumerStatuses ??
-          []
-        ).filter(value => consumerStatusMatchesObligation(value, obligation));
+        const consumerStatusKey = consumerStatusPeriodKeyForObligation(obligation);
+        const consumerStatusHistory = consumerStatusHistoryByPeriod.get(consumerStatusKey) ?? [];
+        const consumerStatusProjection = consumerStatusProjectionByPeriod.get(consumerStatusKey) ?? [];
         const currentConsumerStatus = currentStatusLeaf(consumerStatusProjection);
         // Gated on the authenticated consumer like every other consumer-derived
         // output here. The bundled store returns no statuses without a
@@ -346,7 +412,7 @@ export function createReportingStatusHandler<TContext = unknown>(
                 persistedHealth,
                 page.snapshot.ledgerAsOf,
                 consumerMismatchEscalation,
-                page.snapshot.issues
+                obligationIssues
               );
         // A buyer that owes a status and has not posted one is a counted
         // unknown, never a conflict: it creates no issue, changes no health,
@@ -364,29 +430,22 @@ export function createReportingStatusHandler<TContext = unknown>(
         };
         const managed = projectManagedDelivery({
           obligation,
-          binding: page.snapshot.managedBindings?.find(value => value.configurationId === obligation.configurationId),
+          binding: managedBindingsByConfiguration.get(obligation.configurationId),
           revisions,
-          adjustments: page.snapshot.adjustments.filter(
-            value => value.reporting_obligation_id === obligation.reporting_obligation_id
-          ),
-          materializations: (page.snapshot.materializationProjection ?? page.snapshot.materializations ?? []).filter(
-            value => value.reporting_obligation_id === obligation.reporting_obligation_id
-          ),
-          materializationHistory: (
-            page.snapshot.materializationHistoryProjection ??
-            page.snapshot.materializations ??
-            []
-          ).filter(value => value.reporting_obligation_id === obligation.reporting_obligation_id),
-          receipts: page.snapshot.receiptProjection ?? page.snapshot.receipts ?? [],
-          adjustmentReceipts: page.snapshot.adjustmentReceiptProjection ?? page.snapshot.adjustmentReceipts ?? [],
+          adjustments,
+          materializations: materializationsByObligation.get(obligationId) ?? [],
+          materializationHistory: materializationHistoryByObligation.get(obligationId) ?? [],
+          receipts: receiptsByObligation.get(obligationId) ?? [],
+          adjustmentReceipts: adjustmentReceiptsByObligation.get(obligationId) ?? [],
           base: baseProjection,
           ledgerAsOf: page.snapshot.ledgerAsOf,
-          tombstonedAcceptedSubjects: page.snapshot.tombstonedAcceptedSubjects,
-          tombstonedDeliveredRevisionIds: page.snapshot.tombstonedDeliveredRevisionIds,
+          tombstonedAcceptedSubjects: acceptedTombstonesByObligation.get(obligationId),
+          tombstonedDeliveredRevisionIds: deliveredTombstonesByObligation.get(obligationId),
         });
         return {
           obligation,
           revisions,
+          adjustments,
           consumerStatusHistory,
           consumerStatusProjection,
           currentConsumerStatus,
@@ -551,9 +610,7 @@ export function createReportingStatusHandler<TContext = unknown>(
             wireObligation(
               value.obligation,
               value.revisions.length,
-              page.snapshot.adjustments.filter(
-                adjustment => adjustment.reporting_obligation_id === value.obligation.reporting_obligation_id
-              ).length,
+              value.adjustments.length,
               value.projection,
               value.currentConsumerStatus,
               consumerId ? value.consumerStatusProjection.length : undefined,
@@ -621,7 +678,7 @@ export function createReportingStatusHandler<TContext = unknown>(
           // It overlaps the health counts rather than partitioning them.
           consumerId !== undefined ? selected.filter(value => value.consumerStatusPending).length : undefined
         ),
-        issues: issues.map(wireIssue),
+        issues: wireSummaryIssues(issues),
       } as never;
     } catch (error) {
       if (isReportingLedgerErrorNamed(error, 'ReportingLedgerIssueIntegrityError')) return operationalUnavailable(view);
@@ -678,18 +735,18 @@ function reportingPageBounds(): ReportingPageBounds {
 
 /**
  * `pagination` as AdCP defines it: an object whose `max_results` is an integer within the schema's bounds
- * (the schema's default when absent) and whose `cursor` is a string. Anything else is a `VALIDATION_ERROR`, as
- * for any other schema-invalid field, so the same request behaves the same on every seller. (`pagination.limit`
- * is not an AdCP field.)
+ * (the schema's default when absent) and whose `cursor` is a string. Anything else is an `INVALID_REQUEST`, the
+ * code the framework's request validation gives any other schema-invalid field (#3674), so the same request behaves
+ * the same on every seller whether or not that validation runs. (`pagination.limit` is not an AdCP field.)
  */
 function reportingPagination(value: unknown): { pageSize: number; pagination: Record<string, unknown> } {
   const bounds = reportingPageBounds();
   if (value !== undefined && !isRecord(value)) {
-    throw new AdcpError('VALIDATION_ERROR', { message: 'pagination must be an object', field: 'pagination' });
+    throw new AdcpError('INVALID_REQUEST', { message: 'pagination must be an object', field: 'pagination' });
   }
   const pagination = value ?? {};
   if (pagination.cursor !== undefined && typeof pagination.cursor !== 'string') {
-    throw new AdcpError('VALIDATION_ERROR', {
+    throw new AdcpError('INVALID_REQUEST', {
       message: 'pagination.cursor must be a string',
       field: 'pagination.cursor',
     });
@@ -697,7 +754,7 @@ function reportingPagination(value: unknown): { pageSize: number; pagination: Re
   const size = pagination.max_results;
   if (size === undefined) return { pageSize: bounds.default, pagination };
   if (typeof size !== 'number' || !Number.isInteger(size) || size < bounds.minimum || size > bounds.maximum) {
-    throw new AdcpError('VALIDATION_ERROR', {
+    throw new AdcpError('INVALID_REQUEST', {
       message: `pagination.max_results must be an integer from ${bounds.minimum} to ${bounds.maximum}`,
       field: 'pagination.max_results',
       suggestion: `Send an integer from ${bounds.minimum} to ${bounds.maximum}, or omit it for the default of ${bounds.default}.`,
@@ -1242,17 +1299,85 @@ export function moreSevereReportingHealthV1(left: ReportingHealthV1, right: Repo
   return severity[left] >= severity[right] ? left : right;
 }
 
-function consumerStatusMatchesObligation(
-  status: ReportingLedgerConsumerStatementV1,
-  obligation: ReportingLedgerObligationV1
-): boolean {
-  return (
-    status.delivery_config_id === obligation.delivery_config_id &&
-    status.delivery_config_version === obligation.delivery_config_version &&
-    status.report_definition_id === obligation.report_definition_id &&
-    compareReportingInstants(status.period.start, obligation.period.start) === 0 &&
-    compareReportingInstants(status.period.end, obligation.period.end) === 0 &&
-    status.period.source_timezone === obligation.period.sourceTimezone
+function appendRecord<T>(records: Map<string, T[]>, key: string, value: T): void {
+  const values = records.get(key);
+  if (values) values.push(value);
+  else records.set(key, [value]);
+}
+
+function recordsBy<T, V>(
+  records: readonly T[],
+  keyFor: (record: T) => string,
+  valueFor: (record: T) => V
+): Map<string, V[]> {
+  const indexed = new Map<string, V[]>();
+  for (const record of records) appendRecord(indexed, keyFor(record), valueFor(record));
+  return indexed;
+}
+
+function recordsByReportingObligation<T extends { reporting_obligation_id: string }>(
+  records: readonly T[]
+): Map<string, T[]> {
+  return recordsBy(
+    records,
+    value => value.reporting_obligation_id,
+    value => value
+  );
+}
+
+function firstRecordBy<T>(records: readonly T[], keyFor: (record: T) => string): Map<string, T> {
+  const indexed = new Map<string, T>();
+  for (const record of records) {
+    const key = keyFor(record);
+    if (!indexed.has(key)) indexed.set(key, record);
+  }
+  return indexed;
+}
+
+function consumerStatusPeriodKey(
+  deliveryConfigId: string,
+  deliveryConfigVersion: number,
+  reportDefinitionId: string,
+  periodStart: string,
+  periodEnd: string,
+  sourceTimezone: string
+): string {
+  return canonicalJsonV1([
+    deliveryConfigId,
+    deliveryConfigVersion,
+    reportDefinitionId,
+    canonicalReportingInstant(periodStart),
+    canonicalReportingInstant(periodEnd),
+    sourceTimezone,
+  ]);
+}
+
+function consumerStatusPeriodKeyForObligation(obligation: ReportingLedgerObligationV1): string {
+  return consumerStatusPeriodKey(
+    obligation.delivery_config_id,
+    obligation.delivery_config_version,
+    obligation.report_definition_id,
+    obligation.period.start,
+    obligation.period.end,
+    obligation.period.sourceTimezone
+  );
+}
+
+function recordsByConsumerStatusPeriod(
+  records: readonly ReportingLedgerConsumerStatementV1[]
+): Map<string, ReportingLedgerConsumerStatementV1[]> {
+  return recordsBy(
+    records,
+    value =>
+      consumerStatusPeriodKey(
+        value.delivery_config_id,
+        value.delivery_config_version,
+        value.report_definition_id,
+        value.period.start,
+        value.period.end,
+        value.period.source_timezone
+      ),
+    value => value
   );
 }
 
@@ -1324,6 +1449,19 @@ function wireIssue(issue: ReportingLedgerIssueV1) {
     ...(issue.reporting_revision_id ? { reporting_revision_id: issue.reporting_revision_id } : {}),
     ...(issue.reporting_obligation_id === 'scope' ? {} : { reporting_obligation_id: issue.reporting_obligation_id }),
   };
+}
+
+function wireSummaryIssues(issues: ReportingLedgerIssueV1[]) {
+  return [...issues]
+    .sort(
+      (left, right) =>
+        REPORTING_STATUS_ISSUE_SEVERITY_PRIORITY[left.severity] -
+          REPORTING_STATUS_ISSUE_SEVERITY_PRIORITY[right.severity] ||
+        compareReportingInstants(right.openedAt, left.openedAt) ||
+        left.issueId.localeCompare(right.issueId)
+    )
+    .slice(0, REPORTING_STATUS_ISSUE_LIMIT)
+    .map(wireIssue);
 }
 
 export function aggregateReportingCoverageV1(values: ReportingLedgerCoverageV1[], asOf: string) {
@@ -1436,7 +1574,7 @@ function nextActivePeriodStart(
   if (isReportingLedgerOwedSetV1(configuration)) return [];
   const asOf = Date.parse(ledgerAsOf);
   const installed = Date.parse(configuration.historyStart ?? configuration.installedAt);
-  const ownershipEnd = reportingLedgerConfigurationOwnershipEnd(configuration, configurations);
+  const ownershipEnd = reportingLedgerConfigurationPlanningEnd(configuration, configurations);
   if (installed > asOf || ownershipEnd <= asOf) return [];
   const schedule = reportingPeriodSchedule(configuration);
   const ordinal = Math.max(
@@ -1456,9 +1594,10 @@ function nextObligationDue(
   ledgerAsOf: string
 ): string[] {
   if (isReportingLedgerOwedSetV1(configuration)) return [];
-  const schedule = reportingPeriodSchedule(configuration);
   const installed = Date.parse(configuration.historyStart ?? configuration.installedAt);
-  const ownershipEnd = reportingLedgerConfigurationOwnershipEnd(configuration, configurations);
+  const ownershipEnd = reportingLedgerConfigurationPlanningEnd(configuration, configurations);
+  if (ownershipEnd <= Date.parse(ledgerAsOf)) return [];
+  const schedule = reportingPeriodSchedule(configuration);
   const period = reportingLedgerEffectivePeriod(query, ledgerAsOf);
   const periodStart = Date.parse(period.start);
   const periodEnd = Date.parse(period.end);
@@ -1481,18 +1620,11 @@ function nextObligationDue(
   if (first > last) return [];
   const periodStartAt = schedule.boundary(first);
   if (periodStartAt >= ownershipEnd) return [];
-  return [new Date(schedule.period(first).end + expectedOffset).toISOString()];
-}
-
-function reportingLedgerConfigurationOwnershipEnd(
-  configuration: ReportingLedgerConfigurationV1,
-  configurations: ReportingLedgerConfigurationV1[]
-): number {
-  const successor = reportingLedgerSuccessor(configuration, configurations);
-  return Math.min(
-    successor ? Date.parse(successor.installedAt) : Number.POSITIVE_INFINITY,
-    configuration.supersededAt ? Date.parse(configuration.supersededAt) : Number.POSITIVE_INFINITY
-  );
+  return [
+    new Date(
+      reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, schedule.period(first).end)
+    ).toISOString(),
+  ];
 }
 
 function earliestInstant(values: string[]): string | undefined {
@@ -1582,6 +1714,42 @@ function operationalUnavailable(view: ReportingLedgerSnapshotQueryV1['view']): G
     view,
     failure_kind: 'operational',
     errors: [{ code: 'HISTORY_UNAVAILABLE', message: 'Reporting history is temporarily unavailable.' }],
+  } as GetReportingStatusResponse;
+}
+
+function snapshotBusy(view: ReportingLedgerSnapshotQueryV1['view']): GetReportingStatusResponse {
+  return {
+    status: 'failed',
+    view,
+    failure_kind: 'operational',
+    errors: [
+      {
+        code: 'SERVICE_UNAVAILABLE',
+        message: 'Reporting status is busy. Retry shortly.',
+        recovery: 'transient',
+        retry_after: 5,
+      },
+    ],
+  } as GetReportingStatusResponse;
+}
+
+function capacityExceeded(
+  view: ReportingLedgerSnapshotQueryV1['view'],
+  error: ReportingLedgerCapacityError
+): GetReportingStatusResponse {
+  return {
+    status: 'failed',
+    view,
+    failure_kind: 'operational',
+    errors: [
+      {
+        code: REPORTING_LEDGER_CAPACITY_ERROR_CODE,
+        message: error.snapshotTooLarge
+          ? 'Reporting status is too large to read at once. Request a shorter period or a narrower scope.'
+          : 'Reporting status exceeds the supported read capacity.',
+        recovery: 'correctable',
+      },
+    ],
   } as GetReportingStatusResponse;
 }
 

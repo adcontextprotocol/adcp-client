@@ -309,6 +309,188 @@ for (const calendar of calendars) {
   });
 }
 
+test('planning end follows frozen New York boundaries across DST and delayed retirement', async t => {
+  const calendar = calendars[0];
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
+  const bounded = fixture(calendar, { accountId: 'calendar-planning-bounded' });
+  const installed = await bounded.producer.installConfiguration(bounded.input);
+  t.mock.timers.setTime(Date.parse(calendar.boundaries[3]));
+  await bounded.producer.endConfigurationPlanning({
+    account_id: installed.account.account_id,
+    configurationId: installed.configurationId,
+    planningEnd: calendar.boundaries[2],
+  });
+  const replay = await bounded.producer.installConfiguration(bounded.input);
+  assert.equal(replay.semanticFingerprint, installed.semanticFingerprint);
+  assert.equal(replay.planningEnd, calendar.boundaries[2]);
+  const planned = await bounded.producer.planObligations(calendar.next);
+  assert.deepEqual(
+    planned.map(value => [value.period.start, value.period.end]),
+    [
+      [calendar.boundaries[0], calendar.boundaries[1]],
+      [calendar.boundaries[1], calendar.boundaries[2]],
+    ]
+  );
+
+  const zero = fixture(calendar, { accountId: 'calendar-planning-zero' });
+  t.mock.timers.setTime(Date.parse(calendar.boundaries[0]));
+  const zeroInstalled = await zero.producer.installConfiguration(zero.input);
+  await zero.producer.endConfigurationPlanning({
+    account_id: zeroInstalled.account.account_id,
+    configurationId: zeroInstalled.configurationId,
+    planningEnd: calendar.boundaries[0],
+  });
+  assert.deepEqual(await zero.producer.planObligations(calendar.next), []);
+
+  const after = fixture(calendar, { accountId: 'calendar-planning-after' });
+  t.mock.timers.setTime(Date.parse(calendar.boundaries[0]) + 1);
+  const afterInstalled = await after.producer.installConfiguration(after.input);
+  await assert.rejects(
+    after.producer.endConfigurationPlanning({
+      account_id: afterInstalled.account.account_id,
+      configurationId: afterInstalled.configurationId,
+      planningEnd: calendar.boundaries[0],
+    }),
+    /precedes owned coverage/
+  );
+  await assert.rejects(
+    after.producer.endConfigurationPlanning({
+      account_id: afterInstalled.account.account_id,
+      configurationId: afterInstalled.configurationId,
+      planningEnd: new Date(Date.parse(calendar.boundaries[1]) - 1_000).toISOString(),
+    }),
+    /frozen schedule boundary/
+  );
+  await assert.rejects(
+    after.producer.endConfigurationPlanning({
+      account_id: afterInstalled.account.account_id,
+      configurationId: afterInstalled.configurationId,
+      planningEnd: new Date(Date.parse(calendar.boundaries[1]) + 1).toISOString(),
+    }),
+    /frozen schedule boundary/
+  );
+  assert.equal(
+    (
+      await after.producer.endConfigurationPlanning({
+        account_id: afterInstalled.account.account_id,
+        configurationId: afterInstalled.configurationId,
+        planningEnd: calendar.boundaries[1],
+      })
+    ).outcome,
+    'recorded'
+  );
+});
+
+test('planning end validates only the required frozen prefix while retaining later debt', async t => {
+  const calendar = calendars[0];
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
+  const changeRules = (target, configuration) => {
+    assert.ok(configuration);
+    const changed = structuredClone(configuration);
+    changed.calendarRules.tzdbVersion = `${changed.calendarRules.tzdbVersion}-different`;
+    const {
+      configurationId: _configurationId,
+      installedAt: _installedAt,
+      semanticFingerprint: _semanticFingerprint,
+      calendarRules,
+      planningEnd: _planningEnd,
+      ...logicalInput
+    } = changed;
+    changed.semanticFingerprint = reportingCalendarDayFingerprint(logicalInput, calendarRules);
+    target.store.configurations.set(changed.configurationId, changed);
+    assert.throws(() => reportingPeriodSchedule(changed), /timezone rules differ.*new configuration generation/);
+    return changed;
+  };
+
+  const complete = fixture(calendar, { accountId: 'calendar-frozen-prefix-complete' });
+  const installed = await complete.producer.installConfiguration(complete.input);
+  t.mock.timers.setTime(Date.parse(calendar.boundaries[3]));
+  const obligations = await complete.producer.planObligations(calendar.boundaries[3]);
+  await complete.producer.endConfigurationPlanning({
+    account_id: installed.account.account_id,
+    configurationId: installed.configurationId,
+    planningEnd: calendar.boundaries[2],
+  });
+  const stored = changeRules(complete, complete.store.configurations.get(installed.configurationId));
+
+  assert.equal(frozenCalendarObligationsCoverOwnership(stored, Date.parse(calendar.boundaries[2]), obligations), true);
+  assert.equal(
+    frozenCalendarObligationsCoverOwnership(
+      stored,
+      Date.parse(calendar.boundaries[2]),
+      obligations.filter(value => value.periodOrdinal !== 1)
+    ),
+    false
+  );
+  assert.equal(frozenCalendarObligationsCoverOwnership(stored, Date.parse(calendar.boundaries[0]), obligations), true);
+  assert.deepEqual(await complete.producer.planObligations(calendar.next), []);
+
+  complete.store.ledgerAsOf = calendar.boundaries[3];
+  const status = await createReportingStatusHandler(complete.store)(
+    {
+      account: installed.account,
+      view: 'periods',
+      period: { start: calendar.boundaries[0], end: calendar.boundaries[3] },
+    },
+    complete.context
+  );
+  assert.equal(status.scope.coverage_complete, true);
+  assert.deepEqual(
+    status.periods.map(value => value.period.start),
+    obligations.map(value => value.period.start)
+  );
+
+  const missing = fixture(calendar, { accountId: 'calendar-frozen-prefix-missing' });
+  t.mock.timers.setTime(Date.parse(calendar.boundaries[0]));
+  const missingInstalled = await missing.producer.installConfiguration(missing.input);
+  t.mock.timers.setTime(Date.parse(calendar.boundaries[3]));
+  const missingObligations = await missing.producer.planObligations(calendar.boundaries[3]);
+  await missing.producer.endConfigurationPlanning({
+    account_id: missingInstalled.account.account_id,
+    configurationId: missingInstalled.configurationId,
+    planningEnd: calendar.boundaries[2],
+  });
+  const omitted = missingObligations.find(value => value.periodOrdinal === 1);
+  assert.ok(omitted);
+  missing.store.obligations.delete(omitted.reporting_obligation_id);
+  changeRules(missing, missing.store.configurations.get(missingInstalled.configurationId));
+  await assert.rejects(missing.producer.planObligations(calendar.next), /timezone rules differ/);
+  missing.store.ledgerAsOf = calendar.boundaries[3];
+  await assert.rejects(
+    createReportingStatusHandler(missing.store)(
+      {
+        account: missingInstalled.account,
+        view: 'periods',
+        period: { start: calendar.boundaries[0], end: calendar.boundaries[3] },
+      },
+      missing.context
+    ),
+    /timezone rules differ/
+  );
+
+  const zero = fixture(calendar, { accountId: 'calendar-frozen-prefix-zero' });
+  t.mock.timers.setTime(Date.parse(calendar.boundaries[0]));
+  const zeroInstalled = await zero.producer.installConfiguration(zero.input);
+  await zero.producer.endConfigurationPlanning({
+    account_id: zeroInstalled.account.account_id,
+    configurationId: zeroInstalled.configurationId,
+    planningEnd: calendar.boundaries[0],
+  });
+  changeRules(zero, zero.store.configurations.get(zeroInstalled.configurationId));
+  assert.deepEqual(await zero.producer.planObligations(calendar.next), []);
+  zero.store.ledgerAsOf = calendar.boundaries[3];
+  const zeroStatus = await createReportingStatusHandler(zero.store)(
+    {
+      account: zeroInstalled.account,
+      view: 'periods',
+      period: { start: calendar.boundaries[0], end: calendar.boundaries[1] },
+    },
+    zero.context
+  );
+  assert.equal(zeroStatus.scope.coverage_complete, true);
+  assert.deepEqual(zeroStatus.periods, []);
+});
+
 for (const calendar of calendars.slice(0, 2)) {
   test(`calendar service installation and exact status eligibility: ${calendar.name}`, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
@@ -412,6 +594,78 @@ test('calendar origin, close boundary, bounded planning and next deadline agree'
     ).complete,
     true
   );
+});
+
+test('calendar delivery SLAs keep local-day meaning across daylight-saving changes', async t => {
+  const calendar = {
+    ...calendars[0],
+    sla: 'P8D',
+    slaMs: 8 * 86_400_000,
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
+  const { store, reporting, input, context } = fixture(calendar, { service: true });
+
+  await reporting.installConfiguration(serviceInput(input), context);
+  const summary = await createReportingStatusHandler(store)(
+    {
+      account: input.account,
+      view: 'summary',
+      period: { start: calendar.boundaries[0], end: calendar.boundaries[2] },
+    },
+    context
+  );
+  assert.equal(summary.next_expected_at, '2026-03-16T04:00:00.000Z');
+
+  const statusAsOf = '2026-03-16T04:00:01.000Z';
+  const status = await createSyncReportingStatusHandler(store, {
+    resolveConsumerId: current => current.consumer,
+    now: () => new Date(statusAsOf),
+  })(
+    {
+      account: input.account,
+      idempotency_key: 'calendar-delivery-sla-status',
+      statuses: [
+        {
+          reporting_status_id: 'calendar-delivery-sla-status-0001',
+          delivery_config_id: input.delivery_config_id,
+          delivery_config_version: input.delivery_config_version,
+          report_definition_id: input.report_definition_id,
+          period: {
+            start: calendar.boundaries[0],
+            end: calendar.boundaries[1],
+            source_timezone: calendar.zone,
+          },
+          consumer_status: 'obligation_missing',
+          status_as_of: statusAsOf,
+        },
+      ],
+    },
+    context
+  );
+  assert.equal(status.results[0].result, 'recorded');
+
+  const planned = await reporting.producer.planObligations(calendar.boundaries[2]);
+
+  assert.deepEqual(
+    planned.map(item => item.expectedAt),
+    ['2026-03-16T04:00:00.000Z', '2026-03-17T04:00:00.000Z'],
+    'P8D preserves the local midnight deadline instead of adding 192 elapsed hours'
+  );
+});
+
+test('fixed-offset daily service keeps elapsed day SLAs on the numeric schedule', async t => {
+  const calendar = {
+    ...calendars.at(-1),
+    sla: 'P2D',
+    slaMs: 2 * 86_400_000,
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
+  const { reporting, input, context } = fixture(calendar, { service: true });
+
+  const installed = await reporting.installConfiguration(serviceInput(input), context);
+
+  assert.equal(installed.schedule.deliverySlaDuration, 'P2D');
+  assert.equal(installed.schedule.calendarRules, undefined);
 });
 
 test('calendar generation ownership uses civil boundaries and trusted accounts', async t => {
@@ -538,7 +792,7 @@ test('legacy variable-offset labels require a new generation instead of reinterp
   assert.deepEqual((await store.listConfigurations())[0], legacy);
 });
 
-test('rejects unsupported elapsed grids, calendar SLAs and incompatible source windows', async t => {
+test('rejects unsupported elapsed grids, mismatched SLAs and incompatible source windows', async t => {
   const calendar = calendars[0];
   t.mock.timers.enable({ apis: ['Date'], now: new Date(calendar.boundaries[0]) });
   const { producer, input } = fixture(calendar);
@@ -548,7 +802,7 @@ test('rejects unsupported elapsed grids, calendar SLAs and incompatible source w
     [{ periodDuration: 'P1M' }, /periodDuration does not describe/],
     [{ alignment: 'account_timezone', periodTimezone: undefined }, /not schedulable/],
     [{ periodTimezone: 'UTC' }, /does not match/],
-    [{ deliverySlaDuration: 'P1D', deliverySlaMilliseconds: 86_400_000 }, /changes its UTC offset/],
+    [{ deliverySlaDuration: 'P2D', deliverySlaMilliseconds: 86_400_000 }, /does not describe/],
   ]) {
     const schedule = { ...input.schedule, ...change };
     for (const key of Object.keys(schedule)) if (schedule[key] === undefined) delete schedule[key];
@@ -820,12 +1074,53 @@ test('MCP calendar controller runs the installed official scheduler and reads pe
 // Resolver-only checks deliberately use the internal module. Public producer,
 // coverage and status checks below exercise the same rules without exposing it.
 const {
+  frozenCalendarObligationsCoverOwnership,
   reportingCalendarDayOrigin,
   reportingCalendarDayFingerprint,
   reportingCalendarDaySchedule,
   reportingCalendarDayRules,
   reportingPeriodSchedule,
 } = require('../../dist/lib/reporting/ledger/schedule.js');
+
+test('sub-day local ordinals skip ordinary days when looking up a distant period', () => {
+  const anchor = '2026-10-02T13:30:00.000Z';
+  const { reportingSubDailyLocalBoundariesV1 } = require('../../dist/lib/reporting/subscriptions/calendar.js');
+  const schedule = reportingPeriodSchedule({
+    sourceTimezone: 'Australia/Lord_Howe',
+    installedAt: anchor,
+    schedule: {
+      anchor,
+      periodMilliseconds: 3_600_000,
+      periodDuration: 'PT1H',
+      alignment: 'source_timezone',
+      periodTimezone: 'Australia/Lord_Howe',
+    },
+  });
+  const target = Date.parse('2031-10-02T13:30:00.000Z');
+  const firstDay = Date.parse('2026-10-03T00:00:00.000Z') / 86_400_000;
+  const targetDay = Date.parse('2031-10-03T00:00:00.000Z') / 86_400_000;
+  let expectedOrdinal = 0;
+  for (let day = firstDay; day < targetDay; day += 1) {
+    expectedOrdinal += reportingSubDailyLocalBoundariesV1('Australia/Lord_Howe', day, 3_600_000).length;
+  }
+  const targetDayBoundaries = reportingSubDailyLocalBoundariesV1('Australia/Lord_Howe', targetDay, 3_600_000);
+  expectedOrdinal += targetDayBoundaries.findLastIndex(boundary => boundary <= target);
+  const formatToParts = Intl.DateTimeFormat.prototype.formatToParts;
+  let conversions = 0;
+  Intl.DateTimeFormat.prototype.formatToParts = function (...args) {
+    conversions += 1;
+    return formatToParts.apply(this, args);
+  };
+  try {
+    const ordinal = schedule.floor(target);
+    assert.equal(ordinal, expectedOrdinal);
+    assert.ok(schedule.boundary(ordinal) <= target);
+    assert.ok(schedule.boundary(ordinal + 1) > target);
+    assert.ok(conversions < 30_000, `five-year ordinal lookup used ${conversions} timezone conversions`);
+  } finally {
+    Intl.DateTimeFormat.prototype.formatToParts = formatToParts;
+  }
+});
 
 test('calendar generation refuses a host with different frozen timezone rules', async t => {
   const calendar = { zone: 'UTC', boundaries: ['2026-03-08T00:00:00.000Z'] };

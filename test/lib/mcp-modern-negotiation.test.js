@@ -654,7 +654,7 @@ test('modern serving returns structured AdCP validation errors while advertising
   };
   const rejected = await client.callTool({ name: 'create_media_buy', arguments: baseArguments });
   assert.equal(rejected.isError, true);
-  assert.equal(rejected.structuredContent.adcp_error.code, 'VALIDATION_ERROR');
+  assert.equal(rejected.structuredContent.adcp_error.code, 'INVALID_REQUEST');
   assert.equal(rejected.structuredContent.adcp_error.recovery, 'correctable');
   assert.deepEqual(rejected.structuredContent.context, context);
   assert.match(JSON.stringify(rejected.structuredContent.adcp_error), /packages\/0\/budget/);

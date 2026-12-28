@@ -20,6 +20,8 @@ export type {
   InlineReportingDeliveryRequestV1,
   InlineReportingDeliveryResponseV1,
   InlineReportingDeliveryResultV1,
+  InlineReportingWindowDeliveryFetchV1,
+  InlineReportingWindowDeliveryRequestV1,
   InlineReportingMetricEvidenceV1,
   InlineReportingReplayRetentionV1,
   InlineReportingSourceExecutorV1,

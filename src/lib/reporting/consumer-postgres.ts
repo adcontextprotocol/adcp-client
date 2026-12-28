@@ -5,15 +5,35 @@ import type {
   ReportingCheckpoint,
   ReportingCheckpointKey,
   ReportingCheckpointStore,
+  ReportingLedgerWalkCheckpointV1,
   ReportingPendingConsumerStatus,
   ReportingPendingConsumerStatusKey,
   ReportingPendingConsumerStatusStore,
   ReportingPersistenceLeaseFenceV1,
+  ReportingRevisionReadRotationV1,
 } from './reconciliation';
 
 const DEFAULT_PREFIX = 'adcp_reporting_consumer';
 const MAX_JSON_BYTES = 256 * 1024;
+const MAX_LEDGER_WALK_STATE_BYTES = 32 * 1024 * 1024;
 const MAX_CHECKPOINT_BYTES = 16 * 1024;
+const RETRYABLE_POSTGRES_CODES = new Set([
+  '08001', // SQL client unable to establish a connection
+  '08003', // Connection does not exist
+  '08006', // Connection failure
+  '08007', // Transaction resolution unknown after connection failure
+  '55P03', // Lock not available, including lock timeout
+  '57P01', // Administrator shutdown
+  '57P02', // Server crash shutdown
+  '57P03', // Server cannot connect now
+  '40001', // Serialization failure
+  '40P01', // Deadlock detected
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+const RETRYABLE_POSTGRES_ERROR_CODE = 'REPORTING_CONSUMER_POSTGRES_RETRYABLE';
 
 export interface ReportingConsumerPostgresQueryable {
   query<Row extends Record<string, unknown> = Record<string, unknown>>(
@@ -32,6 +52,24 @@ export interface ReportingChangesCheckpointKeyV1 {
 export interface ReportingChangesCheckpointV1 {
   checkpoint: string;
   generation: number;
+}
+
+export interface ReportingRevisionReadStateV1 {
+  revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
+  pendingStatusCursor?: string;
+  retryRevisionId?: string;
+  ledgerWalk?: ReportingLedgerWalkCheckpointV1;
+}
+
+export interface ReportingRevisionReadStateStoreV1 {
+  get(key: ReportingChangesCheckpointKeyV1): Promise<ReportingRevisionReadStateV1 | undefined>;
+  put(
+    key: ReportingChangesCheckpointKeyV1,
+    state: ReportingRevisionReadStateV1,
+    lease?: ReportingConsumerWorkLeaseV1
+  ): Promise<void>;
 }
 
 export interface ReportingConsumerWorkLeaseV1 extends ReportingPersistenceLeaseFenceV1 {}
@@ -58,6 +96,7 @@ export interface ReportingConsumerWorkLeaseStoreV1 {
     key: ReportingChangesCheckpointKeyV1;
     ownerToken: string;
     leaseMilliseconds: number;
+    accountGenerationToken?: string;
   }): Promise<ReportingConsumerWorkLeaseV1 | null>;
   renew(lease: ReportingConsumerWorkLeaseV1, leaseMilliseconds: number): Promise<ReportingConsumerWorkLeaseV1 | null>;
   release(lease: ReportingConsumerWorkLeaseV1): Promise<boolean>;
@@ -91,6 +130,7 @@ export interface PostgresReportingConsumerRuntimeV1 {
   readonly checkpointStore: ReportingCheckpointStore;
   readonly pendingConsumerStatusStore: ReportingPendingConsumerStatusStore;
   readonly changesCheckpointStore: ReportingChangesCheckpointStoreV1;
+  readonly revisionReadStateStore: ReportingRevisionReadStateStoreV1;
   readonly workLeases: ReportingConsumerWorkLeaseStoreV1;
   readonly notifications: ReportingConsumerNotificationStoreV1;
   readonly migrations: { persistence: string; all: readonly [string] };
@@ -98,7 +138,9 @@ export interface PostgresReportingConsumerRuntimeV1 {
 }
 
 export class ReportingConsumerPersistenceConflictError extends Error {
+  static readonly code = 'REPORTING_CONSUMER_PERSISTENCE_CONFLICT';
   override readonly name = 'ReportingConsumerPersistenceConflictError';
+  readonly code = ReportingConsumerPersistenceConflictError.code;
 }
 
 export function getReportingConsumerPostgresMigration(options: { tablePrefix?: string } = {}): string {
@@ -264,6 +306,32 @@ export function createPostgresReportingConsumerRuntimeV1(
       );
       return result.rows[0] ? structuredClone(result.rows[0].value) : undefined;
     },
+    async findPending(keys, after, limit) {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128)
+        throw new TypeError('pending status limit is invalid');
+      if (after !== undefined && !/^[a-f0-9]{64}$/.test(after)) throw new TypeError('pending status cursor is invalid');
+      const keysByHash = new Map(keys.map(key => [pendingStatusKey(key), key]));
+      if (keysByHash.size === 0) return { entries: [], ...(after ? { cursor: after } : {}) };
+      const result = await query<{ key_sha256: string; value: ReportingPendingConsumerStatus }>(
+        'find pending consumer statuses',
+        `SELECT key_sha256, value FROM ${statuses}
+          WHERE namespace = $1 AND key_sha256 = ANY($2::text[])
+          ORDER BY CASE WHEN $3::text IS NULL OR key_sha256 > $3 THEN 0 ELSE 1 END, key_sha256
+          LIMIT $4`,
+        [namespace, [...keysByHash.keys()], after ?? null, limit]
+      );
+      return {
+        entries: result.rows.map(row => ({
+          key: keysByHash.get(row.key_sha256)!,
+          pending: structuredClone(row.value),
+        })),
+        ...(result.rows.length
+          ? { cursor: result.rows[result.rows.length - 1]!.key_sha256 }
+          : after
+            ? { cursor: after }
+            : {}),
+      };
+    },
     async put(key, pending, lease) {
       const keySha = pendingStatusKey(key);
       const scopeKey = consumerScopeKey(key.consumerScope);
@@ -424,6 +492,57 @@ export function createPostgresReportingConsumerRuntimeV1(
     },
   };
 
+  const revisionReadStateStore: ReportingRevisionReadStateStoreV1 = {
+    async get(key) {
+      const keySha = revisionReadStateKey(key);
+      const result = await query<{ value: ReportingRevisionReadStateV1 }>(
+        'read revision read state',
+        `SELECT value FROM ${checkpoints} WHERE namespace = $1 AND key_sha256 = $2`,
+        [namespace, keySha]
+      );
+      return result.rows[0] ? revisionReadState(result.rows[0].value) : undefined;
+    },
+    async put(key, state, lease) {
+      const keySha = revisionReadStateKey(key);
+      const scopeKey = consumerScopeKey(key.consumerScope);
+      const accountId = accountKey(key.accountId);
+      const fence = lease ? leaseFence(lease, scopeKey, accountId) : undefined;
+      const value = revisionReadState(state);
+      const valueSha = canonicalJsonSha256(value);
+      const result = await query(
+        'write revision read state',
+        `WITH current_lease AS MATERIALIZED (
+           SELECT 1 FROM ${leases}
+            WHERE $5::text IS NOT NULL
+              AND namespace = $1 AND scope_key = $7 AND account_id = $8
+              AND owner_token = $5 AND generation = $6 AND expires_at > clock_timestamp()
+            FOR UPDATE
+         )
+         INSERT INTO ${checkpoints} (namespace, key_sha256, value_sha256, value)
+         SELECT $1,$2,$3,$4::jsonb
+          WHERE $5::text IS NULL OR EXISTS (SELECT 1 FROM current_lease)
+         ON CONFLICT (namespace, key_sha256) DO UPDATE SET
+           value_sha256 = EXCLUDED.value_sha256,
+           value = EXCLUDED.value,
+           changed_at = clock_timestamp()
+         RETURNING key_sha256`,
+        [
+          namespace,
+          keySha,
+          valueSha,
+          JSON.stringify(value),
+          fence?.ownerToken ?? null,
+          fence?.generation ?? null,
+          scopeKey,
+          accountId,
+        ]
+      );
+      if (result.rowCount !== 1) {
+        throw new ReportingConsumerPersistenceConflictError('The revision read state lease is no longer current');
+      }
+    },
+  };
+
   const workLeases: ReportingConsumerWorkLeaseStoreV1 = {
     async claim(input) {
       const scopeKey = consumerScopeKey(input.key.consumerScope);
@@ -554,7 +673,11 @@ export function createPostgresReportingConsumerRuntimeV1(
     try {
       return await options.db.query<Row>(text, values);
     } catch (cause) {
-      throw new Error(`PostgreSQL reporting consumer ${operation} failed`, { cause });
+      const error = new Error(`PostgreSQL reporting consumer ${operation} failed`, { cause });
+      if (isRetryablePostgresFailure(cause)) {
+        Object.assign(error, { code: RETRYABLE_POSTGRES_ERROR_CODE });
+      }
+      throw error;
     }
   }
 
@@ -563,6 +686,7 @@ export function createPostgresReportingConsumerRuntimeV1(
     checkpointStore,
     pendingConsumerStatusStore,
     changesCheckpointStore,
+    revisionReadStateStore,
     workLeases,
     notifications: notificationStore,
     migrations: { persistence: migration, all: [migration] },
@@ -583,6 +707,25 @@ export function createPostgresReportingConsumerRuntimeV1(
       );
     },
   };
+}
+
+function isRetryablePostgresFailure(cause: unknown): boolean {
+  const seen = new Set<object>();
+  let current = cause;
+  while (current !== null && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    const failure = current as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+    if (typeof failure.code === 'string' && RETRYABLE_POSTGRES_CODES.has(failure.code)) return true;
+    if (failure.code === '57014' && typeof failure.message === 'string' && /statement timeout/i.test(failure.message)) {
+      return true;
+    }
+    if (failure.name === 'TimeoutError') return true;
+    if (failure.message === 'Connection terminated unexpectedly' || failure.message === 'Query read timeout') {
+      return true;
+    }
+    current = failure.cause;
+  }
+  return false;
 }
 
 function notificationIdentity(input: {
@@ -646,6 +789,46 @@ function pendingStatusKey(key: ReportingPendingConsumerStatusKey): string {
   return canonicalJsonSha256(key);
 }
 
+function revisionReadStateKey(key: ReportingChangesCheckpointKeyV1): string {
+  assertBoundedString(key.consumerScope, 'consumerScope', 4_096);
+  assertBoundedString(key.accountId, 'accountId', 512);
+  return canonicalJsonSha256({ kind: 'revision_read_state', ...key });
+}
+
+function revisionReadState(value: ReportingRevisionReadStateV1): ReportingRevisionReadStateV1 {
+  const state = jsonObject(value, 'revision read state', MAX_LEDGER_WALK_STATE_BYTES);
+  if (state.revisionReadAfter !== undefined) {
+    assertBoundedString(state.revisionReadAfter, 'revisionReadAfter', 512);
+  }
+  if (state.revisionReadNewest !== undefined) {
+    assertBoundedString(state.revisionReadNewest, 'revisionReadNewest', 512);
+  }
+  if (state.revisionReadRotation !== undefined) {
+    const { phase, unreadableAfter, integrityAfter } = state.revisionReadRotation;
+    if (!Number.isSafeInteger(phase) || phase < 0) {
+      throw new TypeError('revisionReadRotation.phase is invalid');
+    }
+    for (const position of [unreadableAfter, integrityAfter]) {
+      if (position === undefined) continue;
+      assertBoundedString(position.periodEnd, 'revisionReadRotation.periodEnd', 64);
+      assertBoundedString(position.reportingRevisionId, 'revisionReadRotation.reportingRevisionId', 512);
+    }
+  }
+  if (state.pendingStatusCursor !== undefined && !/^[a-f0-9]{64}$/.test(state.pendingStatusCursor)) {
+    throw new TypeError('pendingStatusCursor is invalid');
+  }
+  if (state.retryRevisionId !== undefined) {
+    assertBoundedString(state.retryRevisionId, 'retryRevisionId', 512);
+  }
+  if (state.ledgerWalk !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(state.ledgerWalk.requestSha256)) {
+      throw new TypeError('ledgerWalk.requestSha256 is invalid');
+    }
+    assertBoundedString(state.ledgerWalk.cursor, 'ledgerWalk.cursor', MAX_CHECKPOINT_BYTES);
+  }
+  return structuredClone(state);
+}
+
 function consumerScopeKey(scope: string): string {
   assertBoundedString(scope, 'consumerScope', 4_096);
   return canonicalJsonSha256({ scope });
@@ -656,15 +839,15 @@ function accountKey(accountId: string): string {
   return accountId;
 }
 
-function jsonObject<T extends object>(value: T, name: string): T {
+function jsonObject<T extends object>(value: T, name: string, maxBytes = MAX_JSON_BYTES): T {
   let encoded: string;
   try {
     encoded = JSON.stringify(value);
   } catch {
     throw new TypeError(`${name} must be JSON serializable`);
   }
-  if (encoded === undefined || Buffer.byteLength(encoded, 'utf8') > MAX_JSON_BYTES) {
-    throw new RangeError(`${name} exceeds ${MAX_JSON_BYTES} bytes`);
+  if (encoded === undefined || Buffer.byteLength(encoded, 'utf8') > maxBytes) {
+    throw new RangeError(`${name} exceeds ${maxBytes} bytes`);
   }
   const parsed = JSON.parse(encoded) as unknown;
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {

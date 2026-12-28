@@ -20,6 +20,14 @@ const SHA_12 = 'b'.repeat(64);
 const ID_11 = redactedReportingSourceOfferingV1.offeringId;
 const ID_12 = 'fixture-daily-snapshot-v12';
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(ready => {
+    resolve = ready;
+  });
+  return { promise, resolve };
+}
+
 function deliveryOffering(source) {
   return {
     offering_id: source.offeringId,
@@ -373,6 +381,104 @@ describe('installConfiguration servedAdcpVersion gate', () => {
       );
     });
   });
+
+  test('caller installation pins the release gate, authority, account and projection across awaits', async () => {
+    const { service } = twoOfferings({
+      resolveSource: () => {
+        throw new Error('startup source resolver');
+      },
+      resolveCurrency: () => {
+        throw new Error('startup currency resolver');
+      },
+      resolveCoverage: () => {
+        throw new Error('startup coverage resolver');
+      },
+    });
+    const opaqueContext = { client: () => 'caller-transaction', marker: 'opaque-transaction-host-context' };
+    const transactionCalls = [];
+    const currencyEntered = deferred();
+    const releaseCurrency = deferred();
+    const authority = {
+      resolveSource(resolvedAccount, resolvedConfiguration) {
+        transactionCalls.push(`source:${resolvedAccount.id}:${resolvedConfiguration.offeringId}`);
+        assert.equal(Object.isFrozen(resolvedAccount), true);
+        assert.equal(resolvedAccount.ctx_metadata, opaqueContext);
+        return {
+          adapterId: 'v11',
+          sourceScope: { network_id: `network-${resolvedAccount.id}` },
+          sourceTimezone: 'UTC',
+        };
+      },
+      async resolveCurrency(resolvedAccount, resolvedConfiguration) {
+        transactionCalls.push(`currency:${resolvedAccount.id}:${resolvedConfiguration.offeringId}`);
+        currencyEntered.resolve();
+        await releaseCurrency.promise;
+        return 'USD';
+      },
+      resolveCoverage(resolvedAccount, resolvedConfiguration) {
+        transactionCalls.push(`coverage:${resolvedAccount.id}:${resolvedConfiguration.offeringId}`);
+        return { constituents: [authorizedConstituent(resolvedAccount.id)] };
+      },
+    };
+    const readEntered = deferred();
+    const releaseRead = deferred();
+    const records = [];
+    const writtenAuthorizations = [];
+    const port = {
+      async listConfigurations(accountId) {
+        assert.equal(accountId, 'account-a');
+        readEntered.resolve();
+        await releaseRead.promise;
+        return structuredClone(records);
+      },
+      async putConfiguration(candidate, authorization) {
+        writtenAuthorizations.push(structuredClone(authorization));
+        const record = { data: structuredClone(candidate) };
+        records.push(record);
+        return { inserted: true, record: structuredClone(record) };
+      },
+    };
+    const input = configuration(ID_11);
+    const context = { account: { id: 'account-a', ctx_metadata: opaqueContext }, servedAdcpVersion: '3.2' };
+    const authorization = {
+      accountId: 'account-a',
+      projectionId: 'projection-original',
+      fenceRevision: 'revision-original',
+    };
+    const installing = service.installConfigurationInCallerTransaction(input, context, authority, port, authorization);
+    await readEntered.promise;
+    input.offeringId = ID_12;
+    context.account.id = 'account-b';
+    context.servedAdcpVersion = '3.3';
+    authority.resolveSource = () => {
+      throw new Error('switched source resolver');
+    };
+    port.putConfiguration = async () => {
+      throw new Error('switched configuration writer');
+    };
+    releaseRead.resolve();
+    await currencyEntered.promise;
+    authorization.accountId = 'account-b';
+    authorization.projectionId = 'projection-switched';
+    authorization.fenceRevision = 'revision-switched';
+    releaseCurrency.resolve();
+    const installed = await installing;
+    assert.equal(installed.offeringId, ID_11);
+    assert.equal(installed.account.account_id, 'account-a');
+    assert.equal(JSON.stringify(installed).includes(opaqueContext.marker), false);
+    assert.deepEqual(writtenAuthorizations, [
+      {
+        accountId: 'account-a',
+        projectionId: 'projection-original',
+        fenceRevision: 'revision-original',
+      },
+    ]);
+    assert.deepEqual(transactionCalls.sort(), [
+      `coverage:account-a:${ID_11}`,
+      `currency:account-a:${ID_11}`,
+      `source:account-a:${ID_11}`,
+    ]);
+  });
 });
 
 function platformFor(service, { upsert, withSales = false } = {}) {
@@ -447,12 +553,10 @@ describe('get_adcp_capabilities per caller pin', () => {
     assert.ok(legacy.experimental_features.includes(FEATURE));
   });
 
-  // With no media_buy tool available at 3.2 (the reporting tools are bound to the server's 3.3 pin),
-  // filterCapabilitiesForToolAvailability drops the whole media_buy protocol for a 3.2 caller.
-  test('on a reporting-only platform a 3.2 caller gets no reporting_delivery', async () => {
+  test('on a reporting-only platform a 3.2 caller sees only the 1.1 offering', async () => {
     const { service } = twoOfferings();
     const server = serverFor(platformFor(service));
-    assert.equal((await capabilities(server, '3.2')).media_buy?.reporting_delivery, undefined);
+    assert.deepEqual(ids(await capabilities(server, '3.2')), [ID_11]);
     assert.deepEqual(ids(await capabilities(server, CALLER_3_3)), [ID_11, ID_12].sort());
   });
 });

@@ -138,7 +138,7 @@ import { resolveCredentialPolicyForTool, scanArgsForCredentials, type Credential
 import { validatePlatform, PlatformConfigError } from './validate-platform';
 import { validateSpecialismRequiredTools, formatSpecialismIssue } from '../validate-specialisms';
 import type { AdcpLogger } from '../../create-adcp-server';
-import { projectTaskResultForRelease } from './task-result-release';
+import { noteStoredTaskResult, projectTaskResultForRelease } from './task-result-release';
 import {
   _armTaskHandoffPreflight,
   buildExternalHandoffContext,
@@ -3150,28 +3150,23 @@ export function createAdcpServerFromPlatform<P extends DecisioningPlatform<any, 
         'AdCP 3.3 server, or publish a 1.0 or 1.1 definition.'
     );
   }
-  // Reliable Reporting renders one frozen protocol contract. A multi-release
-  // server may continue serving older releases for its other tools, but it
-  // must not advertise the mounted reporting composition on those releases:
-  // the reporting handler, capability declaration, and validator all share
-  // `configuredAdcpVersion`. Bind the reporting-only tools to that exact pin.
-  // `get_media_buy_delivery` stays multi-release when a live sales/lifecycle
-  // implementation owns cumulative reads; the reporting ledger then handles
-  // only the exact-revision arm available on its pinned schema.
+  // Reporting reads use the selected release's request and response schemas.
+  // They are available wherever the Reliable Reporting Core contract exists.
+  // A live sales/lifecycle handler keeps its own range for cumulative reads.
   const liveMediaBuyDelivery = platform.mediaBuyLifecycle?.getMediaBuyDelivery ?? platform.sales?.getMediaBuyDelivery;
-  const exactReportingRange = { min: configuredAdcpVersion, max: configuredAdcpVersion } as const;
+  const reportingRange = { min: '3.2.0-rc.4', max: configuredAdcpVersion } as const;
   const effectiveToolVersions = reportingDelivery
     ? {
         ...runtimeOpts.toolVersions,
-        get_reporting_status: exactReportingRange,
+        get_reporting_status: reportingRange,
         ...(platform.reporting?.syncReportingStatus !== undefined && {
-          sync_reporting_status: exactReportingRange,
+          sync_reporting_status: reportingRange,
         }),
         ...(platform.reporting?.syncReportingReceipts !== undefined && {
-          sync_reporting_receipts: exactReportingRange,
+          sync_reporting_receipts: reportingRange,
         }),
         ...(liveMediaBuyDelivery === undefined && {
-          get_media_buy_delivery: exactReportingRange,
+          get_media_buy_delivery: reportingRange,
         }),
       }
     : runtimeOpts.toolVersions;
@@ -4861,10 +4856,13 @@ function buildTasksGetTool<P extends DecisioningPlatform<any, any>>(
           ...(Object.keys(details).length > 0 && { details }),
         };
       }
-      return {
-        content: [{ type: 'text' as const, text: `Task ${record.taskId} status: ${record.status}` }],
-        structuredContent: payload,
-      };
+      return noteStoredTaskResult(
+        {
+          content: [{ type: 'text' as const, text: `Task ${record.taskId} status: ${record.status}` }],
+          structuredContent: payload,
+        },
+        record.result
+      );
     },
   };
 }
@@ -6109,13 +6107,21 @@ function buildTaskWebhookPayload(
   // rejected it is the terminal artifact; for failed it carries
   // `errors: AdcpStructuredError[]` alongside the empty success shape.
   if ((status === 'completed' || status === 'rejected') && artifact.result !== undefined) {
-    payload.result = webhookResultForRelease(opts, resultForServedRelease(opts, artifact.result), status);
+    const { data, refused } = resultForServedRelease(opts, artifact.result, status);
+    if (refused === undefined) {
+      payload.result = webhookResultForRelease(opts, data, status);
+    } else {
+      // The task finished, but this buyer's release has no form for what it made.
+      payload.status = 'failed';
+      payload.result = data;
+      payload.message = refused.message;
+    }
   }
   if (status === 'rejected' && artifact.message !== undefined) {
     payload.message = artifact.message;
   }
   if (status === 'failed' && artifact.error !== undefined) {
-    payload.result = resultForServedRelease(opts, artifact.result ?? { errors: [artifact.error] });
+    payload.result = resultForServedRelease(opts, artifact.result ?? { errors: [artifact.error] }, status).data;
     payload.message = artifact.error.message;
   }
   return payload;
@@ -6127,17 +6133,23 @@ function buildTaskWebhookPayload(
  * external push settlement converts its result with the same `projectTaskResultForRelease`. The
  * stored result is never mutated.
  */
-function resultForServedRelease(opts: DispatchHitlOpts, result: unknown): unknown {
+function resultForServedRelease(
+  opts: DispatchHitlOpts,
+  result: unknown,
+  status: TaskStatus
+): Pick<ReturnType<typeof projectTaskResultForRelease>, 'data' | 'refused'> {
   const served = opts.servedAdcpVersion;
-  if (served === undefined || opts.serverAdcpVersion === undefined) return result;
-  const { data, drifts } = projectTaskResultForRelease(opts.tool, result, {
-    fromVersion: opts.serverAdcpVersion,
-    toVersion: served,
-  });
+  if (served === undefined || opts.serverAdcpVersion === undefined) return { data: result };
+  const { data, drifts, refused } = projectTaskResultForRelease(
+    opts.tool,
+    result,
+    { fromVersion: opts.serverAdcpVersion, toVersion: served },
+    { status }
+  );
   if (drifts.length > 0) {
     opts.logger.info(`Converted ${opts.tool} task webhook result down to AdCP ${served}`, { tool: opts.tool, drifts });
   }
-  return data;
+  return { data, ...(refused && { refused }) };
 }
 
 const WEBHOOK_MEDIA_BUY_RESULT_TOOLS = new Set(['create_media_buy', 'update_media_buy', 'cancel_media_buy']);
@@ -7306,7 +7318,11 @@ function buildMediaBuyHandlers<P extends DecisioningPlatform<any, any>>(
       });
     }
     if (!ctx.account?.id) throw missingAccountError(tool, platform.accounts.resolution);
-    return ctxFor(ctx, params);
+    const context = ctxFor(ctx, params);
+    if (tool === 'get_reporting_status' || tool === 'sync_reporting_status') {
+      Object.assign(context, { signal: ctx.signal });
+    }
+    return context;
   };
 
   // Core lifecycle methods are optional on the SalesPlatform interface

@@ -68,3 +68,66 @@ test('private reader inherits its operation cancellation across resolver calls',
   const result = await resolver.resolve({ uri, digest: 'sha256:' + '0'.repeat(64) });
   assert.equal(result.error.code, 'aborted');
 });
+
+test('resource reader reads a data object at the generation its manifest file entry names', async () => {
+  const { Readable } = require('node:stream');
+  const manifestUri = `https://storage.googleapis.com/${bucket}/${prefix}manifest.json`;
+  const fileCalls = [];
+  const storage = {
+    bucket(name) {
+      assert.equal(name, bucket);
+      return {
+        file(objectName, fileOptions) {
+          fileCalls.push({ objectName, generation: fileOptions?.generation });
+          const generation = fileOptions?.generation ?? '999';
+          return {
+            async getMetadata() {
+              return [{ generation, size: '4', contentType: 'application/x-ndjson' }];
+            },
+            createReadStream() {
+              return Readable.from([Buffer.from('rows')]);
+            },
+          };
+        },
+      };
+    },
+  };
+  const reader = createGcsReportingResourceReaderV1({
+    ...options,
+    getStorage: async () => storage,
+    authorize: async () => true,
+  });
+  const context = {
+    obligation: { account_id: scope.account_id },
+    materialization: { destination_ref: scope.destination_ref, resource: { location: manifestUri } },
+  };
+
+  const pinned = await reader.read({
+    role: 'object',
+    location: manifestUri,
+    objectRef: 'rows.jsonl',
+    nativeVersionRef: '1234567890',
+    maxBytes: 100,
+    context,
+  });
+  assert.equal(Buffer.from(pinned.body).toString(), 'rows');
+  assert.deepEqual(
+    fileCalls.map(call => call.generation),
+    ['1234567890', '1234567890']
+  );
+  assert.ok(fileCalls.every(call => call.objectName === `${prefix}rows.jsonl`));
+
+  fileCalls.length = 0;
+  await assert.rejects(
+    reader.read({
+      role: 'object',
+      location: manifestUri,
+      objectRef: 'rows.jsonl',
+      nativeVersionRef: 'not-a-generation',
+      maxBytes: 100,
+      context,
+    }),
+    { code: 'INVALID_INPUT' }
+  );
+  assert.deepEqual(fileCalls, []);
+});

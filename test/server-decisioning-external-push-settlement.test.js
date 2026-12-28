@@ -175,7 +175,7 @@ describe('projectBoundTaskResultForRelease', () => {
   test('no minor-line step returns the same reference', () => {
     const input = result();
     assert.strictEqual(
-      projectBoundTaskResultForRelease('create_media_buy', input, '3.3.0-beta.6', '3.3.0-beta.6'),
+      projectBoundTaskResultForRelease('create_media_buy', input, '3.3.0-beta.6', '3.3.0-beta.6').data,
       input
     );
   });
@@ -495,6 +495,140 @@ describe('external push settlement with PostgreSQL', { skip: !DATABASE_URL && 'D
       const [post] = await deliverPending(coordinator);
       assert.strictEqual(post.body.result.errors[0].mutation_outcome, 'not_applied');
       assert.deepStrictEqual(post.body.result.errors[0].buyer_reason, BUYER_REASON);
+    });
+
+    describe('drafts a 3.2 caller cannot read', () => {
+      const objects = require('./helpers/hashed-objects.js');
+      const daypart = { daypart_targets: [{ days: ['monday'], start_time: '06:30', end_time: '09:30' }] };
+      const drafts = () => ({
+        outcome: 'proposed',
+        proposals: [objects.proposal(objects.commercialTerms({ targeting: daypart }))],
+        products: [{ product_id: 'product-1', name: 'Product' }],
+      });
+      const reason = { code: 'POLICY_VIOLATION', message: 'The advertiser is not allowed here.', recovery: 'terminal' };
+      const declined = () => ({ ...drafts(), errors: [reason] });
+
+      /** A `request_proposals` task of a 3.2 caller, for a worker to settle. */
+      async function draftTask() {
+        const { registry, coordinator } = stack();
+        const state = { queued: [] };
+        const platform = buildPlatform(async () => ({}));
+        platform.capabilities.supported_versions = ['3.2', '3.3'];
+        platform.mediaBuyLifecycle = { requestProposals: externalProducer(state) };
+        const server = createAdcpServerFromPlatform(platform, {
+          name: 'external-push',
+          version: '0.0.1',
+          validation: { requests: 'off', responses: 'off' },
+          taskRegistry: registry,
+          taskSettlementCoordinator: coordinator,
+        });
+        const { structuredContent } = await server.dispatchTestRequest(
+          {
+            method: 'tools/call',
+            params: {
+              name: 'request_proposals',
+              arguments: {
+                adcp_version: '3.2',
+                account: { account_id: 'acc_1' },
+                idempotency_key: '00000000-0000-4000-8000-0000000d4a57',
+                push_notification_config: PUSH,
+              },
+            },
+          },
+          { authInfo: { token: 'token', clientId: 'buyer', scopes: [] } }
+        );
+        assert.strictEqual(structuredContent.status, 'submitted', JSON.stringify(structuredContent));
+        return { registry, coordinator, ref: state.queued[0] };
+      }
+
+      test('go out as a failed task, and settling them again stays compatible', async () => {
+        const { registry, coordinator, ref } = await draftTask();
+        assert.strictEqual((await lib.completeBoundPushTask(coordinator, ref, drafts())).outcome, 'applied');
+        const again = async () => (await lib.completeBoundPushTask(coordinator, ref, drafts())).compatibility;
+        assert.strictEqual(await again(), 'compatible');
+        const [post] = await deliverPending(coordinator);
+        assert.strictEqual(post.body.status, 'failed');
+        assert.match(post.body.message, /Retry at AdCP 3\.3, if this seller serves it, with a new idempotency_key\.$/);
+        assert.strictEqual(post.body.result.errors[0].code, 'VERSION_UNSUPPORTED');
+        assert.deepStrictEqual(post.body.result.errors[0].details.proposal_ids, ['proposal-1']);
+        assert.strictEqual(await again(), 'compatible');
+        // The task itself completed, and its row keeps the drafts for a caller on 3.3.
+        const stored = await registry.getTask(ref.taskId, ref);
+        assert.strictEqual(stored.status, 'completed');
+        assert.deepStrictEqual(stored.result.proposals, drafts().proposals);
+      });
+
+      const settlements = {
+        completed: (settle, coordinator, ref) => settle.completeBoundPushTask(coordinator, ref, drafts()),
+        failed: (settle, coordinator, ref) => settle.failBoundPushTask(coordinator, ref, reason, declined()),
+        rejected: (settle, coordinator, ref) =>
+          settle.rejectBoundPushTask(coordinator, ref, declined(), 'The advertiser was declined.'),
+      };
+
+      for (const [status, message] of [
+        ['failed', reason.message],
+        ['rejected', 'The advertiser was declined.'],
+      ]) {
+        test(`stay out of a ${status} task, which keeps its own reason`, async () => {
+          const { coordinator, ref } = await draftTask();
+          assert.strictEqual((await settlements[status](lib, coordinator, ref)).outcome, 'applied');
+          const [{ body }] = await deliverPending(coordinator);
+          assert.strictEqual(body.status, status);
+          assert.strictEqual(body.message, message);
+          assert.strictEqual(body.result.errors[0].message, reason.message);
+          assert.strictEqual(body.result.errors[0].code, 'POLICY_VIOLATION');
+          assert.ok(!JSON.stringify(body).includes('daypart_targets'));
+          assert.doesNotMatch(JSON.stringify(body), /Retry at/);
+        });
+      }
+
+      /** The settlement of an SDK from before refusals, which sent what was left of the terms with the task's status. */
+      function olderSdk(registry) {
+        const at = name => require.resolve(`../dist/lib/server/decisioning/runtime/${name}`);
+        const [settlement, release] = [at('postgres-task-settlement'), at('task-result-release')];
+        const [current, projection] = [require.cache[settlement], require(release)];
+        delete require.cache[settlement];
+        require.cache[release].exports = {
+          ...projection,
+          projectBoundTaskResultForRelease: (_tool, result) => ({ data: { ...result, proposals: [] } }),
+        };
+        try {
+          const settle = require(settlement);
+          const coordinator = settle.createPostgresTaskSettlementCoordinator({
+            registry,
+            publisherScope: PUBLISHER,
+            outbox: { tableName: OUTBOX },
+            authenticationAdapter: ADAPTER,
+            recovery: { defaultLeaseMs: 1000 },
+          });
+          return { settle, coordinator };
+        } finally {
+          require.cache[settlement] = current;
+          require.cache[release].exports = projection;
+        }
+      }
+
+      for (const [status, settleAs] of Object.entries(settlements)) {
+        for (const first of ['an older', 'this']) {
+          test(`${status}: settled by ${first} SDK during an upgrade, and again by the other`, async () => {
+            const { registry, coordinator, ref } = await draftTask();
+            const older = olderSdk(registry);
+            const order = [older, { settle: lib, coordinator }];
+            if (first === 'this') order.reverse();
+            const [before, after] = order.map(sdk => () => settleAs(sdk.settle, sdk.coordinator, ref));
+            assert.strictEqual((await before()).outcome, 'applied');
+            // While the webhook waits, and once it is delivered.
+            for (const delivered of [false, true]) {
+              if (delivered) assert.strictEqual((await deliverPending(coordinator)).length, 1);
+              for (const settleAgain of [after, before]) {
+                const { outcome, compatibility } = await settleAgain();
+                assert.deepStrictEqual([outcome, compatibility], ['already_terminal', 'compatible']);
+              }
+            }
+            assert.strictEqual((await registry.getTask(ref.taskId, ref)).status, status);
+          });
+        }
+      }
     });
 
     const NO_TOKEN_PUSH = { url: PUSH.url, operation_id: PUSH.operation_id };

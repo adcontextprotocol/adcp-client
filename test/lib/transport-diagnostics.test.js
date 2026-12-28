@@ -129,6 +129,7 @@ test('transport diagnostics emits sanitized request and response events', async 
   const [started, received] = events;
 
   assert.equal(started.type, 'request_started');
+  assert.equal(started.durationMs, undefined);
   assert.equal(typeof started.transportRequestId, 'string');
   assert.equal(started.agentId, 'agent-1');
   assert.equal(started.protocol, 'mcp');
@@ -163,6 +164,7 @@ test('transport diagnostics emits sanitized request and response events', async 
   assert.equal(received.statusText, 'Accepted');
   assert.equal(received.url, 'https://example.com/mcp');
   assert.equal(received.durationMs >= 0, true);
+  assert.equal(Number.isInteger(received.durationMs), true);
   assert.deepEqual(received.responseHeaders, {
     'content-type': 'application/json',
     'set-cookie': '[redacted]',
@@ -206,6 +208,7 @@ test('transport diagnostics emits request_failed without swallowing the error', 
   assert.equal(events[1].errorMessage.includes('query-token'), false);
   assert.equal(events[1].errorMessage.includes('header-token'), false);
   assert.equal(events[1].durationMs >= 0, true);
+  assert.equal(Number.isInteger(events[1].durationMs), true);
 });
 
 test('transport diagnostics waits for immediate async handlers after the request completes', async () => {
@@ -828,9 +831,28 @@ for (const [format, loadApi] of Object.entries(streamApis)) {
     assert.equal(done.outcome, 'ended');
     assert.equal(done.bytes, bytes.byteLength);
     assert.equal(done.durationMs >= 60, true);
+    assert.equal(Number.isInteger(events[1].durationMs), true);
+    assert.equal(Number.isInteger(done.durationMs), true);
     assert.equal(done.durationMs >= events[1].durationMs, true);
     assert.equal(done.errorName, undefined);
     assert.equal(done.url, 'https://seller.example/mcp', 'query string is stripped');
+  });
+
+  test(`${format}: stream duration stays nonnegative when the wall clock moves backward`, async t => {
+    const api = await loadApi();
+    const wallNow = Date.now.bind(Date);
+    let clockOffsetMs = 0;
+    t.mock.method(Date, 'now', () => wallNow() + clockOffsetMs);
+    const { stream, controller } = controlledStream();
+    const { events, response } = await runStreamed(api, async () => new Response(stream, { headers: sseHeaders }));
+    const reader = response.body.getReader();
+    controller().enqueue(new Uint8Array([1]));
+    assert.equal((await reader.read()).value.byteLength, 1);
+    clockOffsetMs = -60_000;
+    controller().close();
+    assert.equal((await reader.read()).done, true);
+    await waitFor(() => completions(events).length === 1);
+    assert.equal(completions(events)[0].durationMs >= events[1].durationMs, true);
   });
 
   test(`${format}: streamed body error reports errored and rethrows the same error`, async () => {

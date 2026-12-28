@@ -242,6 +242,7 @@ function mapStepToTestStep(stepResult: StoryboardStepResult): TestStepResult {
       }),
     })),
     observation_data: stepResult.response as Record<string, unknown> | undefined,
+    ...(stepResult.http_status !== undefined && { http_status: stepResult.http_status }),
     warnings: stepResult.skipped
       ? [stepResult.skip?.detail ?? skipReasonLabel(stepResult.skip_reason) ?? 'Step skipped']
       : undefined,
@@ -249,6 +250,9 @@ function mapStepToTestStep(stepResult: StoryboardStepResult): TestStepResult {
     ...(stepResult.skip_reason && { skip_reason: stepResult.skip_reason }),
     ...(stepResult.selection_result?.reason && { selection_reason: stepResult.selection_result.reason }),
     ...(stepResult.skip?.requirement && { requirement: stepResult.skip.requirement }),
+    ...(stepResult.skip?.unsupported_seed_scenario && {
+      unsupported_seed_scenario: stepResult.skip.unsupported_seed_scenario,
+    }),
   };
 }
 
@@ -267,6 +271,7 @@ function skipReasonLabel(reason: string | undefined): string | undefined {
     fixture_unavailable: 'Not testable: the runner fixture cannot satisfy the seller-declared contract',
     unsatisfied_contract: 'Skipped: test-kit contract is out of scope',
     peer_branch_taken: 'Skipped: a peer branch in the same any_of branch set already contributed the aggregation flag',
+    needs_credentials: 'Not graded: the agent refused the call because the run carried no credentials',
   };
   return labels[reason];
 }

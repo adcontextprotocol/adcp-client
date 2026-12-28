@@ -2576,6 +2576,38 @@ function reportingStatusClosedStructures(source: unknown): ReportingStatusClosed
   return { scope, deliveryConfigGeneration, obligationCounts, pagination, paginationRequiredByView: requiredByView };
 }
 
+/** The installment allOf arm tightens spend and gates proof of publication. */
+function postProcessInstallmentDeliveryMetrics(content: string): string {
+  const file = 'core/installment-delivery-metrics.json';
+  const arm = sourceSchemaAt(file, '/allOf/1');
+  const statuses = sourceSchemaAt(file, '/allOf/1/if/properties/installment_status').enum;
+  if (
+    !Array.isArray(arm.required) ||
+    !arm.required.includes('spend') ||
+    !Array.isArray(statuses) ||
+    !statuses.every(status => typeof status === 'string') ||
+    !isDeepStrictEqual(arm.if, {
+      properties: { installment_status: { enum: statuses } },
+      required: ['installment_status'],
+    }) ||
+    !isDeepStrictEqual(arm.then, { not: { required: ['publication'] } })
+  ) {
+    throw new Error('Unexpected installment delivery constraints in the source schema.');
+  }
+  const target = findSchemaExportExpressions(content).find(entry => entry.name === 'InstallmentDeliveryMetricsSchema');
+  if (!target) throw new Error('InstallmentDeliveryMetricsSchema was not generated.');
+  const refinement = `.superRefine((row, ctx) => {
+        if (row.spend === undefined) {
+            ctx.addIssue({ code: "custom", path: ["spend"], message: "Installment spend is required" });
+        }
+        if (row.publication !== undefined && row.installment_status !== undefined &&
+            ${JSON.stringify(statuses)}.includes(row.installment_status)) {
+            ctx.addIssue({ code: "custom", path: ["publication"], message: "Publication is not allowed for this installment status" });
+        }
+    })`;
+  return content.slice(0, target.expressionEnd) + refinement + content.slice(target.expressionEnd);
+}
+
 /** Restore required fields lost when ts-to-zod projects reporting view allOf arms. */
 function postProcessGetReportingStatusViewRequiredFields(
   content: string,
@@ -6855,6 +6887,8 @@ async function generateZodSchemas() {
     // intersected object validation when fields are disjoint or identical, and leaves
     // richer/conflicting intersections alone so future schema changes do not weaken checks.
     zodSchemas = postProcessObjectIntersections(zodSchemas);
+
+    zodSchemas = postProcessInstallmentDeliveryMetrics(zodSchemas);
 
     // The reporting-status response composes a shared result object with a
     // view-specific allOf arm. Recover the arm required fields from the signed

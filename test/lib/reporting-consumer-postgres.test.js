@@ -1,8 +1,92 @@
 /** PostgreSQL durability coverage for buyer-side Reliable Reporting state. */
 const assert = require('node:assert/strict');
 const { after, before, describe, test } = require('node:test');
+// The status-loop file carries a PostgreSQL-gated suite, so the PostgreSQL job loads it through this file. The unit
+// shards already run that file on its own; loading it here too would run it twice and record its timing in two
+// shards, which fails the timing merge.
+if (process.env.REPORTING_LEDGER_PG_URL) require('./reporting-buyer-consumer-status-loop.test.js');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
+
+const pendingStatusKey = {
+  consumerScope: 'seller.example|buyer-agent.example',
+  accountId: 'account-1',
+  deliveryConfigId: 'delivery-1',
+  deliveryConfigVersion: 1,
+  reportDefinitionId: 'report-1',
+  periodStart: '2026-01-01T00:00:00.000Z',
+  periodEnd: '2026-01-02T00:00:00.000Z',
+};
+const pendingStatus = {
+  statement: { reporting_status_id: 'status-1', consumer_status: 'revision_missing' },
+  claimFingerprint: 'b'.repeat(64),
+};
+
+test('classifies retryable PostgreSQL pending-status write failures and retains their cause', async t => {
+  const { createPostgresReportingConsumerRuntimeV1 } = require('../../dist/lib/reporting/index.js');
+  const failures = [
+    { code: 'ECONNRESET', message: 'read ECONNRESET' },
+    { code: '08006', message: 'connection failure' },
+    { code: '57P01', message: 'terminating connection due to administrator command' },
+    { code: '57014', message: 'canceling statement due to statement timeout' },
+    { code: '55P03', message: 'canceling statement due to lock timeout' },
+    { code: '40001', message: 'could not serialize access' },
+    { code: '40P01', message: 'deadlock detected' },
+    { name: 'TimeoutError', message: 'Query read timeout' },
+    { message: 'Connection terminated unexpectedly' },
+  ];
+  for (const failure of failures) {
+    await t.test(failure.code ?? failure.message, async () => {
+      const cause = Object.assign(new Error(failure.message), failure);
+      const runtime = createPostgresReportingConsumerRuntimeV1({
+        db: {
+          async query() {
+            throw cause;
+          },
+        },
+        namespace: 'buyer-test',
+      });
+      await assert.rejects(
+        () => runtime.pendingConsumerStatusStore.put(pendingStatusKey, pendingStatus),
+        error => {
+          assert.equal(error.code, 'REPORTING_CONSUMER_POSTGRES_RETRYABLE');
+          assert.equal(error.cause, cause);
+          assert.match(error.message, /write pending consumer status failed/);
+          return true;
+        }
+      );
+    });
+  }
+});
+
+test('keeps non-transient PostgreSQL failures distinct from retryable writes', async t => {
+  const { createPostgresReportingConsumerRuntimeV1 } = require('../../dist/lib/reporting/index.js');
+  for (const failure of [
+    { code: '23505', message: 'duplicate key violates unique constraint' },
+    { code: '57014', message: 'canceling statement due to user request' },
+  ]) {
+    await t.test(failure.code + ': ' + failure.message, async () => {
+      const cause = Object.assign(new Error(failure.message), { code: failure.code });
+      const runtime = createPostgresReportingConsumerRuntimeV1({
+        db: {
+          async query() {
+            throw cause;
+          },
+        },
+        namespace: 'buyer-test',
+      });
+      await assert.rejects(
+        () => runtime.pendingConsumerStatusStore.put(pendingStatusKey, pendingStatus),
+        error => {
+          assert.equal(error.code, undefined);
+          assert.equal(error.cause, cause);
+          assert.match(error.message, /write pending consumer status failed/);
+          return true;
+        }
+      );
+    });
+  }
+});
 
 describe('Postgres reporting consumer runtime', { skip: !DATABASE_URL && 'PostgreSQL URL not set' }, () => {
   const schema = `adcp_reporting_consumer_${process.pid}`;
@@ -285,6 +369,92 @@ describe('Postgres reporting consumer runtime', { skip: !DATABASE_URL && 'Postgr
     assert.equal(await runtime.pendingConsumerStatusStore.get(statusKey), undefined);
   });
 
+  test('persists revision read state and fences it across lease takeover', async () => {
+    const key = {
+      consumerScope: 'seller.example|buyer-agent.example',
+      accountId: 'account-revision-read-state',
+    };
+    const firstLease = await runtime.workLeases.claim({
+      key,
+      ownerToken: 'buyer-revision-worker-one',
+      leaseMilliseconds: 30_000,
+    });
+    assert.ok(firstLease);
+    const saved = {
+      revisionReadAfter: 'revision-settled',
+      revisionReadNewest: 'revision-latest',
+      revisionReadRotation: {
+        phase: 5,
+        unreadableAfter: { periodEnd: '2026-09-01T00:00:00.000Z', reportingRevisionId: 'revision-unreadable' },
+        integrityAfter: { periodEnd: '2026-09-02T00:00:00.000Z', reportingRevisionId: 'revision-checked' },
+      },
+      retryRevisionId: 'revision-interrupted',
+    };
+    await runtime.revisionReadStateStore.put(key, saved, firstLease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), saved);
+    await assert.rejects(
+      () => runtime.revisionReadStateStore.put(key, { revisionReadRotation: { phase: -1 } }, firstLease),
+      { name: 'TypeError', message: 'revisionReadRotation.phase is invalid' }
+    );
+    assert.equal(await runtime.workLeases.release(firstLease), true);
+    const successorLease = await runtime.workLeases.claim({
+      key,
+      ownerToken: 'buyer-revision-worker-two',
+      leaseMilliseconds: 30_000,
+    });
+    assert.ok(successorLease);
+    await assert.rejects(
+      () => runtime.revisionReadStateStore.put(key, { revisionReadAfter: 'revision-stale' }, firstLease),
+      error => error?.name === 'ReportingConsumerPersistenceConflictError'
+    );
+    await runtime.revisionReadStateStore.put(key, { revisionReadAfter: 'revision-current' }, successorLease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), {
+      revisionReadAfter: 'revision-current',
+    });
+  });
+
+  test('persists pending status progress and a ledger walk in one fenced turn', async () => {
+    const key = {
+      consumerScope: 'seller.example|buyer-agent.example',
+      accountId: 'account-combined-cursors',
+    };
+    const lease = await runtime.workLeases.claim({
+      key,
+      ownerToken: 'buyer-combined-cursors',
+      leaseMilliseconds: 30_000,
+    });
+    assert.ok(lease);
+    const ledgerWalk = {
+      requestSha256: 'a'.repeat(64),
+      cursor: 'page-2',
+      ledgerSnapshotId: 'snapshot-combined',
+      ledgerAsOf: '2026-12-22T00:00:00.000Z',
+      changesCheckpointPresent: true,
+      accountId: key.accountId,
+      scope: { all_accessible_media_buys: true },
+      totalCountPresent: true,
+      pageCount: 1,
+      seenCursors: ['page-2'],
+      obligations: [],
+      revisions: [],
+      materializations: [],
+      receipts: [],
+      adjustments: [],
+      adjustmentReceipts: [],
+      consumerStatuses: [],
+    };
+    const state = { pendingStatusCursor: 'b'.repeat(64), ledgerWalk };
+    await runtime.revisionReadStateStore.put(key, state, lease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), state);
+    const continued = {
+      pendingStatusCursor: 'c'.repeat(64),
+      ledgerWalk: { ...ledgerWalk, cursor: 'page-3', pageCount: 2, seenCursors: ['page-2', 'page-3'] },
+    };
+    await runtime.revisionReadStateStore.put(key, continued, lease);
+    assert.deepEqual(await runtime.revisionReadStateStore.get(key), continued);
+    assert.equal(await runtime.workLeases.release(lease), true);
+  });
+
   test('serializes a blocked pending write before lease takeover', async () => {
     const leaseKey = {
       consumerScope: 'seller.example|buyer-agent.example',
@@ -434,3 +604,322 @@ describe('Postgres reporting consumer runtime', { skip: !DATABASE_URL && 'Postgr
     );
   });
 });
+const databaseUrl = process.env.REPORTING_LEDGER_PG_URL;
+const accountId = 'large-account';
+const consumerScope = 'seller.example|buyer-principal';
+const key = { consumerScope, accountId };
+const notification = {
+  notification_type: 'reporting.ledger_changed',
+  account_id: accountId,
+  idempotency_key: 'large-ledger-notification-0001',
+};
+
+function ledgerPage(index, count, snapshot = 'large-snapshot') {
+  return {
+    status: 'completed',
+    view: 'periods',
+    ledger_snapshot_id: snapshot,
+    ledger_as_of: '2026-12-22T00:00:00.000Z',
+    changes_checkpoint: snapshot,
+    account_id: accountId,
+    scope: {
+      period_start: '2026-01-01T00:00:00.000Z',
+      period_end: '2027-01-01T00:00:00.000Z',
+      all_accessible_media_buys: true,
+      media_buy_ids: [],
+      delivery_config_generations: [],
+      feed_purposes: [],
+      finality: [],
+      scope_closed: true,
+      coverage_complete: true,
+    },
+    periods: [],
+    revisions: [],
+    materializations: [],
+    receipts: [],
+    consumer_statuses: [],
+    pagination: {
+      total_count: 0,
+      has_more: index + 1 < count,
+      ...(index + 1 < count ? { cursor: String(index + 1) } : {}),
+    },
+  };
+}
+
+describe(
+  'large reporting ledger with PostgreSQL consumer state',
+  { skip: !databaseUrl && 'PostgreSQL URL not set' },
+  () => {
+    const schema = `adcp_reporting_backlog_${process.pid}`;
+    let bootstrap;
+    let pool;
+    let reporting;
+    let persistence;
+
+    before(async () => {
+      const { Pool } = require('pg');
+      reporting = require('../../dist/lib/reporting/index.js');
+      bootstrap = new Pool({ connectionString: databaseUrl });
+      await bootstrap.query(`CREATE SCHEMA "${schema}"`);
+      pool = new Pool({ connectionString: databaseUrl, options: `-c search_path="${schema}"` });
+      persistence = reporting.createPostgresReportingConsumerRuntimeV1({ db: pool, namespace: 'backlog-test' });
+      await pool.query(persistence.migrations.persistence);
+    });
+
+    after(async () => {
+      if (pool) await pool.end();
+      if (bootstrap) {
+        await bootstrap.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+        await bootstrap.end();
+      }
+    });
+
+    function consumer(client, ownerToken, maxLoadMs) {
+      return reporting.createReliableReportingConsumerV1({
+        accounts: [
+          {
+            ...key,
+            reconciliation: {
+              client,
+              request: { account: { account_id: accountId } },
+              expectedPeriods: [],
+              inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+              ledgerLimits: { maxLoadMs },
+            },
+          },
+        ],
+        persistence,
+        ownerToken,
+        runOnStart: false,
+      });
+    }
+
+    test('resumes 148 pages after a stopped worker and settles only after durable coverage', async t => {
+      const wallStartedAt = performance.now();
+      let now = Date.now();
+      const startedAt = now;
+      t.mock.method(Date, 'now', () => now);
+      const cursors = [];
+      const client = {
+        async getReportingStatus({ pagination }) {
+          const index = Number(pagination.cursor ?? 0);
+          cursors.push(index);
+          now += 2;
+          return ledgerPage(index, 148);
+        },
+      };
+      const identity = {
+        ...key,
+        idempotencyKey: notification.idempotency_key,
+        payloadSha256: require('../../dist/lib/utils/jcs.js').canonicalJsonSha256(notification),
+      };
+      const first = consumer(client, 'backlog-first', 75);
+      await assert.rejects(first.handleAuthenticatedNotification(notification, { consumerScope }), {
+        code: 'LEDGER_LIMIT_EXCEEDED',
+      });
+      await first.stop();
+      const saved = await persistence.revisionReadStateStore.get(key);
+      assert.ok(saved.ledgerWalk.pageCount > 1);
+      assert.ok(saved.ledgerWalk.pageCount < 148);
+      assert.equal(await persistence.changesCheckpointStore.get(key), undefined);
+      assert.equal(await persistence.notifications.isProcessed(identity), false);
+
+      const resumedAt = saved.ledgerWalk.pageCount;
+      const readCount = cursors.length;
+      const second = consumer(client, 'backlog-second', 75);
+      const result = await second.handleAuthenticatedNotification(notification, { consumerScope });
+      await second.stop();
+      assert.equal(result.state, 'reconciled');
+      assert.equal(cursors[readCount], resumedAt);
+      assert.equal((await persistence.changesCheckpointStore.get(key)).checkpoint, 'large-snapshot');
+      assert.equal((await persistence.revisionReadStateStore.get(key)).ledgerWalk, undefined);
+      assert.equal(await persistence.notifications.isProcessed(identity), true);
+      assert.ok(cursors.length >= 148);
+      process.stdout.write(
+        `148-page PostgreSQL walk: ${cursors.length} page reads, ${now - startedAt} simulated ms, ${Math.round(performance.now() - wallStartedAt)} wall ms\n`
+      );
+    });
+
+    test('discards an invalidated saved cursor and starts a fresh snapshot', async t => {
+      let now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+      let invalidated = false;
+      const cursors = [];
+      const client = {
+        async getReportingStatus({ pagination }) {
+          cursors.push(pagination.cursor);
+          now += 4;
+          if (invalidated && pagination.cursor) {
+            return { status: 'failed', errors: [{ code: 'CURSOR_SNAPSHOT_MISMATCH' }] };
+          }
+          return ledgerPage(
+            Number(pagination.cursor ?? 0),
+            invalidated ? 1 : 148,
+            invalidated ? 'after-write' : 'before-write'
+          );
+        },
+      };
+      const first = consumer(client, 'invalidated-first', 10);
+      await assert.rejects(first.runAccount(accountId), { code: 'LEDGER_LIMIT_EXCEEDED' });
+      await first.stop();
+      const saved = (await persistence.revisionReadStateStore.get(key)).ledgerWalk;
+      assert.ok(saved);
+      invalidated = true;
+      const second = consumer(client, 'invalidated-second', 10);
+      const result = await second.runAccount(accountId);
+      await second.stop();
+      assert.equal(result.state, 'reconciled');
+      assert.equal(cursors.at(-2), saved.cursor);
+      assert.equal(cursors.at(-1), undefined);
+      assert.equal((await persistence.changesCheckpointStore.get(key)).checkpoint, 'after-write');
+    });
+
+    test('retains pending status progress with a validated walk across turns and restart', async t => {
+      const account = { consumerScope, accountId: 'account-combined-runtime' };
+      const periodStart = '2026-09-01T00:00:00.000Z';
+      const periodEnd = '2026-09-02T00:00:00.000Z';
+      const expected = {
+        deliveryConfigId: 'delivery-combined',
+        deliveryConfigVersion: 1,
+        reportDefinitionId: 'report-combined',
+        feedPurpose: 'analytics',
+        reportingProfile: 'delivery',
+        mediaBuyIds: ['buy-combined'],
+        requiredFinality: 'snapshot',
+        reconciliationMode: 'delivery_only',
+        coverageRequirement: 'full',
+        coverage: {
+          status: 'full',
+          media_buy_ids: ['buy-combined'],
+          fully_covered_media_buy_ids: ['buy-combined'],
+          partially_covered_media_buy_ids: [],
+          unsupported_media_buy_ids: [],
+          unknown_media_buy_ids: [],
+          package_ids: [],
+          covered_package_ids: [],
+          unsupported_package_ids: [],
+          unknown_package_ids: [],
+        },
+        reportDefinitionUri: 'https://contracts.example/reporting/combined',
+        reportDefinitionSha256: 'b'.repeat(64),
+        schemaVersion: '1.0.0',
+        schemaUri: 'https://contracts.example/reporting/combined/schema',
+        schemaSha256: 'c'.repeat(64),
+        schemaDialect: 'https://json-schema.org/draft/2020-12/schema',
+        schemaRefPolicy: 'local_fragment_only',
+        verificationProfile: 'manifest_checksums',
+        periodStart,
+        periodEnd,
+        deliverySlaSeconds: 3_600,
+        automatedRecoveryWindowSeconds: 3_600,
+      };
+      let now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+      const calls = [];
+      const status = {
+        reporting_status_id: 'unrelated-combined-status',
+        account_id: account.accountId,
+        delivery_config_id: 'other-delivery',
+        delivery_config_version: 1,
+        report_definition_id: 'other-report',
+        period: { start: periodStart, end: periodEnd, source_timezone: 'UTC' },
+        consumer_status: 'unreadable',
+        reporting_revision_id: 'other-revision',
+        status_as_of: periodEnd,
+        recorded_at: periodEnd,
+      };
+      const client = {
+        async getReportingStatus({ pagination }) {
+          const index = Number(pagination.cursor ?? 0);
+          calls.push(index);
+          now += 4;
+          return {
+            ...ledgerPage(index, 6, 'combined-snapshot'),
+            account_id: account.accountId,
+            consumer_statuses: index === 5 ? [status] : [],
+          };
+        },
+        async syncReportingStatus({ statuses }) {
+          return {
+            status: 'completed',
+            results: statuses.map(entry => ({ result: 'recorded', reporting_status_id: entry.reporting_status_id })),
+          };
+        },
+      };
+      const pendingStore = persistence.pendingConsumerStatusStore;
+      let seeded = false;
+      const pendingConsumerStatusStore = {
+        ...pendingStore,
+        async findPending(keys, after, limit) {
+          if (!seeded && keys.length) {
+            seeded = true;
+            await pendingStore.put(keys[0], {
+              statement: { reporting_status_id: 'unrecorded-combined-status' },
+              claimFingerprint: 'a'.repeat(64),
+            });
+          }
+          return pendingStore.findPending(keys, after, limit);
+        },
+      };
+      const create = (ownerToken, maxLoadMs, changesCheckpointStore = persistence.changesCheckpointStore) =>
+        reporting.createReliableReportingConsumerV1({
+          accounts: [
+            {
+              ...account,
+              reconciliation: {
+                client,
+                request: { account: { account_id: account.accountId } },
+                expectedPeriods: [expected],
+                inspect: async () => ({ rowCount: 0, controlTotals: [] }),
+                ledgerLimits: { maxLoadMs },
+                now: new Date('2026-12-22T00:00:00.000Z'),
+              },
+            },
+          ],
+          persistence: { ...persistence, pendingConsumerStatusStore, changesCheckpointStore },
+          ownerToken,
+          runOnStart: false,
+        });
+      await persistence.changesCheckpointStore.compareAndSet(account, null, 'before-combined');
+      const first = create('combined-first', 10);
+      await assert.rejects(first.runAccount(account.accountId), { code: 'LEDGER_LIMIT_EXCEEDED' });
+      await first.stop();
+      const partial = await persistence.revisionReadStateStore.get(account);
+      assert.ok(partial.ledgerWalk);
+      assert.equal(partial.pendingStatusCursor, undefined);
+
+      const secondReadStart = calls.length;
+      const changesCheckpointStore = {
+        ...persistence.changesCheckpointStore,
+        async compareAndSet() {
+          return 'conflict';
+        },
+      };
+      const second = create('combined-second', 1_000, changesCheckpointStore);
+      await assert.rejects(second.runAccount(account.accountId), { code: 'CHANGES_CHECKPOINT_CONFLICT' });
+      await second.stop();
+      const retained = await persistence.revisionReadStateStore.get(account);
+      assert.ok(retained.ledgerWalk.validatedAgainst);
+      assert.match(retained.pendingStatusCursor, /^[a-f0-9]{64}$/);
+      assert.equal(calls[secondReadStart], Number(partial.ledgerWalk.cursor));
+      assert.equal(
+        await persistence.changesCheckpointStore.get(account).then(value => value.checkpoint),
+        'before-combined'
+      );
+
+      const thirdReadStart = calls.length;
+      const third = create('combined-third', 1_000);
+      const result = await third.runAccount(account.accountId);
+      await third.stop();
+      assert.equal(result.state, 'reconciled');
+      assert.equal((await persistence.changesCheckpointStore.get(account)).checkpoint, 'combined-snapshot');
+      assert.equal(
+        (await persistence.revisionReadStateStore.get(account)).pendingStatusCursor,
+        retained.pendingStatusCursor
+      );
+      assert.equal((await persistence.revisionReadStateStore.get(account)).ledgerWalk, undefined);
+      assert.equal(calls[thirdReadStart], Number(retained.ledgerWalk.cursor));
+      assert.ok(calls.length >= 7);
+    });
+  }
+);

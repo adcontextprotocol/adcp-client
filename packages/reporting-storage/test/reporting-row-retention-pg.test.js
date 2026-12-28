@@ -50,6 +50,7 @@ describe('reporting retention', { skip: !DATABASE_URL && 'PostgreSQL URL not set
     await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
     pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
     await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await pool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
     rowStorage = {
       bindings: {
@@ -331,6 +332,7 @@ describe(
       await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
       pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
       await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+      await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
       await pool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
       await pool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
       const rowStorage = {
