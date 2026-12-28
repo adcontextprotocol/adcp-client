@@ -14,7 +14,7 @@ const { ADCP_VERSION, convertRequest, downgradeResponse } = {
   ...require('../../dist/lib/version.js'),
   ...require('../../dist/lib/adapters/version/index.js'),
 };
-const { withStandIns } = require('../../dist/lib/adapters/version/stand-ins.js');
+const { withStandIns } = require('../../dist/lib/adapters/version/as-hashed.js');
 const { getValidator } = require('../../dist/lib/validation/schema-loader.js');
 const { validateResponse } = require('../../dist/lib/validation/schema-validator.js');
 const objects = require('../helpers/hashed-objects.js');

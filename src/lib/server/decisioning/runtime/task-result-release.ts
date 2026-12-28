@@ -6,7 +6,7 @@
  */
 import { isAdcp4OrLater, responseInServedRelease, type VersionDrift } from '../../../adapters/version';
 import { translationSteps } from '../../../adapters/version/translate';
-import type { WithheldNotice } from '../../../adapters/version/withheld-notice';
+import type { WithheldNotice } from '../../../adapters/version/readers';
 import { projectErrorsForRelease } from '../../error-release-projection';
 import { hasSchemaBundle } from '../../../validation/schema-loader';
 import { projectPlatformIdsForRelease, toolHasPlatformIdRows } from '../../../utils/platform-id';

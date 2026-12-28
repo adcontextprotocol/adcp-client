@@ -17,7 +17,7 @@ const { ADCP_VERSION, convertRequest, downgradeResponse, projectResponseForRelea
   ...require('../../dist/lib/version.js'),
   ...require('../../dist/lib/adapters/version/index.js'),
 };
-const { withStandIns } = require('../../dist/lib/adapters/version/stand-ins.js');
+const { withStandIns } = require('../../dist/lib/adapters/version/as-hashed.js');
 const { projectTaskResultForRelease } = require('../../dist/lib/server/decisioning/runtime/task-result-release.js');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5');
 const { verifyRefineProposalsResponse } = require('../../dist/lib/negotiation/verification.js');

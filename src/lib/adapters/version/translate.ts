@@ -39,7 +39,7 @@ import {
 } from './3.3/index';
 import { DRAFT_TOOLS, planHashedStep, type FinishedStep } from './as-hashed';
 import { asSerialized, jsonPath, type PayloadPath } from './payload-paths';
-import type { PayloadForm } from './readers';
+import type { PayloadForm, WithheldNotice } from './readers';
 import {
   hasRoomFor,
   projectAnswer,
@@ -50,7 +50,6 @@ import {
   type ProjectionResult,
 } from './schema-projection';
 import type { RequestRefusal, VersionAdapter, VersionDrift } from './types';
-import type { WithheldNotice } from './withheld-notice';
 
 /**
  * How to convert a request whose account key uses fields the target release

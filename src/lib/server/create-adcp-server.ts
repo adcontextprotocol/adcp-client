@@ -12,9 +12,9 @@ import {
 } from '../adapters/version';
 import { DRAFT_TOOLS } from '../adapters/version/as-hashed';
 import { hasRoomFor } from '../adapters/version/schema-projection';
-import { withStandIns } from '../adapters/version/stand-ins';
+import { withStandIns } from '../adapters/version/as-hashed';
 import type { ServedResponse } from '../adapters/version/translate';
-import type { WithheldNotice } from '../adapters/version/withheld-notice';
+import type { WithheldNotice } from '../adapters/version/readers';
 import {
   noteStoredTaskResult,
   projectTaskResultForRelease,
