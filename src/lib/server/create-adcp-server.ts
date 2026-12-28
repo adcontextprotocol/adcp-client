@@ -3385,12 +3385,16 @@ function compareProtocolTaskItems(
   return result === 0 ? left.task_id.localeCompare(right.task_id) * multiplier : result * multiplier;
 }
 
-function parseTaskListCursor(cursor: unknown): number | undefined {
-  if (cursor === undefined) return undefined;
-  if (typeof cursor !== 'string' || !/^(0|[1-9]\d*)$/.test(cursor)) {
-    throw new Error('Invalid task list cursor');
-  }
-  return Number.parseInt(cursor, 10);
+/**
+ * A position in the list and, for a caller whose release may not carry every
+ * draft, how the page before was made: `a` when all statuses were worked out
+ * first, `p` when only the page's were. A number alone says nothing about that.
+ */
+function parseTaskListCursor(cursor: unknown): { offset: number; mode?: string } {
+  if (cursor === undefined) return { offset: 0 };
+  const [, mode, offset] = (typeof cursor === 'string' && /^([ap]?)(0|[1-9]\d*)$/.exec(cursor)) || [];
+  if (offset === undefined) throw new Error('Invalid task list cursor');
+  return { offset: Number.parseInt(offset, 10), ...(mode && { mode }) };
 }
 
 /** How many task results one `list_tasks` call converts at most to learn how they read at the caller's release. */
@@ -9932,10 +9936,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           requestRelease.validationVersion
         );
         if (error) return finalizeProtocolTaskToolResponse('list_tasks', params ?? {}, error);
-        let cursorStart = 0;
+        let cursor: ReturnType<typeof parseTaskListCursor>;
         try {
-          cursorStart =
-            parseTaskListCursor(isPlainObject(params?.pagination) ? params.pagination.cursor : undefined) ?? 0;
+          cursor = parseTaskListCursor(isPlainObject(params?.pagination) ? params.pagination.cursor : undefined);
         } catch (err) {
           return finalizeProtocolTaskToolResponse(
             'list_tasks',
@@ -9978,11 +9981,14 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
         const ownTasks = listed.tasks.filter(
           task => accountId !== undefined && taskBelongsToCaller(task, accountId, ownerScope)
         );
-        const readAll = ownTasks.filter(isOpen).length <= MAX_TASK_RESULTS_READ_PER_LIST;
-        const candidates = readAll
-          ? ownTasks.map(asRead).filter(matches)
-          : ownTasks.filter(task => matches(task) || (isOpen(task) && matches(asFailed(task))));
-        const sortedTasks = candidates
+        // Tasks finish between two pages, so a list that began in one way goes
+        // on in it. One that read all results may have grown to twice the limit.
+        const readAll =
+          cursor.mode !== 'p' &&
+          ownTasks.filter(isOpen).length <= MAX_TASK_RESULTS_READ_PER_LIST * (cursor.mode === 'a' ? 2 : 1);
+        // The cursor counts the same tasks either way: those that match in a status they may have.
+        const candidates = ownTasks.filter(task => matches(task) || (isOpen(task) && matches(asFailed(task))));
+        const sortedTasks = (readAll ? candidates.map(asRead) : candidates)
           .flatMap(task => {
             const item = toProtocolTaskListItem(task);
             return item ? [{ ...item, task }] : [];
@@ -9990,33 +9996,34 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           .sort((left, right) => compareProtocolTaskItems(left, right, params?.sort));
         const pageSize = taskListPageSize(params?.pagination);
         const tasks: ListTasksResponse['tasks'] = [];
-        let nextOffset = cursorStart;
+        let nextOffset = cursor.offset;
         // Until the first task of the next page, or as many as one list may
         // convert: the page is then short, or empty, and its cursor goes on.
         for (let read = 0; nextOffset < sortedTasks.length; nextOffset++) {
           const { task } = sortedTasks[nextOffset]!;
-          if (isOpen(task) && ++read > MAX_TASK_RESULTS_READ_PER_LIST) break;
+          if (!readAll && isOpen(task) && ++read > MAX_TASK_RESULTS_READ_PER_LIST) break;
           const shown = asRead(task);
           if (!matches(shown)) continue;
           if (tasks.length === pageSize) break;
           tasks.push(toProtocolTaskListItem(shown)!);
         }
         const hasMore = nextOffset < sortedTasks.length;
+        const matching = readAll ? sortedTasks.filter(({ task }) => matches(task)) : sortedTasks;
         // Whether every task that is counted matches, whatever its status turns out to be.
         const counted =
           readAll || sortedTasks.every(({ task }) => !isOpen(task) || matches(task) === matches(asFailed(task)));
-        const status_breakdown = sortedTasks.reduce<Record<string, number>>((counts, task) => {
+        const status_breakdown = matching.reduce<Record<string, number>>((counts, task) => {
           counts[task.status] = (counts[task.status] ?? 0) + 1;
           return counts;
         }, {});
-        const domain_breakdown = sortedTasks.reduce<Record<string, number>>((counts, task) => {
+        const domain_breakdown = matching.reduce<Record<string, number>>((counts, task) => {
           counts[task.domain] = (counts[task.domain] ?? 0) + 1;
           return counts;
         }, {});
         const response: ListTasksResponse = {
           status: 'completed',
           query_summary: {
-            ...(counted && { total_matching: sortedTasks.length }),
+            ...(counted && { total_matching: matching.length }),
             returned: tasks.length,
             ...(counted && { domain_breakdown }),
             ...(readAll && { status_breakdown }),
@@ -10030,8 +10037,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           tasks,
           pagination: {
             has_more: hasMore,
-            ...(hasMore && { cursor: String(nextOffset) }),
-            ...(counted && { total_count: sortedTasks.length }),
+            ...(hasMore && {
+              cursor: `${openTypes.length === 0 ? '' : readAll ? 'a' : 'p'}${nextOffset}`,
+            }),
+            ...(counted && { total_count: matching.length }),
           },
         };
         if (isPlainObject(params?.context)) response.context = params.context;

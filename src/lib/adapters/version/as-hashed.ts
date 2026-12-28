@@ -69,6 +69,8 @@ export interface HashedPlan {
   payload: unknown;
   /** Covered parts the older release does not accept as written. */
   unsendable: ReadonlySet<CoveredPart>;
+  /** The lowest release in the conversion that carries the part. */
+  readableIn(part: CoveredPart): string;
   /** Put the parts back after the conversion, and leave out the withheld ones. */
   finish(converted: unknown): FinishedStep;
 }
@@ -201,6 +203,7 @@ export function planHashedStep(step: HashedStep): HashedPlan | undefined {
   return {
     payload: drafts.without(edits.apply(payload)),
     unsendable,
+    readableIn: part => readers.of([part])[0] ?? upper,
     finish: converted => {
       const places = new Map<symbol, PayloadPath>();
       const data = settle(converted, kept, places);
