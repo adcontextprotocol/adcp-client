@@ -29,6 +29,8 @@ const DIGESTS = {
         tracker_execution_contract_digest: snapshot.tracker_execution_contract_digest,
       }),
     }),
+  adjustment: adjustment =>
+    adjustment.canonical_adjustment_sha256 === sha256(without(adjustment, 'canonical_adjustment_sha256'), 'hex'),
   manifest: manifest =>
     manifest.representation_selection.selected_output_digest === hex(without(manifest, 'representation_selection')),
 };
@@ -224,6 +226,48 @@ const creativeList = creatives => ({
   creatives,
 });
 
+function reportingAdjustment(reporting_adjustment_id, members = {}) {
+  const adjustment = {
+    reporting_adjustment_id,
+    adjusts_reporting_revision_id: 'revision-1',
+    reason_code: 'source_correction',
+    accounting_period: { start: FROM, end: UNTIL },
+    control_total_deltas: [{ name: 'impressions', value: '5', value_type: 'integer' }],
+    correction_observed_at: UNTIL,
+    created_at: UNTIL,
+    ...members,
+  };
+  return { ...adjustment, canonical_adjustment_sha256: sha256(adjustment, 'hex') };
+}
+
+const reportingStatus = adjustments => ({
+  status: 'completed',
+  view: 'periods',
+  ledger_snapshot_id: 'snapshot-1',
+  ledger_as_of: UNTIL,
+  account_id: 'account-1',
+  scope: {
+    all_accessible_media_buys: true,
+    period_start: FROM,
+    period_end: UNTIL,
+    scope_closed: true,
+    delivery_config_generations: [],
+    feed_purposes: ['billing'],
+    finality: ['official'],
+    ledger_retained_from: FROM,
+    coverage_complete: true,
+  },
+  freshness: 'fresh',
+  issues: [],
+  periods: [],
+  obligations: [],
+  revisions: [],
+  materializations: [],
+  receipts: [],
+  adjustments,
+  pagination: { has_more: false, total_count: adjustments.length },
+});
+
 const acquiredRights = grant => ({
   status: 'completed',
   rights_id: 'rights-1',
@@ -249,6 +293,8 @@ module.exports = {
   mediaBuy,
   policyProfile,
   proposal,
+  reportingAdjustment,
+  reportingStatus,
   restrictedAttributes,
   rightsGrant,
   standards,

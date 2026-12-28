@@ -24,7 +24,8 @@
  *
  * Only something a newer release added withholds a part. A member no release
  * defines is sent on as it always was, and so is a part that is invalid in the
- * sender's own release.
+ * sender's own release. The older release may still allow no such member where
+ * the sender's own does, so the sender's check of its answer looks past it.
  */
 
 import { getValidator, type Direction } from '../../validation/schema-loader';
@@ -58,7 +59,7 @@ export interface HashedPlan {
   /** The payload to convert: covered parts that are sent as written, and those withheld, are placeholders. */
   payload: unknown;
   /** Covered parts the older release does not accept as written. */
-  unsendable: CoveredPart[];
+  unsendable: ReadonlySet<CoveredPart>;
   /** Put the parts back after the conversion, and leave out the withheld ones. */
   finish(converted: unknown): FinishedStep;
 }
@@ -72,11 +73,17 @@ export interface FinishedStep {
   summary: string;
   /** What to say instead of the answer, when it cannot do without what is withheld. */
   refusal?: WithheldNotice[];
-  /** Where the parts are that were sent as written although the older release does not accept them. */
-  unaccepted: PayloadPath[];
+  /** The parts that were sent as written although the older release does not accept them. */
+  unaccepted: UnacceptedPart[];
   /** The parts that were sent as written. */
   sent: ReadonlySet<object>;
   drifts: VersionDrift[];
+}
+
+/** Where an answer has a part its release does not accept, and what a check of the rest sees there. */
+export interface UnacceptedPart {
+  path: PayloadPath;
+  standIn: object;
 }
 
 /** Calls that agree or deliver something. What a digest covers in their answer is always sent. */
@@ -97,6 +104,7 @@ const PARTIAL_READS: ReadonlySet<string> = new Set([
   'get_media_buys',
   'get_plan_audit_logs',
   'get_products',
+  'get_reporting_status',
   'get_signals',
   'list_content_standards',
   'list_creative_formats',
@@ -116,6 +124,7 @@ const IDENTIFIERS = [
   'policy_id',
   'plan_id',
   'profile_id',
+  'reporting_adjustment_id',
 ];
 
 /** Decide each covered part of a payload for the step into the release the peer reads. */
@@ -125,7 +134,9 @@ export function planHashedStep(step: HashedStep): HashedPlan | undefined {
   const parts = coveredParts(toolName, direction, payload, { from: upper, to: lower });
   if (parts.length === 0) return undefined;
   const readers = new Readers(toolName, direction, forms, parts, step.served);
-  const unsendable = unsendableParts(step, parts, readers);
+  // Members no release defines are sent on, so they count for nothing here.
+  const readable = withoutForeignMembers(toolName, direction, payload, [forms[0]!.release, upper], lower);
+  const unsendable = unsendableParts(step, readable, parts, readers);
 
   const answer = direction !== 'request';
   const drafts = new Drafts(payload, toolName, lower, parts, readers);
@@ -193,20 +204,26 @@ export function planHashedStep(step: HashedStep): HashedPlan | undefined {
       const told = [...drafts.notices(), ...notices];
       const refusal = step.failed ? undefined : refusalOf(drafts.refusal(), told);
       const sent = [...kept].filter(([placeholder]) => places.has(placeholder));
+      const unaccepted = sent.flatMap(([placeholder, part]) => {
+        const standIn = sentAnyway.has(part) ? standInAt(part.path) : (valueAt(readable, part.path) as object);
+        const differs = standIn !== undefined && standIn !== part.value;
+        return differs && readers.isValid(part) ? [{ part, path: places.get(placeholder)!, standIn }] : [];
+      });
       return {
         data,
         withheld: told,
         summary: summary(told, [...left], lower, readers),
         ...(refusal && { refusal }),
-        unaccepted: sent.flatMap(([placeholder, part]) =>
-          sentAnyway.has(part) && readers.isValid(part) ? [places.get(placeholder)!] : []
-        ),
+        unaccepted: unaccepted.map(({ path, standIn }) => ({ path, standIn })),
         sent: new Set(sent.map(([, part]) => part.value)),
-        drifts: hashedDrifts(step, {
-          asWritten: refusal ? [] : parts.filter(part => !unsendable.includes(part)),
+        drifts: hashedDrifts(step, readers, {
           withheld: [...left],
-          sentAnyway: refusal ? [] : [...sentAnyway],
-          readers,
+          // A refused answer sends none of its parts.
+          ...(!refusal && {
+            asWritten: parts.filter(part => !unsendable.has(part)),
+            sentAnyway: [...sentAnyway],
+            undefinedMembers: unaccepted.map(({ part }) => part).filter(part => !sentAnyway.has(part)),
+          }),
         }),
       };
     },
@@ -223,13 +240,17 @@ function isCommitted(toolName: string, path: PayloadPath): boolean {
 }
 
 /** Parts the peer's release rejects for something its author's release defines. */
-function unsendableParts(step: HashedStep, parts: CoveredPart[], readers: Readers): CoveredPart[] {
+function unsendableParts(
+  step: HashedStep,
+  readable: unknown,
+  parts: CoveredPart[],
+  readers: Readers
+): ReadonlySet<CoveredPart> {
   const { toolName, direction, forms, lower } = step;
   const { payload, release: upper } = forms.at(-1)!;
-  const readable = withoutForeignMembers(toolName, direction, payload, [forms[0]!.release, upper], lower);
   const objections = objectionsTo(toolName, direction, { release: lower, payload: readable }, parts);
   let taken: ReadonlySet<CoveredPart> | undefined;
-  return parts.filter(part => {
+  const rejected = parts.filter(part => {
     if (objections.get(part.value)!.size === 0) return false;
     if (readers.isValid(part)) return true;
     // The part breaks its own release's schema, so the older release's verdict
@@ -241,6 +262,7 @@ function unsendableParts(step: HashedStep, parts: CoveredPart[], readers: Reader
     }
     return taken.has(part);
   });
+  return new Set(rejected);
 }
 
 /** Put kept parts back, drop withheld ones, and note where each one is or was. */
@@ -323,16 +345,22 @@ function summary(
 
 function hashedDrifts(
   step: HashedStep,
-  outcome: { asWritten: CoveredPart[]; withheld: CoveredPart[]; sentAnyway: CoveredPart[]; readers: Readers }
+  readers: Readers,
+  {
+    withheld,
+    asWritten = [],
+    sentAnyway = [],
+    undefinedMembers = [],
+  }: Record<'withheld', CoveredPart[]> & Partial<Record<'asWritten' | 'sentAnyway' | 'undefinedMembers', CoveredPart[]>>
 ): VersionDrift[] {
   const { toolName, direction, forms, lower } = step;
   const { payload, release: upper } = forms.at(-1)!;
   const range = { fromVersion: upper, toVersion: lower };
   const release = lineOf(lower);
   const drifts: VersionDrift[] = [];
-  if (outcome.asWritten.length > 0) {
+  if (asWritten.length > 0) {
     const conversion = projectAnswer(toolName, direction, payload, upper, lower);
-    const around = enclosing(outcome.asWritten, jsonPath);
+    const around = enclosing(asWritten, jsonPath);
     const undeclared = [...conversion.dropped.map(drop => drop.path), ...conversion.kept].filter(around);
     if (undeclared.length > 0) {
       drifts.push({
@@ -345,25 +373,29 @@ function hashedDrifts(
       });
     }
   }
-  if (outcome.withheld.length > 0) {
-    const paths = outcome.withheld.map(part => jsonPath(part.path));
+  if (withheld.length > 0) {
+    const paths = withheld.map(part => jsonPath(part.path));
     drifts.push({
       type: 'version_hashed_terms_withheld',
       message:
         `${toolName}: withheld ${listed(paths)}. A digest covers what is there, and AdCP ${release} cannot carry it as ` +
-        `it was hashed. The caller was told: ${readableIn(outcome.readers, outcome.withheld, 'them').said}`,
+        `it was hashed. The caller was told: ${readableIn(readers, withheld, 'them').said}`,
       strippedFields: paths,
       ...range,
     });
   }
-  if (outcome.sentAnyway.length > 0) {
-    const paths = outcome.sentAnyway.map(part => jsonPath(part.path));
+  const unaccepted: Array<[CoveredPart[], string]> = [
+    [sentAnyway, 'the call changed something and its answer has no form without it'],
+    [undefinedMembers, 'what it does not accept there is not defined by any AdCP release'],
+  ];
+  for (const [parts, because] of unaccepted) {
+    if (parts.length === 0) continue;
+    const paths = parts.map(part => jsonPath(part.path));
     drifts.push({
       type: 'version_hashed_terms_sent_unaccepted',
       message:
         `${toolName}: sent ${listed(paths)} as it was hashed although AdCP ${release} does not accept it, because ` +
-        `the call changed something and its answer has no form without it. A caller that validates against AdCP ` +
-        `${release} sees an error there.`,
+        `${because}. A peer that validates against AdCP ${release} sees an error there.`,
       undeclaredFields: paths,
       ...range,
     });
@@ -440,17 +472,18 @@ const STAND_INS: Readonly<Record<string, object>> = {
   creative_manifests: STAND_IN_MANIFEST,
 };
 
+function standInAt(path: PayloadPath): object | undefined {
+  return STAND_INS[String(path.filter(segment => typeof segment === 'string').at(-1))];
+}
+
 /**
- * The answer as a strict check against its release should see it: at each of
- * `paths`, and nowhere else, what was sent although the release does not accept
- * it is replaced by an object the release accepts. The check then still covers
- * every other member, and the shape around those parts.
+ * The answer as a strict check against its release should see it: each part
+ * that was sent although the release does not accept it, and nothing else, is
+ * replaced by its stand-in. The check then still covers every other member,
+ * and the shape around those parts.
  */
-export function withStandIns(answer: unknown, paths: readonly PayloadPath[]): unknown {
+export function withStandIns(answer: unknown, parts: readonly UnacceptedPart[]): unknown {
   const edits = new Edits();
-  for (const path of paths) {
-    const standIn = STAND_INS[String(path.filter(segment => typeof segment === 'string').at(-1))];
-    if (standIn && isRecord(valueAt(answer, path))) edits.set(path, standIn);
-  }
+  for (const { path, standIn } of parts) edits.set(path, standIn);
   return edits.apply(answer);
 }

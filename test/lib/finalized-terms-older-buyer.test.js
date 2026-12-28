@@ -79,6 +79,14 @@ for (const protocol of ['mcp', 'a2a']) {
       assert.match(told[0].message, /AdCP 3\.3 is needed to read it\.$/);
     });
 
+    test("so do terms with a seller's own field where 3.2 allows none", async t => {
+      const terms = commercialTerms({ brand: { domain: 'advertiser.example', house_style: 'plain' } });
+      const result = await refine(t, finalized(committed(terms)));
+      assert.equal(result.success, true, result.error);
+      assert.deepEqual(result.data.results[0].proposal.commercial_terms, terms);
+      assert.ok(result.debug_logs.some(entry => entry.type === 'version_newer_terms_received'));
+    });
+
     test('terms 3.2 can express need no such notice', async t => {
       const result = await refine(t, finalized(committed(commercialTerms())));
       assert.equal(result.success, true, result.error);

@@ -18,11 +18,12 @@ export interface PayloadForm {
 
 /** What a release holds against a part, as `path keyword` relative to it. */
 type Objections = ReadonlySet<string>;
+type Found = ReadonlyMap<object, Objections>;
 
 export class Readers {
   /** The releases above the peer's that a caller can ask for, oldest first. */
   private readonly candidates: ReadonlyArray<{ version: string; form: PayloadForm }>;
-  private readonly found = new Map<PayloadForm, ReadonlyMap<object, Objections>>();
+  private readonly found = { readable: new Map<PayloadForm, Found>(), written: new Map<PayloadForm, Found>() };
 
   /**
    * `forms` holds the payload in each release it was converted through, its
@@ -56,7 +57,9 @@ export class Readers {
 
   /** Whether the part follows the schema of the release its author wrote it in, or of the one it is converted from. */
   isValid(part: CoveredPart): boolean {
-    return [this.forms[0]!, this.forms.at(-1)!].some(form => this.objections(form).get(part.value)?.size === 0);
+    return [this.forms[0]!, this.forms.at(-1)!].some(
+      form => this.objections(form, 'written').get(part.value)?.size === 0
+    );
   }
 
   /** The releases that carry all of `parts`, oldest first, written as a caller asks for them. */
@@ -84,12 +87,15 @@ export class Readers {
     return !this.isValid(part) && objections.every(objection => own?.has(objection));
   }
 
-  private objections(form: PayloadForm): ReadonlyMap<object, Objections> {
-    const cached = this.found.get(form);
+  /** By default without what counts for nothing in an older release: members the author's own does not define. */
+  private objections(form: PayloadForm, read: 'readable' | 'written' = 'readable'): Found {
+    const own = form === this.forms[0];
+    const cache = this.found[own ? 'written' : read];
+    const cached = cache.get(form);
     if (cached) return cached;
     const places = locate(form.payload, new Set(this.parts.map(part => part.value)));
     const payload =
-      form === this.forms[0]
+      own || read === 'written'
         ? form.payload
         : withoutForeignMembers(this.toolName, this.direction, form.payload, [this.forms[0]!.release], form.release);
     const found = objectionsTo(
@@ -98,7 +104,7 @@ export class Readers {
       { release: form.release, payload },
       [...places].map(([value, path]) => ({ value, path }))
     );
-    this.found.set(form, found);
+    cache.set(form, found);
     return found;
   }
 }

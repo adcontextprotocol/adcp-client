@@ -15,8 +15,8 @@ const { ADCP_VERSION, convertRequest, downgradeResponse } = {
   ...require('../../dist/lib/adapters/version/index.js'),
 };
 const { withStandIns } = require('../../dist/lib/adapters/version/as-hashed.js');
-const { getValidator } = require('../../dist/lib/validation/schema-loader.js');
 const { validateResponse } = require('../../dist/lib/validation/schema-validator.js');
+const { countValidations } = require('../helpers/count-validations.js');
 const objects = require('../helpers/hashed-objects.js');
 
 const { DIGESTS, commercialTerms, formatSnapshot, mediaBuy, rightsGrant } = objects;
@@ -74,6 +74,22 @@ const answerTo = (tool, answer, { release = '3.2', from = '3.3', served } = {}) 
 const accepts = (tool, answer, release) =>
   assert.deepEqual(validateResponse(tool, answer, release).issues ?? [], [], `${tool} at ${release}`);
 const driftOf = (drifts, type) => drifts.find(drift => drift.type === type);
+
+/**
+ * Count the work of a conversion, because times depend on the machine: how
+ * often the whole answer is validated, and how often a place in it is written
+ * out, which is what the SDK does for each entry it looks at.
+ */
+function countWork(t, tool, releases) {
+  const validations = countValidations(t, tool, ...releases);
+  const steps = { count: 0 };
+  const replace = String.prototype.replace;
+  t.mock.method(String.prototype, 'replace', function (...args) {
+    steps.count++;
+    return Reflect.apply(replace, this, args);
+  });
+  return { steps, validations };
+}
 
 for (const from of SERVERS) {
   describe(`an AdCP ${from} seller and a 3.2 buyer`, () => {
@@ -134,7 +150,7 @@ for (const from of SERVERS) {
         const { data, unaccepted } = answerTo('build_creative', answer, { from });
         assert.deepEqual(data, answer);
         assert.deepEqual(
-          unaccepted,
+          unaccepted.map(({ path }) => path),
           [0, 1].map(index => ['creative_manifests', index, 'rights', 0])
         );
         accepts('build_creative', withStandIns(data, unaccepted), '3.2');
@@ -175,32 +191,74 @@ for (const from of SERVERS) {
       });
     });
 
-    test('the cost of withholding does not grow with the number of entries', t => {
-      // Counting validations of the whole answer, because times depend on the machine.
-      const validators = [...new Set(['3.2', '3.3', from])].map(release =>
-        getValidator('get_media_buys', 'sync', release)
-      );
-      let validations = 0;
-      for (const validate of validators) {
-        let errors = validate.errors;
-        Object.defineProperty(validate, 'errors', {
-          configurable: true,
-          get: () => errors,
-          set: next => {
-            validations++;
-            errors = next;
-          },
-        });
-        t.after(() => Object.defineProperty(validate, 'errors', { configurable: true, writable: true, value: errors }));
-      }
-      const [few, many] = [2, 60].map(count => {
-        validations = 0;
-        const { data } = answerTo('get_media_buys', buys(...Array(count).fill(unreadable)), { from });
-        assert.equal(data.errors.length, count);
-        return validations;
+    describe('the cost of withholding', () => {
+      const repeat = (count, make) => Array.from({ length: count }, (_, index) => make(index));
+      const packages = formats => {
+        const answer = objects.createdBuy();
+        answer.packages = formats.map((formats_to_provide, index) => ({
+          package_id: `package-${index}`,
+          product_id: 'product-1',
+          formats_to_provide,
+        }));
+        return answer;
+      };
+      const successor = index =>
+        draft(`draft-${index}`, index % 2 ? unreadable : readable, { parent_proposal_id: `source-${index}` });
+      const revised = proposals => ({
+        source_proposal_id: proposals[0].parent_proposal_id,
+        outcome: 'revised',
+        proposals,
       });
-      assert.ok(few > 0, 'the count works');
-      assert.equal(many, few);
+      for (const [what, tool, make] of [
+        ['buys', 'get_media_buys', count => buys(...repeat(count, () => unreadable))],
+        [
+          'packages of a created buy',
+          'create_media_buy',
+          count => packages(repeat(count, index => [unreadableSnapshot(index + 1)])),
+        ],
+        [
+          'formats of one package',
+          'create_media_buy',
+          count => packages([repeat(count, index => unreadableSnapshot(index + 1))]),
+        ],
+        [
+          'creatives',
+          'list_creatives',
+          count =>
+            objects.creativeList(
+              repeat(count, index => objects.listedCreative(`creative-${index}`, [structuredClone(unreadableGrant)]))
+            ),
+        ],
+        [
+          'drafts',
+          'request_proposals',
+          count => proposed(...repeat(count, index => draft(`draft-${index}`, index % 2 ? unreadable : readable))),
+        ],
+        [
+          'revised sources',
+          'refine_proposals',
+          count => ({
+            status: 'completed',
+            results: repeat(count, index => revised([successor(index)])),
+            products: [{ product_id: 'product-1', name: 'Product' }],
+          }),
+        ],
+      ]) {
+        test(`grows with the number of ${what}, and no faster`, t => {
+          const { steps, validations } = countWork(t, tool, [...new Set(['3.2', '3.3', from])]);
+          const work = count => {
+            const answer = make(count);
+            steps.count = validations.count = 0;
+            answerTo(tool, answer, { from });
+            return { steps: steps.count, validations: validations.count };
+          };
+          const few = work(20);
+          const many = work(200);
+          assert.ok(few.validations > 0 && few.steps > 20, 'the counts work');
+          assert.equal(many.validations, few.validations, 'the whole answer is validated as often');
+          assert.ok(many.steps < few.steps * 11, `${few.steps} steps for 20, ${many.steps} for 200`);
+        });
+      }
     });
 
     test('a large list keeps each readable buy with its own terms', () => {
@@ -292,7 +350,10 @@ for (const from of SERVERS) {
           const body = commitment(objects.accepted(unreadable));
           holder(body).content_digest = UNDECLARED_DIGEST;
           const { data, unaccepted } = answerTo('accept_proposal', body, { from });
-          assert.deepEqual(unaccepted, [['accepted_proposal', 'commercial_terms']]);
+          assert.deepEqual(
+            unaccepted.map(({ path }) => path),
+            [['accepted_proposal', 'commercial_terms']]
+          );
           assert.deepEqual(data.accepted_proposal.commercial_terms, unreadable);
           assert.ok(DIGESTS.terms(data.accepted_proposal));
         });
@@ -430,6 +491,28 @@ describe('a field sent undeclared', () => {
   });
 });
 
+test('a limit in a read that fails as a whole is not reported as sent', () => {
+  const { content_digest: _digest, attestation_refs: _refs, ...undigested } = rightsGrant({ channels: ['ctv'] });
+  const previewOf = rights => ({
+    status: 'completed',
+    response_type: 'variant',
+    variant_id: 'variant-1',
+    previews: [],
+    manifest: { format_kind: 'image', assets: {}, rights },
+  });
+  const sent = answerTo('preview_creative', previewOf([undigested]));
+  assert.deepEqual(driftOf(sent.drifts, 'version_undeclared_fields_sent').undeclaredFields, [
+    'manifest.rights[0].channels',
+  ]);
+  // Neither is the one in a grant 3.2 could have had as it was hashed.
+  const { refused, drifts } = answerTo(
+    'preview_creative',
+    previewOf([undigested, rightsGrant({ channels: ['ctv'] }), unreadableGrant])
+  );
+  assert.equal(refused.length, 1);
+  assert.equal(driftOf(drifts, 'version_undeclared_fields_sent'), undefined);
+});
+
 describe('forms only one of 3.3 and 4.0 has', { skip: !FOUR && 'this line has no 4.0' }, () => {
   const all = ['3.2', '3.3', FOUR];
 
@@ -481,9 +564,49 @@ describe('forms only one of 3.3 and 4.0 has', { skip: !FOUR && 'this line has no
       const answer = commitment(objects.accepted(terms));
       const { data, unaccepted } = answerTo('accept_proposal', answer, { from: FOUR });
       assert.deepEqual(data, answer);
-      assert.deepEqual(unaccepted, [['accepted_proposal', 'commercial_terms']]);
+      assert.deepEqual(
+        unaccepted.map(({ path }) => path),
+        [['accepted_proposal', 'commercial_terms']]
+      );
       accepts('accept_proposal', withStandIns(data, unaccepted), '3.2');
     }
+  });
+
+  test('a ledger page leaves out only the adjustment 3.2 cannot carry, and names it', () => {
+    const perBuy = [
+      { media_buy_id: 'buy-1', control_total_deltas: [{ name: 'spend', value: '5', value_type: 'integer' }] },
+    ];
+    const [plain, split] = [{}, { media_buy_deltas: perBuy }].map((members, index) =>
+      objects.reportingAdjustment(`adjustment-${index}`, members)
+    );
+    const answer = objects.reportingStatus([split, plain]);
+    accepts('get_reporting_status', answer, FOUR);
+    const { data, refused, unaccepted } = answerTo('get_reporting_status', answer, { from: FOUR, served: all });
+    assert.equal(refused, undefined);
+    assert.equal(unaccepted, undefined);
+    accepts('get_reporting_status', data, '3.2');
+    const { errors, ...page } = data;
+    // The count is the ledger's own: the buyer is told of both.
+    assert.deepEqual(page, { ...answer, adjustments: [plain] });
+    assert.ok(DIGESTS.adjustment(page.adjustments[0]));
+    assert.deepEqual(
+      errors.map(({ code, field, details }) => [code, field, details]),
+      [
+        [
+          'VERSION_UNSUPPORTED',
+          'adjustments',
+          {
+            reporting_adjustment_id: 'adjustment-1',
+            readable_in: '3.3',
+            supported_versions: ['3.3', FOUR_ASKED],
+          },
+        ],
+      ]
+    );
+    const only = answerTo('get_reporting_status', objects.reportingStatus([split]), { from: FOUR, served: all });
+    assert.equal(only.refused, undefined);
+    assert.equal(only.data.adjustments?.length ?? 0, 0);
+    assert.equal(only.data.errors.length, 1);
   });
 
   test('a list withholds terms in either form', () => {
@@ -496,10 +619,4 @@ describe('forms only one of 3.3 and 4.0 has', { skip: !FOUR && 'this line has no
       ]
     );
   });
-});
-
-test('a stand-in only takes the place of an object', () => {
-  const answer = { accepted_proposal: { commercial_terms: 'none' }, rights: [null], creative_manifest: [] };
-  const paths = [['accepted_proposal', 'commercial_terms'], ['rights', 0], ['creative_manifest'], ['absent']];
-  assert.deepEqual(withStandIns(answer, paths), answer);
 });

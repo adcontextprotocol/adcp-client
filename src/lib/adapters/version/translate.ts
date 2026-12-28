@@ -37,14 +37,15 @@ import {
   timestampsInUtc,
   withAudienceList,
 } from './3.3/index';
-import { DRAFT_TOOLS, planHashedStep, type FinishedStep } from './as-hashed';
-import { asSerialized, jsonPath, type PayloadPath } from './payload-paths';
+import { DRAFT_TOOLS, planHashedStep, type FinishedStep, type UnacceptedPart } from './as-hashed';
+import { asSerialized, jsonPath } from './payload-paths';
 import type { PayloadForm, WithheldNotice } from './readers';
 import {
   hasRoomFor,
   projectAnswer,
   projectSchemaPayload,
   projectToolPayload,
+  propertyNamesOf,
   undeclaredChannelLimits,
   type ProjectionDrop,
   type ProjectionResult,
@@ -116,11 +117,11 @@ export interface ServedResponse<T = unknown> {
   /** Set when the answer cannot be served at the release: `data` then holds these errors. */
   refused?: WithheldNotice[];
   /**
-   * Where `data` has parts that were sent as they were hashed although the
-   * release does not accept them. A check against the release has to look past
-   * these, and only these (`withStandIns`).
+   * The parts of `data` that were sent as they were hashed although the release
+   * does not accept them. A check against the release has to look past these,
+   * and only these (`withStandIns`).
    */
-  unaccepted?: PayloadPath[];
+  unaccepted?: UnacceptedPart[];
 }
 
 export interface ResponseTranslation<T = unknown> {
@@ -263,6 +264,17 @@ function readForHashes(payload: unknown, steps: readonly TranslationStep[]): unk
 }
 
 const UNDECLARED_FIELDS_SENT = 'version_undeclared_fields_sent';
+
+/** A digest covers the part as a whole, so removing a field of it is no advice, and the part may be required. */
+function hashedRefusal(path: string, introducedIn: string): RequestTranslation['refusedFields'][number] {
+  return {
+    path,
+    introducedIn,
+    suggestion:
+      `${path} is covered by a digest and cannot be sent in an older form. ` +
+      `Send it to an agent that supports AdCP ${introducedIn}.`,
+  };
+}
 
 /** Fields whose loss a buyer would notice on the bill. */
 const MONEY_FIELD_PATTERN = /budget|bid|spend|price|cap(?:$|[^a-z])|commitment|pacing/i;
@@ -559,7 +571,7 @@ export function convertRequestToRelease<T>(
         : undefined;
     if (plan) {
       const introducedIn = adcpMinorLine(step.upper) ?? step.upper;
-      refusedFields.push(...plan.unsendable.map(part => ({ path: jsonPath(part.path), introducedIn })));
+      refusedFields.push(...[...plan.unsendable].map(part => hashedRefusal(jsonPath(part.path), introducedIn)));
       const converted = plan.finish(convertStep(step, plan.payload, payload => payload));
       current = converted.data;
       sentAsHashed = converted.sent;
@@ -719,6 +731,14 @@ export function convertResponseToRelease<T>(
   if (keptLimits && !told.refused) drifts.push(...keptDrift(toolName, 'sync', current, options, finished.sent));
   const { unaccepted } = finished;
   return { ...told, drifts, ...(unaccepted.length > 0 && !told.refused && { unaccepted }) } as ServedResponse<T>;
+}
+
+/** Whether a caller at `toVersion` may not get everything a digest covers, so that only a conversion tells. */
+export function mayWithholdTerms(toolName: string, fromVersion: string, toVersion: string): boolean {
+  const last = translationSteps(fromVersion, toVersion).at(-1);
+  return (
+    last !== undefined && !crossesIntoAdcp4(last) && propertyNamesOf(toolName, 'sync', toVersion).has('terms_digest')
+  );
 }
 
 /**

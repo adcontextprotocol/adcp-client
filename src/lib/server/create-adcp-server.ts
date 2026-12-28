@@ -13,7 +13,7 @@ import {
 import { DRAFT_TOOLS } from '../adapters/version/as-hashed';
 import { hasRoomFor } from '../adapters/version/schema-projection';
 import { withStandIns } from '../adapters/version/as-hashed';
-import type { ServedResponse } from '../adapters/version/translate';
+import { mayWithholdTerms, type ServedResponse } from '../adapters/version/translate';
 import type { WithheldNotice } from '../adapters/version/readers';
 import {
   noteStoredTaskResult,
@@ -3471,6 +3471,9 @@ function parseTaskListCursor(cursor: unknown): number | undefined {
   return Number.parseInt(cursor, 10);
 }
 
+/** How many task results one `list_tasks` call converts at most to learn how they read at the caller's release. */
+const MAX_TASK_RESULTS_READ_PER_LIST = 200;
+
 function taskListPageSize(pagination: unknown): number {
   if (!isPlainObject(pagination) || typeof pagination.max_results !== 'number') return 50;
   return Math.min(Math.max(Math.floor(pagination.max_results), 1), 100);
@@ -6833,6 +6836,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     return next;
   };
 
+  /** Whether a task's result has to be converted to know how the task reads at `servedVersion`. */
+  const mayReadAsFailed = (taskType: string, status: string, servedVersion: string): boolean =>
+    status === 'completed' && DRAFT_TOOLS.has(taskType) && mayWithholdTerms(taskType, adcpVersion, servedVersion);
+
   /**
    * Why a completed task reads as failed at `servedVersion`: it made drafts and
    * that release can carry none of them. `undefined` for any other task.
@@ -6843,8 +6850,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     result: unknown,
     servedVersion: string
   ): WithheldNotice | undefined => {
-    if (status !== 'completed' || !DRAFT_TOOLS.has(taskType) || !result || typeof result !== 'object') return undefined;
-    if (translationSteps(adcpVersion, servedVersion).length === 0) return undefined;
+    if (!mayReadAsFailed(taskType, status, servedVersion) || !result || typeof result !== 'object') return undefined;
     return projectTaskResultForRelease(
       taskType,
       result,
@@ -6854,14 +6860,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   };
 
   /**
-   * Whether `unreadableTaskResult` applies to a listed task. `list_tasks` asks
-   * this of every task of an account on every page, and a finished task's
-   * answer never changes, so the last ones are kept.
+   * Whether `unreadableTaskResult` applies to a listed task. A finished task's
+   * answer never changes, so the last ones are kept for the next page or list.
    */
   const unreadableTasks = new Map<string, boolean>();
   const readsAsFailed = (task: TaskRecord, servedVersion: string): boolean => {
     const type = readRegistryTaskType(task);
-    if (type === undefined || task.status !== 'completed' || !DRAFT_TOOLS.has(type)) return false;
+    if (type === undefined || !mayReadAsFailed(type, task.status, servedVersion)) return false;
     const key = JSON.stringify([servedVersion, task.accountId, task.ownerScope, task.taskId, task.updatedAt]);
     let unreadable = unreadableTasks.get(key);
     if (unreadable === undefined) {
@@ -10233,22 +10238,46 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
             })
           );
         }
-        const filteredTasks = listed.tasks
-          .filter(task => accountId !== undefined && taskBelongsToCaller(task, accountId, ownerScope))
-          // A task has the status here that `get_task_status` gives it to this caller.
-          .map(
-            (task): TaskRecord =>
-              readsAsFailed(task, requestRelease.validationVersion) ? { ...task, status: 'failed' } : task
-          )
-          .filter(task => taskMatchesFilters(task, params?.filters));
-        const sortedTasks = filteredTasks
-          .map(toProtocolTaskListItem)
-          .filter((task): task is ListTasksResponse['tasks'][number] => task !== undefined)
+        // A task has the status here that `get_task_status` gives it to this
+        // caller. That can take a conversion of its result, so a list with many
+        // such tasks converts only what the page needs, up to a limit.
+        const { validationVersion } = requestRelease;
+        const matches = (task: TaskRecord): boolean => taskMatchesFilters(task, params?.filters);
+        const asFailed = (task: TaskRecord): TaskRecord => ({ ...task, status: 'failed' });
+        const asRead = (task: TaskRecord): TaskRecord =>
+          readsAsFailed(task, validationVersion) ? asFailed(task) : task;
+        const openTypes = [...DRAFT_TOOLS].filter(type => mayReadAsFailed(type, 'completed', validationVersion));
+        const isOpen = (task: TaskRecord): boolean => task.status === 'completed' && openTypes.includes(task.tool);
+        const ownTasks = listed.tasks.filter(
+          task => accountId !== undefined && taskBelongsToCaller(task, accountId, ownerScope)
+        );
+        const readAll = ownTasks.filter(isOpen).length <= MAX_TASK_RESULTS_READ_PER_LIST;
+        const candidates = readAll
+          ? ownTasks.map(asRead).filter(matches)
+          : ownTasks.filter(task => matches(task) || (isOpen(task) && matches(asFailed(task))));
+        const sortedTasks = candidates
+          .flatMap(task => {
+            const item = toProtocolTaskListItem(task);
+            return item ? [{ ...item, task }] : [];
+          })
           .sort((left, right) => compareProtocolTaskItems(left, right, params?.sort));
         const pageSize = taskListPageSize(params?.pagination);
-        const tasks = sortedTasks.slice(cursorStart, cursorStart + pageSize);
-        const nextOffset = cursorStart + tasks.length;
+        const tasks: ListTasksResponse['tasks'] = [];
+        let nextOffset = cursorStart;
+        // Until the first task of the next page, or as many as one list may
+        // convert: the page is then short, or empty, and its cursor goes on.
+        for (let read = 0; nextOffset < sortedTasks.length; nextOffset++) {
+          const { task } = sortedTasks[nextOffset]!;
+          if (isOpen(task) && ++read > MAX_TASK_RESULTS_READ_PER_LIST) break;
+          const shown = asRead(task);
+          if (!matches(shown)) continue;
+          if (tasks.length === pageSize) break;
+          tasks.push(toProtocolTaskListItem(shown)!);
+        }
         const hasMore = nextOffset < sortedTasks.length;
+        // Whether every task that is counted matches, whatever its status turns out to be.
+        const counted =
+          readAll || sortedTasks.every(({ task }) => !isOpen(task) || matches(task) === matches(asFailed(task)));
         const status_breakdown = sortedTasks.reduce<Record<string, number>>((counts, task) => {
           counts[task.status] = (counts[task.status] ?? 0) + 1;
           return counts;
@@ -10260,10 +10289,10 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
         const response: ListTasksResponse = {
           status: 'completed',
           query_summary: {
-            total_matching: sortedTasks.length,
+            ...(counted && { total_matching: sortedTasks.length }),
             returned: tasks.length,
-            domain_breakdown,
-            status_breakdown,
+            ...(counted && { domain_breakdown }),
+            ...(readAll && { status_breakdown }),
             filters_applied: isPlainObject(params?.filters) ? Object.keys(params.filters) : [],
             sort_applied: {
               field:
@@ -10275,7 +10304,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           pagination: {
             has_more: hasMore,
             ...(hasMore && { cursor: String(nextOffset) }),
-            total_count: sortedTasks.length,
+            ...(counted && { total_count: sortedTasks.length }),
           },
         };
         if (isPlainObject(params?.context)) response.context = params.context;
