@@ -1330,7 +1330,7 @@ test('reachable routed agents still enforce the controller prerequisite', async 
   const { result, calls } = await run({ a: [[], {}], b: [[], {}] }, sb);
   assert.deepEqual(sets(result), {
     selected: [],
-    skipped: [['requirement_unmet:controller', 'missing_test_controller']],
+    skipped: [['requirement_unmet:controller', 'requirement_unmet']],
     failed: [],
   });
   assert.equal(result.phases[0].steps[0].skip.requirement, 'controller');
