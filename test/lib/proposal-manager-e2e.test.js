@@ -7,6 +7,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const { createTestProduct } = require('./test-fixtures');
 
 const {
   createAdcpServerFromPlatform,
@@ -1318,3 +1319,70 @@ test('e2e: finalize intercept refuses an undeliverable push handoff at the call 
   assert.strictEqual(afterHandoff, false, 'finalizeProposal code after handoffToTask must not run');
   assert.strictEqual(handoffRan, false);
 });
+
+for (const useManager of [false, true]) {
+  test(`get_products preserves input requests from ${useManager ? 'proposalManager' : 'sales'}`, async () => {
+    let reply;
+    const getProducts = async () => reply;
+    const platform = buildPlatform({
+      sales: { getProducts },
+      proposalManager: useManager ? { capabilities: { salesSpecialism: 'sales-guaranteed' }, getProducts } : undefined,
+    });
+    const server = createAdcpServerFromPlatform(platform, {
+      name: 'clarification',
+      version: '1.0',
+      proposalStore: new InMemoryProposalStore(),
+      validation: { requests: 'strict', responses: 'strict' },
+    });
+    async function search(adcp_version, payload) {
+      reply = payload;
+      const args = {
+        adcp_version,
+        buying_mode: 'brief',
+        brief: 'Video for runners',
+        account: { account_id: 'acct_1' },
+      };
+      const response = await server.dispatchTestRequest(
+        { method: 'tools/call', params: { name: 'get_products', arguments: args } },
+        { authInfo }
+      );
+      if (payload.status === 'input-required') {
+        assert.doesNotMatch(response.content[0].text, /Found 0 products/);
+      }
+      return response.structuredContent;
+    }
+    const partial = createTestProduct({
+      format_options: [{ format_kind: 'image', params: { width: 300, height: 250 } }],
+    });
+    delete partial.format_ids;
+    for (const version of ['3.1', '3.2', '3.3']) {
+      for (const reason of ['CLARIFICATION_NEEDED', 'BUDGET_REQUIRED']) {
+        const pause = {
+          status: 'input-required',
+          reason,
+          message: 'Please clarify',
+          suggestions: ['Try a narrower brief'],
+          partial_results: [partial],
+        };
+        const result = await search(version, pause);
+        assert.strictEqual(result.status, pause.status, JSON.stringify(result));
+        assert.strictEqual(result.reason, reason, JSON.stringify(result));
+        assert.strictEqual(result.message, pause.message);
+        assert.deepStrictEqual(result.partial_results, pause.partial_results);
+        assert.deepStrictEqual(result.suggestions, pause.suggestions);
+        assert.ok(!('products' in result));
+        assert.ok(!('cache_scope' in result));
+      }
+    }
+    const question = { status: 'input-required', reason: 'CLARIFICATION_NEEDED', message: 'Which ages?' };
+    const minimal = await search('3.2', question);
+    assert.strictEqual(minimal.reason, question.reason);
+    assert.strictEqual(minimal.message, question.message);
+    assert.ok(!('products' in minimal));
+    assert.strictEqual((await search('3.2', { unchanged: true })).adcp_error.code, 'VALIDATION_ERROR');
+    const catalog = await search('3.2', { products: [], cache_scope: 'account' });
+    assert.deepStrictEqual(catalog.products, []);
+    assert.strictEqual(catalog.status, 'completed');
+    assert.strictEqual((await search('3.2', { products: [] })).adcp_error.code, 'VALIDATION_ERROR');
+  });
+}

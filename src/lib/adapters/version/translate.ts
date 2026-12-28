@@ -278,7 +278,16 @@ export function convertResponseToRelease<T>(
       current = adapted.data;
       if (adapted.drift) drifts.push({ ...adapted.drift, fromVersion: step.upper, toVersion: step.lower });
     }
-    const projected = projectToolPayload(toolName, 'sync', current, step.upper, step.lower);
+    // The 3.1 catalog omits reason and suggestions, but its input request declares both.
+    const variant =
+      toolName === 'get_products' &&
+      current &&
+      typeof current === 'object' &&
+      'status' in current &&
+      current.status === 'input-required'
+        ? 'input-required'
+        : 'sync';
+    const projected = projectToolPayload(toolName, variant, current, step.upper, step.lower);
     if (projected.dropped.length === 0) continue;
     current = projected.value;
     drifts.push({

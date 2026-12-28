@@ -17,8 +17,10 @@ import type {
 import type { CreateMediaBuyError, CreateMediaBuySuccess } from '../lib/types';
 import type { AdcpToolMap } from '../lib/server/create-adcp-server';
 import type { TaskHandoff } from '../lib/server/decisioning/async-outcome';
+import type { ProposalGetProductsPayload } from '../lib/server/decisioning/proposal/types';
 import type {
   CreateMediaBuyHandlerResult,
+  GetProductsHandlerResult,
   GetProductsPayload as DecisioningGetProductsPayload,
 } from '../lib/server/decisioning/specialisms/sales';
 import { legacyProductsResponse } from '../lib/server';
@@ -134,3 +136,17 @@ void rootCreateMediaBuyPayload.task_id;
 // @ts-expect-error payload aliases must preserve required domain fields.
 const missingRequiredDomainField: RootCreateMediaBuyPayload = { packages: [] };
 void missingRequiredDomainField;
+
+const clarification = {
+  status: 'input-required',
+  reason: 'CLARIFICATION_NEEDED',
+  message: 'Which age range?',
+} satisfies GetProductsHandlerResult;
+void clarification;
+
+const budgetRequest = {
+  status: 'input-required',
+  reason: 'BUDGET_REQUIRED',
+  message: 'What is your campaign budget?',
+} satisfies ProposalGetProductsPayload;
+void budgetRequest;

@@ -121,7 +121,13 @@ export type GetProductsProjectionInput = (CanonicalProduct | V1ProductInput) & {
 type CanonicalGetProductsPayload = Omit<ServerPayload<CanonicalCreativeResponse<GetProductsResponse>>, 'products'> & {
   products?: GetProductsProjectionInput[];
 };
-export type GetProductsPayload = RequireCacheScopeWhenProducts<CanonicalGetProductsPayload>;
+/** A seller may pause discovery without sending a cacheable catalog. */
+export type GetProductsInputRequired = Pick<
+  import('../../../types/core.generated').GetProductsAsyncInputRequired,
+  'status' | 'reason' | 'message' | 'suggestions' | 'context' | 'ext'
+> & { partial_results?: CanonicalProduct[]; products?: never; unchanged?: never };
+
+export type GetProductsPayload = RequireCacheScopeWhenProducts<CanonicalGetProductsPayload> | GetProductsInputRequired;
 type CreateMediaBuySuccessPayload = LegacyMediaBuyStatusInput<
   ServerPayload<CanonicalCreativeResponse<CreateMediaBuySuccess>>
 >;
@@ -284,7 +290,12 @@ export interface SalesPlatform<TCtxMeta = Record<string, unknown>> {
   // full catalog directly, it should maintain an internal cache and return
   // the current catalog view instead of turning wholesale discovery into a
   // long-running operation.
-  /** Catalog discovery: return products directly or hand off curated discovery to a background task. */
+  /**
+   * Return a catalog with its cache scope or hand off curated discovery to a
+   * background task. If the buyer needs to clarify a brief or supply a budget,
+   * return `status: 'input-required'` with a reason and message. Omit `products`
+   * and `cache_scope` on that reply.
+   */
   getProducts?(req: CanonicalGetProductsRequest, ctx: Ctx<TCtxMeta>): Promise<GetProductsHandlerResult>;
 
   // ── create_media_buy: unified hybrid shape ──────────────────────────
