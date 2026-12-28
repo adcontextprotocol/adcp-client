@@ -30,6 +30,14 @@ const drafts = (...terms) => ({
   proposals: terms.map((entry, index) => objects.proposal(entry, { proposal_id: `draft-${index}` })),
   products: [{ product_id: 'product-1', name: 'Product' }],
 });
+/** Copies of a completed task. The buyer can read the draft of every third one. */
+const readableAt = index => index % 3 === 0;
+const draftTasks = ({ result: _result, ...task }, length) =>
+  Array.from({ length }, (_, index) => ({
+    ...task,
+    taskId: `task-${String(index).padStart(3, '0')}`,
+    result: drafts(readableAt(index) ? commercialTerms() : daypart),
+  }));
 const account = { account_id: 'acc_1' };
 const authInfo = { token: 'token', clientId: 'buyer', scopes: [] };
 
@@ -197,17 +205,11 @@ describe('a completed task without a draft the buyer can read', () => {
     projectTaskResultForRelease('request_proposals', drafts(daypart), { fromVersion: ADCP_VERSION, toVersion: '3.2' });
     const perResult = validations.count;
     assert.ok(perResult > 0, 'the count works');
-    // Every third task has a draft the buyer can read, and the last one is no draft task at all.
-    const readableAt = index => index % 3 === 0;
+    // The last one is no draft task at all.
     const many = async query => {
-      const [{ result: _result, ...task }] = (await inner.list(query)).tasks;
-      return {
-        tasks: Array.from({ length: 700 }, (_, index) => ({
-          ...task,
-          taskId: `task-${String(index).padStart(3, '0')}`,
-          result: drafts(readableAt(index) ? commercialTerms() : daypart),
-        })).concat({ ...task, taskId: 'task-700', tool: 'create_media_buy', result: objects.createdBuy() }),
-      };
+      const [task] = (await inner.list(query)).tasks;
+      const buy = { ...task, taskId: 'task-700', tool: 'create_media_buy', result: objects.createdBuy() };
+      return { tasks: [...draftTasks(task, 700), buy] };
     };
     const taskRegistry = Object.assign(Object.create(inner), { list: many });
     const { submit, finish } = sellerOf(makes(drafts(daypart)), { taskRegistry });
@@ -261,6 +263,76 @@ describe('a completed task without a draft the buyer can read', () => {
     assert.ok(
       current.pages.every(page => page.query_summary.status_breakdown.completed === 701 && page.converted === 0)
     );
+  });
+
+  test('keeps its place in a list that grows or shrinks past that length between two pages', async () => {
+    const inner = createInMemoryTaskRegistry();
+    let length;
+    const taskRegistry = Object.assign(Object.create(inner), {
+      list: async query => ({ tasks: draftTasks((await inner.list(query)).tasks[0], length) }),
+    });
+    const { call, submit, finish } = sellerOf(makes(drafts(daypart)), { taskRegistry });
+    await submit('request_proposals');
+    await finish(1);
+    const page = (args, cursor, release) =>
+      call('list_tasks', { ...args, pagination: { max_results: 20, ...(cursor && { cursor }) } }, release);
+    const rest = async (args, cursor) => {
+      const tasks = [];
+      for (let next = cursor; next; ) {
+        const answer = await page(args, next);
+        tasks.push(...answer.tasks);
+        next = answer.pagination.cursor;
+      }
+      return tasks;
+    };
+    const ids = tasks => tasks.map(task => Number(task.task_id.slice(5))).sort((a, b) => a - b);
+    const expected = (status, from = 0) =>
+      Array.from({ length }, (_, index) => index).filter(
+        index => index >= from && (status === undefined || (status === 'completed') === readableAt(index))
+      );
+
+    for (const [before, after] of [
+      [200, 201],
+      [201, 200],
+      [200, 401],
+    ]) {
+      for (const status of [undefined, 'completed', 'failed']) {
+        for (const field of ['created_at', 'status']) {
+          // Sorted by status, a list keeps its place up to twice the limit.
+          if (field === 'status' && after === 401) continue;
+          const args = { ...(status && { filters: { status } }), sort: { field, direction: 'asc' } };
+          const label = `${before} to ${after}, ${status ?? 'any status'}, by ${field}`;
+          length = before;
+          const first = await page(args);
+          length = after;
+          assert.deepEqual(
+            ids([...first.tasks, ...(await rest(args, first.pagination.cursor))]),
+            expected(status),
+            label
+          );
+          if (field === 'status') continue;
+          const plain = first.pagination.cursor.replace(/^[ap]/, '');
+          assert.deepEqual(ids([...first.tasks, ...(await rest(args, plain))]), expected(status), `${label}, plain`);
+        }
+      }
+    }
+
+    // Counts are of the tasks that match, and no cursor makes a call read all results of a long list.
+    const completed = { filters: { status: 'completed' }, sort: { field: 'created_at', direction: 'asc' } };
+    for (length of [200, 400, 401]) {
+      const { query_summary, pagination } = await page(completed, 'a0');
+      const count = length === 401 ? undefined : expected('completed').length;
+      assert.deepEqual([query_summary.total_matching, pagination.total_count], [count, count]);
+      assert.deepEqual(query_summary.status_breakdown, count && { completed: count });
+    }
+
+    // Published versions count the tasks whose stored status matches.
+    for (length of [200, 201]) assert.deepEqual(ids(await rest(completed, '20')), expected('completed', 20));
+    assert.equal((await page({}, undefined, '3.3')).pagination.cursor, '20', 'no result decides a status at 3.3');
+    for (const cursor of ['a', '01', 'a01', 'b20', '20a', '-1', 'a-1', ' 20', '2e1']) {
+      const { adcp_error } = await page({}, cursor);
+      assert.deepEqual([adcp_error.code, adcp_error.field], ['INVALID_REQUEST', 'pagination.cursor'], cursor);
+    }
   });
 
   test('keeps the status of one that made another kind of result', async () => {

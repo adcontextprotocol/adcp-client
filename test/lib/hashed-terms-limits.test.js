@@ -529,6 +529,22 @@ describe('forms only one of 3.3 and 4.0 has', { skip: !FOUR && 'this line has no
     assert.equal(none.refused[0].details.readable_in, undefined);
   });
 
+  test('a request with such terms names the lowest release that carries them', () => {
+    for (const [terms, release] of [
+      [fourOnly, '4.0'],
+      [threeThreeOnly, '3.3'],
+      [unreadable, '3.3'],
+    ]) {
+      const check = { plan_id: 'plan-1', caller: 'https://buyer.example', proposal: draft('a', terms) };
+      const { refusedFields } = convertRequest('check_governance', check, { fromVersion: FOUR, toVersion: '3.2' });
+      assert.deepEqual(
+        refusedFields.map(({ path, introducedIn }) => [path, introducedIn]),
+        [['proposal.commercial_terms', release]]
+      );
+      assert.ok(refusedFields[0].suggestion.endsWith(`an agent that supports AdCP ${release}.`));
+    }
+  });
+
   test('each draft names its own release, and the refusal the one that carries the most', () => {
     const answer = proposed(draft('a', threeThreeOnly), draft('b', fourOnly), draft('c', fourOnly));
     const { refused, data } = answerTo('request_proposals', answer, { from: FOUR, served: all });

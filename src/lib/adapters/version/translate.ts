@@ -266,7 +266,8 @@ function readForHashes(payload: unknown, steps: readonly TranslationStep[]): unk
 const UNDECLARED_FIELDS_SENT = 'version_undeclared_fields_sent';
 
 /** A digest covers the part as a whole, so removing a field of it is no advice, and the part may be required. */
-function hashedRefusal(path: string, introducedIn: string): RequestTranslation['refusedFields'][number] {
+function hashedRefusal(path: string, release: string): RequestTranslation['refusedFields'][number] {
+  const introducedIn = adcpMinorLine(release) ?? release;
   return {
     path,
     introducedIn,
@@ -570,8 +571,9 @@ export function convertRequestToRelease<T>(
         ? planHashedStep({ toolName, direction: 'request', mutating: false, forms, lower: step.lower })
         : undefined;
     if (plan) {
-      const introducedIn = adcpMinorLine(step.upper) ?? step.upper;
-      refusedFields.push(...[...plan.unsendable].map(part => hashedRefusal(jsonPath(part.path), introducedIn)));
+      refusedFields.push(
+        ...[...plan.unsendable].map(part => hashedRefusal(jsonPath(part.path), plan.readableIn(part)))
+      );
       const converted = plan.finish(convertStep(step, plan.payload, payload => payload));
       current = converted.data;
       sentAsHashed = converted.sent;
