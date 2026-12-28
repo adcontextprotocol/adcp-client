@@ -1,5 +1,5 @@
 import type { RequestLike } from './canonicalize';
-import { getHeaderValue } from './canonicalize';
+import { BODY_BEARING_METHODS, declaresRequestBody } from './body-presence';
 import { RequestSignatureError } from './errors';
 import { InMemoryReplayStore } from './replay';
 import { InMemoryRevocationStore } from './revocation';
@@ -171,9 +171,6 @@ export function createExpressVerifier(options: ExpressMiddlewareOptions) {
   };
 }
 
-/** Methods that may carry a request body, so a missing `rawBody` is suspect. */
-const BODY_BEARING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-
 function resolveRawBody(req: ExpressLike): string {
   // The canonical raw-body recipe (`express.json({ verify })`, and this SDK's
   // own `createExpressAdapter().rawBodyVerify`) may hand back either a string
@@ -193,7 +190,11 @@ function resolveRawBody(req: ExpressLike): string {
   // DATA-frame body carries neither header and would slip through a
   // signal-based check. Only a non-body-bearing method with an explicit
   // zero (or absent) length can honestly verify against `''`.
-  if (BODY_BEARING_METHODS.has(req.method?.toUpperCase() ?? '') || declaresBody(req) || hasParsedBody(req)) {
+  if (
+    BODY_BEARING_METHODS.has(req.method?.toUpperCase() ?? '') ||
+    declaresRequestBody(req.headers) ||
+    hasParsedBody(req)
+  ) {
     throw new RequestSignatureError(
       'request_signature_header_malformed',
       1,
@@ -204,21 +205,6 @@ function resolveRawBody(req: ExpressLike): string {
     );
   }
   return '';
-}
-
-/**
- * A `Content-Length` that is present and non-zero, or unparseable. `00`, `+0`,
- * and `0.0` are all legitimately zero; anything `Number` cannot read is treated
- * as a body so the failure direction stays closed.
- */
-function declaresBody(req: ExpressLike): boolean {
-  const length = getHeaderValue(req.headers, 'content-length');
-  if (length !== undefined) {
-    const parsed = Number(length);
-    if (!Number.isFinite(parsed)) return true;
-    if (parsed !== 0) return true;
-  }
-  return getHeaderValue(req.headers, 'transfer-encoding') !== undefined;
 }
 
 /** A body parser mounted ahead of this middleware already consumed the stream. */

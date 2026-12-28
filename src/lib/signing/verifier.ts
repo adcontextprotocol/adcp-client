@@ -18,6 +18,7 @@ import { RequestSignatureError } from './errors';
 import { AgentResolverError } from './agent-resolver/errors';
 import { StrictJsonError } from './agent-resolver/strict-json';
 import { assertSignedBodyWellFormed } from './body-validation';
+import { BODY_BEARING_METHODS, declaresRequestBody } from './body-presence';
 import { parseSignature, parseSignatureInput, type ParsedSignatureInput } from './parser';
 import { isValidSigningNonce } from './nonce';
 import { jwkToPublicKey, verifySignatureAsync } from './crypto';
@@ -795,6 +796,17 @@ function carriesWebhookAuthentication(body: string | undefined): boolean {
   return containsWebhookAuthentication(parsed, WEBHOOK_AUTH_TRAVERSAL_DEPTH);
 }
 
+/**
+ * Whether the request may carry a body the caller did not hand over: `body` is
+ * empty or missing, but the headers announce one, or it is missing on a method
+ * that takes one. Callers that pass `rawBody ?? ''` without capturing the raw
+ * bytes would otherwise have a body-bearing request verified as bodyless.
+ */
+function mayHaveUnseenBody(request: RequestLike): boolean {
+  if (declaresRequestBody(request.headers)) return true;
+  return request.body === undefined && BODY_BEARING_METHODS.has(request.method.toUpperCase());
+}
+
 function validateCoveredComponents(components: string[], capability: VerifierCapability, request: RequestLike): void {
   for (const mandatory of MANDATORY_COMPONENTS) {
     if (!components.includes(mandatory)) {
@@ -814,7 +826,9 @@ function validateCoveredComponents(components: string[], capability: VerifierCap
     );
   }
   const includesDigest = components.includes('content-digest');
-  if (capability.covers_content_digest === 'required' && !includesDigest) {
+  // Only a request without a body may leave content-digest out of a signature
+  // the verifier requires it on. Whitespace is a body: its bytes can change.
+  if (capability.covers_content_digest === 'required' && !includesDigest && (hasBody || mayHaveUnseenBody(request))) {
     throw new RequestSignatureError(
       'request_signature_components_incomplete',
       6,
