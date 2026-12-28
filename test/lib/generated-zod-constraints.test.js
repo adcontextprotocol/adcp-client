@@ -7,6 +7,10 @@
  * `fonts.primary`, `colors.primary` stopped requiring a hex color. This test
  * walks the published schemas and offers every generated schema a value each
  * constraint forbids, so it does not depend on how the generator works.
+ *
+ * It covers the properties a titled schema declares inline. It does not look at
+ * constraints on list items themselves or on properties declared by `$ref`;
+ * the generated schemas miss several hundred of those.
  */
 
 process.env.NODE_ENV = 'test';

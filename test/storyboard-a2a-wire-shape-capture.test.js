@@ -352,7 +352,7 @@ it('refuses an authored brand without its required domain instead of replacing i
       allow_http: true,
     });
     assert.strictEqual(result.passed, false, JSON.stringify(result));
-    assert.match(result.error, /brand\.domain/);
+    assert.match(result.error, /'\/brand\/domain'.*must have required property/);
     assert.deepStrictEqual(result.request.payload.brand, malformedBrand);
     assert.strictEqual(dispatched, 0, 'invalid authored identity must be refused before seller mutation');
     assert.deepStrictEqual(storyboard.phases[0].steps[0].sample_request.brand, malformedBrand);

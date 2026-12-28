@@ -1459,8 +1459,13 @@ function zodPathToPointer(path: readonly PropertyKey[]): string {
   return '/' + path.map(segment => String(segment).replace(/~/g, '~0').replace(/\//g, '~1')).join('/');
 }
 
-/** Whether two JSON Pointers name the same place, or one a place inside the other. */
+/**
+ * Whether two JSON Pointers name the same place, or one a place inside the
+ * other. The root matches only itself: a schema reports it alongside the field
+ * at fault, so it would match every field.
+ */
 function pointersOverlap(left: string, right: string): boolean {
+  if (left === '/' || right === '/') return left === right;
   const [outer, inner] = [left, right].map(pointer => pointer.replace(/\/*$/, '/')).sort((a, b) => a.length - b.length);
   return inner!.startsWith(outer!);
 }
@@ -14353,12 +14358,25 @@ export class SingleAgentClient {
       // client's own release accepts goes out as written, and a refusal names
       // what that release objects to.
       const verdict = this.executor.releaseVerdict(taskType, params);
-      if (verdict?.valid) return;
+      if (verdict?.valid) {
+        const fields = [...new Set(result.error.issues.map(issue => zodPathToPointer(issue.path)))];
+        const release = this.resolvedAdcpVersion;
+        console.warn(
+          `[AdCP] ${taskType}: the published AdCP ${release} schema accepts this request, so it is not refused, ` +
+            `but the SDK's generated AdCP ${ADCP_VERSION} schema refuses ${fields.join(', ')}. ` +
+            `Fields that AdCP ${release} does not define are not checked.`
+        );
+        return;
+      }
       const refused = result.error.issues.filter(
         issue =>
           !verdict || verdict.issues.some(({ pointer }) => pointersOverlap(pointer, zodPathToPointer(issue.path)))
       );
-      if (verdict && refused.length === 0) throw buildRequestValidationError(taskType, verdict.issues);
+      const pinnedToOlderRelease =
+        toReleasePrecisionVersion(this.resolvedAdcpVersion) !== toReleasePrecisionVersion(ADCP_VERSION);
+      if (verdict && (pinnedToOlderRelease || refused.length === 0)) {
+        throw buildRequestValidationError(taskType, verdict.issues);
+      }
 
       const issues = refused.map(i => `${i.path.join('.')}: ${i.message}`).join('; ');
       // Typed so callers can tell a local refusal from an agent failure

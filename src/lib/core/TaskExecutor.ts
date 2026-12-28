@@ -1391,14 +1391,21 @@ export class TaskExecutor {
 
   /**
    * What the client's own release says about a request, or `undefined` when
-   * that release publishes no request schema for the task. The SDK's generated
-   * types describe only {@link ADCP_VERSION}, so for a client pinned to an
-   * older release this, not they, decides whether a request is valid.
+   * that release publishes no request schema for the task or its schemas can't
+   * be used here: a bundled app may lack the files, and a runtime that forbids
+   * `eval` can't compile them. The SDK's generated types describe only
+   * {@link ADCP_VERSION}, so for a client pinned to an older release this, not
+   * they, decides whether a request is valid.
    */
   releaseVerdict(taskName: string, params: unknown): ValidationOutcome | undefined {
     const { adcpVersion } = this.config;
-    if (!getValidator(taskName, 'request', adcpVersion)) return undefined;
-    return validateRequest(taskName, this.requestInTypedShape(taskName, params), adcpVersion);
+    const request = this.requestInTypedShape(taskName, params);
+    try {
+      if (!getValidator(taskName, 'request', adcpVersion)) return undefined;
+      return validateRequest(taskName, request, adcpVersion);
+    } catch {
+      return undefined;
+    }
   }
 
   /**
