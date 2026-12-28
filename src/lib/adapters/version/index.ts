@@ -36,6 +36,7 @@ import {
   type RequestTranslation,
   type ResponseTranslation,
   type ServedResponse,
+  type ServingContext,
 } from './translate';
 
 export type { VersionAdapter, VersionDrift } from './types';
@@ -149,7 +150,7 @@ export function upgradeRequest<T>(
 export function downgradeResponse<T>(
   toolName: string,
   data: T,
-  options: { fromVersion: string; toVersion: string }
+  options: { fromVersion: string; toVersion: string } & ServingContext
 ): ServedResponse<T> {
   return convertResponseToRelease(toolName, data, {
     ...options,

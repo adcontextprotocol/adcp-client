@@ -8,8 +8,16 @@ import {
   upgradeRequest,
   type VersionDrift,
 } from '../adapters/version';
-import { withStandIns } from '../adapters/version/as-hashed';
+import { DRAFT_TOOLS } from '../adapters/version/as-hashed';
+import { hasRoomFor } from '../adapters/version/schema-projection';
+import { withStandIns } from '../adapters/version/stand-ins';
 import type { ServedResponse } from '../adapters/version/translate';
+import type { WithheldNotice } from '../adapters/version/withheld-notice';
+import {
+  noteStoredTaskResult,
+  projectTaskResultForRelease,
+  storedTaskResultOf,
+} from './decisioning/runtime/task-result-release';
 import {
   isIdentity33SchemaScope,
   withIdentity33SchemaScope,
@@ -5513,6 +5521,33 @@ function bundledReleasesForMajors(majors: readonly number[], configured: ParsedA
   return [...releases.values()];
 }
 
+/**
+ * The releases a server serves: those it advertises, up to its own, with a
+ * major it lists meaning every packaged release of it. `undefined` stands for
+ * an advertised release that cannot be read.
+ */
+function servedAdcpReleases(
+  capConfig: AdcpCapabilitiesConfig | undefined,
+  configured: ParsedAdcpRelease
+): ParsedAdcpRelease[] | undefined {
+  const advertised = capConfig?.supported_versions?.length
+    ? capConfig.supported_versions.flatMap(value => {
+        // SDK <=13 and early 3.x adopters sometimes placed a major-only
+        // string in supported_versions. Interpret it like major_versions so
+        // an SDK 14 server can still negotiate 3.0/3.1 wire bundles.
+        if (/^v?\d+$/.test(value.trim())) {
+          return bundledReleasesForMajors([Number.parseInt(value.replace(/^v/, ''), 10)], configured);
+        }
+        return [parseAdcpRelease(value)];
+      })
+    : bundledReleasesForMajors(
+        capConfig?.major_versions?.length ? capConfig.major_versions : [configured.major],
+        configured
+      );
+  if (advertised.some(value => value === undefined)) return undefined;
+  return (advertised as ParsedAdcpRelease[]).filter(candidate => compareAdcpRelease(candidate, configured) <= 0);
+}
+
 function selectServedAdcpRelease(
   params: Record<string, unknown>,
   capConfig: AdcpCapabilitiesConfig | undefined,
@@ -5527,29 +5562,13 @@ function selectServedAdcpRelease(
     });
   }
 
-  const advertisedValues = capConfig?.supported_versions?.length ? capConfig.supported_versions : undefined;
-  const advertised = advertisedValues
-    ? advertisedValues.flatMap(value => {
-        // SDK <=13 and early 3.x adopters sometimes placed a major-only
-        // string in supported_versions. Interpret it like major_versions so
-        // an SDK 14 server can still negotiate 3.0/3.1 wire bundles.
-        if (/^v?\d+$/.test(value.trim())) {
-          return bundledReleasesForMajors([Number.parseInt(value.replace(/^v/, ''), 10)], configured);
-        }
-        return [parseAdcpRelease(value)];
-      })
-    : capConfig?.major_versions?.length
-      ? bundledReleasesForMajors(capConfig.major_versions, configured)
-      : bundledReleasesForMajors([configured.major], configured);
-  if (advertised.some(value => value === undefined)) {
+  const supported = servedAdcpReleases(capConfig, configured);
+  if (!supported) {
     return adcpError('VERSION_UNSUPPORTED', {
       message: 'Seller capabilities contain an invalid supported_versions release.',
       details: { supported_versions: buildSupportedVersionsList(capConfig, serverPin) },
     });
   }
-  const supported = (advertised as ParsedAdcpRelease[]).filter(
-    candidate => compareAdcpRelease(candidate, configured) <= 0
-  );
   if (supported.length === 0) {
     return adcpError('VERSION_UNSUPPORTED', {
       message: 'Seller capabilities do not include a release this server can serve.',
@@ -5874,6 +5893,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
   const toolVersionRanges = parseToolVersionRanges(config.toolVersions);
   const toolAvailableForRelease = (toolName: string, release: string): boolean =>
     toolIsAvailableInRelease(toolVersionRanges, toolName, release);
+  /** The releases a caller can ask for `toolName` at. */
+  const servedReleasesForTool = (toolName: string): string[] => {
+    const configured = parseAdcpRelease(adcpVersion);
+    return ((configured && servedAdcpReleases(capConfig, configured)) ?? [])
+      .map(release => release.value)
+      .filter(release => toolAvailableForRelease(toolName, release));
+  };
   const movingSupportedVersion = capConfig?.supported_versions?.find(isMovingAdcpPrereleaseFamilyAlias);
   if (movingSupportedVersion) {
     throw new Error(
@@ -6550,11 +6576,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
    * older release. A failed or rejected task's result is converted too: its
    * `errors[]` go through `core/error.json`, which covers a task type whose
    * schema has no Error arm, as does the failed task's `error` summary.
+   *
+   * A completed task whose drafts this buyer's release cannot carry reads as
+   * failed. `stored` is the task's result when the poll does not ask for it,
+   * so that both kinds of poll say the same.
    */
   const downgradeTaskStatusResult = (
     toolName: string,
     response: McpToolResponse,
-    servedVersion: string
+    servedVersion: string,
+    stored: unknown
   ): McpToolResponse => {
     if (toolName !== 'get_task_status' && toolName !== 'tasks_get') return response;
     if (response.isError === true) return response;
@@ -6565,16 +6596,16 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     const drifts: VersionDrift[] = [];
     const changes: Record<string, unknown> = {};
     if (body.result && typeof body.result === 'object') {
-      const converted = downgradeResponse(body.task_type, body.result, range);
-      const errors = projectErrorsForRelease(converted.data, { toolName: body.task_type, ...range });
-      drifts.push(...converted.drifts, ...errors.drifts);
-      if (errors.data !== body.result) changes.result = errors.data;
-      if (converted.refused) {
-        // The task finished, but this buyer cannot read what it made.
-        const [first] = converted.refused;
-        changes.status = 'failed';
-        changes.error = { code: first!.code, message: first!.message, field: first!.field, details: first!.details };
-      }
+      const converted = projectTaskResultForRelease(body.task_type, body.result, range, {
+        status: String(body.status),
+        servedReleases: servedReleasesForTool(body.task_type),
+      });
+      drifts.push(...converted.drifts);
+      if (converted.data !== body.result) changes.result = converted.data;
+      if (converted.refused) Object.assign(changes, { status: 'failed', error: converted.refused });
+    } else {
+      const refused = unreadableTaskResult(body.task_type, String(body.status), stored, servedVersion);
+      if (refused) Object.assign(changes, { status: 'failed', error: refused });
     }
     if (changes.error === undefined && isPlainObject(body.error)) {
       const converted = convertErrorToRelease(body.task_type, body.error, range);
@@ -6596,7 +6627,49 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
     const nextBody = { ...(next.structuredContent as Record<string, unknown>), ...changes };
     next.structuredContent = nextBody;
     syncContentJsonText(next, nextBody, mirrors);
+    if (toolName === 'tasks_get' && changes.status !== undefined) {
+      next.content = [{ type: 'text', text: `Task ${String(body.task_id)} status: ${String(changes.status)}` }];
+    }
     return next;
+  };
+
+  /**
+   * Why a completed task reads as failed at `servedVersion`: it made drafts and
+   * that release can carry none of them. `undefined` for any other task.
+   */
+  const unreadableTaskResult = (
+    taskType: string,
+    status: string,
+    result: unknown,
+    servedVersion: string
+  ): WithheldNotice | undefined => {
+    if (status !== 'completed' || !DRAFT_TOOLS.has(taskType) || !result || typeof result !== 'object') return undefined;
+    if (translationSteps(adcpVersion, servedVersion).length === 0) return undefined;
+    return projectTaskResultForRelease(
+      taskType,
+      result,
+      { fromVersion: adcpVersion, toVersion: servedVersion },
+      { status, servedReleases: servedReleasesForTool(taskType) }
+    ).refused;
+  };
+
+  /**
+   * Whether `unreadableTaskResult` applies to a listed task. `list_tasks` asks
+   * this of every task of an account on every page, and a finished task's
+   * answer never changes, so the last ones are kept.
+   */
+  const unreadableTasks = new Map<string, boolean>();
+  const readsAsFailed = (task: TaskRecord, servedVersion: string): boolean => {
+    const type = readRegistryTaskType(task);
+    if (type === undefined || task.status !== 'completed' || !DRAFT_TOOLS.has(type)) return false;
+    const key = JSON.stringify([servedVersion, task.accountId, task.ownerScope, task.taskId, task.updatedAt]);
+    let unreadable = unreadableTasks.get(key);
+    if (unreadable === undefined) {
+      unreadable = unreadableTaskResult(type, task.status, task.result, servedVersion) !== undefined;
+      if (unreadableTasks.size >= 10_000) unreadableTasks.delete(unreadableTasks.keys().next().value!);
+      unreadableTasks.set(key, unreadable);
+    }
+    return unreadable;
   };
 
   const reportVersionTranslation = (event: AdcpVersionTranslationEvent): void => {
@@ -6666,12 +6739,13 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
       validationVersion: selectedDefault.validationVersion,
       ...(servedAdcpVersion !== undefined && { wireVersion: servedAdcpVersion }),
     };
+    const stored = storedTaskResultOf(response);
     sanitizeAdcpErrorEnvelope(response);
     response = downgradeResponseErrors(response, toolName, release.validationVersion);
     enrichErrorTwoLayer(response, toolName, release.validationVersion);
     // A failed or rejected task's poll is error-classified by its status, and
     // its result still needs the served release's shape.
-    response = downgradeTaskStatusResult(toolName, response, release.validationVersion);
+    response = downgradeTaskStatusResult(toolName, response, release.validationVersion, stored);
     if (!isErrorResponse(response)) {
       normalizeMediaBuyStatusCollision(response, toolName, release.validationVersion);
       injectEnvelopeStatusIntoResponse(response, toolName, release.validationVersion);
@@ -9259,43 +9333,52 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // left to `finalize`, which converts every error the same way.
           let unaccepted: ServedResponse['unaccepted'];
           if (translatesRelease && formatted.structuredContent) {
-            const downgraded = downgradeResponse(toolName, formatted.structuredContent, {
+            const answered = downgradeResponse(toolName, formatted.structuredContent, {
               fromVersion: adcpVersion,
               toVersion: requestRelease.validationVersion,
+              servedReleases: servedReleasesForTool(toolName),
+              failed: handlerFailed,
             });
-            if (downgraded.data !== formatted.structuredContent) {
+            if (answered.data !== formatted.structuredContent) {
               const mirrors = contentTextMirrorsStructuredContent(formatted, formatted.structuredContent);
               formatted = cloneFormattedResponse(formatted);
-              formatted.structuredContent = downgraded.data;
-              syncContentJsonText(formatted, downgraded.data, mirrors);
+              formatted.structuredContent = answered.data;
+              syncContentJsonText(formatted, answered.data, mirrors);
             }
-            if (downgraded.drifts.length > 0) {
+            if (answered.drifts.length > 0) {
               logger.info(`Converted ${toolName} response down to AdCP ${requestRelease.validationVersion}`, {
                 tool: toolName,
-                drifts: downgraded.drifts,
+                drifts: answered.drifts,
               });
               reportVersionTranslation({
                 tool: toolName,
                 direction: 'response',
                 fromVersion: adcpVersion,
                 toVersion: requestRelease.validationVersion,
-                drifts: downgraded.drifts,
+                drifts: answered.drifts,
               });
             }
             // A read of one thing that the served release cannot carry as it
             // was hashed, or drafts of which it can carry none.
-            if (downgraded.refused) {
-              const [first] = downgraded.refused;
-              const refusal = finalize(
-                adcpError('VERSION_UNSUPPORTED', {
-                  message: first!.message,
-                  field: first!.field,
-                  details: {
-                    ...first!.details,
-                    supported_versions: supportedVersionsForTool(toolName, toolVersionRanges, capConfig, adcpVersion),
-                  },
-                })
-              );
+            if (answered.refused) {
+              const { code, ...first } = answered.refused[0]!;
+              const unread: McpToolResponse = adcpError(code, first);
+              // The rest of what was refused, and what the seller reported itself, where this release has a place for it.
+              const { errors } = answered.data as { errors: unknown[] };
+              const { validationVersion } = requestRelease;
+              const hasPlace =
+                getErrorArmDescriptor(toolName, validationVersion) !== undefined ||
+                hasRoomFor(toolName, 'sync', validationVersion, { errors }, 'errors');
+              if (errors.length > 1 && hasPlace) {
+                unread.structuredContent = { ...unread.structuredContent, errors };
+                syncContentJsonText(unread, unread.structuredContent, true);
+              } else if (errors.length > 1) {
+                logger.warn(`${toolName} errors were left out of a refused answer`, {
+                  tool: toolName,
+                  errors: errors.slice(1),
+                });
+              }
+              const refusal = finalize(unread);
               if (!idempotencyCheck || !idempotency || !(toolIsMutating || requestIsStateChanging)) {
                 return rejectHandlerResponse(refusal);
               }
@@ -9320,7 +9403,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
               }
               return refusal;
             }
-            unaccepted = downgraded.unaccepted;
+            unaccepted = answered.unaccepted;
           }
           // The status above was stamped at the server's release. Restamp it at
           // the served release before validating, as `finalize` will, so the
@@ -9808,7 +9891,7 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
         return finalizeProtocolTaskToolResponse(
           'get_task_status',
           params ?? {},
-          genericResponse('get_task_status', response)
+          noteStoredTaskResult(genericResponse('get_task_status', response), task.result)
         );
       }) as Parameters<typeof server.registerTool>[2]
     );
@@ -9877,12 +9960,14 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
             })
           );
         }
-        const filteredTasks = listed.tasks.filter(
-          task =>
-            accountId !== undefined &&
-            taskBelongsToCaller(task, accountId, ownerScope) &&
-            taskMatchesFilters(task, params?.filters)
-        );
+        const filteredTasks = listed.tasks
+          .filter(task => accountId !== undefined && taskBelongsToCaller(task, accountId, ownerScope))
+          // A task has the status here that `get_task_status` gives it to this caller.
+          .map(
+            (task): TaskRecord =>
+              readsAsFailed(task, requestRelease.validationVersion) ? { ...task, status: 'failed' } : task
+          )
+          .filter(task => taskMatchesFilters(task, params?.filters));
         const sortedTasks = filteredTasks
           .map(toProtocolTaskListItem)
           .filter((task): task is ListTasksResponse['tasks'][number] => task !== undefined)
@@ -9965,8 +10050,9 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
           // The framework's own polling tool: its stored result and errors
           // are in the server's release, like `get_task_status`'s.
           if (taskRelease !== undefined) {
+            const stored = storedTaskResultOf(response);
             response = downgradeResponseErrors(response, customName, taskRelease.validationVersion);
-            response = downgradeTaskStatusResult(customName, response, taskRelease.validationVersion);
+            response = downgradeTaskStatusResult(customName, response, taskRelease.validationVersion, stored);
           }
           injectVersionIntoResponse(response, taskRelease?.wireVersion ?? servedAdcpVersion);
         }

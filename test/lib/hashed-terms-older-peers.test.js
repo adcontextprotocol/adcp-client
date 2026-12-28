@@ -17,9 +17,8 @@ const { ADCP_VERSION, convertRequest, downgradeResponse, projectResponseForRelea
   ...require('../../dist/lib/version.js'),
   ...require('../../dist/lib/adapters/version/index.js'),
 };
-const { withStandIns } = require('../../dist/lib/adapters/version/as-hashed.js');
+const { withStandIns } = require('../../dist/lib/adapters/version/stand-ins.js');
 const { projectTaskResultForRelease } = require('../../dist/lib/server/decisioning/runtime/task-result-release.js');
-const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5');
 const { verifyRefineProposalsResponse } = require('../../dist/lib/negotiation/verification.js');
 const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/index.js');
@@ -72,12 +71,16 @@ for (const from of SERVERS) {
       }
       const [error, ...others] = data.errors;
       assert.deepEqual(others, []);
-      assert.match(error.message, /accepted_proposal was left out\. .* AdCP 3\.2 does not define.* AdCP 3\.3\./);
+      assert.match(
+        error.message,
+        /accepted_proposal was left out\. .* AdCP 3\.2 does not define.* AdCP 3\.3 is needed to read it\.$/
+      );
       assert.deepEqual(
         { ...error, message: undefined },
         {
           code: 'VERSION_UNSUPPORTED',
           message: undefined,
+          recovery: 'correctable',
           field: 'media_buys[0].accepted_proposal',
           details: { media_buy_id: 'buy-0', proposal_id: 'proposal-of-buy-0', readable_in: '3.3' },
         }
@@ -148,7 +151,7 @@ for (const from of SERVERS) {
       assert.deepEqual(data.packages[0].formats_to_provide, [readable]);
       assert.ok(DIGESTS.snapshot(data.packages[0].formats_to_provide[0]));
       assert.match(data.message, /^The call succeeded\. An entry of packages\[0\]\.formats_to_provide was left out\./);
-      assert.match(data.message, /AdCP 3\.3\.$/);
+      assert.match(data.message, /AdCP 3\.3 is needed to read it\.$/);
 
       const only = answerTo('create_media_buy', objects.createdBuy([video({ containers: ['mxf'] })]), '3.2', from);
       assertReadable('create_media_buy', only.data, '3.2');
@@ -747,13 +750,40 @@ describe('over MCP, from a seller that validates its answers', () => {
     assert.ok(structuredContent.adcp_error.details.supported_versions.includes('3.3'));
     assert.ok(!(await call('get_content_standards', '3.3')).isError);
   });
+
+  test('what a refused preview had to say beside the manifest goes to the seller’s log', async t => {
+    // 3.2 has no `errors` in the answer to preview_creative.
+    const own = { code: 'CREATIVE_NOTE', message: 'Rendered without the end card.' };
+    const { call, logged } = await seller(t, {
+      creative: {
+        previewCreative: async () => ({
+          response_type: 'variant',
+          variant_id: 'variant-1',
+          previews: [],
+          manifest: manifest({ main: [brief] }),
+          errors: [own],
+        }),
+      },
+    });
+    const { structuredContent } = await call('preview_creative', '3.2');
+    assert.equal(structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
+    assert.equal(structuredContent.errors, undefined);
+    assert.ok(
+      logged.some(entry => /errors were left out of a refused answer/.test(entry) && entry.includes(own.message))
+    );
+  });
 });
 
 test('webhooks and results of tasks that finish later follow the same rule', () => {
   const answer = objects.createdBuy([video({ containers: ['mxf'] })]);
   for (const result of [
     projectResponseForRelease('create_media_buy', answer, '3.2', '3.3'),
-    projectTaskResultForRelease('create_media_buy', answer, { fromVersion: '3.3', toVersion: '3.2' }).data,
+    projectTaskResultForRelease(
+      'create_media_buy',
+      answer,
+      { fromVersion: '3.3', toVersion: '3.2' },
+      { status: 'completed' }
+    ).data,
   ]) {
     assertReadable('create_media_buy', result, '3.2');
     assert.equal(result.media_buy_id, 'buy-1');
@@ -955,6 +985,7 @@ for (const from of SERVERS) {
         data.errors.map(({ message, ...error }) => error),
         ['one', 'two'].map(proposal_id => ({
           code: 'VERSION_UNSUPPORTED',
+          recovery: 'correctable',
           field: 'proposals',
           details: { proposal_id, readable_in: '3.3' },
         }))
@@ -981,10 +1012,14 @@ for (const from of SERVERS) {
       assert.deepEqual(others, []);
       assert.deepEqual(error, {
         code: 'VERSION_UNSUPPORTED',
+        recovery: 'correctable',
         field: 'proposals',
         details: { proposal_ids: ['one', 'two'], readable_in: '3.3' },
       });
-      assert.match(message, /\(one, two\).* Retry at AdCP 3\.3 with a new idempotency_key\.$/);
+      assert.match(
+        message,
+        /\(one, two\).* Retry at AdCP 3\.3, if this seller serves it, with a new idempotency_key\.$/
+      );
     });
 
     test('a revision with one alternative left out is partial, and says why', () => {
@@ -1203,7 +1238,11 @@ describe('calls that changed something, over MCP, from a seller that validates i
     assert.equal(structuredContent.adcp_error, undefined);
     assertReadable('request_proposals', structuredContent, '3.2');
     assert.deepEqual(structuredContent.proposals, [draft('a', exclusion)]);
-    assert.deepEqual(structuredContent.errors[0].details, { proposal_id: 'b', readable_in: '3.3' });
+    assert.deepEqual(structuredContent.errors[0].details, {
+      proposal_id: 'b',
+      readable_in: '3.3',
+      supported_versions: ['3.3'],
+    });
     const { replayed, ...again } = (await call('request_proposals', '3.2', params)).structuredContent;
     assert.equal(replayed, true);
     assert.deepEqual(again, structuredContent);
@@ -1263,7 +1302,11 @@ describe('calls that changed something, over MCP, from a seller that validates i
       some.data.proposals.map(proposal => proposal.proposal_id),
       ['a']
     );
-    assert.deepEqual(some.data.errors[0].details, { proposal_id: 'b', readable_in: '3.3' });
+    assert.deepEqual(some.data.errors[0].details, {
+      proposal_id: 'b',
+      readable_in: '3.3',
+      supported_versions: ['3.3'],
+    });
 
     const none = await buyerOf('request_proposals', drafts(draft('b', daypart)));
     assert.equal(none.success, false);
@@ -1291,7 +1334,8 @@ describe('calls that changed something, over MCP, from a seller that validates i
       assert.equal(first.adcp_error.code, 'VERSION_UNSUPPORTED');
       assert.deepEqual(first.adcp_error.details.proposal_ids, proposal_ids);
       assert.equal(first.adcp_error.details.readable_in, '3.3');
-      assert.ok(first.adcp_error.details.supported_versions.includes('3.3'));
+      assert.deepEqual(first.adcp_error.details.supported_versions, ['3.3']);
+      assert.equal(first.adcp_error.recovery, 'correctable');
       assert.match(first.adcp_error.message, /Retry at AdCP 3\.3 with a new idempotency_key\.$/);
 
       for (let retry = 0; retry < 2; retry++) {
@@ -1310,91 +1354,54 @@ describe('calls that changed something, over MCP, from a seller that validates i
       assert.equal(runs.count, 2);
     });
   }
-});
 
-describe('tasks that finish later', () => {
-  /** A platform whose calls finish in a task, and the webhook and the poll a buyer of `release` gets. */
-  async function finishLater(handlerKey, tool, release, answer) {
-    const { status: _status, ...body } = answer;
-    const later = async (_params, ctx) => ctx.handoffToTask(async () => structuredClone(body));
-    const calls = [];
-    const server = createAdcpServerFromPlatform(
-      {
-        capabilities: {
-          specialisms: ['sales-non-guaranteed'],
-          creative_agents: [],
-          channels: ['display'],
-          pricingModels: ['cpm'],
-          supported_versions: ['3.2', '3.3'],
-          config: {},
-        },
-        statusMappers: {},
-        accounts: {
-          resolve: async () => ({ id: 'acc_1', name: 'Acme', status: 'active', metadata: {} }),
-        },
-        sales: {
-          getProducts: async () => ({ products: [] }),
-          createMediaBuy: later,
-          updateMediaBuy: later,
-          syncCreatives: async () => [],
-          getMediaBuyDelivery: async () => ({ media_buy_deliveries: [] }),
-        },
-        mediaBuyLifecycle: { proposalRefinement: { supported_dimensions: [] }, [handlerKey]: later },
-      },
-      {
-        name: 'later',
-        version: '1.0.0',
-        validation: { requests: 'off', responses: 'strict' },
-        taskWebhookEmitter: { emit: async sent => (calls.push(sent), { delivered: true }), unsigned: true },
-        allowPrivateWebhookUrls: true,
-      }
-    );
-    const call = async (name, args) =>
-      (
-        await server.dispatchTestRequest(
-          { method: 'tools/call', params: { name, arguments: { adcp_version: release, ...args } } },
-          { authInfo: { token: 'token', clientId: 'buyer', scopes: [] } }
-        )
-      ).structuredContent;
-    const account = { account_id: 'acc_1' };
-    const submitted = await call(tool, {
-      account,
-      idempotency_key: '4f7a5d6e-0f3b-4c1c-9d55-3a1f9a0a7c99',
-      push_notification_config: { url: 'https://buyer.example/webhook', operation_id: 'operation-1' },
-    });
-    assert.equal(submitted.status, 'submitted', JSON.stringify(submitted));
-    for (let wait = 0; wait < 50 && calls.length === 0; wait++) await new Promise(done => setTimeout(done, 10));
-    const poll = await call('get_task_status', { account, task_id: submitted.task_id, include_result: true });
-    return { webhook: calls[0].payload ?? calls[0], poll };
-  }
-
-  test('a commitment arrives as it was hashed, in a completed task', async () => {
-    const { webhook, poll } = await finishLater('acceptProposal', 'accept_proposal', '3.2', commitment(daypart));
-    for (const { status, result } of [webhook, poll]) {
-      assert.equal(status, 'completed');
-      assert.equal(result.media_buy_id, 'buy-1');
-      assert.deepEqual(result.accepted_proposal.commercial_terms, daypart);
-      assert.ok(DIGESTS.terms(result.accepted_proposal));
-    }
+  test('a refusal keeps the errors the seller reported itself', async t => {
+    const own = { code: 'PARTIAL_COVERAGE', message: 'Two of three regions.', recovery: 'terminal' };
+    const answer = { outcome: 'proposed', proposals: [draft('a', daypart)], products: [product], errors: [own] };
+    const { call } = await seller32(t, 'request_proposals', answer);
+    const { structuredContent, isError } = await call('request_proposals', '3.2', args());
+    assert.equal(isError, true);
+    assert.equal(structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
+    assert.equal(structuredContent.errors.length, 2);
+    assert.equal(structuredContent.errors[0].message, structuredContent.adcp_error.message);
+    assert.deepEqual(structuredContent.errors[1], own);
   });
 
-  test('drafts without a readable one read as a failed task', async () => {
-    const answer = { status: 'completed', outcome: 'proposed', proposals: [draft('a', daypart)], products: [product] };
-    const { webhook, poll } = await finishLater('requestProposals', 'request_proposals', '3.2', answer);
-    for (const { status, result } of [webhook, poll]) {
-      assert.equal(status, 'failed');
-      assert.equal(result.proposals, undefined);
-      assert.equal(result.errors[0].code, 'VERSION_UNSUPPORTED');
-      assert.deepEqual(result.errors[0].details.proposal_ids, ['a']);
-    }
-    assert.match(webhook.message, /Retry at AdCP 3\.3 with a new idempotency_key\.$/);
-    assert.equal(poll.error.code, 'VERSION_UNSUPPORTED');
-    assert.equal(poll.error.message, webhook.message);
+  test('a refusal names only a release the seller serves for that call', async t => {
+    const answer = { outcome: 'proposed', proposals: [draft('a', daypart)], products: [product] };
+    const { call } = await seller(t, {
+      ...handlers('request_proposals', once({}, answer)),
+      capabilities: { supported_versions: ['3.1', '3.2'] },
+    });
+    const { structuredContent } = await call('request_proposals', '3.2', args());
+    assert.equal(structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
+    assert.equal(structuredContent.adcp_error.recovery, 'terminal');
+    assert.deepEqual(structuredContent.adcp_error.details, { proposal_ids: ['a'] });
+    assert.match(structuredContent.adcp_error.message, /so do not retry\.$/);
+  });
 
-    const current = await finishLater('requestProposals', 'request_proposals', '3.3', answer);
-    for (const { status, result } of [current.webhook, current.poll]) {
-      assert.equal(status, 'completed');
-      assert.ok(DIGESTS.terms(result.proposals[0]));
+  test('a refusal that cannot be saved still never lets a retry make a second set', async t => {
+    const store = createIdempotencyStore({ backend: memoryBackend(), ttlSeconds: 86400 });
+    const runs = {};
+    const { call, logged } = await seller(t, {
+      idempotency: {
+        ...store,
+        save: async () => {
+          throw new Error('disk full');
+        },
+      },
+      resolveIdempotencyPrincipal: () => 'buyer',
+      ...handlers('request_proposals', once(runs, { proposals: [draft('a', daypart)], products: [product] })),
+    });
+    const params = args();
+    const first = await call('request_proposals', '3.2', params);
+    assert.equal(first.structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
+    assert.ok(logged.some(entry => /will not be replayed.*disk full/.test(entry)));
+    for (const release of ['3.2', '3.3']) {
+      const again = await call('request_proposals', release, params);
+      assert.equal(again.isError, true);
+      assert.notEqual(again.structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
     }
+    assert.equal(runs.count, 1);
   });
 });

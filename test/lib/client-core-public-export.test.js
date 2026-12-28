@@ -163,8 +163,9 @@ test('@adcp/sdk/client/core keeps heavy generated-schema surfaces out of its eag
   // ceiling with headroom, not a pin: it was 216 when set, so features that
   // each add a module or two to the focused client do not collide when they
   // merge in parallel, while an accidental barrel import still fails it. When
-  // a change crosses it, check what joined the graph before raising it.
-  assert.ok(visited.size <= 230, `focused client eager graph grew to ${visited.size} internal modules`);
+  // a change crosses it, check what joined the graph before raising it. The six
+  // small modules beside `adapters/version/as-hashed.mjs` brought it to 233.
+  assert.ok(visited.size <= 240, `focused client eager graph grew to ${visited.size} internal modules`);
   for (const excluded of [
     'types/schemas.generated.mjs',
     'utils/response-schemas.mjs',

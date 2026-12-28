@@ -14,6 +14,7 @@
  */
 
 import { getSchemaDocumentByRef, getToolSchemaDocument, type Direction } from '../../validation/schema-loader';
+import type { PayloadPath } from './payload-paths';
 
 type Schema = Record<string, unknown>;
 
@@ -441,40 +442,55 @@ export function projectAnswer<T>(
   return { value: (projected === OMIT ? payload : projected) as T, ...report };
 }
 
-/** One member name or list position after another, from the root of a payload. */
-export type PayloadPath = ReadonlyArray<string | number>;
-
-/** The fewest items the release allows in the list at `path`. */
-export function fewestItemsAt(
+/**
+ * Walk the objects of a payload. `visit` gets each one with its place and the
+ * question which members the release's schema declares there.
+ */
+export function walkDeclared(
   toolName: string,
   direction: Direction,
   version: string,
   payload: unknown,
-  path: PayloadPath
-): number {
+  visit: (value: Record<string, unknown>, path: PayloadPath, declares: (member: string) => boolean) => void
+): void {
   const root = toolRoot(toolName, direction, version);
-  let nodes = root ? expand(root, payload).nodes : [];
-  let value = payload;
-  for (const segment of path) {
-    if (typeof segment === 'number') {
-      nodes = nodes.map(node => child(node, node.schema.items)).filter((n): n is SchemaNode => !!n);
-      value = Array.isArray(value) ? value[segment] : undefined;
-    } else {
-      const index = indexProperties(nodes);
-      nodes = schemasForKey(index, segment) ?? index.additional;
-      value = isObject(value) ? value[segment] : undefined;
+  if (!root) return;
+  const walk = (value: unknown, schemas: SchemaNode[], path: PayloadPath): void => {
+    if (path.length > MAX_DEPTH || value === null || typeof value !== 'object') return;
+    const nodes = schemas.flatMap(node => expand(node, value).nodes);
+    if (Array.isArray(value)) {
+      const items = nodes.map(node => child(node, node.schema.items)).filter((n): n is SchemaNode => !!n);
+      for (const [index, item] of ownEntries(value)) walk(item, items, [...path, Number(index)]);
+      return;
     }
-    nodes = nodes.flatMap(node => expand(node, value).nodes);
-  }
-  return Math.max(0, ...nodes.map(({ schema }) => (typeof schema.minItems === 'number' ? schema.minItems : 0)));
+    const index = indexProperties(nodes);
+    visit(value as Record<string, unknown>, path, member => schemasForKey(index, member) !== undefined);
+    for (const [key, entry] of ownEntries(value))
+      walk(entry, schemasForKey(index, key) ?? index.additional, [...path, key]);
+  };
+  walk(payload, [root], []);
 }
 
-/**
- * Whether the release rejects a root `member` beside what `payload` holds: a
- * success shape that forbids it (`errors`, usually), or a union in which the
- * member would select a second shape.
- */
-export function forbidsBeside(
+/** Where a payload carries the channels a rights grant is limited to although the release does not declare them. */
+export function undeclaredChannelLimits(
+  toolName: string,
+  direction: Direction,
+  version: string,
+  payload: unknown,
+  except: ReadonlySet<object>
+): PayloadPath[] {
+  const paths: PayloadPath[] = [];
+  walkDeclared(toolName, direction, version, payload, (value, path, declares) => {
+    if (except.has(value)) return;
+    for (const key of RIGHTS_CHANNEL_LIMITS) {
+      if (value[key] !== undefined && sentAnyway(value, key) && !declares(key)) paths.push([...path, key]);
+    }
+  });
+  return paths;
+}
+
+/** Whether the release defines a root `member` for the call, and accepts it beside what `payload` holds. */
+export function hasRoomFor(
   toolName: string,
   direction: Direction,
   version: string,
@@ -482,7 +498,19 @@ export function forbidsBeside(
   member: string
 ): boolean {
   const root = toolRoot(toolName, direction, version);
-  if (!root) return false;
+  return (
+    root !== undefined &&
+    indexProperties(expand(root, payload).nodes).schemas.has(member) &&
+    !forbidsBeside(root, payload, member)
+  );
+}
+
+/**
+ * Whether the release rejects a root `member` beside what `payload` holds: a
+ * success shape that forbids it (`errors`, usually), or a union in which the
+ * member would select a second shape.
+ */
+function forbidsBeside(root: SchemaNode, payload: object, member: string): boolean {
   const has = (schema: Schema): string[] => (Array.isArray(schema.required) ? schema.required.map(String) : []);
   const fits = (schema: Schema): boolean => has(schema).every(name => name === member || Object.hasOwn(payload, name));
   const rulesOut = (not: unknown): boolean =>
