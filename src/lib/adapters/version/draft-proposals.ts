@@ -4,33 +4,45 @@ import { mapData, type CoveredPart } from './digests';
 import { jsonPath, jsonPointer, valueAt, type PayloadPath } from './payload-paths';
 import { lineOf, listed, readableIn, type Readers, type WithheldNotice } from './readers';
 
-/** A list of drafts, and which of them are left out. */
+/** A list of drafts, which of them are left out, and what a digest covers in each of its drafts. */
 interface Gone {
   list: PayloadPath;
   indexes: Set<number>;
+  parts: ReadonlyMap<number, CoveredPart[]>;
 }
 
 export class Drafts {
   private readonly gone = new Map<string, Gone>();
+  private readonly parts = new Map<string, Map<number, CoveredPart[]>>();
   private readonly here: string;
 
   constructor(
     private readonly payload: unknown,
     private readonly toolName: string,
     lower: string,
-    private readonly parts: readonly CoveredPart[],
+    parts: readonly CoveredPart[],
     private readonly readers: Readers
   ) {
     this.here = lineOf(lower);
+    for (const part of parts) {
+      const draft = this.draftAround(part.path);
+      if (!draft) continue;
+      const list = jsonPointer(draft.list);
+      const drafts = this.parts.get(list) ?? new Map<number, CoveredPart[]>();
+      const held = drafts.get(draft.index) ?? [];
+      held.push(part);
+      this.parts.set(list, drafts.set(draft.index, held));
+    }
   }
 
   /** Leave out the draft that holds the part at `path`. False when no draft does. */
   leaveOut(path: PayloadPath): boolean {
     const draft = this.draftAround(path);
     if (!draft) return false;
-    const entry = this.gone.get(jsonPointer(draft.list)) ?? { list: draft.list, indexes: new Set() };
+    const list = jsonPointer(draft.list);
+    const entry = this.gone.get(list) ?? { list: draft.list, indexes: new Set(), parts: this.parts.get(list)! };
     entry.indexes.add(draft.index);
-    this.gone.set(jsonPointer(draft.list), entry);
+    this.gone.set(list, entry);
     return true;
   }
 
@@ -68,7 +80,7 @@ export class Drafts {
     const why =
       `The seller did revise this proposal, but ${one ? 'a draft' : `${gone.indexes.size} drafts`} ` +
       `(${listed(this.idsOf(gone))}) ${one ? 'has' : 'have'} terms AdCP ${this.here} cannot carry. ` +
-      readableIn(this.readers, this.partsOf(gone).flat(), one ? 'it' : 'them').said;
+      readableIn(this.readers, partsOf(gone).flat(), one ? 'it' : 'them').said;
     const told = typeof reason === 'string' && reason ? `${reason} ${why}` : why;
     if (proposals.length > 0) {
       return {
@@ -96,10 +108,7 @@ export class Drafts {
       return undefined;
     const ids = lists.flatMap(gone => this.idsOf(gone));
     const one = ids.length === 1;
-    const { retry, recovery, details } = this.retry(
-      ids,
-      lists.flatMap(gone => this.partsOf(gone))
-    );
+    const { retry, recovery, details } = this.retry(ids, lists.flatMap(partsOf));
     return {
       code: 'VERSION_UNSUPPORTED',
       message:
@@ -141,7 +150,7 @@ export class Drafts {
   notices(): WithheldNotice[] {
     return [...this.gone.values()].flatMap(gone => {
       const field = jsonPath(gone.list);
-      const parts = this.partsOf(gone);
+      const parts = partsOf(gone);
       return this.idsOf(gone).map((id, index) => {
         const { said, recovery, details } = readableIn(this.readers, parts[index]!, 'it');
         return {
@@ -163,16 +172,11 @@ export class Drafts {
       return typeof id === 'string' ? id : jsonPath([...list, index]);
     });
   }
+}
 
-  /** Everything a digest covers in each draft that is left out. */
-  private partsOf({ list, indexes }: Gone): CoveredPart[][] {
-    const byDraft = new Map([...indexes].map(index => [index, [] as CoveredPart[]]));
-    for (const part of this.parts) {
-      const draft = this.draftAround(part.path);
-      if (draft && jsonPointer(draft.list) === jsonPointer(list)) byDraft.get(draft.index)?.push(part);
-    }
-    return [...byDraft.values()];
-  }
+/** Everything a digest covers in each draft that is left out. */
+function partsOf({ indexes, parts }: Gone): CoveredPart[][] {
+  return [...indexes].map(index => parts.get(index)!);
 }
 
 function remaining(drafts: unknown, { indexes }: Gone): unknown[] {

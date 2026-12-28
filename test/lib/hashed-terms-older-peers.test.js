@@ -21,7 +21,8 @@ const { withStandIns } = require('../../dist/lib/adapters/version/as-hashed.js')
 const { projectTaskResultForRelease } = require('../../dist/lib/server/decisioning/runtime/task-result-release.js');
 const { createAdcpServer } = require('../../dist/lib/server/legacy/v5');
 const { verifyRefineProposalsResponse } = require('../../dist/lib/negotiation/verification.js');
-const { createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/index.js');
+const { valueAt } = require('../../dist/lib/adapters/version/payload-paths.js');
+const { adcpError, createIdempotencyStore, memoryBackend } = require('../../dist/lib/server/index.js');
 const { createA2AAdapter } = require('../../dist/lib/server/a2a-adapter.js');
 const { AgentClient } = require('../../dist/lib/index.js');
 const { validateRequest, validateResponse } = require('../../dist/lib/validation/schema-validator.js');
@@ -29,6 +30,7 @@ const { additions } = require('../helpers/schema-additions.js');
 const objects = require('../helpers/hashed-objects.js');
 
 const { DIGESTS, commercialTerms, mediaBuy, rightsGrant, formatSnapshot, manifest, policyProfile } = objects;
+const { reportingAdjustment } = objects;
 
 /** The releases a seller answers from. Both are the same on a line whose own release is 3.3. */
 const SERVERS = [...new Set(['3.3', ADCP_VERSION.startsWith('3.3') ? '3.3' : ADCP_VERSION])];
@@ -611,6 +613,24 @@ describe('requests to an older seller', () => {
     );
   });
 
+  test('a manifest whose rights the older release has no form for is not sent', () => {
+    const unreadable = {
+      ...creative,
+      rights: [rightsGrant({}, { attestation: { verify_agent: { agent_url: 'https://agent@rights.example/mcp' } } })],
+    };
+    for (const [tool, params, path] of [
+      ['preview_creative', { request_type: 'single', creative_manifest: unreadable }, 'creative_manifest.rights[0]'],
+      ['validate_input', { manifest: unreadable }, 'manifest.rights[0]'],
+    ]) {
+      const { refusedFields } = send(tool, params, '3.2');
+      assert.deepEqual(
+        refusedFields.map(field => [field.path, field.introducedIn]),
+        [[path, '3.3']]
+      );
+      assert.match(refusedFields[0].suggestion, /covered by a digest.*supports AdCP 3\.3/);
+    }
+  });
+
   test('a call that changes something is refused, as before', () => {
     const { refusedFields } = send('build_creative', { creative_manifest: creative }, '3.2');
     assert.deepEqual(
@@ -625,9 +645,8 @@ describe('requests to an older seller', () => {
     assert.deepEqual(refusedFields, []);
     assert.deepEqual(params.proposal.commercial_terms, exclusion);
     assert.ok(DIGESTS.terms(params.proposal));
-    assert.deepEqual(send('check_governance', check(daypart), '3.2').refusedFields, [
-      { path: 'proposal.commercial_terms', introducedIn: '3.3' },
-    ]);
+    const [refused, ...rest] = send('check_governance', check(daypart), '3.2').refusedFields;
+    assert.deepEqual([refused.path, refused.introducedIn, rest], ['proposal.commercial_terms', '3.3', []]);
   });
 });
 
@@ -798,6 +817,8 @@ test('webhooks and results of tasks that finish later follow the same rule', () 
 // ---------------------------------------------------------------- calls that changed something
 
 const product = { product_id: 'product-1', name: 'Product' };
+/** 4.0 requires these names of a listed creative. */
+const LISTED_AT = { created_at: '2027-01-01T00:00:00Z', updated_at: '2027-01-01T00:00:00Z' };
 /** Terms that only a 3.3 buyer can read, each with its own budget so that alternatives differ. */
 const unreadableTerms = amount => ({ ...daypart, total_budget: { amount, currency: 'USD' } });
 const draft = (proposal_id, terms, members) => objects.proposal(terms, { proposal_id, ...members });
@@ -882,7 +903,10 @@ for (const from of SERVERS) {
         for (const [name, value] of Object.entries(ids)) assert.deepEqual(data[name], value);
         // A 3.2 buyer that validates strictly sees an error, in that one place.
         assert.equal(validateResponse(tool, data, '3.2').valid, false);
-        assert.deepEqual(unaccepted.map(pathText), [part]);
+        assert.deepEqual(
+          unaccepted.map(({ path }) => pathText(path)),
+          [part]
+        );
         assertReadable(tool, withStandIns(data, unaccepted), '3.2');
         const [drift] = drifts.filter(entry => entry.type === 'version_hashed_terms_sent_unaccepted');
         assert.deepEqual(drift.undeclaredFields, [part]);
@@ -896,6 +920,93 @@ for (const from of SERVERS) {
       assert.deepEqual(data, commitment(exclusion));
       assert.equal(unaccepted, undefined);
       assert.ok(!drifts.some(entry => entry.type === 'version_hashed_terms_sent_unaccepted'));
+    });
+
+    // 3.3 allows a seller's own field in more objects than 3.2 does.
+    const OWN_FIELDS = {
+      'a daypart': targeting({
+        daypart_targets: [{ days: ['monday'], start_hour: 6, end_hour: 9, x_vendor: 'prime time' }],
+      }),
+      'the brand': commercialTerms({ brand: { domain: 'advertiser.example', house_style: 'plain' } }),
+      'terms 3.2 cannot carry either': targeting({
+        daypart_targets: [{ days: ['monday'], start_time: '06:30', end_time: '09:30', x_vendor: 'prime time' }],
+      }),
+    };
+    for (const [where, terms] of Object.entries(OWN_FIELDS)) {
+      test(`a seller's own field in ${where} is sent, and only a check of those terms looks past it`, () => {
+        const answer = commitment(terms);
+        assertReadable('accept_proposal', answer, '3.3');
+        const { data, unaccepted, drifts } = answerTo('accept_proposal', answer, '3.2', from);
+        assert.deepEqual(data, answer);
+        assert.ok(DIGESTS.terms(data.accepted_proposal));
+        assert.equal(validateResponse('accept_proposal', data, '3.2').valid, false);
+        assertReadable('accept_proposal', withStandIns(data, unaccepted), '3.2');
+        const told = drifts.filter(entry => entry.type === 'version_hashed_terms_sent_unaccepted');
+        assert.deepEqual(
+          told.map(entry => entry.undeclaredFields),
+          [['accepted_proposal.commercial_terms']]
+        );
+        assert.match(told[0].message, /A peer that validates against AdCP 3\.2 sees an error there\.$/);
+      });
+    }
+
+    test("a seller's own field its own release does not allow is not exempt", () => {
+      const terms = commercialTerms({ purchase: { pricing: { ...plainTerms.purchases[0].pricing, x_vendor: 1 } } });
+      terms.total_budget = { amount: 1, currency: 'USD', x_vendor: 1 };
+      const answer = commitment(terms);
+      const objection = release => JSON.stringify(validateResponse('accept_proposal', answer, release).issues ?? []);
+      assert.match(objection('3.3'), /additional propert/);
+      const { data, unaccepted } = answerTo('accept_proposal', answer, '3.2', from);
+      assert.deepEqual(data, answer);
+      assert.equal(unaccepted, undefined);
+    });
+
+    test('a list with such a field in one entry stays readable, whatever kind of part it is in', () => {
+      const own = { house_style: 'plain' };
+      const terms = OWN_FIELDS['the brand'];
+      const adjustment = reportingAdjustment('adjustment-2', { x_vendor: 'note' });
+      for (const [tool, answer, expected] of [
+        ['get_media_buys', buys(plainTerms, terms), ['media_buys[1].accepted_proposal.commercial_terms']],
+        [
+          'request_proposals',
+          {
+            status: 'completed',
+            outcome: 'proposed',
+            proposals: [draft('a', plainTerms), draft('b', terms)],
+            products: [product],
+          },
+          ['proposals[1].commercial_terms'],
+        ],
+        [
+          'get_reporting_status',
+          objects.reportingStatus([reportingAdjustment('adjustment-1'), adjustment]),
+          ['adjustments[1]'],
+        ],
+        [
+          'list_creatives',
+          objects.creativeList([
+            { ...objects.listedCreative('creative-1', [rightsGrant()]), ...LISTED_AT },
+            {
+              ...objects.listedCreative('creative-2', [
+                rightsGrant({ rights_holder: { domain: 'holder.example', ...own } }),
+              ]),
+              ...LISTED_AT,
+            },
+          ]),
+          ['creatives[1].rights[0]'],
+        ],
+      ]) {
+        assertReadable(tool, answer, '3.3');
+        const { data, unaccepted } = answerTo(tool, answer, '3.2', from);
+        assert.equal(data.errors, undefined, tool);
+        for (const { path } of unaccepted) assert.deepEqual(valueAt(data, path), valueAt(answer, path), tool);
+        assert.deepEqual(
+          unaccepted.map(({ path }) => pathText(path)),
+          expected,
+          tool
+        );
+        assertReadable(tool, withStandIns(data, unaccepted), '3.2');
+      }
     });
 
     test('built manifests are sent as they were hashed in every form of the answer', () => {
@@ -915,7 +1026,10 @@ for (const from of SERVERS) {
         assertReadable('build_creative', whole, '3.3');
         const { data, unaccepted } = answerTo('build_creative', whole, '3.2', from);
         assert.deepEqual(data, whole);
-        assert.deepEqual(unaccepted.map(pathText), expected);
+        assert.deepEqual(
+          unaccepted.map(({ path }) => pathText(path)),
+          expected
+        );
         assertReadable('build_creative', withStandIns(data, unaccepted), '3.2');
       }
     });
@@ -1217,11 +1331,52 @@ describe('calls that changed something, over MCP, from a seller that validates i
     });
   }
 
+  const ownField = targeting({
+    daypart_targets: [{ days: ['monday'], start_hour: 6, end_hour: 9, x_vendor: 'prime time' }],
+  });
+  for (const [tool, answer, held] of [
+    ['buy_products', commitment(ownField), data => [data.accepted_proposal]],
+    ['accept_proposal', commitment(ownField), data => [data.accepted_proposal]],
+    ['refine_proposals', finalized(plainTerms, ownField), data => data.results.map(result => result.proposal)],
+    [
+      'request_proposals',
+      { outcome: 'proposed', proposals: [draft('a', plainTerms), draft('b', ownField)], products: [product] },
+      data => data.proposals,
+    ],
+  ]) {
+    test(`${tool} succeeds with a seller's own field in the terms, once`, async t => {
+      const runs = {};
+      const { call } = await seller32(t, tool, answer, runs);
+      const params = args();
+      const { structuredContent: first, isError } = await call(tool, '3.2', params);
+      assert.ok(!isError, JSON.stringify(first));
+      assert.ok(held(first).length > 0 && held(first).every(DIGESTS.terms));
+      assert.match(JSON.stringify(first), /"x_vendor":"prime time"/);
+      const { replayed, ...again } = (await call(tool, '3.2', params)).structuredContent;
+      assert.equal(replayed, true);
+      assert.deepEqual(again, first);
+      assert.equal(runs.count, 1);
+    });
+  }
+
+  test("get_media_buys lists every buy when one has a seller's own field in its terms", async t => {
+    const { call } = await seller(t, { mediaBuy: { getMediaBuys: async () => buys(plainTerms, ownField) } });
+    const { structuredContent, isError } = await call('get_media_buys', '3.2');
+    assert.ok(!isError, JSON.stringify(structuredContent));
+    assert.equal(structuredContent.media_buys.length, 2);
+    assert.ok(structuredContent.media_buys.every(buy => DIGESTS.terms(buy.accepted_proposal)));
+  });
+
   test('the strict check still rejects any other error in such an answer', async t => {
     const { purchase_bindings: _bindings, ...incomplete } = commitment(daypart);
     const unnamed = commitment(daypart);
     delete unnamed.accepted_proposal.name;
-    for (const answer of [incomplete, unnamed, commitment({ ...daypart, start_time: 'soon' })]) {
+    for (const answer of [
+      incomplete,
+      unnamed,
+      commitment({ ...daypart, start_time: 'soon' }),
+      commitment({ ...ownField, start_time: 'soon' }),
+    ]) {
       const { call } = await seller32(t, 'accept_proposal', answer);
       const { structuredContent, isError } = await call('accept_proposal', '3.2', args());
       assert.equal(isError, true);
@@ -1413,5 +1568,36 @@ describe('calls that changed something, over MCP, from a seller that validates i
       assert.notEqual(again.structuredContent.adcp_error.code, 'VERSION_UNSUPPORTED');
     }
     assert.equal(runs.count, 1);
+  });
+
+  test('a key a retry took over is held for good when the refusal cannot be saved', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const ttlSeconds = 3600;
+    const store = createIdempotencyStore({ backend: memoryBackend({ sweepIntervalMs: 1 }), ttlSeconds });
+    let runs = 0;
+    const { call } = await seller(t, {
+      idempotency: {
+        ...store,
+        save: async () => {
+          throw new Error('disk full');
+        },
+      },
+      resolveIdempotencyPrincipal: () => 'buyer',
+      ...handlers('request_proposals', async () => {
+        // The first attempt makes nothing, so a retry may run.
+        if (++runs === 1) return adcpError('SERVICE_UNAVAILABLE', { message: 'Try again.' });
+        return { outcome: 'proposed', proposals: [draft('a', daypart)], products: [product] };
+      }),
+    });
+    const params = args();
+    const codes = [];
+    for (const later of [0, 60, 3 * ttlSeconds, 0]) {
+      t.mock.timers.tick(later * 1000);
+      // Long enough for the store to forget what it need not keep.
+      await new Promise(done => setTimeout(done, 20));
+      codes.push((await call('request_proposals', '3.2', params)).structuredContent.adcp_error.code);
+    }
+    assert.deepEqual(codes.slice(0, 2), ['SERVICE_UNAVAILABLE', 'VERSION_UNSUPPORTED']);
+    assert.equal(runs, 2, codes.join());
   });
 });

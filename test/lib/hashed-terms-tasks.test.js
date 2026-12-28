@@ -14,7 +14,10 @@ const assert = require('node:assert/strict');
 
 const { createAdcpServerFromPlatform } = require('../../dist/lib/server/decisioning/runtime/from-platform');
 const { createInMemoryTaskRegistry } = require('../../dist/lib/server/decisioning/runtime/task-registry');
+const { projectTaskResultForRelease } = require('../../dist/lib/server/decisioning/runtime/task-result-release.js');
 const { validateResponse } = require('../../dist/lib/validation/schema-validator.js');
+const { ADCP_VERSION } = require('../../dist/lib/version.js');
+const { countValidations } = require('../helpers/count-validations.js');
 const objects = require('../helpers/hashed-objects.js');
 
 const { DIGESTS, commercialTerms } = objects;
@@ -186,6 +189,78 @@ describe('a completed task without a draft the buyer can read', () => {
       assert.deepEqual((await list(['completed'])).ids, others);
       assert.deepEqual((await list(undefined, '3.3')).counts, { completed: 3 });
     }
+  });
+
+  test('has that status in a list too long to work it out for every task', async t => {
+    const inner = createInMemoryTaskRegistry();
+    const validations = countValidations(t, 'request_proposals', '3.2');
+    projectTaskResultForRelease('request_proposals', drafts(daypart), { fromVersion: ADCP_VERSION, toVersion: '3.2' });
+    const perResult = validations.count;
+    assert.ok(perResult > 0, 'the count works');
+    // Every third task has a draft the buyer can read, and the last one is no draft task at all.
+    const readableAt = index => index % 3 === 0;
+    const many = async query => {
+      const [{ result: _result, ...task }] = (await inner.list(query)).tasks;
+      return {
+        tasks: Array.from({ length: 700 }, (_, index) => ({
+          ...task,
+          taskId: `task-${String(index).padStart(3, '0')}`,
+          result: drafts(readableAt(index) ? commercialTerms() : daypart),
+        })).concat({ ...task, taskId: 'task-700', tool: 'create_media_buy', result: objects.createdBuy() }),
+      };
+    };
+    const taskRegistry = Object.assign(Object.create(inner), { list: many });
+    const { submit, finish } = sellerOf(makes(drafts(daypart)), { taskRegistry });
+    await submit('request_proposals');
+    await finish(1);
+    const statusOf = index => (index === 700 || readableAt(index) ? 'completed' : 'failed');
+    const everyPage = async (args, version) => {
+      // A new server, which has not converted any of them yet.
+      const { call } = sellerOf(makes({}), { taskRegistry });
+      const tasks = [];
+      const pages = [];
+      for (let cursor; pages.length === 0 || cursor; ) {
+        validations.count = 0;
+        const page = await call(
+          'list_tasks',
+          { ...args, pagination: { max_results: 100, ...(cursor && { cursor }) } },
+          version
+        );
+        assert.deepEqual(validateResponse('list_tasks', page, version ?? '3.2').issues ?? [], []);
+        pages.push({ ...page, converted: validations.count / perResult });
+        tasks.push(...page.tasks);
+        cursor = page.pagination.cursor;
+        assert.equal(page.pagination.has_more, cursor !== undefined);
+      }
+      return { pages, ids: tasks.map(task => [Number(task.task_id.slice(5)), task.status]) };
+    };
+    const expected = statuses =>
+      Array.from({ length: 701 }, (_, index) => 700 - index)
+        .map(index => [index, statusOf(index)])
+        .filter(([, status]) => statuses.includes(status));
+
+    const all = await everyPage({});
+    assert.deepEqual(all.ids, expected(['completed', 'failed']));
+    for (const { query_summary, pagination, converted } of all.pages) {
+      assert.equal(query_summary.total_matching, 701);
+      assert.equal(pagination.total_count, 701);
+      assert.equal(query_summary.status_breakdown, undefined, 'it would need every result');
+      assert.ok(converted <= 101, `${converted} results`);
+    }
+    for (const status of ['completed', 'failed']) {
+      const { pages, ids } = await everyPage({ filters: { status } });
+      assert.deepEqual(ids, expected([status]));
+      for (const { query_summary, pagination, converted } of pages) {
+        assert.equal(query_summary.total_matching, undefined, 'it would need every result');
+        assert.equal(pagination.total_count, undefined);
+        assert.ok(converted <= 200, `${converted} results`);
+      }
+    }
+    // A release that carries every draft needs no result, so nothing is left out.
+    const current = await everyPage({}, '3.3');
+    assert.ok(
+      current.pages.every(page => page.query_summary.status_breakdown.completed === 701 && page.converted === 0)
+    );
   });
 
   test('keeps the status of one that made another kind of result', async () => {

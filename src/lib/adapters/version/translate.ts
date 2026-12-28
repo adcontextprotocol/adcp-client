@@ -15,14 +15,15 @@
 
 import { adcpMinorLine, parseAdcpRelease } from './negotiate';
 import { mentionsDigest } from './digests';
-import { DRAFT_TOOLS, planHashedStep, type FinishedStep } from './as-hashed';
-import { asSerialized, jsonPath, type PayloadPath } from './payload-paths';
+import { DRAFT_TOOLS, planHashedStep, type FinishedStep, type UnacceptedPart } from './as-hashed';
+import { asSerialized, jsonPath } from './payload-paths';
 import type { PayloadForm, WithheldNotice } from './readers';
 import {
   hasRoomFor,
   projectAnswer,
   projectSchemaPayload,
   projectToolPayload,
+  propertyNamesOf,
   undeclaredChannelLimits,
   type ProjectionDrop,
   type ProjectionResult,
@@ -65,9 +66,10 @@ export interface RequestTranslation<T = unknown> {
   /**
    * Fields of a mutating request the target release cannot express and whose
    * loss would change what the seller does. The caller must not send the
-   * request when this is non-empty.
+   * request when this is non-empty. `suggestion` says what the caller can do
+   * when removing the field is not the answer.
    */
-  refusedFields: Array<{ path: string; introducedIn: string }>;
+  refusedFields: Array<{ path: string; introducedIn: string; suggestion?: string }>;
 }
 
 /** What the conversion of an answer depends on beyond its releases. */
@@ -89,11 +91,11 @@ export interface ServedResponse<T = unknown> {
   /** Set when the answer cannot be served at the release: `data` then holds these errors. */
   refused?: WithheldNotice[];
   /**
-   * Where `data` has parts that were sent as they were hashed although the
-   * release does not accept them. A check against the release has to look past
-   * these, and only these (`withStandIns`).
+   * The parts of `data` that were sent as they were hashed although the release
+   * does not accept them. A check against the release has to look past these,
+   * and only these (`withStandIns`).
    */
-  unaccepted?: PayloadPath[];
+  unaccepted?: UnacceptedPart[];
 }
 
 export interface ResponseTranslation<T = unknown> {
@@ -209,6 +211,17 @@ function readForHashes(payload: unknown, steps: readonly TranslationStep[]): unk
 
 const UNDECLARED_FIELDS_SENT = 'version_undeclared_fields_sent';
 
+/** A digest covers the part as a whole, so removing a field of it is no advice, and the part may be required. */
+function hashedRefusal(path: string, introducedIn: string): RequestTranslation['refusedFields'][number] {
+  return {
+    path,
+    introducedIn,
+    suggestion:
+      `${path} is covered by a digest and cannot be sent in an older form. ` +
+      `Send it to an agent that supports AdCP ${introducedIn}.`,
+  };
+}
+
 function identityDrift(toolName: string, drops: ProjectionDrop[], step: TranslationStep): VersionDrift {
   const paths = drops.map(drop => drop.path);
   return {
@@ -260,7 +273,7 @@ export function convertRequestToRelease<T>(
     const introducedIn = adcpMinorLine(step.upper) ?? step.upper;
     if (plan) {
       current = plan.payload;
-      refusedFields.push(...plan.unsendable.map(part => ({ path: jsonPath(part.path), introducedIn })));
+      refusedFields.push(...[...plan.unsendable].map(part => hashedRefusal(jsonPath(part.path), introducedIn)));
     }
     const adapter = options.adapters(step.key, toolName);
     if (adapter?.adaptRequest) {
@@ -428,6 +441,12 @@ export function convertResponseToRelease<T>(
   if (keptLimits && !told.refused) drifts.push(...keptDrift(toolName, 'sync', current, options, finished.sent));
   const { unaccepted } = finished;
   return { ...told, drifts, ...(unaccepted.length > 0 && !told.refused && { unaccepted }) } as ServedResponse<T>;
+}
+
+/** Whether a caller at `toVersion` may not get everything a digest covers, so that only a conversion tells. */
+export function mayWithholdTerms(toolName: string, fromVersion: string, toVersion: string): boolean {
+  const last = translationSteps(fromVersion, toVersion).at(-1);
+  return last !== undefined && propertyNamesOf(toolName, 'sync', toVersion).has('terms_digest');
 }
 
 /**

@@ -151,11 +151,16 @@ export function leaveOut(
   const linked = new Map<string, { path: PayloadPath; because: string }>();
   for (;;) {
     const edits = new Edits();
-    const taken = new Map<string, PayloadPath>();
+    const taken = new Set<string>();
+    const takenFrom = new Map<string, string[]>();
     for (const path of [...gone.values(), ...[...linked.values()].map(entry => entry.path)]) {
       if (!path) continue;
       edits.set(path, REMOVED);
-      taken.set(jsonPointer(path), path);
+      const at = jsonPointer(path);
+      const holder = jsonPointer(path.slice(0, -1));
+      taken.add(at);
+      if (!takenFrom.has(holder)) takenFrom.set(holder, []);
+      takenFrom.get(holder)!.push(at);
     }
     const holders = new Map<string, PayloadPath>();
     const rest = edits.apply(payload, (to, from) => holders.set(jsonPointer(to), from));
@@ -169,7 +174,7 @@ export function leaveOut(
       const missing = [...holder, String(error.params.missingProperty)];
       const dependent = [...holder, String(error.params.property)];
       if (error.keyword === 'minItems') {
-        for (const path of taken.values()) if (isDirectlyIn(path, holder)) needed.add(jsonPointer(path));
+        for (const at of takenFrom.get(jsonPointer(holder)) ?? []) needed.add(at);
       } else if (!taken.has(jsonPointer(missing))) {
         continue;
       } else if (error.keyword === 'required') {
@@ -193,10 +198,6 @@ export function leaveOut(
     if (!changed) break;
   }
   return { gone, linked: [...linked.values()].map(entry => entry.path) };
-}
-
-function isDirectlyIn(path: PayloadPath, holder: PayloadPath): boolean {
-  return path.length === holder.length + 1 && jsonPointer(path.slice(0, -1)) === jsonPointer(holder);
 }
 
 function isDependency(error: ErrorObject): boolean {
