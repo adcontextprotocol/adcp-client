@@ -18,6 +18,7 @@ async function createRowStorageFixture({
   const { canonicalize } = require('@adcp/sdk');
   const request = source.redactedReportingSourceRequestV1();
   if (accountId !== undefined) request.account = { ...request.account, account_id: accountId };
+  const ownedStart = periodStart ?? new Date(now - 3_600_000).toISOString();
   const configuration = {
     configurationId: `rcfg_${suffix}`,
     account: request.account,
@@ -34,14 +35,14 @@ async function createRowStorageFixture({
     mediaBuyIds: request.coverage.mediaBuyIds,
     sourceTimezone,
     schedule: {
-      anchor: new Date(now - 3_600_000).toISOString(),
+      anchor: ownedStart,
       periodMilliseconds: 3_600_000,
       deliverySlaMilliseconds: 0,
       recoveryWindowMilliseconds: 3_600_000,
     },
     sourceSettings: request.sourceSettings,
     contract: request.contract,
-    installedAt: new Date(now - 3_600_000).toISOString(),
+    installedAt: ownedStart,
     semanticFingerprint: `sha256:configuration-${suffix}`,
   };
   await store.putConfiguration(configuration);
@@ -58,7 +59,7 @@ async function createRowStorageFixture({
     requiredFinality: 'snapshot',
     periodOrdinal: 0,
     period: {
-      start: periodStart ?? new Date(now - 3_600_000).toISOString(),
+      start: ownedStart,
       end: periodEnd ?? new Date(now - 1_000).toISOString(),
       sourceTimezone,
     },

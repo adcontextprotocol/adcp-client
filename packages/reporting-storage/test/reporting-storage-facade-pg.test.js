@@ -250,5 +250,34 @@ describe('PostgreSQL reporting storage facade', { skip: !DATABASE_URL && 'Postgr
           AND conname = 'adcp_reporting_configurations_planning_end_consistent'`
     );
     assert.deepEqual(consistency.rows, [{ convalidated: true }]);
+    await pool.query('DROP TABLE adcp_reporting_configuration_projection_fences');
+    await pool.query("DELETE FROM adcp_schema_migrations WHERE version = '0019'");
+    assert.deepEqual(
+      (await lib.pendingMigrations(pool)).map(item => item.version),
+      ['0019']
+    );
+    assert.deepEqual(
+      (await lib.migrate(pool)).map(item => item.version),
+      ['0019']
+    );
+    const projectionFence = await pool.query(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'adcp_reporting_configuration_projection_fences'
+        ORDER BY ordinal_position`
+    );
+    assert.deepEqual(
+      projectionFence.rows.map(row => row.column_name),
+      [
+        'account_id',
+        'delivery_config_id',
+        'projection_id',
+        'fence_revision',
+        'expected_configuration_id',
+        'planning_end_expected',
+        'expected_planning_end',
+        'created_at',
+      ]
+    );
   });
 });

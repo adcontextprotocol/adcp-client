@@ -103,11 +103,12 @@ SDK's `python -m adcp migrate` uses), so concurrent runners serialize. `migrate(
 | 0016    | `reporting_revision_slice_history_trigger`    | a trigger for 0.4.0 to 0.5.3 workers, only where their table exists (`REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION`) |
 | 0017    | `reporting_obligation_tombstone_period_scope` | concurrent index of retired obligations by account and period (`REPORTING_OBLIGATION_TOMBSTONE_PERIOD_INDEX_MIGRATION`)    |
 | 0018    | `reporting_configuration_planning_end`        | trusted exclusive configuration planning bounds (`REPORTING_CONFIGURATION_PLANNING_END_MIGRATION`)                         |
+| 0019    | `reporting_configuration_projection_fences`   | durable family planning pauses for accepted local projections (`REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION`)       |
 
 A schema set up by applying those constants by hand migrates cleanly: the statements are idempotent, re-run as no-ops,
 and the versions are recorded. The constants stay exported as deprecated re-exports for one beta.
 
-The planning-end capability is absent from storage 0.3.7. It requires the paired SDK/storage release built from storage 0.7.0 source and the complete ordered migration path through 0018. For a 0.3.7 schema recorded through 0012, run 0013, 0014, 0015, 0016, 0017, and 0018 with the versioned migrator; 0018 alone does not upgrade 0.3.7. Migration 0018 adds and validates its constraint in one transaction, so its table locks remain held until that transaction commits. Apply the concurrent-index and older-worker requirements below before enabling `endConfigurationPlanning`. Startup schema checks refuse a database missing any shipped version.
+The planning-end and atomic local-projection capabilities are absent from storage 0.3.7. They require the paired SDK/storage release built from storage 0.7.0 source and the complete ordered migration path through 0019. For a 0.3.7 schema recorded through 0012, run 0013, 0014, 0015, 0016, 0017, 0018, and 0019 with the versioned migrator; neither 0018 nor 0019 alone upgrades 0.3.7. Migration 0018 adds and validates its constraint in one transaction, so its table locks remain held until that transaction commits. Migration 0019 is additive and has no configuration foreign key, allowing an accepted projection to pause a family before its first reporting configuration exists. Before recording any projection fence, retire every older ordinary planner that does not enforce it; those writers ignore the pause and can still insert new obligations. Apply the concurrent-index and older-worker requirements below before enabling these operations. Startup schema checks refuse a database missing any shipped version.
 
 If you apply the SQL yourself, include `REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION` with the ledger (`store.migrations`
 and `service.setup.migrations` list it), and run the concurrent index statements of `0015` and `0017` outside a
@@ -156,6 +157,46 @@ from `@adcp/reporting-storage/service`.
 - [Production operations](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-OPERATIONS.md)
 - [Migrating from `@adcp/sdk/reporting/*`](https://github.com/adcontextprotocol/adcp-client/blob/main/docs/migration-reporting-storage-package.md)
 
+## Caller-owned configuration projection transactions
+
+`PostgresReportingLedgerStore.withCallerConfigurationTransaction(client, request, work)` enlists reporting
+configuration lifecycle updates in an already-active caller PostgreSQL transaction. It verifies the transaction
+with a savepoint, requires `READ COMMITTED`, then acquires every declared account advisory transaction lock in sorted order followed by every
+declared `(account, delivery_config_id)` family lock in sorted order. The callback begins only after all those locks
+are held, so caller-owned receipt, version, route and authority rows can be locked afterward without reversing the
+reporting lock order. The method never issues `BEGIN`, `COMMIT` or `ROLLBACK`, never releases the client and never
+reports that the caller's transaction committed. Operations within one scope are serialized, and overlapping scopes
+on the same client are refused.
+
+`recordPlanningProjection` writes a durable family-wide pause for a stable projection ID and returns its deterministic
+`fenceRevision`. Each family may name an expected current configuration and may additionally expect a specific cap;
+omitting the configuration represents a family before its first installation, while an explicit `null` cap expects
+the named configuration to have no cap. A retry must reproduce the entire normalized family set. The caller commits
+this fence with its accepted receipt before starting the separate fallible projection transaction.
+
+The later transaction presents `{ accountId, projectionId, fenceRevision }` to `putConfiguration`,
+`endConfigurationPlanning` or `tightenConfigurationPlanning`. The first authorized operation rechecks the locked
+family authority against the recorded expectation. Pass that scope and authorization to
+`reporting.installConfigurationInCallerTransaction(configuration, context, authority, scope, authorization)` for an
+ordinary installation. `authority` supplies transaction-bound `resolveSource`, `resolveCurrency` and
+`resolveCoverage` callbacks; each must read host authority through the same caller client rather than the service's
+startup pool or a shared cache. The SDK invokes them sequentially and awaits each one before starting the next, so a
+failure cannot leave another callback using the caller client after rollback. The SDK derives and validates those
+trusted facts, calendar identity, installation identity and fingerprint, then applies its immutable generation replay
+and version rules through the caller transaction. The caller context excludes history ownership, and the method never
+reads or writes the service's bound store. An exact generation replay returns before `putConfiguration`, so it proves
+neither the projection fence nor current family ownership; the caller must revalidate its locked receipt, family and
+authority before accepting the result.
+`completePlanningProjection` removes only that projection after
+the caller has applied its route/reporting updates and marked its receipt projected in the same transaction. Its
+`removed: true` result proves only that the exact fence was deleted, not that the host updates were applied; the caller
+must inspect it and roll back on rejection. The caller must await the completion or attach a fulfillment handler;
+catching rejection or attaching finalization to a detached completion does not observe successful deletion. An
+unobserved completion operation poisons the scope. A rollback
+therefore retains the previously committed pause. Any remaining projection continues to pause the family across
+successor installations. Exact existing obligation replay and all debt/revision recovery remain available; only new
+ordinary-grid obligation inserts consult these pauses. Owed-set subscription generations remain independent.
+
 ## Inactive configuration transaction scope
 
 `PostgresReportingLedgerStore.withConfigurationScope(request, work, validate)` is an optional concrete-store
@@ -171,10 +212,10 @@ The supplied pool determines the existing schema and role; the scope does not ch
 
 The work callback receives only these methods:
 
-| Method | Result |
-| --- | --- |
-| `listConfigurations()` | Complete stored records for the declared account/families, in deterministic order. Historical and subscription records remain readable as data. |
-| `putConfiguration(input)` | `{ inserted, record }` for a prepared immutable configuration in that fixed scope. |
+| Method                    | Result                                                                                                                                          |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `listConfigurations()`    | Complete stored records for the declared account/families, in deterministic order. Historical and subscription records remain readable as data. |
+| `putConfiguration(input)` | `{ inserted, record }` for a prepared immutable configuration in that fixed scope.                                                              |
 
 `ConfigurationInsertV1` excludes `historyStart`, `historyStartOrdinal`, `subscription` and `owedSet`.
 Their presence is rejected even when explicitly set to `undefined`. There is no scope expansion, nested scope,
@@ -200,13 +241,13 @@ Callbacks are trusted consumers. Calling a captured standalone store, opening an
 network work or publishing external effects inside a callback is unsupported. Hiding the client is not a
 JavaScript security boundary. Validation here concerns configurations, not concurrent host authority.
 
-| Settlement | Result |
-| --- | --- |
-| Failure before COMMIT | Reject; attempt rollback and safe cleanup within the original deadline. Cleanup failures retain the original cause in an `AggregateError`. No provisional value or automatic retry. |
-| Acknowledged COMMIT and confirmed cleanup | `{ outcome: 'committed', value, effects, cleanup: { outcome: 'released' } }`. Account unlock must return `true`. |
-| Acknowledged COMMIT with failed cleanup | A committed result with `cleanup.outcome: 'failed'`, its cause, and `connectionDiscardRequested: true`. This is not a retryable transaction failure or permission for an after-unlock effect. |
-| Sent COMMIT without decisive acknowledgement | `ReportingConfigurationCommitUnknownError` with frozen complete `effects`, no callback value and no automatic replay. A later rollback cannot prove the COMMIT failed. |
-| Trustworthy PostgreSQL ROLLBACK command tag in response to COMMIT | Noncommit failure, never a successful commit. |
+| Settlement                                                        | Result                                                                                                                                                                                        |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Failure before COMMIT                                             | Reject; attempt rollback and safe cleanup within the original deadline. Cleanup failures retain the original cause in an `AggregateError`. No provisional value or automatic retry.           |
+| Acknowledged COMMIT and confirmed cleanup                         | `{ outcome: 'committed', value, effects, cleanup: { outcome: 'released' } }`. Account unlock must return `true`.                                                                              |
+| Acknowledged COMMIT with failed cleanup                           | A committed result with `cleanup.outcome: 'failed'`, its cause, and `connectionDiscardRequested: true`. This is not a retryable transaction failure or permission for an after-unlock effect. |
+| Sent COMMIT without decisive acknowledgement                      | `ReportingConfigurationCommitUnknownError` with frozen complete `effects`, no callback value and no automatic replay. A later rollback cannot prove the COMMIT failed.                        |
+| Trustworthy PostgreSQL ROLLBACK command tag in response to COMMIT | Noncommit failure, never a successful commit.                                                                                                                                                 |
 
 The scoped engine checks actual PostgreSQL command-completion results without extending the structural
 `ReportingPgPool` contract for standalone callers. An adapter that demonstrably drops this evidence is refused

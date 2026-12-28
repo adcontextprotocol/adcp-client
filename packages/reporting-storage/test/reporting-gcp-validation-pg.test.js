@@ -92,6 +92,42 @@ describe('validate-reporting-gcp configuration', () => {
     assert.match(markdown, /\*\*Result: FAIL\*\*/);
     assert.match(markdown, /<details>/);
   });
+
+  test('applies the projection fence migration only when the SDK exports it', async () => {
+    const ledger = {
+      REPORTING_LEDGER_MIGRATION: 'ledger',
+      REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION: 'fence',
+      REPORTING_ROW_STORAGE_MIGRATION: 'rows',
+      REPORTING_LEDGER_CHANGES_MIGRATION: 'changes',
+    };
+    const bigquery = { REPORTING_WAREHOUSE_SINK_MIGRATION: 'sink' };
+    const queries = [];
+    const pool = { query: async sql => queries.push(sql) };
+
+    await script.applyLedgerMigrations(pool, ledger, bigquery, true);
+    assert.deepEqual(queries, ['ledger', 'fence', 'rows', 'changes', 'sink', 'sink']);
+
+    queries.length = 0;
+    const earlierLedger = { ...ledger };
+    delete earlierLedger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION;
+    await script.applyLedgerMigrations(pool, earlierLedger, bigquery, false);
+    assert.deepEqual(queries, ['ledger', 'rows']);
+
+    const failure = new Error('migration failed');
+    await assert.rejects(
+      script.applyLedgerMigrations(
+        {
+          query: async sql => {
+            if (sql === 'fence') throw failure;
+          },
+        },
+        ledger,
+        bigquery,
+        false
+      ),
+      error => error === failure
+    );
+  });
 });
 
 describe(

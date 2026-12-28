@@ -23,11 +23,21 @@ const path = require('node:path');
 const LEDGER = '@adcp/sdk/reporting/ledger';
 
 function mergedLedger(req) {
+  const sdk = req(LEDGER);
+  const storage = req('@adcp/reporting-storage');
+  const managed = req('@adcp/reporting-storage/managed');
+  const notifications = req('@adcp/reporting-storage/notifications');
   return {
-    ...req(LEDGER),
-    ...req('@adcp/reporting-storage'),
-    ...req('@adcp/reporting-storage/managed'),
-    ...req('@adcp/reporting-storage/notifications'),
+    ...sdk,
+    ...storage,
+    ...managed,
+    ...notifications,
+    REPORTING_LEDGER_MIGRATION: [
+      storage.REPORTING_LEDGER_MIGRATION,
+      storage.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
+    ]
+      .filter(Boolean)
+      .join('\n'),
   };
 }
 

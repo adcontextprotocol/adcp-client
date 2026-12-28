@@ -461,6 +461,78 @@ describe('reliable reporting lifecycle reference', { skip: !DATABASE_URL && 'Pos
       }),
       error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
     );
+
+    const raceInput = {
+      ...input,
+      delivery_config_id: 'planning-projection-race',
+      delivery_config_version: 1,
+    };
+    const raceConfiguration = await reference.producer.installConfiguration(raceInput);
+    await backdateConfiguration(pool, raceConfiguration, anchor);
+    const [raceExisting] = await reference.producer.planObligations(new Date(anchorMs + 2 * day).toISOString(), {
+      account_id: account.account_id,
+      configurationId: raceConfiguration.configurationId,
+      maxObligations: 1,
+    });
+    const raceCandidate = {
+      ...raceExisting,
+      reporting_obligation_id: 'planning-projection-race-candidate',
+      periodOrdinal: raceExisting.periodOrdinal + 4,
+      period: {
+        ...raceExisting.period,
+        start: new Date(Date.parse(raceExisting.period.start) + 4 * day).toISOString(),
+        end: new Date(Date.parse(raceExisting.period.end) + 4 * day).toISOString(),
+      },
+      semanticFingerprint: `sha256:${createHash('sha256').update('planning-projection-race').digest('hex')}`,
+    };
+    const raceHolder = await pool.connect();
+    const projectionClient = await pool.connect();
+    let projectionPending;
+    let raceInsertPending;
+    try {
+      await raceHolder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account.account_id}`,
+      ]);
+      await projectionClient.query('BEGIN');
+      projectionPending = reference.store
+        .withCallerConfigurationTransaction(
+          projectionClient,
+          {
+            accounts: [{ accountId: account.account_id, deliveryConfigIds: [raceConfiguration.delivery_config_id] }],
+          },
+          scope =>
+            scope.recordPlanningProjection({
+              accountId: account.account_id,
+              projectionId: 'planning-projection-race',
+              families: [
+                {
+                  deliveryConfigId: raceConfiguration.delivery_config_id,
+                  expectedConfigurationId: raceConfiguration.configurationId,
+                  expectedPlanningEnd: null,
+                },
+              ],
+            })
+        )
+        .then(async value => {
+          await projectionClient.query('COMMIT');
+          return value;
+        });
+      await waitForBlockedSessions(raceHolder, 1);
+      raceInsertPending = reference.store.putObligation(raceCandidate).then(
+        value => ({ value }),
+        error => ({ error })
+      );
+      await waitForBlockedSessions(raceHolder, 2);
+    } finally {
+      await raceHolder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account.account_id}`,
+      ]);
+      raceHolder.release();
+    }
+    await projectionPending;
+    const raceInsertResult = await raceInsertPending;
+    projectionClient.release();
+    assert.equal(raceInsertResult.error?.name, 'ReportingLedgerPlanningEndedError');
   });
 });
 

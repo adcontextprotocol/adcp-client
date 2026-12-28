@@ -72,7 +72,10 @@ describe('versioned migrations', () => {
       all.find(item => item.name === 'reporting_configuration_planning_end').description,
       /holds table locks/
     );
-    assert.equal(all.at(-1).version, '0018');
+    assert.deepEqual(sql('reporting_configuration_projection_fences'), [
+      lib.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
+    ]);
+    assert.equal(all.at(-1).version, '0019');
     assert.deepEqual(sql('reporting_consumer'), [
       require('@adcp/sdk/reporting/consumer').REPORTING_CONSUMER_POSTGRES_MIGRATION,
     ]);

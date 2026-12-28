@@ -93,6 +93,35 @@ type ReportingPeriodRunResult = {
   lockContendedConfigurationIds?: string[];
 };
 
+type ReportingConfigurationInstallInputV1 = Parameters<ReportingProducerV1['installConfiguration']>[0];
+type ReportingConfigurationInstallOptionsV1 = NonNullable<Parameters<ReportingProducerV1['installConfiguration']>[1]>;
+type ReportingConfigurationInstallPortV1 = Pick<ReportingLedgerStore, 'listConfigurations' | 'putConfiguration'>;
+const REPORTING_CONFIGURATION_INSTALL_PORT = Symbol('reporting-configuration-install-port');
+type ReportingProducerWithInstallPortV1 = Omit<ReportingProducerV1, 'installConfiguration'> & {
+  installConfiguration(
+    input: ReportingConfigurationInstallInputV1,
+    options?: ReportingConfigurationInstallOptionsV1,
+    port?: ReportingConfigurationInstallPortV1
+  ): Promise<ReportingLedgerConfigurationV1>;
+  [REPORTING_CONFIGURATION_INSTALL_PORT](
+    input: ReportingConfigurationInstallInputV1,
+    options: ReportingConfigurationInstallOptionsV1,
+    port: ReportingConfigurationInstallPortV1
+  ): Promise<ReportingLedgerConfigurationV1>;
+};
+
+export function installReportingConfigurationInCallerTransactionV1(
+  producer: ReportingProducerV1,
+  input: ReportingConfigurationInstallInputV1,
+  options: ReportingConfigurationInstallOptionsV1,
+  port: ReportingConfigurationInstallPortV1
+): Promise<ReportingLedgerConfigurationV1> {
+  const install = (producer as Partial<ReportingProducerWithInstallPortV1>)[REPORTING_CONFIGURATION_INSTALL_PORT];
+  if (typeof install !== 'function')
+    throw new TypeError('Reporting producer does not support caller-owned installation');
+  return install(input, options, port);
+}
+
 export function createReportingProducer(options: CreateReportingProducerOptionsV1): ReportingProducerV1 {
   const claimPositionByAccount = new Map<string, number>();
   const offeringById = new Map(options.offerings.map(offering => [offering.offeringId, offering]));
@@ -124,7 +153,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
     subscribersByAccount.set(subscriber.account_id, count);
   }
 
-  let producer: ReportingProducerV1;
+  let producer: ReportingProducerWithInstallPortV1;
   const runScheduledSubdayPeriod = async (input: {
     configurationId: string;
     now: Date;
@@ -226,7 +255,12 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
   };
 
   producer = {
-    async installConfiguration(input, installOptions = {}) {
+    async installConfiguration(input, installOptions = {}, port = options.store) {
+      for (const field of ['configurationId', 'installedAt', 'semanticFingerprint', 'calendarRules']) {
+        if (Object.hasOwn(input, field)) {
+          throw new TypeError(`Reporting installation must not supply derived field ${field}`);
+        }
+      }
       if (
         Object.hasOwn(input, 'historyStart') ||
         Object.hasOwn(input, 'historyStartOrdinal') ||
@@ -251,7 +285,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
       // withdrawn, and an installed generation is immutable — looking the
       // offering up first made reinstalling one throw "Unknown reporting
       // source offering" without ever reading the ledger.
-      const existing = (await options.store.listConfigurations(normalizedInput.account.account_id)).filter(
+      const existing = (await port.listConfigurations(normalizedInput.account.account_id)).filter(
         value => value.delivery_config_id === normalizedInput.delivery_config_id && !isReportingLedgerOwedSetV1(value)
       );
       const semantic = { ...normalizedInput };
@@ -345,7 +379,7 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         );
       }
       assertReportingLedgerHistoryDoesNotOverlap(configuration, existing);
-      const stored = (await options.store.putConfiguration(configuration)).value;
+      const stored = (await port.putConfiguration(configuration)).value;
       if (configuration.historyStart !== undefined) {
         const storedSchedule = stored.historyStart === undefined ? reportingPeriodSchedule(stored) : undefined;
         const storedStart =
@@ -358,6 +392,10 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
         }
       }
       return stored;
+    },
+
+    [REPORTING_CONFIGURATION_INSTALL_PORT](input, installOptions, port) {
+      return producer.installConfiguration(input, installOptions, port);
     },
 
     async extendConfigurationHistory(input) {
@@ -599,7 +637,16 @@ export function createReportingProducer(options: CreateReportingProducerOptionsV
             try {
               written = await options.store.putObligation(obligation);
             } catch (error) {
-              if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPlanningEndedError')) continue;
+              if (isReportingLedgerErrorNamed(error, 'ReportingLedgerPlanningEndedError')) {
+                attempted -= 1;
+                if (historyPass) {
+                  historyBySource.set(
+                    configuration.offeringId,
+                    (historyBySource.get(configuration.offeringId) ?? 1) - 1
+                  );
+                }
+                continue;
+              }
               if (isProducerLockContention(error)) {
                 (error as Error & { configurationId: string }).configurationId = configuration.configurationId;
               }

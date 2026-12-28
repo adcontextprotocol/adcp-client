@@ -30,6 +30,7 @@ describe('PostgreSQL subscription receipts', { skip: !DATABASE_URL && 'PostgreSQ
     await bootstrap.query(`CREATE SCHEMA "${schema}"`);
     pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
     await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await pool.query(ledger.REPORTING_MANAGED_DELIVERY_MIGRATION);
     core = new ledger.PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true, managedDelivery: true });
     managed = new ledger.PostgresReportingManagedDeliveryStore(pool);

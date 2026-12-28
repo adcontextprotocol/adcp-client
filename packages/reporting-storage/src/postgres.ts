@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, DEFAULT_UNKNOWN_ERROR_RECOVERY, getErrorRecovery, type ErrorRecovery } from '@adcp/sdk';
 import type { ReportingAdjustmentReceipt, ReportingMaterialization, ReportingReceipt } from '@adcp/sdk/types';
 import { canonicalJsonV1, ReportingInstantV1Schema } from '@adcp/sdk/reporting/source';
+import type { ReliableReportingCallerConfigurationV1 } from '@adcp/sdk/reporting/service';
 import {
   isWellFormedUnicodeString,
   normalizeReportingUnreadableMarkWriteV1,
@@ -35,6 +36,7 @@ import {
   ReportingConsumerStatusConflictError,
   ReportingConfigurationGenerationChangedError,
   ReportingConfigurationPlanningEndConflictError,
+  ReportingConfigurationPlanningProjectionConflictError,
   ReportingLedgerContinuityError,
   ReportingLedgerLeaseLostError,
   ReportingLedgerPeriodRetiredError,
@@ -129,12 +131,15 @@ import { snapshotPageKey, snapshotPages, type HeldSnapshot } from './snapshot-pa
 import { snapshotWork } from './snapshot-work-budget';
 import { mutableView, SharedJsonValues } from './snapshot-values';
 
-type QueryResultRow = Record<string, unknown>;
-interface ReportingPgResult<Row extends QueryResultRow> {
+export type QueryResultRow = Record<string, unknown>;
+export interface ReportingPgResult<Row extends QueryResultRow> {
   rows: Row[];
   rowCount: number | null;
 }
-interface ReportingPgClient {
+export interface ReportingPgTransaction {
+  query<Row extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]): Promise<ReportingPgResult<Row>>;
+}
+interface ReportingPgClient extends ReportingPgTransaction {
   query<Row extends QueryResultRow = QueryResultRow>(text: string, values?: unknown[]): Promise<ReportingPgResult<Row>>;
   release(error?: Error): void;
 }
@@ -146,16 +151,7 @@ export interface ReportingPgPool {
   connect(): Promise<ReportingPgClient>;
 }
 
-export type ConfigurationInsertV1 = Omit<
-  ReportingLedgerConfigurationV1,
-  'historyStart' | 'historyStartOrdinal' | 'planningEnd' | 'subscription' | 'owedSet'
-> & {
-  historyStart?: never;
-  historyStartOrdinal?: never;
-  planningEnd?: never;
-  subscription?: never;
-  owedSet?: never;
-};
+export type ConfigurationInsertV1 = ReliableReportingCallerConfigurationV1;
 
 export interface ConfigurationScopeRequestV1 {
   accountId: string;
@@ -204,6 +200,62 @@ export interface ConfigurationScopeStoreV1 {
     work: (scope: ConfigurationWorkV1) => Promise<Value>,
     validate: (reader: ConfigurationReaderV1, effects: ConfigurationEffectsV1) => Promise<void>
   ): Promise<ConfigurationCommitV1<Value>>;
+  withCallerConfigurationTransaction<Value>(
+    transaction: ReportingPgTransaction,
+    request: CallerConfigurationTransactionRequestV1,
+    work: (scope: CallerConfigurationWorkV1) => Promise<Value>
+  ): Promise<Value>;
+}
+
+export interface CallerConfigurationTransactionRequestV1 {
+  accounts: readonly {
+    accountId: string;
+    deliveryConfigIds: readonly string[];
+  }[];
+}
+
+export interface ConfigurationPlanningProjectionFamilyV1 {
+  deliveryConfigId: string;
+  expectedConfigurationId?: string;
+  expectedPlanningEnd?: string | null;
+}
+
+export interface ConfigurationPlanningProjectionInputV1 {
+  accountId: string;
+  projectionId: string;
+  families: readonly ConfigurationPlanningProjectionFamilyV1[];
+}
+
+export interface ConfigurationPlanningProjectionAuthorizationV1 {
+  accountId: string;
+  projectionId: string;
+  fenceRevision: string;
+}
+
+export interface ConfigurationPlanningEndInputV1 extends ConfigurationPlanningProjectionAuthorizationV1 {
+  configurationId: string;
+  planningEnd: string;
+}
+
+export interface ConfigurationPlanningEndAmendmentInputV1 extends ConfigurationPlanningEndInputV1 {
+  expectedFamilyConfigurationId: string;
+  expectedPlanningEnd: string | null;
+}
+
+export interface CallerConfigurationWorkV1 {
+  listConfigurations(accountId: string): Promise<readonly ConfigurationRecordV1[]>;
+  putConfiguration(
+    input: ConfigurationInsertV1,
+    authorization: ConfigurationPlanningProjectionAuthorizationV1
+  ): Promise<{ inserted: boolean; record: ConfigurationRecordV1 }>;
+  recordPlanningProjection(
+    input: ConfigurationPlanningProjectionInputV1
+  ): Promise<{ inserted: boolean; fenceRevision: string }>;
+  completePlanningProjection(input: ConfigurationPlanningProjectionAuthorizationV1): Promise<{ removed: true }>;
+  endConfigurationPlanning(input: ConfigurationPlanningEndInputV1): Promise<ReportingConfigurationPlanningEndResultV1>;
+  tightenConfigurationPlanning(
+    input: ConfigurationPlanningEndAmendmentInputV1
+  ): Promise<ReportingConfigurationPlanningEndResultV1>;
 }
 
 export class ReportingConfigurationCommitUnknownError extends Error {
@@ -216,6 +268,29 @@ export class ReportingConfigurationCommitUnknownError extends Error {
     this.effects = freezeConfigurationEvidence(effects);
   }
 }
+
+export const REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION = `
+CREATE TABLE IF NOT EXISTS adcp_reporting_configuration_projection_fences (
+  account_id TEXT NOT NULL,
+  delivery_config_id TEXT NOT NULL,
+  projection_id TEXT NOT NULL,
+  fence_revision TEXT NOT NULL,
+  expected_configuration_id TEXT,
+  planning_end_expected BOOLEAN NOT NULL,
+  expected_planning_end TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (account_id, delivery_config_id, projection_id),
+  CHECK (length(account_id) BETWEEN 1 AND 255),
+  CHECK (length(delivery_config_id) BETWEEN 1 AND 255),
+  CHECK (length(projection_id) BETWEEN 1 AND 255),
+  CHECK (length(fence_revision) BETWEEN 1 AND 255),
+  CHECK (expected_configuration_id IS NULL OR length(expected_configuration_id) BETWEEN 1 AND 255),
+  CHECK (planning_end_expected OR expected_planning_end IS NULL),
+  CHECK (NOT planning_end_expected OR expected_configuration_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS adcp_reporting_configuration_projection_fences_projection
+  ON adcp_reporting_configuration_projection_fences (account_id, projection_id, delivery_config_id);
+`;
 
 /**
  * @experimental Reliable Reporting storage surface: breaking changes may ship in minor releases. See https://github.com/adcontextprotocol/adcp-client/blob/main/docs/guides/REPORTING-STABILITY.md
@@ -976,6 +1051,7 @@ export class PostgresReportingLedgerStore
   readonly migrations: readonly string[] = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
     REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
+    REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
     REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
@@ -1217,6 +1293,18 @@ export class PostgresReportingLedgerStore
       return new ConfigurationScopeSession(this.pool, request).run(work, validate);
     } catch (error) {
       return rejectedConfigurationOperation(error);
+    }
+  }
+
+  withCallerConfigurationTransaction<Value>(
+    transaction: ReportingPgTransaction,
+    request: CallerConfigurationTransactionRequestV1,
+    work: (scope: CallerConfigurationWorkV1) => Promise<Value>
+  ): Promise<Value> {
+    try {
+      return new CallerConfigurationTransactionSession(transaction, request).run(work);
+    } catch (error) {
+      return Promise.reject(error);
     }
   }
 
@@ -1493,56 +1581,121 @@ export class PostgresReportingLedgerStore
   }
 
   async putObligation(obligation: ReportingLedgerObligationV1) {
-    const retired = await this.query(
-      `SELECT 1 FROM adcp_reporting_obligation_tombstones WHERE configuration_id = $1 AND period_ordinal = $2`,
-      [obligation.configurationId, obligation.periodOrdinal]
-    );
-    if (retired.rows.length > 0) throw new ReportingLedgerPeriodRetiredError();
-    return this.putImmutable(
-      `INSERT INTO adcp_reporting_obligations
-         (obligation_id, configuration_id, account_id, period_ordinal, period_start, period_end,
-          next_attempt_at, state, semantic_fingerprint, data, created_at)
-       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, clock_timestamp()
-         FROM adcp_reporting_configurations configuration
-        WHERE configuration.configuration_id = $2
-          AND (configuration.planning_end IS NULL OR $5::timestamptz < configuration.planning_end)
-          AND NOT EXISTS (
-          SELECT 1 FROM adcp_reporting_obligation_tombstones
-           WHERE configuration_id = $2 AND period_ordinal = $4
-        )
-       ON CONFLICT DO NOTHING RETURNING data`,
-      [
-        obligation.reporting_obligation_id,
-        obligation.configurationId,
-        obligation.account.account_id,
-        obligation.periodOrdinal,
-        obligation.period.start,
-        obligation.period.end,
-        obligation.nextAttemptAt,
-        obligation.state,
-        obligation.semanticFingerprint,
-        JSON.stringify(obligation),
-      ],
-      `SELECT data FROM adcp_reporting_obligations
-        WHERE configuration_id = $1 AND period_ordinal = $2`,
-      [obligation.configurationId, obligation.periodOrdinal],
-      obligation,
-      value => value.semanticFingerprint,
-      accountLock(obligation.account.account_id),
-      undefined,
-      undefined,
-      this.changeFeed
-        ? client =>
-            this.appendChange(
-              client,
-              'obligation',
-              obligation.account.account_id,
-              obligation.reporting_obligation_id,
-              obligation.reporting_obligation_id
-            )
-        : undefined,
-      true,
-      () => new ReportingLedgerPlanningEndedError()
+    const capturedObligation = freezeConfigurationEvidence(obligation);
+    return this.transaction(
+      async client => {
+        const replay = await client.query<JsonRow<ReportingLedgerObligationV1>>(
+          `SELECT data FROM adcp_reporting_obligations
+            WHERE configuration_id = $1 AND period_ordinal = $2
+            FOR UPDATE`,
+          [capturedObligation.configurationId, capturedObligation.periodOrdinal]
+        );
+        const existing = replay.rows[0]?.data;
+        if (existing) {
+          if (existing.semanticFingerprint !== capturedObligation.semanticFingerprint) {
+            throw new Error('Immutable reporting ledger identity names different content');
+          }
+          return { inserted: false, value: clone(existing) };
+        }
+        const configurationResult = await client.query<
+          JsonRow<ReportingLedgerConfigurationV1> & { subscription_key: string }
+        >(
+          `SELECT data, subscription_key FROM adcp_reporting_configurations
+            WHERE configuration_id = $1 AND account_id = $2
+            FOR UPDATE`,
+          [capturedObligation.configurationId, capturedObligation.account.account_id]
+        );
+        const configurationRow = configurationResult.rows[0];
+        if (!configurationRow) throw new ReportingLedgerPlanningEndedError();
+        const configuration = configurationRow.data;
+        if (
+          capturedObligation.delivery_config_id !== configuration.delivery_config_id ||
+          capturedObligation.delivery_config_version !== configuration.delivery_config_version
+        ) {
+          throw new ReportingLedgerPlanningEndedError();
+        }
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+          `adcp-reporting-config:${capturedObligation.account.account_id}:${configuration.delivery_config_id}`,
+        ]);
+        const retired = await client.query(
+          `SELECT 1 FROM adcp_reporting_obligation_tombstones
+            WHERE configuration_id = $1 AND period_ordinal = $2`,
+          [capturedObligation.configurationId, capturedObligation.periodOrdinal]
+        );
+        if (retired.rows.length > 0) throw new ReportingLedgerPeriodRetiredError();
+        if (configurationRow.subscription_key === '') {
+          const family = await client.query<JsonRow<ReportingLedgerConfigurationV1>>(
+            `SELECT data FROM adcp_reporting_configurations
+              WHERE account_id = $1 AND delivery_config_id = $2 AND subscription_key = ''
+              ORDER BY delivery_config_version, configuration_id
+              FOR UPDATE`,
+            [capturedObligation.account.account_id, configuration.delivery_config_id]
+          );
+          const configurations = family.rows.map(row => row.data);
+          const stored = configurations.find(value => value.configurationId === capturedObligation.configurationId);
+          if (!stored) throw new ReportingLedgerPlanningEndedError();
+          const pending = await client.query(
+            `SELECT 1 FROM adcp_reporting_configuration_projection_fences
+              WHERE account_id = $1 AND delivery_config_id = $2
+              LIMIT 1`,
+            [capturedObligation.account.account_id, configuration.delivery_config_id]
+          );
+          const periodStart = Date.parse(capturedObligation.period.start);
+          const ownedStart = stored.historyStart
+            ? Date.parse(stored.historyStart)
+            : Math.max(Date.parse(stored.schedule.anchor), Date.parse(stored.installedAt));
+          const planningEnd = reportingLedgerConfigurationPlanningEnd(stored, configurations);
+          if (pending.rows.length > 0 || periodStart < ownedStart || periodStart >= planningEnd) {
+            throw new ReportingLedgerPlanningEndedError();
+          }
+        }
+        const inserted = await client.query<JsonRow<ReportingLedgerObligationV1>>(
+          `INSERT INTO adcp_reporting_obligations
+             (obligation_id, configuration_id, account_id, period_ordinal, period_start, period_end,
+              next_attempt_at, state, semantic_fingerprint, data, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, clock_timestamp())
+           ON CONFLICT DO NOTHING RETURNING data`,
+          [
+            capturedObligation.reporting_obligation_id,
+            capturedObligation.configurationId,
+            capturedObligation.account.account_id,
+            capturedObligation.periodOrdinal,
+            capturedObligation.period.start,
+            capturedObligation.period.end,
+            capturedObligation.nextAttemptAt,
+            capturedObligation.state,
+            capturedObligation.semanticFingerprint,
+            JSON.stringify(capturedObligation),
+          ]
+        );
+        if (inserted.rowCount !== 1) {
+          const resolved = await client.query<JsonRow<ReportingLedgerObligationV1>>(
+            `SELECT data FROM adcp_reporting_obligations
+              WHERE configuration_id = $1 AND period_ordinal = $2`,
+            [capturedObligation.configurationId, capturedObligation.periodOrdinal]
+          );
+          const value = resolved.rows[0]?.data;
+          if (!value) throw new ReportingLedgerPlanningEndedError();
+          if (value.semanticFingerprint !== capturedObligation.semanticFingerprint) {
+            throw new Error('Immutable reporting ledger identity names different content');
+          }
+          return { inserted: false, value: clone(value) };
+        }
+        if (this.changeFeed) {
+          await this.appendChange(
+            client,
+            'obligation',
+            capturedObligation.account.account_id,
+            capturedObligation.reporting_obligation_id,
+            capturedObligation.reporting_obligation_id
+          );
+        }
+        return { inserted: true, value: clone(inserted.rows[0]!.data) };
+      },
+      {
+        preBeginAdvisoryLock: accountLock(capturedObligation.account.account_id),
+        lockWaitMilliseconds: this.producerLockTimeoutMilliseconds,
+      }
     );
   }
 
@@ -7335,6 +7488,7 @@ ${managedDueArm}       )
 }
 
 const configurationScopeContext = new AsyncLocalStorage<ConfigurationScopeSession>();
+const callerConfigurationTransactions = new WeakSet<object>();
 const CONFIGURATION_TIMEOUT_MAX_MILLISECONDS = 2_147_483_647;
 const CONFIGURATION_EXCLUDED_FIELDS = [
   'historyStart',
@@ -7365,6 +7519,10 @@ function configurationIdentifier(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !value.includes('\0') && isWellFormedUnicodeString(value);
 }
 
+function compareConfigurationIdentifiers(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
 function configurationCommand(result: unknown): string | undefined {
   try {
     return isRecord(result) && typeof result.command === 'string' ? result.command : undefined;
@@ -7377,7 +7535,7 @@ function configurationColumns(): string {
   return `configuration_id, account_id, delivery_config_id, delivery_config_version,
           subscription_key, semantic_fingerprint,
           ${rfc3339Microseconds('history_start')} AS history_start,
-          ${rfc3339Microseconds('planning_end')} AS planning_end,
+          ${rfc3339Milliseconds('planning_end')} AS planning_end,
           ${rfc3339Microseconds('created_at')} AS created_at, data`;
 }
 
@@ -7427,6 +7585,661 @@ async function findConfigurationGeneration<Row extends QueryResultRow>(
       subscriptionKey,
     ]
   );
+}
+
+function captureConfigurationInsert(
+  input: ConfigurationInsertV1,
+  accountId: string,
+  families: readonly string[]
+): ConfigurationInsertV1 {
+  if (!isRecord(input) || CONFIGURATION_EXCLUDED_FIELDS.some(field => field in input)) {
+    throw new TypeError('Configuration scope excludes lifecycle, subscription and owed-set fields');
+  }
+  const captured = JSON.parse(JSON.stringify(clone(input))) as ConfigurationInsertV1;
+  if (
+    !configurationIdentifier(captured.configurationId) ||
+    captured.account?.account_id !== accountId ||
+    !families.includes(captured.delivery_config_id) ||
+    !Number.isSafeInteger(captured.delivery_config_version) ||
+    !configurationIdentifier(captured.semanticFingerprint)
+  ) {
+    throw new TypeError('Configuration insert is outside the fixed account/family scope or has invalid identity');
+  }
+  return freezeConfigurationEvidence(captured);
+}
+
+class CallerConfigurationTransactionSession {
+  private readonly accounts: readonly { accountId: string; deliveryConfigIds: readonly string[] }[];
+  private readonly familiesByAccount: ReadonlyMap<string, readonly string[]>;
+  private readonly authorizedFamilies = new Set<string>();
+  private readonly requiredObservations = new Set<{ observed: boolean }>();
+  private operations: Promise<void> = Promise.resolve();
+  private active = false;
+  private capabilityActive = false;
+  private failure?: { cause: unknown };
+
+  constructor(
+    private readonly transaction: ReportingPgTransaction,
+    request: CallerConfigurationTransactionRequestV1
+  ) {
+    if (!transaction || typeof transaction.query !== 'function') {
+      throw new TypeError('Caller configuration transaction requires an active PostgreSQL client');
+    }
+    if (!request || !Array.isArray(request.accounts) || !request.accounts.length) {
+      throw new TypeError('Caller configuration transaction requires a nonempty fixed account set');
+    }
+    const accounts = request.accounts.map(scope => {
+      if (!scope || !configurationIdentifier(scope.accountId)) throw new TypeError('Invalid configuration account');
+      if (!Array.isArray(scope.deliveryConfigIds) || !scope.deliveryConfigIds.length) {
+        throw new TypeError('Caller configuration transaction requires a nonempty fixed family set');
+      }
+      const families = [...scope.deliveryConfigIds];
+      if (families.some(family => !configurationIdentifier(family)) || new Set(families).size !== families.length) {
+        throw new TypeError('Caller configuration transaction families must be distinct nonempty identifiers');
+      }
+      return {
+        accountId: scope.accountId,
+        deliveryConfigIds: Object.freeze(families.sort(compareConfigurationIdentifiers)),
+      };
+    });
+    if (new Set(accounts.map(scope => scope.accountId)).size !== accounts.length) {
+      throw new TypeError('Caller configuration transaction accounts must be distinct');
+    }
+    this.accounts = Object.freeze(
+      accounts.sort((left, right) => compareConfigurationIdentifiers(left.accountId, right.accountId))
+    );
+    this.familiesByAccount = new Map(this.accounts.map(scope => [scope.accountId, scope.deliveryConfigIds]));
+  }
+
+  private async query<Row extends QueryResultRow = QueryResultRow>(sql: string, values?: unknown[]) {
+    if (!this.active) throw new Error('Caller configuration transaction capability is inactive');
+    return this.transaction.query<Row>(sql, values);
+  }
+
+  private invoke<Value>(capture: () => () => Promise<Value>, requireObservation = false): Promise<Value> {
+    if (!this.capabilityActive || this.failure) {
+      return Promise.reject(
+        this.failure?.cause ?? new Error('Caller configuration transaction capability is inactive')
+      );
+    }
+    let work: () => Promise<Value>;
+    try {
+      work = capture();
+    } catch (cause) {
+      this.failure ??= { cause };
+      return rejectedConfigurationOperation(cause);
+    }
+    const operation = this.operations.then(work);
+    this.operations = operation.then(
+      () => undefined,
+      cause => {
+        this.failure ??= { cause };
+      }
+    );
+    if (!requireObservation) return operation;
+    const observation = { observed: false };
+    this.requiredObservations.add(observation);
+    return {
+      then: (onfulfilled, onrejected) => {
+        if (typeof onfulfilled === 'function') observation.observed = true;
+        return operation.then(onfulfilled, onrejected);
+      },
+      catch: onrejected => operation.catch(onrejected),
+      finally: onfinally => operation.finally(onfinally),
+      [Symbol.toStringTag]: 'Promise',
+    } as Promise<Value>;
+  }
+
+  private assertFamily(accountId: string, deliveryConfigId: string): void {
+    if (
+      !configurationIdentifier(accountId) ||
+      !configurationIdentifier(deliveryConfigId) ||
+      !this.familiesByAccount.get(accountId)?.includes(deliveryConfigId)
+    ) {
+      throw new TypeError('Configuration operation is outside the fixed family set');
+    }
+  }
+
+  private captureAuthorization(
+    input: ConfigurationPlanningProjectionAuthorizationV1
+  ): ConfigurationPlanningProjectionAuthorizationV1 {
+    if (
+      !isRecord(input) ||
+      !configurationIdentifier(input.accountId) ||
+      !configurationIdentifier(input.projectionId) ||
+      !configurationIdentifier(input.fenceRevision) ||
+      !this.familiesByAccount.has(input.accountId)
+    ) {
+      throw new TypeError('Invalid reporting projection authorization');
+    }
+    return freezeConfigurationEvidence({
+      accountId: input.accountId,
+      projectionId: input.projectionId,
+      fenceRevision: input.fenceRevision,
+    });
+  }
+
+  private capturePlanningEnd(
+    input: ConfigurationPlanningEndInputV1 | ConfigurationPlanningEndAmendmentInputV1,
+    amendment: boolean
+  ): ConfigurationPlanningEndInputV1 | ConfigurationPlanningEndAmendmentInputV1 {
+    const authorization = this.captureAuthorization(input);
+    if (!configurationIdentifier(input.configurationId)) {
+      throw new TypeError('Invalid reporting configuration identity');
+    }
+    const hasExpectedGeneration = Object.hasOwn(input, 'expectedFamilyConfigurationId');
+    const hasExpectedPlanningEnd = Object.hasOwn(input, 'expectedPlanningEnd');
+    if (
+      (amendment && (!hasExpectedGeneration || !hasExpectedPlanningEnd)) ||
+      (!amendment && (hasExpectedGeneration || hasExpectedPlanningEnd))
+    ) {
+      throw new TypeError(
+        amendment
+          ? 'Reporting planning amendment requires expected generation and planning cap'
+          : 'Reporting planning end does not accept amendment expectations'
+      );
+    }
+    if (
+      amendment &&
+      (!configurationIdentifier((input as ConfigurationPlanningEndAmendmentInputV1).expectedFamilyConfigurationId) ||
+        ((input as ConfigurationPlanningEndAmendmentInputV1).expectedPlanningEnd !== null &&
+          typeof (input as ConfigurationPlanningEndAmendmentInputV1).expectedPlanningEnd !== 'string'))
+    ) {
+      throw new TypeError('Invalid reporting planning amendment expectations');
+    }
+    return freezeConfigurationEvidence({ ...input, ...authorization });
+  }
+
+  private async read(accountId: string): Promise<readonly ConfigurationRecordV1[]> {
+    const families = this.familiesByAccount.get(accountId);
+    if (!families) throw new TypeError('Configuration read is outside the fixed account set');
+    const result = await this.query<ConfigurationRecordV1 & QueryResultRow>(
+      `SELECT ${configurationColumns()} FROM adcp_reporting_configurations
+        WHERE account_id = $1 AND delivery_config_id = ANY($2::text[])
+        ORDER BY delivery_config_id COLLATE "C", delivery_config_version,
+                 subscription_key COLLATE "C", configuration_id COLLATE "C"
+        FOR UPDATE`,
+      [accountId, families]
+    );
+    for (const record of result.rows) {
+      const planningEnd = record.data.planningEnd;
+      const consistent =
+        planningEnd === undefined
+          ? record.planning_end === null
+          : ReportingInstantV1Schema.safeParse(planningEnd).success &&
+            record.planning_end !== null &&
+            compareReportingInstants(planningEnd, record.planning_end) === 0;
+      if (!consistent) throw new Error('Reporting configuration planning end storage is inconsistent');
+    }
+    return freezeConfigurationEvidence(result.rows);
+  }
+
+  private currentFamilyRecord(
+    records: readonly ConfigurationRecordV1[],
+    accountId: string,
+    deliveryConfigId: string
+  ): ConfigurationRecordV1 | undefined {
+    const family = records.filter(
+      record => record.delivery_config_id === deliveryConfigId && record.subscription_key === ''
+    );
+    const byVersion = [...family]
+      .sort(
+        (left, right) =>
+          left.delivery_config_version - right.delivery_config_version ||
+          compareConfigurationIdentifiers(left.configuration_id, right.configuration_id)
+      )
+      .at(-1);
+    const byOwnership = [...family]
+      .sort(
+        (left, right) =>
+          Date.parse(left.data.installedAt) - Date.parse(right.data.installedAt) ||
+          left.delivery_config_version - right.delivery_config_version ||
+          compareConfigurationIdentifiers(left.configuration_id, right.configuration_id)
+      )
+      .at(-1);
+    if (byVersion?.configuration_id !== byOwnership?.configuration_id) {
+      throw new ReportingConfigurationGenerationChangedError({
+        accountId,
+        configurationId: byVersion?.configuration_id ?? byOwnership?.configuration_id ?? 'absent',
+      });
+    }
+    return byVersion;
+  }
+
+  private async insert(input: ConfigurationInsertV1, authorization: ConfigurationPlanningProjectionAuthorizationV1) {
+    const configuration = input;
+    await this.authorize(authorization, configuration.delivery_config_id);
+    const records = await this.read(authorization.accountId);
+    const current = this.currentFamilyRecord(records, authorization.accountId, configuration.delivery_config_id);
+    const existing = records.find(record => record.configuration_id === configuration.configurationId);
+    if (
+      !existing &&
+      current &&
+      (configuration.delivery_config_version <= current.delivery_config_version ||
+        Date.parse(configuration.installedAt) < Date.parse(current.data.installedAt))
+    ) {
+      throw new Error('Reporting configuration version cannot regress');
+    }
+    const sql: ConfigurationSql = {
+      query: <Row extends QueryResultRow>(text: string, values?: unknown[]) => this.query<Row>(text, values),
+    };
+    const inserted = await insertConfiguration<ConfigurationRecordV1 & QueryResultRow>(
+      sql,
+      configuration,
+      '',
+      configurationColumns()
+    );
+    const found = inserted.rows.length
+      ? inserted
+      : await findConfigurationGeneration<ConfigurationRecordV1 & QueryResultRow>(
+          sql,
+          configuration,
+          '',
+          configurationColumns(),
+          true
+        );
+    const record = found.rows[0];
+    const { planningEnd: recordedPlanningEnd, ...recordedImmutableData } =
+      record?.data ?? ({} as Partial<ReportingLedgerConfigurationV1>);
+    const planningEndMatches =
+      record?.planning_end === null
+        ? recordedPlanningEnd === undefined
+        : typeof recordedPlanningEnd === 'string' &&
+          compareReportingInstants(recordedPlanningEnd, record?.planning_end ?? '') === 0;
+    if (
+      found.rows.length !== 1 ||
+      !record ||
+      typeof record.created_at !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(record.created_at) ||
+      !planningEndMatches ||
+      !isDeepStrictEqual(recordedImmutableData, configuration) ||
+      !isDeepStrictEqual(record, {
+        configuration_id: configuration.configurationId,
+        account_id: authorization.accountId,
+        delivery_config_id: configuration.delivery_config_id,
+        delivery_config_version: configuration.delivery_config_version,
+        subscription_key: '',
+        semantic_fingerprint: configuration.semanticFingerprint,
+        history_start: null,
+        planning_end: record.planning_end,
+        created_at: record.created_at,
+        data: record.data,
+      })
+    ) {
+      throw new Error('Immutable reporting configuration identity names different complete content');
+    }
+    return { inserted: inserted.rowCount === 1, record: freezeConfigurationEvidence(record) };
+  }
+
+  private normalizeProjection(input: ConfigurationPlanningProjectionInputV1) {
+    if (!configurationIdentifier(input.accountId)) throw new TypeError('Invalid reporting projection account');
+    if (!configurationIdentifier(input.projectionId)) throw new TypeError('Invalid reporting projection identity');
+    if (!Array.isArray(input.families) || !input.families.length) {
+      throw new TypeError('Reporting planning projection requires a nonempty family set');
+    }
+    const families = input.families
+      .map(family => {
+        this.assertFamily(input.accountId, family.deliveryConfigId);
+        if (family.expectedConfigurationId !== undefined && !configurationIdentifier(family.expectedConfigurationId)) {
+          throw new TypeError('Invalid reporting projection configuration identity');
+        }
+        if (Object.hasOwn(family, 'expectedPlanningEnd') && family.expectedConfigurationId === undefined) {
+          throw new TypeError('A reporting projection planning cap requires an expected configuration');
+        }
+        const expectedPlanningEnd =
+          typeof family.expectedPlanningEnd === 'string'
+            ? new Date(ReportingInstantV1Schema.parse(family.expectedPlanningEnd)).toISOString()
+            : family.expectedPlanningEnd;
+        return {
+          deliveryConfigId: family.deliveryConfigId,
+          ...(family.expectedConfigurationId === undefined
+            ? {}
+            : { expectedConfigurationId: family.expectedConfigurationId }),
+          ...(Object.hasOwn(family, 'expectedPlanningEnd') ? { expectedPlanningEnd } : {}),
+        };
+      })
+      .sort((left, right) => compareConfigurationIdentifiers(left.deliveryConfigId, right.deliveryConfigId));
+    if (new Set(families.map(family => family.deliveryConfigId)).size !== families.length) {
+      throw new TypeError('Reporting planning projection families must be distinct');
+    }
+    const fenceRevision = `sha256:${createHash('sha256')
+      .update(canonicalJsonV1([input.accountId, input.projectionId, families]))
+      .digest('hex')}`;
+    return freezeConfigurationEvidence({
+      accountId: input.accountId,
+      projectionId: input.projectionId,
+      families,
+      fenceRevision,
+    });
+  }
+
+  private async projectionRows(accountId: string, projectionId: string) {
+    const result = await this.query<{
+      delivery_config_id: string;
+      fence_revision: string;
+      expected_configuration_id: string | null;
+      planning_end_expected: boolean;
+      expected_planning_end: string | null;
+    }>(
+      `SELECT delivery_config_id, fence_revision, expected_configuration_id, planning_end_expected,
+              ${rfc3339Milliseconds('expected_planning_end')} AS expected_planning_end
+         FROM adcp_reporting_configuration_projection_fences
+        WHERE account_id = $1 AND projection_id = $2
+        ORDER BY delivery_config_id COLLATE "C"
+        FOR UPDATE`,
+      [accountId, projectionId]
+    );
+    for (const row of result.rows) this.assertFamily(accountId, row.delivery_config_id);
+    return result;
+  }
+
+  private async recordPlanningProjection(
+    normalized: ReturnType<CallerConfigurationTransactionSession['normalizeProjection']>
+  ) {
+    const existing = await this.projectionRows(normalized.accountId, normalized.projectionId);
+    if (existing.rows.length) {
+      const retained = existing.rows.map(row => ({
+        deliveryConfigId: row.delivery_config_id,
+        ...(row.expected_configuration_id === null ? {} : { expectedConfigurationId: row.expected_configuration_id }),
+        ...(row.planning_end_expected
+          ? {
+              expectedPlanningEnd:
+                row.expected_planning_end === null ? null : new Date(row.expected_planning_end).toISOString(),
+            }
+          : {}),
+      }));
+      if (
+        existing.rows.some(row => row.fence_revision !== normalized.fenceRevision) ||
+        !isDeepStrictEqual(retained, normalized.families)
+      ) {
+        throw new ReportingConfigurationPlanningProjectionConflictError({
+          accountId: normalized.accountId,
+          deliveryConfigId: normalized.families[0]!.deliveryConfigId,
+          projectionId: normalized.projectionId,
+        });
+      }
+      return { inserted: false, fenceRevision: normalized.fenceRevision };
+    }
+    for (const family of normalized.families) {
+      await this.query(
+        `INSERT INTO adcp_reporting_configuration_projection_fences
+           (account_id, delivery_config_id, projection_id, fence_revision, expected_configuration_id,
+            planning_end_expected, expected_planning_end)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          normalized.accountId,
+          family.deliveryConfigId,
+          normalized.projectionId,
+          normalized.fenceRevision,
+          family.expectedConfigurationId ?? null,
+          Object.hasOwn(family, 'expectedPlanningEnd'),
+          family.expectedPlanningEnd ?? null,
+        ]
+      );
+    }
+    return { inserted: true, fenceRevision: normalized.fenceRevision };
+  }
+
+  private async authorize(
+    authorization: ConfigurationPlanningProjectionAuthorizationV1,
+    deliveryConfigId: string
+  ): Promise<void> {
+    this.assertFamily(authorization.accountId, deliveryConfigId);
+    const rows = await this.projectionRows(authorization.accountId, authorization.projectionId);
+    const fence = rows.rows.find(row => row.delivery_config_id === deliveryConfigId);
+    if (!fence || rows.rows.some(row => row.fence_revision !== authorization.fenceRevision)) {
+      throw new ReportingConfigurationPlanningProjectionConflictError({
+        accountId: authorization.accountId,
+        deliveryConfigId,
+        projectionId: authorization.projectionId,
+      });
+    }
+    const authorizationKey = JSON.stringify([
+      authorization.accountId,
+      deliveryConfigId,
+      authorization.projectionId,
+      authorization.fenceRevision,
+    ]);
+    if (this.authorizedFamilies.has(authorizationKey)) return;
+    const records = await this.read(authorization.accountId);
+    const current = this.currentFamilyRecord(records, authorization.accountId, deliveryConfigId);
+    if (
+      (fence.expected_configuration_id === null && current !== undefined) ||
+      (fence.expected_configuration_id !== null && current?.configuration_id !== fence.expected_configuration_id)
+    ) {
+      throw new ReportingConfigurationGenerationChangedError({
+        accountId: authorization.accountId,
+        configurationId: fence.expected_configuration_id ?? 'absent',
+      });
+    }
+    if (
+      fence.planning_end_expected &&
+      (current?.planning_end === null
+        ? fence.expected_planning_end !== null
+        : current?.planning_end !== fence.expected_planning_end)
+    ) {
+      throw new ReportingConfigurationPlanningEndConflictError({
+        accountId: authorization.accountId,
+        configurationId: fence.expected_configuration_id!,
+      });
+    }
+    this.authorizedFamilies.add(authorizationKey);
+  }
+
+  private async completePlanningProjection(input: ConfigurationPlanningProjectionAuthorizationV1) {
+    if (!this.familiesByAccount.has(input.accountId)) {
+      throw new TypeError('Configuration operation is outside the fixed account set');
+    }
+    const existing = await this.projectionRows(input.accountId, input.projectionId);
+    if (!existing.rows.length) {
+      throw new ReportingConfigurationPlanningProjectionConflictError({
+        accountId: input.accountId,
+        deliveryConfigId: this.familiesByAccount.get(input.accountId)![0]!,
+        projectionId: input.projectionId,
+      });
+    }
+    if (existing.rows.some(row => row.fence_revision !== input.fenceRevision)) {
+      throw new ReportingConfigurationPlanningProjectionConflictError({
+        accountId: input.accountId,
+        deliveryConfigId: existing.rows[0]!.delivery_config_id,
+        projectionId: input.projectionId,
+      });
+    }
+    const removed = await this.query(
+      `DELETE FROM adcp_reporting_configuration_projection_fences
+        WHERE account_id = $1 AND projection_id = $2 AND fence_revision = $3`,
+      [input.accountId, input.projectionId, input.fenceRevision]
+    );
+    if (removed.rowCount !== existing.rows.length) {
+      throw new ReportingConfigurationPlanningProjectionConflictError({
+        accountId: input.accountId,
+        deliveryConfigId: existing.rows[0]!.delivery_config_id,
+        projectionId: input.projectionId,
+      });
+    }
+    return { removed: true as const };
+  }
+
+  private async applyPlanningEnd(
+    input: ConfigurationPlanningEndInputV1 | ConfigurationPlanningEndAmendmentInputV1,
+    amendment: boolean
+  ): Promise<ReportingConfigurationPlanningEndResultV1> {
+    if (!configurationIdentifier(input.configurationId))
+      throw new TypeError('Invalid reporting configuration identity');
+    const planningEnd = new Date(ReportingInstantV1Schema.parse(input.planningEnd)).toISOString();
+    const records = await this.read(input.accountId);
+    const target = records.find(
+      record => record.configuration_id === input.configurationId && record.subscription_key === ''
+    );
+    if (!target) {
+      throw new ReportingConfigurationGenerationChangedError({
+        accountId: input.accountId,
+        configurationId: input.configurationId,
+      });
+    }
+    await this.authorize(input, target.delivery_config_id);
+    const configurations = records
+      .filter(record => record.delivery_config_id === target.delivery_config_id && record.subscription_key === '')
+      .map(record => record.data);
+    const stored = target.data;
+    const planningEndConsistent =
+      stored.planningEnd === undefined
+        ? target.planning_end === null
+        : target.planning_end !== null && compareReportingInstants(stored.planningEnd, target.planning_end) === 0;
+    if (!planningEndConsistent) throw new Error('Reporting configuration planning end storage is inconsistent');
+    if (amendment) {
+      const amendmentInput = input as ConfigurationPlanningEndAmendmentInputV1;
+      const current = configurations.at(-1);
+      if (current?.configurationId !== amendmentInput.expectedFamilyConfigurationId) {
+        throw new ReportingConfigurationGenerationChangedError({
+          accountId: input.accountId,
+          configurationId: input.configurationId,
+        });
+      }
+      const expectedPlanningEnd =
+        amendmentInput.expectedPlanningEnd === null
+          ? null
+          : new Date(ReportingInstantV1Schema.parse(amendmentInput.expectedPlanningEnd)).toISOString();
+      if ((stored.planningEnd ?? null) !== expectedPlanningEnd) {
+        throw new ReportingConfigurationPlanningEndConflictError({
+          accountId: input.accountId,
+          configurationId: input.configurationId,
+        });
+      }
+    } else if (stored.planningEnd !== undefined) {
+      if (stored.planningEnd !== planningEnd) {
+        throw new ReportingConfigurationPlanningEndConflictError({
+          accountId: input.accountId,
+          configurationId: input.configurationId,
+        });
+      }
+      return { outcome: 'unchanged', configuration: clone(stored) };
+    } else {
+      const newerGeneration = configurations.some(
+        value =>
+          value.configurationId !== stored.configurationId &&
+          value.delivery_config_version > stored.delivery_config_version
+      );
+      if (
+        newerGeneration ||
+        reportingLedgerConfigurationPlanningEnd(stored, configurations) < Number.POSITIVE_INFINITY
+      ) {
+        throw new ReportingConfigurationGenerationChangedError({
+          accountId: input.accountId,
+          configurationId: input.configurationId,
+        });
+      }
+    }
+    const schedule = reportingPeriodSchedule(stored);
+    const planningEndOrdinal = schedule.ceil(Date.parse(planningEnd));
+    const firstOwnedOrdinal =
+      stored.historyStartOrdinal ??
+      Math.max(0, schedule.ceil(Math.max(Date.parse(stored.schedule.anchor), Date.parse(stored.installedAt))));
+    if (schedule.boundary(planningEndOrdinal) !== Date.parse(planningEnd)) {
+      throw new RangeError('Reporting planningEnd must match a frozen schedule boundary');
+    }
+    if (planningEndOrdinal < firstOwnedOrdinal) throw new RangeError('Reporting planningEnd precedes owned coverage');
+    if (amendment) {
+      const effectiveEnd = reportingLedgerConfigurationPlanningEnd(stored, configurations);
+      if (
+        Date.parse(planningEnd) > effectiveEnd ||
+        (stored.planningEnd !== undefined && Date.parse(planningEnd) > Date.parse(stored.planningEnd))
+      ) {
+        throw new ReportingConfigurationPlanningEndConflictError({
+          accountId: input.accountId,
+          configurationId: input.configurationId,
+        });
+      }
+      if (stored.planningEnd === planningEnd) return { outcome: 'unchanged', configuration: clone(stored) };
+    }
+    const configuration = { ...stored, planningEnd };
+    const updated = await this.query(
+      `UPDATE adcp_reporting_configurations
+          SET planning_end = $2, data = $3::jsonb
+        WHERE configuration_id = $1 AND planning_end IS NOT DISTINCT FROM $4::timestamptz`,
+      [input.configurationId, planningEnd, JSON.stringify(configuration), target.planning_end]
+    );
+    if (updated.rowCount !== 1) throw new Error('Reporting configuration planning end update was not applied');
+    return { outcome: 'recorded', configuration: clone(configuration) };
+  }
+
+  async run<Value>(work: (scope: CallerConfigurationWorkV1) => Promise<Value>): Promise<Value> {
+    if (typeof work !== 'function') throw new TypeError('Caller configuration transaction requires a work callback');
+    if (callerConfigurationTransactions.has(this.transaction)) {
+      throw new Error('Overlapping reporting configuration scopes on one transaction are not supported');
+    }
+    callerConfigurationTransactions.add(this.transaction);
+    this.active = true;
+    try {
+      await this.query('SAVEPOINT adcp_reporting_configuration_scope');
+      await this.query('RELEASE SAVEPOINT adcp_reporting_configuration_scope');
+      const isolation = await this.query<{ transaction_isolation: string }>(
+        "SELECT current_setting('transaction_isolation') AS transaction_isolation"
+      );
+      if (isolation.rows[0]?.transaction_isolation !== 'read committed') {
+        throw new Error('Caller configuration transaction requires READ COMMITTED isolation');
+      }
+      for (const account of this.accounts) {
+        await this.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [accountLock(account.accountId)]);
+      }
+      for (const account of this.accounts) {
+        for (const family of account.deliveryConfigIds) {
+          await this.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+            `adcp-reporting-config:${account.accountId}:${family}`,
+          ]);
+        }
+      }
+      const scope = Object.freeze<CallerConfigurationWorkV1>({
+        listConfigurations: accountId => this.invoke(() => () => this.read(accountId)),
+        putConfiguration: (input, authorization) =>
+          this.invoke(() => {
+            const capturedAuthorization = this.captureAuthorization(authorization);
+            const families = this.familiesByAccount.get(capturedAuthorization.accountId) ?? [];
+            const capturedInput = captureConfigurationInsert(input, capturedAuthorization.accountId, families);
+            return () => this.insert(capturedInput, capturedAuthorization);
+          }),
+        recordPlanningProjection: input =>
+          this.invoke(() => {
+            const normalized = this.normalizeProjection(input);
+            return () => this.recordPlanningProjection(normalized);
+          }),
+        completePlanningProjection: input =>
+          this.invoke(() => {
+            const captured = this.captureAuthorization(input);
+            return () => this.completePlanningProjection(captured);
+          }, true),
+        endConfigurationPlanning: input =>
+          this.invoke(() => {
+            const captured = this.capturePlanningEnd(input, false) as ConfigurationPlanningEndInputV1;
+            return () => this.applyPlanningEnd(captured, false);
+          }),
+        tightenConfigurationPlanning: input =>
+          this.invoke(() => {
+            const captured = this.capturePlanningEnd(input, true) as ConfigurationPlanningEndAmendmentInputV1;
+            return () => this.applyPlanningEnd(captured, true);
+          }),
+      });
+      this.capabilityActive = true;
+      let value: Value | undefined;
+      try {
+        value = await work(scope);
+      } catch (cause) {
+        this.failure ??= { cause };
+      } finally {
+        this.capabilityActive = false;
+      }
+      await this.operations;
+      if ([...this.requiredObservations].some(observation => !observation.observed)) {
+        this.failure ??= { cause: new Error('Planning projection completion result was not observed') };
+      }
+      if (this.failure) throw this.failure.cause;
+      return value as Value;
+    } finally {
+      this.capabilityActive = false;
+      this.active = false;
+      callerConfigurationTransactions.delete(this.transaction);
+    }
+  }
 }
 
 class ConfigurationScopeSession {
@@ -7691,20 +8504,7 @@ class ConfigurationScopeSession {
   }
 
   private capture(input: ConfigurationInsertV1): ConfigurationInsertV1 {
-    if (!isRecord(input) || CONFIGURATION_EXCLUDED_FIELDS.some(field => field in input)) {
-      throw new TypeError('Configuration scope excludes lifecycle, subscription and owed-set fields');
-    }
-    const captured = JSON.parse(JSON.stringify(clone(input))) as ConfigurationInsertV1;
-    if (
-      !configurationIdentifier(captured.configurationId) ||
-      captured.account?.account_id !== this.accountId ||
-      !this.families.includes(captured.delivery_config_id) ||
-      !Number.isSafeInteger(captured.delivery_config_version) ||
-      !configurationIdentifier(captured.semanticFingerprint)
-    ) {
-      throw new TypeError('Configuration insert is outside the fixed account/family scope or has invalid identity');
-    }
-    return freezeConfigurationEvidence(captured);
+    return captureConfigurationInsert(input, this.accountId, this.families);
   }
 
   private async read(): Promise<readonly ConfigurationRecordV1[]> {
@@ -8620,6 +9420,10 @@ const MAX_LIFECYCLE_BACKOFF_SECONDS = 900;
 /** Renders a timestamptz as an RFC 3339 UTC instant without losing microseconds. */
 function rfc3339Microseconds(expression: string): string {
   return `to_char(${expression} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
+
+function rfc3339Milliseconds(expression: string): string {
+  return `to_char(${expression} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 }
 
 function accountLock(accountId: string): string {
