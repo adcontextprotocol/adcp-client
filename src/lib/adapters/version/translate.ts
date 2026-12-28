@@ -29,7 +29,7 @@ import {
   toSingleAssetSlots,
 } from './listing-renames-4-0';
 import { applyReleaseRenames } from './renames';
-import { isGovernedRequest, sealDigested, type PayloadDirection, type SealedPayload } from './digests';
+import { isGovernedRequest, mentionsDigest, sealDigested, type PayloadDirection, type SealedPayload } from './digests';
 import {
   AUDIENCE_LIST_MOVE,
   expandShorthands,
@@ -37,17 +37,20 @@ import {
   timestampsInUtc,
   withAudienceList,
 } from './3.3/index';
-import { DRAFT_TOOLS, jsonPath, planHashedStep, type WithheldNotice } from './as-hashed';
+import { DRAFT_TOOLS, planHashedStep, type FinishedStep } from './as-hashed';
+import { asSerialized, jsonPath, type PayloadPath } from './payload-paths';
+import type { PayloadForm } from './readers';
 import {
-  forbidsBeside,
+  hasRoomFor,
   projectAnswer,
   projectSchemaPayload,
   projectToolPayload,
-  type PayloadPath,
+  undeclaredChannelLimits,
   type ProjectionDrop,
   type ProjectionResult,
 } from './schema-projection';
 import type { RequestRefusal, VersionAdapter, VersionDrift } from './types';
+import type { WithheldNotice } from './withheld-notice';
 
 /**
  * How to convert a request whose account key uses fields the target release
@@ -93,6 +96,18 @@ export interface RequestTranslation<T = unknown> {
    * the caller can do instead.
    */
   refusedFields: Array<{ path: string; introducedIn: string } & Partial<Omit<RequestRefusal, 'path'>>>;
+}
+
+/** What the conversion of an answer depends on beyond its releases. */
+export interface ServingContext {
+  /** The releases the seller serves for the tool, so that a caller is only sent to one of them. */
+  servedReleases?: readonly string[];
+  /**
+   * The call or task did not succeed. Its answer is converted, but keeps its
+   * own outcome and errors: it never becomes the error that a success with
+   * nothing the release can read becomes.
+   */
+  failed?: boolean;
 }
 
 /** A response in an older release, or the reason it has none. */
@@ -210,17 +225,42 @@ function droppedDrift(toolName: string, drops: ProjectionDrop[], step: Translati
   };
 }
 
-/** What is sent although the older release does not declare it, because a peer has to know it. */
-function keptDrift(toolName: string, paths: string[], step: TranslationStep): VersionDrift {
-  return {
-    type: UNDECLARED_FIELDS_SENT,
-    message:
-      `${toolName}: sent the channels a rights grant is limited to, which AdCP ${adcpMinorLine(step.lower) ?? step.lower} ` +
-      `does not define: ${paths.join(', ')}.`,
-    undeclaredFields: paths,
-    fromVersion: step.upper,
-    toVersion: step.lower,
-  };
+/**
+ * The channel limits a payload still carries although its release does not
+ * declare them, because a peer has to know them. Read from the converted
+ * payload: a later step may have dropped or moved what an earlier one kept.
+ * `reported` holds the parts a digest covers, which are reported as such.
+ */
+function keptDrift(
+  toolName: string,
+  direction: 'request' | 'sync',
+  converted: unknown,
+  range: { fromVersion: string; toVersion: string },
+  reported: ReadonlySet<object>
+): VersionDrift[] {
+  const { fromVersion, toVersion } = range;
+  const paths = undeclaredChannelLimits(toolName, direction, toVersion, converted, reported).map(jsonPath);
+  if (paths.length === 0) return [];
+  return [
+    {
+      type: UNDECLARED_FIELDS_SENT,
+      message:
+        `${toolName}: sent the channels a rights grant is limited to, which AdCP ${adcpMinorLine(toVersion) ?? toVersion} ` +
+        `does not define: ${paths.join(', ')}.`,
+      undeclaredFields: paths,
+      fromVersion,
+      toVersion,
+    },
+  ];
+}
+
+/**
+ * The payload as it will be serialized, when the last step decides what can be
+ * sent as it was hashed: the release's schema has to see what the peer sees.
+ */
+function readForHashes(payload: unknown, steps: readonly TranslationStep[]): unknown {
+  const last = steps.at(-1);
+  return last && !crossesIntoAdcp4(last) && mentionsDigest(payload) ? asSerialized(payload) : payload;
 }
 
 const UNDECLARED_FIELDS_SENT = 'version_undeclared_fields_sent';
@@ -432,6 +472,8 @@ export function convertRequestToRelease<T>(
   const identityFields: RequestTranslation['identityFields'] = [];
   const refusedFields: RequestTranslation['refusedFields'] = [];
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
+  let keptLimits = false;
+  let sentAsHashed: ReadonlySet<object> = new Set();
   const convertStep = (step: TranslationStep, payload: unknown, restore: SealedPayload['restore']): unknown => {
     let current = payload;
     const adapter = options.adapters(step.key, toolName);
@@ -486,7 +528,7 @@ export function convertRequestToRelease<T>(
       }
     }
     const introducedIn = adcpMinorLine(step.upper) ?? step.upper;
-    if (projected.kept?.length) drifts.push(keptDrift(toolName, projected.kept, step));
+    if (projected.kept?.length) keptLimits = true;
     if (options.mutating) {
       for (const drop of [...projected.dropped, ...covered]) {
         if (!isIdentityDrop(drop) && !isDescriptiveDrop(toolName, drop)) {
@@ -505,34 +547,30 @@ export function convertRequestToRelease<T>(
     }
     return current;
   };
-  let current: unknown = params;
   const steps = translationSteps(options.fromVersion, options.toVersion);
+  // A mutating request that would lose anything is refused, and a pinned one loses nothing.
+  const decidesHashed = !options.mutating && !options.keepUndeclared;
+  let current: unknown = decidesHashed ? readForHashes(params, steps) : params;
+  const forms: PayloadForm[] = [];
   for (const [index, step] of steps.entries()) {
-    // A mutating request that would lose anything is refused, and a pinned one loses nothing.
+    forms.push({ release: step.upper, payload: current });
     const plan =
-      index === steps.length - 1 && !options.mutating && !options.keepUndeclared && !crossesIntoAdcp4(step)
-        ? planHashedStep({
-            toolName,
-            direction: 'request',
-            mutating: false,
-            payload: current,
-            authored: params,
-            authoredIn: options.fromVersion,
-            upper: step.upper,
-            lower: step.lower,
-          })
+      index === steps.length - 1 && decidesHashed && !crossesIntoAdcp4(step)
+        ? planHashedStep({ toolName, direction: 'request', mutating: false, forms, lower: step.lower })
         : undefined;
     if (plan) {
       const introducedIn = adcpMinorLine(step.upper) ?? step.upper;
       refusedFields.push(...plan.unsendable.map(part => ({ path: jsonPath(part.path), introducedIn })));
       const converted = plan.finish(convertStep(step, plan.payload, payload => payload));
       current = converted.data;
+      sentAsHashed = converted.sent;
       drifts.push(...converted.drifts);
       continue;
     }
     const sealed = sealForStep(toolName, 'request', current, step, 'down', drifts);
     current = sealed.restore(convertStep(step, sealed.payload, sealed.restore));
   }
+  if (keptLimits) drifts.push(...keptDrift(toolName, 'request', current, options, sentAsHashed));
   return { params: current as T, drifts, identityFields, refusedFields };
 }
 
@@ -622,16 +660,17 @@ export function convertResponseToRelease<T>(
     adapters: AdapterLookup;
     /** Whether the call changed seller state (`isMutatingTask`), so its answer must not become an error. */
     mutating: boolean;
-  }
+  } & ServingContext
 ): ServedResponse<T> {
   const drifts: VersionDrift[] = [];
-  let current: unknown = data;
-  let withheld: WithheldNotice[] = [];
-  let incomplete = false;
-  let unaccepted: PayloadPath[] = [];
+  let finished: FinishedStep | undefined;
+  let keptLimits = false;
   const singleAssetSlots = isAdcp4OrLater(options.fromVersion);
   const steps = translationSteps(options.fromVersion, options.toVersion);
+  let current: unknown = readForHashes(data, steps);
+  const forms: PayloadForm[] = [];
   for (const [index, step] of steps.entries()) {
+    forms.push({ release: step.upper, payload: current });
     // Only the last step reaches the caller, so its release decides what can be sent as it was hashed.
     const plan =
       index === steps.length - 1 && !crossesIntoAdcp4(step)
@@ -639,11 +678,10 @@ export function convertResponseToRelease<T>(
             toolName,
             direction: 'sync',
             mutating: options.mutating,
-            payload: current,
-            authored: data,
-            authoredIn: options.fromVersion,
-            upper: step.upper,
+            forms,
             lower: step.lower,
+            ...(options.failed && { failed: true }),
+            ...(options.servedReleases && { served: options.servedReleases }),
           })
         : undefined;
     if (plan) current = plan.payload;
@@ -660,14 +698,11 @@ export function convertResponseToRelease<T>(
     if (adapter?.keepUndeclared) keepFields(projected, current, adapter.keepUndeclared);
     current = sealed.restore(projected.value);
     if (plan) {
-      const finished = plan.finish(current);
+      finished = plan.finish(current);
       current = finished.data;
-      withheld = finished.withheld;
-      incomplete = finished.incomplete;
-      unaccepted = finished.unaccepted;
       drifts.push(...finished.drifts);
     }
-    if (projected.kept.length > 0) drifts.push(keptDrift(toolName, projected.kept, step));
+    if (projected.kept.length > 0) keptLimits = true;
     if (projected.renamed?.length) drifts.push(renamedDrift(toolName, projected.renamed, step.upper, step.lower));
     if (projected.dropped.length === 0) continue;
     drifts.push({
@@ -677,49 +712,46 @@ export function convertResponseToRelease<T>(
         `${adcpMinorLine(step.lower) ?? step.lower} cannot express: ${projected.dropped.map(d => d.path).join(', ')}.`,
     });
   }
-  const told =
-    withheld.length === 0
-      ? { data: current }
-      : tellCaller(toolName, current as Record<string, unknown>, withheld, { ...options, incomplete });
-  return { ...told, drifts, ...(unaccepted.length > 0 && { unaccepted }) } as ServedResponse<T>;
+  if (!finished) {
+    if (keptLimits) drifts.push(...keptDrift(toolName, 'sync', current, options, new Set()));
+    return { data: current as T, drifts };
+  }
+  const told = tellCaller(toolName, current as Record<string, unknown>, finished, options);
+  if (keptLimits && !told.refused) drifts.push(...keptDrift(toolName, 'sync', current, options, finished.sent));
+  const { unaccepted } = finished;
+  return { ...told, drifts, ...(unaccepted.length > 0 && !told.refused && { unaccepted }) } as ServedResponse<T>;
 }
-
-/** Reads whose answer holds many things, so that one of them can be left out. */
-const LISTS: ReadonlySet<string> = new Set([
-  'get_creative_delivery',
-  'get_media_buys',
-  'get_products',
-  'get_signals',
-  'list_content_standards',
-  'list_creative_formats',
-  'list_creatives',
-  'list_products',
-  'list_transformers',
-]);
 
 /**
  * Say what was left out of an answer, where the older release has room for it.
- * A list keeps the rest and names what is missing in `errors`, and so does an
- * answer with draft proposals. A read of one thing fails, as do drafts when
- * none is left. Any other call that changed something still reports its
- * success: its success shapes forbid `errors`, and 3.2 accepts only a fixed
- * list of warning codes, so the envelope's `message` says it.
+ * A read that holds more keeps the rest and names what is missing in `errors`,
+ * and so does an answer with draft proposals. A read of one thing fails, as do
+ * drafts when none is left. Any other call that changed something still
+ * reports its success: its success shapes forbid `errors`, and 3.2 accepts
+ * only a fixed list of warning codes, so the envelope's `message` says it. So
+ * it does for a read whose answer has no `errors`: a buyer could take the whole
+ * answer for a failure. The seller's own errors stay in every form.
  */
 function tellCaller(
   toolName: string,
   body: Record<string, unknown>,
-  withheld: WithheldNotice[],
-  options: { toVersion: string; mutating: boolean; incomplete: boolean }
+  { withheld, refusal, summary }: FinishedStep,
+  options: { toVersion: string; mutating: boolean; failed?: boolean }
 ): { data: unknown; refused?: WithheldNotice[] } {
-  if (options.incomplete || (!options.mutating && !LISTS.has(toolName)))
-    return { data: { errors: withheld }, refused: withheld };
-  const inErrors = !options.mutating || DRAFT_TOOLS.has(toolName);
-  if (inErrors && !forbidsBeside(toolName, 'sync', options.toVersion, body, 'errors')) {
-    return { data: { ...body, errors: [...(Array.isArray(body.errors) ? body.errors : []), ...withheld] } };
+  if (withheld.length === 0) return { data: body };
+  const own: unknown[] = Array.isArray(body.errors) ? body.errors : [];
+  if (options.failed) {
+    // What failed keeps its reason. An empty list of drafts would say something else.
+    const { proposals, ...rest } = body;
+    const kept = Array.isArray(proposals) && proposals.length === 0 ? rest : body;
+    return { data: { ...kept, errors: [...own, ...withheld] } };
   }
-  const told = [...(options.mutating ? ['The call succeeded.'] : []), ...withheld.map(notice => notice.message)].join(
-    ' '
-  );
+  if (refusal) return { data: { errors: [...refusal, ...own] }, refused: refusal };
+  const inErrors = !options.mutating || DRAFT_TOOLS.has(toolName);
+  if (inErrors && hasRoomFor(toolName, 'sync', options.toVersion, body, 'errors')) {
+    return { data: { ...body, errors: [...own, ...withheld] } };
+  }
+  const told = options.mutating ? `The call succeeded. ${summary}` : summary;
   const message = typeof body.message === 'string' && body.message ? `${body.message} ${told}` : told;
   return { data: { ...body, message } };
 }

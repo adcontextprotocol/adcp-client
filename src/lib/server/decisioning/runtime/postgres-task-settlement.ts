@@ -591,7 +591,7 @@ export function createPostgresTaskSettlementCoordinator(
     // fingerprint covers the source result rather than its conversion.
     let webhookResult = result;
     // Set when the caller's release has no form for a completed result.
-    let refused: string | undefined;
+    let refused: ReturnType<typeof projectBoundTaskResultForRelease>['refused'];
     let webhookResultError: unknown;
     if (resultAdcpVersion !== undefined && clonedPush.servedAdcpVersion !== undefined) {
       try {
@@ -599,7 +599,8 @@ export function createPostgresTaskSettlementCoordinator(
           observed.tool,
           result,
           resultAdcpVersion,
-          clonedPush.servedAdcpVersion
+          clonedPush.servedAdcpVersion,
+          { status: clonedTerminal.status }
         ));
       } catch (cause) {
         webhookResultError = cause;
@@ -644,7 +645,7 @@ export function createPostgresTaskSettlementCoordinator(
       ...(clonedPush.token !== undefined && { token: clonedPush.token }),
       ...(clonedTerminal.status === 'failed' && { message: error!.message }),
       ...(clonedTerminal.status === 'rejected' && reason !== undefined && { message: reason }),
-      ...(refused !== undefined && { message: refused }),
+      ...(refused !== undefined && { message: refused.message }),
     };
     let prepared: PreparedWebhookDeliverySnapshot;
     try {

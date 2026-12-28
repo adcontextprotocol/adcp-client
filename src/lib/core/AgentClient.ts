@@ -169,13 +169,14 @@ import type {
 import type { MutatingRequestInput } from '../utils/idempotency';
 import type { MediaBuyLifecycleCoordinator, MediaBuyLifecycleCoordinatorOptions } from '../media-buy/compatibility';
 import { buildRefineProposalsRequest } from '../negotiation/buyer';
-import { assertRefineProposalsResponse } from '../negotiation/verification';
+import { ProposalResponseVerificationError, verifyRefineProposalsResponse } from '../negotiation/verification';
 import { applicableRefinementServedVersion } from '../negotiation/version';
 import { toReleasePrecisionVersion } from '../version';
 import type {
   ProposalRefinementCapabilities,
   RefineProposalsInput,
   RefineProposalsResponse,
+  ProposalNewerTerms,
 } from '../negotiation/types';
 import type { V1Product } from '../v2/projection/types';
 import type { LegacyFormatConverter } from '../v2/projection/v1-to-v2';
@@ -506,6 +507,29 @@ const NON_TERMINAL_STATES: ReadonlySet<string> = new Set([
   'auth-required',
   'deferred',
 ]);
+
+/**
+ * Tell the caller, in the log that lists what a version conversion did, that
+ * finalized terms use something the negotiated release does not define.
+ */
+function newerTermsLog(
+  terms: ProposalNewerTerms[] | undefined,
+  logs: unknown[] | undefined
+): { debug_logs?: unknown[] } {
+  if (!terms) return {};
+  const entries = terms.map(({ path, proposal_id, readableIn }) => ({
+    type: 'version_newer_terms_received',
+    message:
+      `refine_proposals: ${path} (${proposal_id}) is what the seller committed to and its digest verifies, but it ` +
+      `uses something the negotiated AdCP release does not define. AdCP ${readableIn} is needed to read it.`,
+    taskName: 'refine_proposals',
+    path,
+    proposal_id,
+    readableIn,
+    timestamp: new Date().toISOString(),
+  }));
+  return { debug_logs: [...(logs ?? []), ...entries] };
+}
 
 /**
  * Per-agent client that maintains conversation context across calls.
@@ -1259,7 +1283,7 @@ export class AgentClient {
     if (result.success && result.status === 'completed') {
       const data = stripRefineProposalsSdkAnnotations(result.data);
       const cachedServedVersion = this.client.getCachedServedAdcpVersion(taskOptions);
-      assertRefineProposalsResponse(request, data, {
+      const verified = verifyRefineProposalsResponse(request, data, {
         adcpVersion: this.client.getAdcpVersion(),
         // Task metadata repeats the response echo. Independently discovered
         // actual served evidence must constrain that seller-controlled value.
@@ -1270,7 +1294,8 @@ export class AgentClient {
             toReleasePrecisionVersion(this.client.getWireAdcpVersion())
           ) ?? result.metadata.adcpVersion,
       });
-      return { ...result, data };
+      if (!verified.ok) throw new ProposalResponseVerificationError(verified.issues);
+      return { ...result, data, ...newerTermsLog(verified.newerTerms, result.debug_logs) };
     }
     return result;
   }

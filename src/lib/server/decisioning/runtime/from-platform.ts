@@ -139,7 +139,7 @@ import { resolveCredentialPolicyForTool, scanArgsForCredentials, type Credential
 import { validatePlatform, PlatformConfigError } from './validate-platform';
 import { validateSpecialismRequiredTools, formatSpecialismIssue } from '../validate-specialisms';
 import type { AdcpLogger } from '../../create-adcp-server';
-import { projectTaskResultForRelease } from './task-result-release';
+import { noteStoredTaskResult, projectTaskResultForRelease } from './task-result-release';
 import {
   _armTaskHandoffPreflight,
   buildExternalHandoffContext,
@@ -4858,10 +4858,13 @@ function buildTasksGetTool<P extends DecisioningPlatform<any, any>>(
           ...(Object.keys(details).length > 0 && { details }),
         };
       }
-      return {
-        content: [{ type: 'text' as const, text: `Task ${record.taskId} status: ${record.status}` }],
-        structuredContent: payload,
-      };
+      return noteStoredTaskResult(
+        {
+          content: [{ type: 'text' as const, text: `Task ${record.taskId} status: ${record.status}` }],
+          structuredContent: payload,
+        },
+        record.result
+      );
     },
   };
 }
@@ -6106,21 +6109,21 @@ function buildTaskWebhookPayload(
   // rejected it is the terminal artifact; for failed it carries
   // `errors: AdcpStructuredError[]` alongside the empty success shape.
   if ((status === 'completed' || status === 'rejected') && artifact.result !== undefined) {
-    const { data, refused } = resultForServedRelease(opts, artifact.result);
+    const { data, refused } = resultForServedRelease(opts, artifact.result, status);
     if (refused === undefined) {
       payload.result = webhookResultForRelease(opts, data, status);
     } else {
       // The task finished, but this buyer's release has no form for what it made.
       payload.status = 'failed';
       payload.result = data;
-      payload.message = refused;
+      payload.message = refused.message;
     }
   }
-  if (status === 'rejected' && artifact.message !== undefined && payload.message === undefined) {
+  if (status === 'rejected' && artifact.message !== undefined) {
     payload.message = artifact.message;
   }
   if (status === 'failed' && artifact.error !== undefined) {
-    payload.result = resultForServedRelease(opts, artifact.result ?? { errors: [artifact.error] }).data;
+    payload.result = resultForServedRelease(opts, artifact.result ?? { errors: [artifact.error] }, status).data;
     payload.message = artifact.error.message;
   }
   return payload;
@@ -6132,17 +6135,23 @@ function buildTaskWebhookPayload(
  * external push settlement converts its result with the same `projectTaskResultForRelease`. The
  * stored result is never mutated.
  */
-function resultForServedRelease(opts: DispatchHitlOpts, result: unknown): { data: unknown; refused?: string } {
+function resultForServedRelease(
+  opts: DispatchHitlOpts,
+  result: unknown,
+  status: TaskStatus
+): Pick<ReturnType<typeof projectTaskResultForRelease>, 'data' | 'refused'> {
   const served = opts.servedAdcpVersion;
   if (served === undefined || opts.serverAdcpVersion === undefined) return { data: result };
-  const { data, drifts, refused } = projectTaskResultForRelease(opts.tool, result, {
-    fromVersion: opts.serverAdcpVersion,
-    toVersion: served,
-  });
+  const { data, drifts, refused } = projectTaskResultForRelease(
+    opts.tool,
+    result,
+    { fromVersion: opts.serverAdcpVersion, toVersion: served },
+    { status }
+  );
   if (drifts.length > 0) {
     opts.logger.info(`Converted ${opts.tool} task webhook result down to AdCP ${served}`, { tool: opts.tool, drifts });
   }
-  return { data, ...(refused !== undefined && { refused }) };
+  return { data, ...(refused && { refused }) };
 }
 
 const WEBHOOK_MEDIA_BUY_RESULT_TOOLS = new Set(['create_media_buy', 'update_media_buy', 'cancel_media_buy']);
