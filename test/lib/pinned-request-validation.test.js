@@ -235,39 +235,104 @@ describe('a request the release of the client forbids', () => {
   }
 });
 
-describe('a request only the release of the client allows is sent with a warning', () => {
-  /** The warnings about a request while `run` runs. */
-  async function warnings(t, run) {
+describe('a warning about values that no schema has checked', () => {
+  /** What a client pinned to `pin` logs about its requests while it sends each of `requests`. */
+  async function warnings(t, pin, requests) {
+    const { client, sent } = await buyer(t, pin ?? '3.3', pin);
     const warn = t.mock.method(console, 'warn', () => {});
-    await run();
-    return warn.mock.calls.map(call => call.arguments.join(' ')).filter(it => it.includes('is not refused'));
+    for (const [tool, request] of requests) await client.executeTask(tool, structuredClone(request));
+    warn.mock.restore();
+    assert.deepEqual(
+      sent.map(asWritten),
+      requests.map(([, request]) => request),
+      'every request is sent as written'
+    );
+    return warn.mock.calls.map(call => call.arguments.join(' ')).filter(it => /^\[AdCP\] \w+: /.test(it));
+  }
+  /** The fields a warning names. */
+  const named = warning => /AdCP \S+ (?:does|may) not define (.+), so the request/.exec(warning)?.[1].split(', ');
+
+  const scalarMappings = [
+    { catalog_field: 'price', value: 'x' },
+    { feed_field: 'cost', catalog_field: 'cost', default: 3 },
+  ];
+  const mapped = mediaBuy({ catalogs: [{ type: 'product', feed_field_mappings: scalarMappings }] });
+
+  for (const pin of ['3.0', '3.1', '3.2', '3.3', undefined]) {
+    const forms = { ...OLDER_FORMS, 'create_media_buy: scalar feed mappings': ['create_media_buy', mapped] };
+    if (!['3.0', '3.1'].includes(pin)) {
+      forms['get_products: demographic targeting as a flag'] = ['get_products', DEMOGRAPHIC_OVERLAY];
+    }
+    for (const [name, form] of Object.entries(forms)) {
+      test(`is not given for ${name}, ${pin ? `pinned to ${pin}` : 'no release named'}`, async t => {
+        assert.deepEqual(await warnings(t, pin, [form]), []);
+      });
+    }
   }
 
-  test('names the fields and not their values', async t => {
+  test('names the fields that release does not define, not their values, each time', async t => {
     const request = { ...mediaBuy({ min_spend_target: 'SECRET-1' }), daily_budget_cap: 'SECRET-2' };
     for (const pin of ['3.0', '3.1']) {
-      const { client, sent } = await buyer(t, pin, pin);
-      const found = await warnings(t, () => client.executeTask('create_media_buy', structuredClone(request)));
-      assert.equal(sent.length, 1, pin);
-      assert.equal(sent[0].daily_budget_cap, 'SECRET-2');
-      assert.equal(found.length, 1, found.join('\n'));
-      assert.match(
-        found[0],
-        new RegExp(`create_media_buy: the published AdCP ${pin.replace('.', '\\.')}[^,]* accepts`)
-      );
-      assert.match(found[0], /refuses (?=.*\/daily_budget_cap)(?=.*\/packages\/0\/min_spend_target)/);
-      assert.doesNotMatch(found[0], /SECRET/);
+      const found = await warnings(t, pin, [
+        ['create_media_buy', request],
+        ['create_media_buy', request],
+      ]);
+      assert.equal(found.length, 2, found.join('\n'));
+      for (const warning of found) {
+        assert.ok(warning.startsWith(`[AdCP] create_media_buy: AdCP ${pin} does not define `), warning);
+        assert.deepEqual(named(warning).sort(), ['/daily_budget_cap', '/packages/0/min_spend_target']);
+        assert.doesNotMatch(warning, /SECRET/);
+      }
     }
   });
 
-  test('not when both releases accept the request, or when it is refused', async t => {
+  test('covers nested fields', async t => {
+    const brand = { domain: 'acme.example', brand_kit_override: { fonts: { primary: 7 } } };
+    const request = { buying_mode: 'brief', brief: 'shoes', brand };
+    const found = await warnings(t, '3.3', [['get_products', request]]);
+    assert.deepEqual(found.map(named), [['/brand/brand_kit_override/fonts/primary']]);
+  });
+
+  test('leaves out the older forms in the same request', async t => {
+    const status = { account, status_filter: 'active', predecessor_media_buy_id: 7 };
+    const mapping = { ...mapped, daily_budget_cap: -1 };
+    assert.deepEqual((await warnings(t, '3.2', [['get_media_buys', status]])).map(named), [
+      ['/predecessor_media_buy_id'],
+    ]);
+    assert.deepEqual((await warnings(t, '3.1', [['create_media_buy', mapping]])).map(named), [['/daily_budget_cap']]);
+  });
+
+  // An optimization goal is one of several variants. The generated schema says
+  // what each of them objects to, not which one the caller meant.
+  test('comes once for each task and set of fields when a union hides the cause', async t => {
+    const goal = { kind: 'metric', metric: 'clicks', standard: 'SECRET', priority: 1 };
+    const request = mediaBuy({ optimization_goals: [goal] });
+    const twoGoals = mediaBuy({ optimization_goals: [goal, { ...goal, priority: 2 }] });
+    const found = await warnings(t, '3.1', [
+      ['create_media_buy', request],
+      ['create_media_buy', twoGoals],
+      ['create_media_buy', { ...request, daily_budget_cap: -1 }],
+    ]);
+    const standard = '/packages/0/optimization_goals/0/standard';
+    assert.match(found[0], /AdCP 3\.1 may not define/);
+    assert.deepEqual(
+      found.map(it => named(it).sort()),
+      [[standard], ['/daily_budget_cap', standard]]
+    );
+    assert.doesNotMatch(found.join(), /SECRET/);
+    // Another client starts afresh.
+    assert.equal((await warnings(t, '3.1', [['create_media_buy', request]])).length, 1);
+  });
+
+  test('is not given for a refused request', async t => {
     const { client, sent } = await buyer(t, '3.3', '3.3');
-    const found = await warnings(t, async () => {
-      await client.getMediaBuys({ account, status_filter: ['active'] });
-      await assert.rejects(client.getMediaBuys({ account, status_filter: 'sleeping' }));
-    });
-    assert.equal(sent.length, 1);
-    assert.deepEqual(found, []);
+    const warn = t.mock.method(console, 'warn', () => {});
+    await assert.rejects(client.getMediaBuys({ account, status_filter: 'sleeping' }));
+    assert.equal(sent.length, 0);
+    assert.deepEqual(
+      warn.mock.calls.map(call => call.arguments.join(' ')).filter(it => /get_media_buys/.test(it)),
+      []
+    );
   });
 });
 
