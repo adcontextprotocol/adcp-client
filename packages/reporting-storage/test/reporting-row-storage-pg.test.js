@@ -78,6 +78,7 @@ describe('PostgresReportingLedgerStore row storage', { skip: !DATABASE_URL && 'P
     await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
     pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
     await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await pool.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
     store = new ledger.PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true, rowStorage: true });
     await store.readyRowStorage();

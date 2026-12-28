@@ -161,7 +161,7 @@ describe('idempotency: disabled — MCP wire roundtrip', () => {
   it('rejects malformed idempotency_key over real HTTP — schema layer (strict validation)', async () => {
     // With strict request validation (the dev/test default), the AJV
     // pattern check on the spec's `^[A-Za-z0-9_.:-]{16,255}$` fires first
-    // and returns VALIDATION_ERROR. The schema-filter only drops
+    // and returns INVALID_REQUEST. The schema-filter only drops
     // `keyword === 'required', pointer === '/idempotency_key'`, so a
     // pattern failure passes through correctly.
     const calls = [];
@@ -178,7 +178,7 @@ describe('idempotency: disabled — MCP wire roundtrip', () => {
         arguments: { ...basePayload, idempotency_key: 'too short' },
       });
       const body = result.structuredContent;
-      assert.equal(body.adcp_error?.code, 'VALIDATION_ERROR');
+      assert.equal(body.adcp_error?.code, 'INVALID_REQUEST');
       const issues = body.adcp_error?.issues ?? body.adcp_error?.details?.issues ?? [];
       assert.ok(
         issues.some(i => i.pointer === '/idempotency_key' && i.keyword === 'pattern'),

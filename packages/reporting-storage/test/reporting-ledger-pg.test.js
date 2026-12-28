@@ -10,6 +10,7 @@ const {
 } = require('./helpers/reporting-row-storage-mode.js');
 const { createHash } = require('node:crypto');
 const { after, before, describe, test } = require('node:test');
+const { gunzipSync } = require('node:zlib');
 
 const DATABASE_URL = process.env.REPORTING_LEDGER_PG_URL;
 
@@ -138,6 +139,13 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     await pool.query(reportingLedgerMigrationForTest(ledger));
     store = newReportingLedgerStoreForTest(ledger, pool, { acknowledgeIsolatedDatabase: true });
   });
+
+  const newStoreWithoutHeldSnapshots = () =>
+    newReportingLedgerStoreForTest(
+      require('./helpers/ledger.js'),
+      { query: (...args) => pool.query(...args), connect: () => pool.connect() },
+      { acknowledgeIsolatedDatabase: true }
+    );
 
   after(async () => {
     if (pool) await pool.end();
@@ -302,31 +310,30 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
     const snapshot = await store.createSnapshot(query);
     const expandedBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
     assert.ok(expandedBytes > 8 * 1024 * 1024, 'the expanded snapshot reproduces the former hard failure');
-    const stored = await pool.query(
-      `SELECT byte_count,
-              data->>'storageFormat' AS storage_format,
-              jsonb_array_length(data->'obligationTemplates') AS template_count
-         FROM adcp_reporting_snapshots WHERE snapshot_id = $1`,
-      [snapshot.snapshotId]
-    );
-    const compactBytes = Number(stored.rows[0].byte_count);
-    const estimatedObligationCapacity = Math.floor((periodCount * 8 * 1024 * 1024) / compactBytes);
-    t.diagnostic(
-      `300-obligation compact snapshot: ${compactBytes} bytes; expanded: ${expandedBytes} bytes; ` +
-        `conservative 8 MiB capacity: ${estimatedObligationCapacity} obligations`
-    );
-    assert.equal(stored.rows[0].storage_format, 'reporting-ledger-obligation-templates-v1');
-    assert.equal(stored.rows[0].template_count, 2);
-    assert.ok(compactBytes < 4 * 1024 * 1024, 'the 8784-shaped snapshot keeps at least 4 MiB headroom');
+    const stored = await pool.query(`SELECT byte_count, data FROM adcp_reporting_snapshots WHERE snapshot_id = $1`, [
+      snapshot.snapshotId,
+    ]);
+    const compact = JSON.parse(gunzipSync(Buffer.from(stored.rows[0].data.payload, 'base64')).toString('utf8'));
+    const storedBytes = Number(stored.rows[0].byte_count);
+    t.diagnostic(`300-obligation snapshot: ${storedBytes} stored bytes; expanded: ${expandedBytes} bytes`);
+    assert.equal(stored.rows[0].data.storageFormat, 'reporting-ledger-gzip-base64-v1');
+    assert.equal(compact.storageFormat, 'reporting-ledger-obligation-templates-v1');
+    assert.equal(compact.obligationTemplates.length, 2);
+    assert.ok(storedBytes < 4 * 1024 * 1024, 'the 8784-shaped snapshot keeps at least 4 MiB headroom');
 
-    const fixedStore = new Proxy(store, {
-      get(target, property) {
-        if (property === 'createSnapshot') return async () => snapshot;
-        const value = target[property];
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-    const handler = ledger.createReportingStatusHandler(fixedStore);
+    const handlerReadingStoredRow = () => {
+      const otherProcess = newStoreWithoutHeldSnapshots();
+      return ledger.createReportingStatusHandler(
+        new Proxy(otherProcess, {
+          get(target, property) {
+            if (property === 'createSnapshot') return async () => snapshot;
+            const value = target[property];
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        })
+      );
+    };
+    let handler = handlerReadingStoredRow();
     const statusRequest = {
       account: configuration.account,
       view: 'periods',
@@ -345,6 +352,7 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
         WHERE snapshot_id = $1`,
       [snapshot.snapshotId, JSON.stringify(snapshot), expandedBytes]
     );
+    handler = handlerReadingStoredRow();
     const legacyPage = await handler(statusRequest, context);
     const legacyCursorPage = await handler(
       { ...statusRequest, pagination: { max_results: 10, cursor: legacyPage.pagination.cursor } },
@@ -362,7 +370,7 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       storageFormat: 'reporting-ledger-obligation-templates-v1',
       snapshot: snapshotMetadata,
       obligationTemplates: [{ frozenScope: 'x'.repeat(1024 * 1024) }],
-      obligations: Array.from({ length: 129 }, () => ({ templateIndex: 0, fields: {} })),
+      obligations: Array.from({ length: 257 }, () => ({ templateIndex: 0, fields: {} })),
     };
     const storedJson = JSON.stringify(compact);
     assert.ok(Buffer.byteLength(storedJson, 'utf8') < 8 * 1024 * 1024);
@@ -373,7 +381,7 @@ describe('PostgresReportingLedgerStore', { skip: !DATABASE_URL && 'PostgreSQL UR
       [snapshot.snapshotId, storedJson, Buffer.byteLength(storedJson, 'utf8')]
     );
     await assert.rejects(
-      () => store.readSnapshotPage(snapshot.snapshotId, accountId, undefined, 1),
+      () => newStoreWithoutHeldSnapshots().readSnapshotPage(snapshot.snapshotId, accountId, undefined, 1),
       error => error.name === 'ReportingLedgerSnapshotUnavailableError'
     );
   });

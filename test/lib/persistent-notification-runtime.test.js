@@ -1350,14 +1350,18 @@ if (process.env.DATABASE_URL) {
   });
 
   test('PostgreSQL runtimes preserve subscription, proof, CAS, and delivery state across replicas', async () => {
-    const firstFetch = scriptedFetch([503]);
+    const firstFetch = scriptedFetch([]);
     const key = signerKey();
+    let authorizationAvailable = false;
     const common = {
       db: pool,
       publisherScope: `notification-test-${suffix}`,
       subscriptions: { tableName: subscriptionTable },
       proofAdapter: { prove: async () => ({ proved: true }) },
-      authorizeDelivery: async () => ({ authorized: true }),
+      authorizeDelivery: async () => {
+        if (!authorizationAvailable) throw new Error('authorization temporarily unavailable');
+        return { authorized: true };
+      },
       validateDestination: async () => ({ allowed: true }),
     };
     const first = createPostgresPersistentNotificationRuntime({
@@ -1390,7 +1394,14 @@ if (process.env.DATABASE_URL) {
       payload: { repair: '/capabilities' },
     });
     assert.equal(initialDelivery.deliveries[0].result.delivered, false);
+    assert.equal(initialDelivery.deliveries[0].result.terminal, false);
+    assert.deepEqual(initialDelivery.deliveries[0].result.suppression, {
+      reason: 'authorization_error',
+      retryable: true,
+    });
+    assert.equal(firstFetch.calls.length, 0);
 
+    authorizationAvailable = true;
     const recoveredFetch = scriptedFetch([204]);
     const second = createPostgresPersistentNotificationRuntime({
       ...common,
@@ -1413,7 +1424,7 @@ if (process.env.DATABASE_URL) {
     const recovery = await second.recoverOnce({ ownerToken: `worker-${suffix}`, leaseMs: 5_000 });
     assert.deepEqual(recovery, { claimed: 1, settled: 1, released: 0 });
     assert.equal(recoveredFetch.calls.length, 1);
-    assert.equal(recoveredFetch.calls[0].body.idempotency_key, firstFetch.calls[0].body.idempotency_key);
+    assert.equal(recoveredFetch.calls[0].body.idempotency_key, initialDelivery.deliveries[0].result.idempotency_key);
     assert.equal(recoveredFetch.calls[0].body.notification_id, 'notification-pg-restart');
 
     const replacementA = { ...config, url: 'https://receiver-a.example/events' };

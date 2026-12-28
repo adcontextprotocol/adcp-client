@@ -10,6 +10,7 @@ import type {
   ReportingPendingConsumerStatusKey,
   ReportingPendingConsumerStatusStore,
   ReportingPersistenceLeaseFenceV1,
+  ReportingRevisionReadRotationV1,
 } from './reconciliation';
 
 const DEFAULT_PREFIX = 'adcp_reporting_consumer';
@@ -55,6 +56,9 @@ export interface ReportingChangesCheckpointV1 {
 
 export interface ReportingRevisionReadStateV1 {
   revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
+  pendingStatusCursor?: string;
   retryRevisionId?: string;
   ledgerWalk?: ReportingLedgerWalkCheckpointV1;
 }
@@ -92,6 +96,7 @@ export interface ReportingConsumerWorkLeaseStoreV1 {
     key: ReportingChangesCheckpointKeyV1;
     ownerToken: string;
     leaseMilliseconds: number;
+    accountGenerationToken?: string;
   }): Promise<ReportingConsumerWorkLeaseV1 | null>;
   renew(lease: ReportingConsumerWorkLeaseV1, leaseMilliseconds: number): Promise<ReportingConsumerWorkLeaseV1 | null>;
   release(lease: ReportingConsumerWorkLeaseV1): Promise<boolean>;
@@ -300,6 +305,32 @@ export function createPostgresReportingConsumerRuntimeV1(
         [namespace, keySha]
       );
       return result.rows[0] ? structuredClone(result.rows[0].value) : undefined;
+    },
+    async findPending(keys, after, limit) {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 128)
+        throw new TypeError('pending status limit is invalid');
+      if (after !== undefined && !/^[a-f0-9]{64}$/.test(after)) throw new TypeError('pending status cursor is invalid');
+      const keysByHash = new Map(keys.map(key => [pendingStatusKey(key), key]));
+      if (keysByHash.size === 0) return { entries: [], ...(after ? { cursor: after } : {}) };
+      const result = await query<{ key_sha256: string; value: ReportingPendingConsumerStatus }>(
+        'find pending consumer statuses',
+        `SELECT key_sha256, value FROM ${statuses}
+          WHERE namespace = $1 AND key_sha256 = ANY($2::text[])
+          ORDER BY CASE WHEN $3::text IS NULL OR key_sha256 > $3 THEN 0 ELSE 1 END, key_sha256
+          LIMIT $4`,
+        [namespace, [...keysByHash.keys()], after ?? null, limit]
+      );
+      return {
+        entries: result.rows.map(row => ({
+          key: keysByHash.get(row.key_sha256)!,
+          pending: structuredClone(row.value),
+        })),
+        ...(result.rows.length
+          ? { cursor: result.rows[result.rows.length - 1]!.key_sha256 }
+          : after
+            ? { cursor: after }
+            : {}),
+      };
     },
     async put(key, pending, lease) {
       const keySha = pendingStatusKey(key);
@@ -768,6 +799,23 @@ function revisionReadState(value: ReportingRevisionReadStateV1): ReportingRevisi
   const state = jsonObject(value, 'revision read state', MAX_LEDGER_WALK_STATE_BYTES);
   if (state.revisionReadAfter !== undefined) {
     assertBoundedString(state.revisionReadAfter, 'revisionReadAfter', 512);
+  }
+  if (state.revisionReadNewest !== undefined) {
+    assertBoundedString(state.revisionReadNewest, 'revisionReadNewest', 512);
+  }
+  if (state.revisionReadRotation !== undefined) {
+    const { phase, unreadableAfter, integrityAfter } = state.revisionReadRotation;
+    if (!Number.isSafeInteger(phase) || phase < 0) {
+      throw new TypeError('revisionReadRotation.phase is invalid');
+    }
+    for (const position of [unreadableAfter, integrityAfter]) {
+      if (position === undefined) continue;
+      assertBoundedString(position.periodEnd, 'revisionReadRotation.periodEnd', 64);
+      assertBoundedString(position.reportingRevisionId, 'revisionReadRotation.reportingRevisionId', 512);
+    }
+  }
+  if (state.pendingStatusCursor !== undefined && !/^[a-f0-9]{64}$/.test(state.pendingStatusCursor)) {
+    throw new TypeError('pendingStatusCursor is invalid');
   }
   if (state.retryRevisionId !== undefined) {
     assertBoundedString(state.retryRevisionId, 'retryRevisionId', 512);

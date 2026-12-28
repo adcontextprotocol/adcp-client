@@ -31,6 +31,7 @@ const TRACK_SKIP_REASON_LABELS: Readonly<Record<string, string>> = {
   missing_tool: 'the agent does not advertise the required tools',
   missing_test_controller: 'the agent does not expose comply_test_controller',
   controller_seeding_failed: 'pre-flight controller seeding failed',
+  needs_credentials: 'the agent refused calls made without credentials',
   requirement_unmet: 'a runtime requirement is not available on this run',
   prerequisite_failed: 'a prerequisite step did not pass',
   unsatisfied_contract: 'the test-kit contract is out of scope',

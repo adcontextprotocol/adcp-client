@@ -152,6 +152,7 @@ export interface ReportingLedgerConfigurationV1 {
   historyStart?: string;
   /** Frozen ordinal for historyStart, including ordinals before the schedule anchor. */
   historyStartOrdinal?: number;
+  planningEnd?: string;
   supersededAt?: string;
   semanticFingerprint: string;
   /**
@@ -1024,6 +1025,82 @@ export class ReportingConfigurationImmutableError extends Error {
   }
 }
 
+export class ReportingConfigurationGenerationChangedError extends Error {
+  readonly code = 'REPORTING_CONFIGURATION_GENERATION_CHANGED' as const;
+  readonly accountId: string;
+  readonly configurationId: string;
+  constructor(details: { accountId: string; configurationId: string }) {
+    super('Reporting configuration generation changed');
+    this.name = 'ReportingConfigurationGenerationChangedError';
+    this.accountId = details.accountId;
+    this.configurationId = details.configurationId;
+  }
+}
+
+export class ReportingConfigurationPlanningEndConflictError extends Error {
+  readonly code = 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT' as const;
+  readonly accountId: string;
+  readonly configurationId: string;
+  constructor(details: { accountId: string; configurationId: string }) {
+    super('Reporting configuration planning end conflicts with stored lifecycle metadata');
+    this.name = 'ReportingConfigurationPlanningEndConflictError';
+    this.accountId = details.accountId;
+    this.configurationId = details.configurationId;
+  }
+}
+
+export class ReportingLedgerPlanningEndedError extends Error {
+  constructor() {
+    super('Reporting obligation cannot be newly planned for this configuration');
+    this.name = 'ReportingLedgerPlanningEndedError';
+  }
+}
+
+export interface ReportingConfigurationPlanningEndResultV1 {
+  outcome: 'recorded' | 'unchanged';
+  configuration: ReportingLedgerConfigurationV1;
+}
+
+export interface ReportingConfigurationPlanningEndAmendmentV1 {
+  account_id: string;
+  configurationId: string;
+  expectedFamilyConfigurationId: string;
+  expectedPlanningEnd: string | null;
+  planningEnd: string;
+}
+
+export interface ReportingConfigurationPlanningProjectionFamilyV1 {
+  deliveryConfigId: string;
+  expectedConfigurationId?: string;
+  expectedPlanningEnd?: string | null;
+}
+
+export interface ReportingConfigurationPlanningProjectionV1 {
+  account_id: string;
+  projectionId: string;
+  families: readonly ReportingConfigurationPlanningProjectionFamilyV1[];
+}
+
+export interface ReportingConfigurationPlanningProjectionAuthorizationV1 {
+  account_id: string;
+  projectionId: string;
+  fenceRevision: string;
+}
+
+export class ReportingConfigurationPlanningProjectionConflictError extends Error {
+  readonly code = 'REPORTING_CONFIGURATION_PLANNING_PROJECTION_CONFLICT' as const;
+  readonly accountId: string;
+  readonly deliveryConfigId: string;
+  readonly projectionId: string;
+  constructor(details: { accountId: string; deliveryConfigId: string; projectionId: string }) {
+    super('Reporting configuration planning projection conflicts with stored lifecycle metadata');
+    this.name = 'ReportingConfigurationPlanningProjectionConflictError';
+    this.accountId = details.accountId;
+    this.deliveryConfigId = details.deliveryConfigId;
+    this.projectionId = details.projectionId;
+  }
+}
+
 /** Whether an error is a {@link ReportingConfigurationImmutableError}, including one from another SDK copy. */
 export function isReportingConfigurationImmutableError(error: unknown): error is ReportingConfigurationImmutableError {
   return (
@@ -1039,6 +1116,27 @@ export class ReportingLedgerSnapshotUnavailableError extends Error {
     super('Reporting ledger snapshot is unavailable');
     this.name = 'ReportingLedgerSnapshotUnavailableError';
   }
+}
+
+export const REPORTING_LEDGER_CAPACITY_ERROR_CODE = 'REPORTING_LEDGER_CAPACITY_EXCEEDED' as const;
+
+export class ReportingLedgerCapacityError extends Error {
+  readonly code = REPORTING_LEDGER_CAPACITY_ERROR_CODE;
+  readonly snapshotTooLarge: boolean;
+
+  constructor(message: string, options: { snapshotTooLarge?: boolean } = {}) {
+    super(message);
+    this.name = 'ReportingLedgerCapacityError';
+    this.snapshotTooLarge = options.snapshotTooLarge ?? false;
+  }
+}
+
+export function isReportingLedgerCapacityError(error: unknown): error is ReportingLedgerCapacityError {
+  return (
+    error instanceof Error &&
+    error.name === 'ReportingLedgerCapacityError' &&
+    (error as { code?: unknown }).code === REPORTING_LEDGER_CAPACITY_ERROR_CODE
+  );
 }
 
 export class ReportingConsumerStatusConflictError extends Error {
@@ -1063,10 +1161,12 @@ export function isReportingLedgerErrorNamed(
   error: unknown,
   name:
     | 'ReportingLedgerSnapshotUnavailableError'
+    | 'ReportingLedgerSnapshotBusyError'
     | 'ReportingConsumerStatusConflictError'
     | 'ReportingLedgerIssueIntegrityError'
     | 'ReportingLedgerLeaseLostError'
     | 'ReportingLedgerPeriodRetiredError'
+    | 'ReportingLedgerPlanningEndedError'
     | 'ReportingLedgerContinuityError'
 ): boolean {
   return error instanceof Error && error.name === name;
@@ -1142,6 +1242,11 @@ export interface ReportingLedgerStore {
     historyStart: string;
     historyStartOrdinal: number;
   }): Promise<ReportingLedgerConfigurationV1>;
+  endConfigurationPlanning?(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): Promise<ReportingConfigurationPlanningEndResultV1>;
   /**
    * Merge owed-set progress into a subscription generation's mutable `owedSet`, under the same
    * account fence as generation writes, and return the stored generation. Refuse an unknown
@@ -1340,13 +1445,17 @@ export interface ReportingLedgerStore {
   refreshObligatedConsumerRosterVersions?(input: { account_id?: string; limit: number }): Promise<number>;
   listTransitions(reporting_obligation_id: string): Promise<ReportingLedgerStatusTransitionV1[]>;
   listPendingTransitions(input?: { account_id?: string; limit?: number }): Promise<ReportingLedgerStatusTransitionV1[]>;
-  createSnapshot(query: ReportingLedgerSnapshotQueryV1): Promise<ReportingLedgerSnapshotV1>;
+  createSnapshot(
+    query: ReportingLedgerSnapshotQueryV1,
+    options?: { signal?: AbortSignal }
+  ): Promise<ReportingLedgerSnapshotV1>;
   /** Throw ReportingLedgerSnapshotUnavailableError for unknown, expired, or mismatched cursors and snapshots. */
   readSnapshotPage(
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1>;
 }
 
@@ -1406,7 +1515,8 @@ export interface ReportingConsumerStatusLedgerStore {
     snapshotId: string,
     account_id: string,
     cursor: string | undefined,
-    limit: number
+    limit: number,
+    options?: { signal?: AbortSignal }
   ): Promise<ReportingLedgerPageV1>;
   getConsumerStatusBatchReplay(
     input: ReportingConsumerStatusReplayInputV1
@@ -1436,6 +1546,7 @@ export type ReportingSubscriptionConfigurationInputV1 = Omit<
   | 'calendarRules'
   | 'historyStart'
   | 'historyStartOrdinal'
+  | 'planningEnd'
   | 'owedSet'
   | 'constituents'
   | 'mediaBuyIds'
@@ -1500,6 +1611,7 @@ export interface ReportingProducerV1 {
       | 'calendarRules'
       | 'historyStart'
       | 'historyStartOrdinal'
+      | 'planningEnd'
       | 'subscription'
       | 'owedSet'
     >,
@@ -1510,6 +1622,11 @@ export interface ReportingProducerV1 {
     configurationId: string;
     historyStart: string;
   }): Promise<ReportingLedgerConfigurationV1>;
+  endConfigurationPlanning(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): Promise<ReportingConfigurationPlanningEndResultV1>;
   planObligations(
     now?: string,
     options?: {

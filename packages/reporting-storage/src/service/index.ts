@@ -50,9 +50,13 @@ import {
 import type { ReportingDeliveryCapabilities } from '@adcp/sdk/types';
 import {
   REPORTING_ISSUE_EVENTS_MIGRATION,
+  REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
+  REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
   REPORTING_LEDGER_CHANGES_MIGRATION,
   REPORTING_LEDGER_MIGRATION,
+  REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
   REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+  REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
   REPORTING_ROW_STORAGE_MIGRATION,
   PostgresReportingLedgerStore,
   sweepExpiredReportingLedgerState,
@@ -211,7 +215,9 @@ export interface PostgresReliableReportingProductionServiceV1<TCtxMeta = Record<
   };
   readonly running: boolean;
   installConfiguration: ReliableReportingServiceV1<TCtxMeta>['installConfiguration'];
+  installConfigurationInCallerTransaction: ReliableReportingServiceV1<TCtxMeta>['installConfigurationInCallerTransaction'];
   extendConfigurationHistory: ReliableReportingServiceV1<TCtxMeta>['extendConfigurationHistory'];
+  endConfigurationPlanning: ReliableReportingServiceV1<TCtxMeta>['endConfigurationPlanning'];
   install<TPlatform extends DecisioningPlatform<unknown, TCtxMeta>>(
     platform: TPlatform
   ): TPlatform & { reporting: ReliableReportingPlatform<TCtxMeta> };
@@ -458,7 +464,11 @@ export async function createPostgresReliableReportingProductionService<TCtxMeta 
   const subscriptions = core.subscriptionWiring;
   const migrations = Object.freeze([
     REPORTING_LEDGER_MIGRATION,
+    REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
+    REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
+    REPORTING_LEDGER_SNAPSHOT_SHARDS_MIGRATION,
     REPORTING_REVISION_SLICE_HISTORY_MIGRATION,
+    REPORTING_REVISION_SLICE_HISTORY_TRIGGER_MIGRATION,
     ...(options.rowStorage ? [REPORTING_ROW_STORAGE_MIGRATION] : []),
     ...(options.changeFeed ? [REPORTING_LEDGER_CHANGES_MIGRATION] : []),
     // The outbox the issue observer reads; without it the core service refuses the observer at its first cycle.
@@ -683,7 +693,9 @@ export async function createPostgresReliableReportingProductionService<TCtxMeta 
       return core.running || auxiliaryPromise !== undefined;
     },
     installConfiguration: core.installConfiguration.bind(core),
+    installConfigurationInCallerTransaction: core.installConfigurationInCallerTransaction.bind(core),
     extendConfigurationHistory: core.extendConfigurationHistory.bind(core),
+    endConfigurationPlanning: core.endConfigurationPlanning.bind(core),
     install<TPlatform extends DecisioningPlatform<unknown, TCtxMeta>>(target: TPlatform) {
       if (typeof target.accounts.upsert !== 'function') {
         throw new TypeError('Reliable reporting requires accounts.upsert');

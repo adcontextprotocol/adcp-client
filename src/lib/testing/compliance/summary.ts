@@ -302,6 +302,8 @@ function skipCauseDetail(reason: string): string {
       return 'storyboard requires a runtime that is not available on this run';
     case 'controller_seeding_failed':
       return 'pre-flight controller seeding failed';
+    case 'needs_credentials':
+      return 'agent refused calls made without credentials — re-run with credentials for the agent';
     case 'capability_unsupported':
       return 'agent self-declared capability unsupported';
     case 'sandbox_unsupported':

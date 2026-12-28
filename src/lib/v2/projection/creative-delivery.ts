@@ -759,7 +759,8 @@ export class CreativeFormatProjectionError extends Error {
   constructor(
     readonly operation: string,
     readonly creativeId: string,
-    reason: string,
+    /** Why the creative was refused, without the operation and creative prefix of `message`. */
+    readonly reason: string,
     readonly details?: {
       package_refs: ReadonlyArray<{
         package_id: string;
@@ -775,6 +776,19 @@ export class CreativeFormatProjectionError extends Error {
         constraint: 'format_id' | 'size' | 'duration';
         values: ReadonlyArray<{ value: string; package_ids: readonly string[] }>;
       }>;
+      /**
+       * Set when explicit assignments are refused because the creative does
+       * not fit some assigned packages: the assigned packages not known to
+       * refuse it (verdict `fits`, `fits_with_adaptation` or
+       * `insufficient_facts`, which the seller still validates). Re-syncing
+       * with only these assignments passes the fit check; on the legacy wire
+       * they must still share one `format_id`. Both lists cover only assigned
+       * packages the request supplied selector containers for: an assigned
+       * package without one is in neither list.
+       */
+      fitting_package_ids?: readonly string[];
+      /** Set with `fitting_package_ids`: the assigned packages whose fit verdict is `does_not_fit`. */
+      non_fitting_package_ids?: readonly string[];
     }
   ) {
     super(`${operation}: cannot select a valid creative wire shape for ${creativeId}: ${reason}`);
@@ -3536,6 +3550,37 @@ export function fitCreativeToPackages(
   );
 }
 
+/**
+ * Explicit assignments stay all-or-nothing (#3570), so a creative that fits
+ * only some assigned packages is refused whole. Name both sides so the caller
+ * can re-sync the fitting assignments without re-deriving the fit rule.
+ * Which reading the spec intends is open: adcontextprotocol/adcp#8738.
+ */
+function withAssignedPackageFit(
+  error: CreativeFormatProjectionError,
+  perPackage: readonly CreativePackageFit[]
+): CreativeFormatProjectionError {
+  const failed = perPackage.filter(item => item.verdict === 'does_not_fit');
+  if (failed.length === 0) return error;
+  const nonFitting = failed.map(item => item.package_id);
+  const fitting = perPackage.filter(item => item.verdict !== 'does_not_fit').map(item => item.package_id);
+  const quote = (ids: readonly string[]) => ids.map(id => JSON.stringify(id)).join(', ');
+  const fitReason =
+    fitting.length > 0
+      ? `the creative fits assigned packages ${quote(fitting)} but not ${quote(nonFitting)}`
+      : `the creative fits none of the assigned packages ${quote(nonFitting)}`;
+  // Errors raised before package resolution carry no refs; report the fit reasons instead of an empty list.
+  const packageRefs =
+    error.details?.package_refs ??
+    failed.map(item => ({ package_id: item.package_id, reason: item.reasons.map(reason => reason.code).join(', ') }));
+  return new CreativeFormatProjectionError(error.operation, error.creativeId, `${error.reason}; ${fitReason}`, {
+    ...error.details,
+    package_refs: packageRefs,
+    fitting_package_ids: fitting,
+    non_fitting_package_ids: nonFitting,
+  });
+}
+
 function decideCreativePackageFit(
   creative: Record<string, unknown>,
   selectors: ReadonlyArray<CreativeFormatSelectorContainer>,
@@ -3759,17 +3804,28 @@ function decideCreativePackageFit(
           reason: item.reasons.map(reason => reason.code).join(', '),
         })),
       };
-      return {
-        result,
-        error: new CreativeFormatProjectionError(
+      if (packageScope === 'library')
+        return {
+          result,
+          error: new CreativeFormatProjectionError(
+            'sync_creatives',
+            String(creative.creative_id),
+            'creative does not fit any supplied package',
+            details
+          ),
+        };
+      const error = withAssignedPackageFit(
+        new CreativeFormatProjectionError(
           'sync_creatives',
           String(creative.creative_id),
-          packageScope === 'library'
-            ? 'creative does not fit any supplied package'
-            : 'creative does not fit every package',
+          'creative does not fit every package',
           details
         ),
-      };
+        result.perPackage
+      );
+      // Fit callers get the same package split as sync callers.
+      result.refusal = { ...result.refusal, conflicts: error.details };
+      return { result, error };
     }
     const mode = wireMode === 'canonical' ? 'canonical' : 'legacy';
     if (mode === 'legacy') {
@@ -3856,9 +3912,11 @@ function decideCreativePackageFit(
             creative: projected as CanonicalSyncCreativeAsset,
           };
     return { result };
-  } catch (error) {
+  } catch (caught) {
     if (callbackFailed) throw callbackError;
-    if (!(error instanceof CreativeFormatProjectionError)) throw error;
+    if (!(caught instanceof CreativeFormatProjectionError)) throw caught;
+    // Library uploads exclude non-fitting packages, so their wire errors never involve them.
+    const error = packageScope === 'library' ? caught : withAssignedPackageFit(caught, result.perPackage);
     result.refusal = {
       code: result.refusal?.code ?? 'wire_projection_failed',
       reasons: result.refusal?.reasons ?? [{ code: 'wire_projection_failed', path: 'wire' }],

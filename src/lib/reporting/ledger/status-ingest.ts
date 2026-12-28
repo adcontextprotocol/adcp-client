@@ -11,11 +11,11 @@ import { isWellFormedUnicodeString } from '../../utils/well-formed-unicode';
 import { jsonPointerToJsonPathLite } from '../../utils/pointer-utils';
 import {
   isReportingLedgerOwedSetV1,
+  reportingLedgerConfigurationPlanningEnd,
   reportingLedgerConfigurationMatchesScope,
   reportingLedgerEffectivePeriod,
   reportingLedgerOwedSetOrdinalV1,
   reportingLedgerSubscriptionVisibleV1,
-  reportingLedgerSuccessor,
 } from './coverage';
 import {
   acquireAccountReadSlot,
@@ -25,6 +25,7 @@ import {
 } from './handler';
 import {
   hasReportingCalendarDeliverySla,
+  isFrozenCalendarRulesMismatch,
   isReportingCalendarDay,
   reportingDeliveryExpectedAt,
   reportingPeriodSchedule,
@@ -354,7 +355,8 @@ export function createSyncReportingStatusHandler<TContext = unknown>(
               status,
               now,
               clockSkewMilliseconds,
-              subscriptionPrincipal
+              subscriptionPrincipal,
+              (context as { signal?: AbortSignal }).signal
             );
           } catch (error) {
             if (!(error instanceof ReportingStatusValidationError)) throw error;
@@ -377,6 +379,17 @@ export function createSyncReportingStatusHandler<TContext = unknown>(
         });
         return completed(results);
       } catch (error) {
+        if (isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotBusyError')) {
+          return failed(
+            statusIds,
+            'SERVICE_UNAVAILABLE',
+            'Reporting consumer status check is busy. Retry shortly.',
+            undefined,
+            undefined,
+            'transient',
+            5
+          );
+        }
         const conflict = isReportingLedgerErrorNamed(error, 'ReportingConsumerStatusConflictError');
         if (!conflict && !(error instanceof ReportingStatusValidationError)) throw error;
         return failed(
@@ -402,7 +415,8 @@ async function validateStatus(
   status: ReportingConsumerStatusV1,
   now: Date,
   clockSkewMilliseconds = 5 * 60_000,
-  subscriptionPrincipal?: PrincipalRef
+  subscriptionPrincipal?: PrincipalRef,
+  signal?: AbortSignal
 ): Promise<void> {
   if (compareReportingInstantToOffset(status.status_as_of, now.toISOString(), clockSkewMilliseconds) > 0) {
     throw new ReportingStatusValidationError('future status');
@@ -442,7 +456,7 @@ async function validateStatus(
       if (
         isReportingLedgerOwedSetV1(candidate)
           ? await isOwedPeriod(store, candidate, accountId, status.period)
-          : isExactPeriod(candidate, configurations, status.period)
+          : await isEligibleGridPeriod(store, candidate, configurations, accountId, status.period)
       ) {
         configuration = candidate;
         break;
@@ -515,7 +529,7 @@ async function validateStatus(
     }
     let page;
     try {
-      page = await store.readSnapshotPage(status.seller_ledger_snapshot_id, accountId, undefined, 1);
+      page = await store.readSnapshotPage(status.seller_ledger_snapshot_id, accountId, undefined, 1, { signal });
     } catch (error) {
       if (!isReportingLedgerErrorNamed(error, 'ReportingLedgerSnapshotUnavailableError')) throw error;
       throw new ReportingStatusValidationError('snapshot provenance unavailable');
@@ -594,18 +608,80 @@ async function isOwedPeriod(
   );
 }
 
+async function isStoredGridPeriod(
+  store: ReportingConsumerStatusLedgerStore,
+  configuration: ReportingLedgerConfigurationV1,
+  accountId: string,
+  period: ReportingConsumerStatusV1['period'],
+  scheduleUnavailable: boolean
+): Promise<boolean> {
+  if (period.source_timezone !== configuration.sourceTimezone) return false;
+  if (store.findObligationByOrdinal && !scheduleUnavailable) {
+    try {
+      const schedule = reportingPeriodSchedule(configuration);
+      const obligation = await store.findObligationByOrdinal({
+        account_id: accountId,
+        configurationId: configuration.configurationId,
+        periodOrdinal: schedule.floor(Date.parse(period.start)),
+      });
+      return storedObligationMatchesPeriod(obligation, configuration, accountId, period);
+    } catch (error) {
+      if (!isFrozenCalendarRulesMismatch(error)) throw error;
+    }
+  }
+  const listObligations = (store as Partial<Pick<ReportingLedgerStore, 'listObligations'>>).listObligations;
+  const obligation = listObligations
+    ? ((await listObligations.call(store, accountId)).find(
+        value =>
+          value.configurationId === configuration.configurationId &&
+          compareReportingInstants(value.period.start, period.start) === 0 &&
+          compareReportingInstants(value.period.end, period.end) === 0
+      ) ?? null)
+    : null;
+  return storedObligationMatchesPeriod(obligation, configuration, accountId, period);
+}
+
+async function isEligibleGridPeriod(
+  store: ReportingConsumerStatusLedgerStore,
+  configuration: ReportingLedgerConfigurationV1,
+  configurations: ReportingLedgerConfigurationV1[],
+  accountId: string,
+  period: ReportingConsumerStatusV1['period']
+): Promise<boolean> {
+  let scheduleUnavailable = false;
+  try {
+    if (isExactPeriod(configuration, configurations, period)) return true;
+  } catch (error) {
+    if (!isFrozenCalendarRulesMismatch(error)) throw error;
+    scheduleUnavailable = true;
+  }
+  return isStoredGridPeriod(store, configuration, accountId, period, scheduleUnavailable);
+}
+
+function storedObligationMatchesPeriod(
+  obligation: ReportingLedgerObligationV1 | null,
+  configuration: ReportingLedgerConfigurationV1,
+  accountId: string,
+  period: ReportingConsumerStatusV1['period']
+): boolean {
+  return (
+    obligation !== null &&
+    obligation.account.account_id === accountId &&
+    obligation.configurationId === configuration.configurationId &&
+    compareReportingInstants(obligation.period.start, period.start) === 0 &&
+    compareReportingInstants(obligation.period.end, period.end) === 0 &&
+    obligation.period.sourceTimezone === period.source_timezone
+  );
+}
+
 function isExactPeriod(
   configuration: ReportingLedgerConfigurationV1,
   configurations: ReportingLedgerConfigurationV1[],
   period: ReportingConsumerStatusV1['period']
 ): boolean {
   if (period.source_timezone !== configuration.sourceTimezone) return false;
-  const successor = reportingLedgerSuccessor(configuration, configurations);
-  const generationEnds = [successor?.installedAt, configuration.supersededAt].filter((value): value is string =>
-    Boolean(value)
-  );
-  const generationEnd = generationEnds.sort(compareReportingInstants)[0];
-  if (generationEnd && compareReportingInstants(period.start, generationEnd) >= 0) return false;
+  const generationEnd = reportingLedgerConfigurationPlanningEnd(configuration, configurations);
+  if (Number.isFinite(generationEnd) && Date.parse(period.start) >= generationEnd) return false;
   const duration = configuration.schedule.periodMilliseconds;
   const scheduleAnchor = new Date(Date.parse(configuration.schedule.anchor)).toISOString();
   let ordinal: bigint;

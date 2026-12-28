@@ -228,7 +228,7 @@ export function wrapFetchWithTransportDiagnostics(upstream: typeof fetch): typeo
 
     try {
       const response = await upstream(input, init);
-      const durationMs = performance.now() - elapsedStart;
+      const durationMs = Math.round(performance.now() - elapsedStart);
       const responseHeaders = sanitizeResponseHeaders(response.headers);
       const authDiagnostics = buildAuthFailureDiagnostics(
         response.status,
@@ -292,7 +292,7 @@ export function wrapFetchWithTransportDiagnostics(upstream: typeof fetch): typeo
         type: 'request_failed',
         ...baseEvent,
         timestamp: new Date().toISOString(),
-        durationMs: performance.now() - elapsedStart,
+        durationMs: Math.round(performance.now() - elapsedStart),
         errorName: error instanceof Error ? error.name : typeof error,
         errorMessage: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
       });
@@ -389,7 +389,7 @@ function observeResponseBody(
         ...correlation,
         type: 'response_completed',
         timestamp: new Date().toISOString(),
-        durationMs: performance.now() - elapsedStart,
+        durationMs: Math.round(performance.now() - elapsedStart),
         httpStatus,
         statusText,
         outcome: resolved,

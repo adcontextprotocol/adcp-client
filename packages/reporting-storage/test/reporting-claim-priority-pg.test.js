@@ -32,45 +32,67 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
     }
   });
 
-  async function insertConfiguration(accountId, grain) {
-    const configurationId = `${accountId}-${grain}`;
+  async function insertConfiguration(accountId, grain, name = grain) {
+    const configurationId = `${accountId}-${name}`;
     await pool.query(
       `INSERT INTO adcp_reporting_configurations
          (configuration_id, account_id, delivery_config_id, delivery_config_version,
           semantic_fingerprint, data, created_at)
        VALUES ($1, $2, $3, 1, $1, '{}'::jsonb, clock_timestamp())`,
-      [configurationId, accountId, grain]
+      [configurationId, accountId, name]
     );
     return configurationId;
   }
 
-  async function insertObligations({ accountId, configurationId, grain, count, retryAt, finality = 'snapshot' }) {
+  async function insertObligations({
+    accountId,
+    configurationId,
+    grain,
+    count,
+    retryAt,
+    periodEndAt = retryAt,
+    finality = 'snapshot',
+    history = false,
+  }) {
     const periodMilliseconds = grain === 'pt5m' ? 300_000 : 86_400_000;
     await pool.query(
       `INSERT INTO adcp_reporting_obligations
          (obligation_id, configuration_id, account_id, period_ordinal, period_start, period_end,
           next_attempt_at, state, semantic_fingerprint, data, created_at)
-       SELECT obligation_id, $1, $2, ordinal, $4::timestamptz - INTERVAL '1 day',
-              $4::timestamptz, $4::timestamptz, 'pending', obligation_id,
+       SELECT obligation_id, $1, $2, ordinal, $8::timestamptz - ($5::bigint * INTERVAL '1 millisecond'),
+              $8::timestamptz, $4::timestamptz, 'pending', obligation_id,
               jsonb_build_object(
                 'reporting_obligation_id', obligation_id,
+                'configurationId', $1::text,
                 'account', jsonb_build_object('account_id', $2::text),
                 'schedule', jsonb_build_object('periodMilliseconds', $5::integer,
                                                'periodDuration', $3::text),
-                'requiredFinality', $6::text
+                'requiredFinality', $6::text,
+                'history', $9::boolean
               ), clock_timestamp()
          FROM generate_series(1, $7::integer) AS ordinal
          CROSS JOIN LATERAL (SELECT $1::text || '-' || ordinal::text AS obligation_id) AS identity`,
-      [configurationId, accountId, grain === 'pt5m' ? 'PT5M' : 'P1D', retryAt, periodMilliseconds, finality, count]
+      [
+        configurationId,
+        accountId,
+        grain === 'pt5m' ? 'PT5M' : 'P1D',
+        retryAt,
+        periodMilliseconds,
+        finality,
+        count,
+        periodEndAt,
+        history,
+      ]
     );
   }
 
-  async function claim(accountId, owner) {
+  async function claim(accountId, owner, { now = '2026-12-17T15:00:00.000Z', preferHistory = false } = {}) {
     return store.claimObligation({
       owner,
       account_id: accountId,
-      now: '2026-12-17T15:00:00.000Z',
+      now,
       leaseMilliseconds: 60_000,
+      preferHistory,
     });
   }
 
@@ -179,5 +201,154 @@ describe('PostgreSQL reporting claim priority', { skip: !databaseUrl && 'Postgre
     });
     assert.equal((await claim(accountId, `${accountId}-pass`)).obligation.requiredFinality, 'official');
     assert.equal((await claim(accountId, `${accountId}-pass`)).obligation.requiredFinality, 'snapshot');
+  });
+
+  test('a fresh turn keeps due daily and Official ordering when no live PT5M is due', async () => {
+    const accountId = 'priority-freshness-fallback';
+    const daily = await insertConfiguration(accountId, 'p1d');
+    const official = await insertConfiguration(accountId, 'pt5m', 'pt5m-official');
+    await insertObligations({
+      accountId,
+      configurationId: daily,
+      grain: 'p1d',
+      count: 6,
+      retryAt: '2026-12-17T14:00:00.000Z',
+    });
+    await insertObligations({
+      accountId,
+      configurationId: official,
+      grain: 'pt5m',
+      count: 1,
+      retryAt: '2026-12-17T14:30:00.000Z',
+      finality: 'official',
+    });
+    for (let index = 0; index < 5; index += 1) {
+      const selected = await claim(accountId, 'priority-freshness-fallback-pass');
+      assert.equal(selected.obligation.configurationId, daily);
+    }
+  });
+
+  test('a rotating live turn claims the freshest due PT5M interval across configurations', async () => {
+    const accountId = 'priority-live-freshness';
+    const older = await insertConfiguration(accountId, 'pt5m', 'older-retries');
+    const earlier = await insertConfiguration(accountId, 'pt5m', 'earlier-live');
+    const latest = await insertConfiguration(accountId, 'pt5m', 'latest-live');
+    const daily = await insertConfiguration(accountId, 'p1d');
+    const history = await insertConfiguration(accountId, 'pt5m', 'history');
+    await insertObligations({
+      accountId,
+      configurationId: older,
+      grain: 'pt5m',
+      count: 479,
+      retryAt: '2026-12-16T13:30:00.000Z',
+    });
+    await insertObligations({
+      accountId,
+      configurationId: earlier,
+      grain: 'pt5m',
+      count: 8,
+      periodEndAt: '2026-12-17T17:30:00.000Z',
+      retryAt: '2026-12-17T17:35:00.000Z',
+    });
+    await insertObligations({
+      accountId,
+      configurationId: latest,
+      grain: 'pt5m',
+      count: 7,
+      periodEndAt: '2026-12-17T17:35:00.000Z',
+      retryAt: '2026-12-17T17:40:00.000Z',
+    });
+    await insertObligations({
+      accountId,
+      configurationId: daily,
+      grain: 'p1d',
+      count: 1,
+      retryAt: '2026-12-17T17:00:00.000Z',
+    });
+    await insertObligations({
+      accountId,
+      configurationId: history,
+      grain: 'pt5m',
+      count: 1,
+      retryAt: '2026-12-16T13:30:00.000Z',
+      history: true,
+    });
+
+    const beforeDue = [];
+    for (let index = 0; index < 5; index += 1) {
+      beforeDue.push(
+        (await claim(accountId, 'priority-live-before-due', { now: '2026-12-17T17:39:59.000Z' })).obligation
+      );
+    }
+    assert.equal(beforeDue[0].configurationId, daily, 'a due daily claim keeps the first turn');
+    assert.ok(beforeDue.slice(1, 4).every(obligation => obligation.configurationId === older));
+    assert.equal(beforeDue[4].configurationId, earlier, 'the live turn claims the newest eligible interval');
+    assert.ok(
+      beforeDue.every(obligation => obligation.configurationId !== latest),
+      'the 17:35 interval is not due yet'
+    );
+
+    const historical = await claim(accountId, 'priority-live-before-due', {
+      now: '2026-12-17T17:39:59.000Z',
+      preferHistory: true,
+    });
+    assert.equal(historical.obligation.configurationId, history, 'the history turn remains available');
+
+    const afterDue = [];
+    for (let index = 0; index < 15; index += 1) {
+      afterDue.push(
+        (await claim(accountId, 'priority-live-after-due', { now: '2026-12-17T17:40:00.000Z' })).obligation
+      );
+    }
+    assert.equal(afterDue[4].configurationId, latest, 'the next live turn claims across configurations');
+    assert.equal(afterDue[9].configurationId, older, 'the other intraday turn continues older retries');
+    assert.equal(afterDue[14].configurationId, latest, 'a later live turn is available in the same pass');
+  });
+
+  test('older retries drain while daily work and newer PT5M intervals keep arriving', async () => {
+    const accountId = 'priority-backlog-drain';
+    const backlog = await insertConfiguration(accountId, 'pt5m', 'backlog');
+    const daily = await insertConfiguration(accountId, 'p1d');
+    await insertObligations({
+      accountId,
+      configurationId: backlog,
+      grain: 'pt5m',
+      count: 10,
+      retryAt: '2026-12-16T13:30:00.000Z',
+    });
+    await insertObligations({
+      accountId,
+      configurationId: daily,
+      grain: 'p1d',
+      count: 200,
+      retryAt: '2026-12-17T14:00:00.000Z',
+    });
+
+    for (let pass = 0; pass < 5; pass += 1) {
+      const arrivals = await insertConfiguration(accountId, 'pt5m', `arrivals-${pass}`);
+      await insertObligations({
+        accountId,
+        configurationId: arrivals,
+        grain: 'pt5m',
+        count: 15,
+        retryAt: `2026-12-17T14:${10 + pass * 5}:00.000Z`,
+      });
+      const claimedPerConfiguration = {};
+      for (let index = 0; index < 25; index += 1) {
+        const { obligation } = await claim(accountId, `${accountId}-pass-${pass}`, {
+          preferHistory: index % 5 === 4,
+        });
+        claimedPerConfiguration[obligation.configurationId] =
+          (claimedPerConfiguration[obligation.configurationId] ?? 0) + 1;
+      }
+      assert.deepEqual(claimedPerConfiguration, { [daily]: 21, [arrivals]: 2, [backlog]: 2 }, `pass ${pass + 1}`);
+    }
+
+    const unclaimed = await pool.query(
+      `SELECT COUNT(*) AS count FROM adcp_reporting_obligations
+        WHERE configuration_id = $1 AND lease_generation = 0`,
+      [backlog]
+    );
+    assert.equal(Number(unclaimed.rows[0].count), 0);
   });
 });

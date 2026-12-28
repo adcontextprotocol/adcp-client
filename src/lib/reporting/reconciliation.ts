@@ -19,6 +19,8 @@ import type {
 import { generateIdempotencyKey } from '../utils/idempotency';
 import { canonicalize } from '../utils/jcs';
 import { reportingMaxPageSize } from './pagination';
+import { compareReportingInstants } from './ledger/instant';
+import { REPORTING_LEDGER_CAPACITY_ERROR_CODE } from './ledger/types';
 import {
   detectReportingContentMismatch,
   type ReportingContractFactsV1,
@@ -36,11 +38,12 @@ import {
 
 /** `sync-reporting-status-request.json` caps `statuses` at 100 per batch. */
 const CONSUMER_STATUS_BATCH_MAX = 100;
+const PENDING_STATUS_CONFIRMATION_MAX = 128;
 const EMPTY_REVISION_COMMIT_BATCH_MAX = 16;
 const EMPTY_REVISION_COMMIT_RESERVE_MS = 15_000;
 const EMPTY_REVISION_COMMIT_RESERVE_SHARE = 1 / 12;
 // Share each bounded pass even when the cost of an exact read is unknown.
-const FIRST_READS_PER_RECHECK = 2;
+const DAILY_OPENING_READS = 2;
 const DAY_MILLISECONDS = 86_400_000;
 const RECONCILIATION_BATCH_SIZE = 256;
 
@@ -737,6 +740,14 @@ export interface ReportingPendingConsumerStatus {
  */
 export interface ReportingPendingConsumerStatusStore {
   get(key: ReportingPendingConsumerStatusKey): Promise<ReportingPendingConsumerStatus | undefined>;
+  findPending?(
+    keys: ReportingPendingConsumerStatusKey[],
+    after: string | undefined,
+    limit: number
+  ): Promise<{
+    entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+    cursor?: string;
+  }>;
   put(
     key: ReportingPendingConsumerStatusKey,
     pending: ReportingPendingConsumerStatus,
@@ -972,6 +983,10 @@ export interface ReportingReconciliationResult {
     reportingStatusId?: string;
     errors: unknown[];
   }>;
+  pendingStatusCursor?: string;
+  revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
   /**
    * The seller's own count of obligations past the buyer's posting deadline
    * with no current status from this caller. Surfaced verbatim; it is a
@@ -1001,6 +1016,7 @@ interface ReconcileReportingBaseOptions {
   maxInspectionAttempts?: number;
   inspectionRetryBaseDelayMs?: number;
   ledgerLimits?: ReportingLedgerLimits;
+  pendingStatusCursor?: string;
   /** Durable partial snapshot used when a ledger walk spans consumer runs. */
   ledgerWalk?: ReportingLedgerWalkPersistenceV1;
   now?: Date;
@@ -1042,14 +1058,26 @@ interface ReconcileReportingBaseOptions {
   revisionReadTiming?: ReportingRevisionReadTiming;
   /**
    * Start exact-revision reads after this revision in the ordered work set,
-   * wrapping once at the end. Consumer runtimes use this cursor so a bounded
-   * run resumes after its last attempted revision.
+   * wrapping once at the end.
    */
   revisionReadAfter?: string;
+  revisionReadNewest?: string;
+  revisionReadRotation?: ReportingRevisionReadRotationV1;
   /** Read this revision before the rest of the ordered work set. */
   revisionReadPriority?: string;
   /** Return after attesting the priority revision so its status can be committed immediately. */
   revisionReadPriorityOnly?: boolean;
+}
+
+export interface ReportingRevisionReadPositionV1 {
+  periodEnd: string;
+  reportingRevisionId: string;
+}
+
+export interface ReportingRevisionReadRotationV1 {
+  phase: number;
+  unreadableAfter?: ReportingRevisionReadPositionV1;
+  integrityAfter?: ReportingRevisionReadPositionV1;
 }
 
 /** When `reconcileReporting` reads an advertised revision. See `revisionReadTiming`. */
@@ -1109,7 +1137,7 @@ export class ReportingReconciliationError extends Error {
     if (failure) {
       this.failure_kind = failure.failure_kind;
       this.errors = failure.errors;
-      this.retryable = true;
+      if (code !== REPORTING_LEDGER_CAPACITY_ERROR_CODE) this.retryable = true;
     }
   }
 }
@@ -1643,12 +1671,22 @@ function ledgerWalkRequestSha256(request: Omit<GetReportingStatusRequest, 'view'
   return createHash('sha256').update(canonicalize(request)).digest('hex');
 }
 
-function isCursorSnapshotMismatch(response: GetReportingStatusResponse): boolean {
+export function isCursorSnapshotMismatch(response: unknown): boolean {
+  if (!response || typeof response !== 'object') return false;
+  const { status, errors, adcp_error } = response as { status?: unknown; errors?: unknown; adcp_error?: unknown };
+  if (status !== undefined && status !== 'failed') return false;
+  return [adcp_error, ...(Array.isArray(errors) ? errors : [])].some(
+    error => (error as { code?: unknown } | null | undefined)?.code === 'CURSOR_SNAPSHOT_MISMATCH'
+  );
+}
+
+function isSnapshotLookupUnavailable(response: GetReportingStatusResponse): boolean {
   return (
     response.status === 'failed' &&
-    'errors' in response &&
+    'failure_kind' in response &&
+    response.failure_kind === 'lookup_unavailable' &&
     Array.isArray(response.errors) &&
-    response.errors.some(error => error && typeof error === 'object' && error.code === 'CURSOR_SNAPSHOT_MISMATCH')
+    response.errors.some(error => error && typeof error === 'object' && error.code === 'NOT_FOUND')
   );
 }
 
@@ -1676,6 +1714,34 @@ export async function loadReportingLedger(
     isolate: true,
     preserveOnInterruption: true,
   });
+}
+
+export async function loadReportingLedgerVerificationScope(
+  client: ReportingReconciliationClient,
+  request: Omit<GetReportingStatusRequest, 'view' | 'pagination'>,
+  previous: Pick<ReportingLedger, 'accountId' | 'ledgerSnapshotId' | 'ledgerAsOf'>,
+  scope: { deliveryConfigId: string; period: { start: string; end: string } },
+  limits: ReportingLedgerLimits
+): Promise<ReportingLedger> {
+  const ledger = await loadReportingLedger(
+    client,
+    {
+      ...request,
+      delivery_config_ids: [scope.deliveryConfigId],
+      period: scope.period,
+      changes_after: undefined,
+    },
+    0,
+    limits
+  );
+  if (
+    ledger.accountId !== previous.accountId ||
+    ledger.ledgerSnapshotId === previous.ledgerSnapshotId ||
+    compareReportingInstants(ledger.ledgerAsOf, previous.ledgerAsOf) <= 0
+  ) {
+    throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'verification requires a fresh scoped ledger snapshot');
+  }
+  return ledger;
 }
 
 async function walkReportingLedger(
@@ -1782,12 +1848,16 @@ async function walkReportingLedger(
           }
           throw error;
         });
-        if (cursor && isCursorSnapshotMismatch(response)) {
+        if (cursor && (isCursorSnapshotMismatch(response) || isSnapshotLookupUnavailable(response))) {
           throw new ReportingReconciliationError('SNAPSHOT_CHANGED', 'seller rejected the saved snapshot cursor');
         }
         if (response.status !== 'completed' || response.view !== 'periods') {
           throw new ReportingReconciliationError(
-            'STATUS_READ_FAILED',
+            response.status === 'failed' &&
+              'errors' in response &&
+              response.errors?.some(error => error.code === REPORTING_LEDGER_CAPACITY_ERROR_CODE)
+              ? REPORTING_LEDGER_CAPACITY_ERROR_CODE
+              : 'STATUS_READ_FAILED',
             'get_reporting_status did not return a completed periods view',
             response.status === 'failed' && 'failure_kind' in response && 'errors' in response
               ? { failure_kind: response.failure_kind, errors: response.errors }
@@ -4323,7 +4393,7 @@ async function dailyReadSlots(
   now: Date,
   hasPendingRead: (plan: ReportingConsumerStatusPlanV1) => Promise<boolean>
 ): Promise<number[]> {
-  const rotating = daily.slice(0, FIRST_READS_PER_RECHECK);
+  const rotating = daily.slice(0, DAILY_OPENING_READS);
   if (daily.length < 2) return rotating;
 
   // Only the newest closed pair and two other revisions in cursor order need hints.
@@ -4336,11 +4406,11 @@ async function dailyReadSlots(
     const before = newest.findIndex(other => closed > end(other));
     if (before >= 0) newest.splice(before, 0, index);
     else newest.push(index);
-    if (newest.length > FIRST_READS_PER_RECHECK) newest.pop();
+    if (newest.length > DAILY_OPENING_READS) newest.pop();
   }
   const candidates = [...newest];
   for (const index of daily) {
-    if (candidates.length === 2 * FIRST_READS_PER_RECHECK) break;
+    if (candidates.length === 2 * DAILY_OPENING_READS) break;
     if (!candidates.includes(index)) candidates.push(index);
   }
   const pending = await Promise.all(candidates.map(index => hasPendingRead(plans[index]!)));
@@ -4352,7 +4422,7 @@ async function dailyReadSlots(
   // A pending statement changes scheduling only. Every retry still needs an
   // exact read and seller confirmation, in cursor order when all are pending.
   const fresh = candidates.filter((_, position) => !pending[position]);
-  return [...new Set([...fresh, ...rotating])].slice(0, FIRST_READS_PER_RECHECK);
+  return [...new Set([...fresh, ...rotating])].slice(0, DAILY_OPENING_READS);
 }
 
 function shareReadTurns(leading: readonly number[], trailing: readonly number[]): number[] {
@@ -4376,6 +4446,110 @@ function interleaveFirstReads(
   const pacingBacklog = pacing.filter(index => !overdueNeverPostedPacing.has(index));
   const orderedPacing = shareReadTurns(overdueNeverPosted, pacingBacklog);
   return subdayPacing.has(remaining[0]!) ? shareReadTurns(orderedPacing, other) : shareReadTurns(other, orderedPacing);
+}
+
+type ReportingReadSlot = 'backlog' | 'overdue' | 'unreadable' | 'integrity' | 'newest';
+
+const REVISION_READ_CYCLE: readonly ReportingReadSlot[] = [
+  'backlog',
+  'newest',
+  'backlog',
+  'newest',
+  'unreadable',
+  'newest',
+  'backlog',
+  'newest',
+  'overdue',
+  'newest',
+  'integrity',
+  'newest',
+];
+
+interface ReportingReadTurn {
+  phase: number;
+  keepsOldestPosition: boolean;
+}
+
+function newestReadOrder(
+  firstReads: readonly number[],
+  plans: readonly ReportingConsumerStatusPlanV1[],
+  lastNewestRead: string | undefined
+): number[] {
+  const end = (index: number) => Date.parse(plans[index]!.period.end);
+  const order = [...firstReads].sort(
+    (left, right) =>
+      end(right) - end(left) ||
+      plans[left]!.deliveryConfigId.localeCompare(plans[right]!.deliveryConfigId) ||
+      plans[left]!.deliveryConfigVersion - plans[right]!.deliveryConfigVersion ||
+      plans[left]!.reportDefinitionId.localeCompare(plans[right]!.reportDefinitionId) ||
+      left - right
+  );
+  const last = order.findIndex(index => plans[index]!.reportingRevisionId === lastNewestRead);
+  if (last < 0 || end(order[0]!) > end(order[last]!)) return order;
+  return [...order.slice(last + 1), ...order.slice(0, last + 1)];
+}
+
+function compareReadPositions(left: ReportingRevisionReadPositionV1, right: ReportingRevisionReadPositionV1): number {
+  const byPeriod = Date.parse(right.periodEnd) - Date.parse(left.periodEnd);
+  if (byPeriod) return byPeriod;
+  if (left.reportingRevisionId === right.reportingRevisionId) return 0;
+  return left.reportingRevisionId > right.reportingRevisionId ? -1 : 1;
+}
+
+function readPositionOf(plan: ReportingConsumerStatusPlanV1): ReportingRevisionReadPositionV1 {
+  return { periodEnd: plan.period.end, reportingRevisionId: plan.reportingRevisionId! };
+}
+
+function rotatedReadOrder(
+  queue: readonly number[],
+  plans: readonly ReportingConsumerStatusPlanV1[],
+  after: ReportingRevisionReadPositionV1 | undefined
+): number[] {
+  const order = [...queue].sort((left, right) =>
+    compareReadPositions(readPositionOf(plans[left]!), readPositionOf(plans[right]!))
+  );
+  if (!after) return order;
+  const next = order.findIndex(index => compareReadPositions(after, readPositionOf(plans[index]!)) < 0);
+  return next <= 0 ? order : [...order.slice(next), ...order.slice(0, next)];
+}
+
+function assignReadTurns(
+  queues: Record<ReportingReadSlot, readonly number[]>,
+  turns: Map<number, ReportingReadTurn>,
+  firstPhase: number
+): void {
+  const waiting = {
+    backlog: [...queues.backlog].reverse(),
+    overdue: [...queues.overdue].reverse(),
+    unreadable: [...queues.unreadable].reverse(),
+    integrity: [...queues.integrity].reverse(),
+    newest: [...queues.newest].reverse(),
+  };
+  const next = (slot: ReportingReadSlot): number | undefined => {
+    const queue = waiting[slot];
+    while (queue.length && turns.has(queue[queue.length - 1]!)) queue.pop();
+    return queue[queue.length - 1];
+  };
+  const oldestWaiting = () =>
+    next('overdue') !== undefined ||
+    next('backlog') !== undefined ||
+    next('unreadable') !== undefined ||
+    next('integrity') !== undefined;
+  let phase = firstPhase % REVISION_READ_CYCLE.length;
+  for (;;) {
+    const slot = REVISION_READ_CYCLE[phase]!;
+    const index = next(slot);
+    let step = 1;
+    if (index !== undefined) {
+      const keepsOldestPosition = slot === 'backlog' && index !== next('overdue');
+      turns.set(index, { phase, keepsOldestPosition });
+    } else if (oldestWaiting()) {
+      if (slot !== 'newest') step = 2;
+    } else if (next('newest') === undefined) {
+      return;
+    }
+    phase = (phase + step) % REVISION_READ_CYCLE.length;
+  }
 }
 
 export async function reconcileReporting<TCredential = unknown>(
@@ -4739,6 +4913,32 @@ export async function reconcileReporting<TCredential = unknown>(
       Math.min(EMPTY_REVISION_COMMIT_RESERVE_MS, revisionBudgetMs * EMPTY_REVISION_COMMIT_RESERVE_SHARE)
     : revisionDeadline;
   const plans = evaluated.consumerStatuses;
+  const schedulingDeadline = () =>
+    Math.min(revisionDeadline, Date.now() + Math.min(5_000, Math.max(1, Math.floor(revisionBudgetMs / 12))));
+  let pendingStatusBatch: Awaited<ReturnType<typeof findPendingConsumerStatuses>> | undefined;
+  if (options.pendingConsumerStatusStore && ledger.consumerStatuses?.length) {
+    const keys = new Map<string, ReportingPendingConsumerStatusKey>();
+    for (const plan of plans) {
+      const key = pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan);
+      keys.set(canonical(key), key);
+    }
+    const confirmationDeadline = schedulingDeadline();
+    try {
+      pendingStatusBatch = await callBeforeDeadline(
+        () =>
+          findPendingConsumerStatuses(
+            options.pendingConsumerStatusStore!,
+            [...keys.values()],
+            options.pendingStatusCursor
+          ),
+        confirmationDeadline,
+        'LEDGER_LIMIT_EXCEEDED',
+        'pending consumer status confirmation exceeded the reporting read deadline'
+      );
+    } catch (error) {
+      if (!(error instanceof ReportingReconciliationError && error.code === 'LEDGER_LIMIT_EXCEEDED')) throw error;
+    }
+  }
   const attested: ReportingConsumerStatusPlanV1[] = [...plans];
   // Rotate the full backlog before reserving reads so each group follows
   // the cursor. The remaining work keeps overdue periods and unfinished
@@ -4774,7 +4974,6 @@ export async function reconcileReporting<TCredential = unknown>(
   });
   const subdayPacing = new Set<number>();
   const overdueNeverPostedPacing = new Set<number>();
-  let newestPacing: number | undefined;
   for (const index of readable) {
     const expected = options.expectedPeriods?.[index];
     if (expected?.feedPurpose !== 'pacing') continue;
@@ -4786,16 +4985,10 @@ export async function reconcileReporting<TCredential = unknown>(
     if (plan.overdue && plan.supersedesReportingStatusId === undefined && statement === undefined) {
       overdueNeverPostedPacing.add(index);
     }
-    if (newestPacing === undefined || plans[index]!.period.end > plans[newestPacing]!.period.end) {
-      newestPacing = index;
-    }
-  }
-  if (newestPacing !== undefined && plans[newestPacing]!.reportingRevisionId !== options.revisionReadAfter) {
-    priority.add(newestPacing);
   }
 
-  // A failed read of this revision still needs a retry, but it shares the
-  // recheck budget. A replacement revision gets a first read of its own.
+  // A failed read of this revision still needs a retry. A replacement revision
+  // gets a first read of its own.
   // A local calendar day can be shorter or longer than 24 hours.
   const dailyObligations = new Set(
     ledger.obligations
@@ -4804,20 +4997,24 @@ export async function reconcileReporting<TCredential = unknown>(
   );
   const daily: number[] = [];
   const firstReads: number[] = [];
-  const rechecks: number[] = [];
+  const unreadable: number[] = [];
+  const integrity: number[] = [];
   for (const index of readable) {
     if (priority.has(index)) continue;
     const plan = plans[index]!;
     const { statement } = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
-    if (
-      statement &&
-      statement.reporting_revision_id === plan.reportingRevisionId &&
-      (statement.consumer_status === 'unreadable' ||
-        ((statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
-          statement.observed_revision_content_sha256))
-    ) {
-      rechecks.push(index);
-      continue;
+    if (statement && statement.reporting_revision_id === plan.reportingRevisionId) {
+      if (statement.consumer_status === 'unreadable') {
+        unreadable.push(index);
+        continue;
+      }
+      if (
+        (statement.consumer_status === 'received' || statement.consumer_status === 'content_mismatch') &&
+        statement.observed_revision_content_sha256
+      ) {
+        integrity.push(index);
+        continue;
+      }
     }
     firstReads.push(index);
     const duration = Date.parse(plan.period.end) - Date.parse(plan.period.start);
@@ -4828,6 +5025,13 @@ export async function reconcileReporting<TCredential = unknown>(
       daily.push(index);
     }
   }
+  const turns = new Map<number, ReportingReadTurn>();
+  const newest = newestReadOrder(firstReads, plans, options.revisionReadNewest);
+  const savedPhase = (options.revisionReadRotation?.phase ?? 0) % REVISION_READ_CYCLE.length;
+  if (REVISION_READ_CYCLE[savedPhase] === 'newest' && newest.length) {
+    priority.add(newest[0]!);
+    turns.set(newest[0]!, { phase: savedPhase, keepsOldestPosition: false });
+  }
   const store = options.pendingConsumerStatusStore;
   const hasPendingDailyRead = async (plan: ReportingConsumerStatusPlanV1) => {
     const id = plan.reportingRevisionId;
@@ -4837,7 +5041,7 @@ export async function reconcileReporting<TCredential = unknown>(
     // lookup and replay checks still run independently after attestation.
     const hint = await callBeforeDeadline(
       () => store.get(key),
-      readDeadline,
+      Math.min(readDeadline, schedulingDeadline()),
       'LEDGER_LIMIT_EXCEEDED',
       'daily scheduling lookup exceeded the read deadline'
     ).catch(() => undefined);
@@ -4854,26 +5058,51 @@ export async function reconcileReporting<TCredential = unknown>(
   };
   let budgetExhausted = false;
   const orderRemainingReads = async () => {
+    const unscheduledDaily = daily.filter(index => !priority.has(index));
     const opening =
       !store || options.revisionReadPriorityOnly || budgetExhausted || Date.now() >= readDeadline
-        ? daily.slice(0, FIRST_READS_PER_RECHECK)
-        : await dailyReadSlots(daily, plans, now, hasPendingDailyRead);
+        ? unscheduledDaily.slice(0, DAILY_OPENING_READS)
+        : await dailyReadSlots(unscheduledDaily, plans, now, hasPendingDailyRead);
     // Give daily reports the opening pair, then keep the cursor order within
     // each queue. Either queue can use the remaining turns once the other drains.
-    let nextRecheck = 0;
-    const remaining = firstReads.filter(index => !opening.includes(index));
-    for (const [position, index] of [
-      ...opening,
-      ...interleaveFirstReads(remaining, subdayPacing, overdueNeverPostedPacing),
-    ].entries()) {
-      priority.add(index);
-      if ((position + 1) % FIRST_READS_PER_RECHECK === 0 && nextRecheck < rechecks.length) {
-        priority.add(rechecks[nextRecheck++]!);
-      }
-    }
+    const overdueFirst = (indexes: readonly number[]) =>
+      [...indexes].sort((left, right) => Number(plans[right]!.overdue) - Number(plans[left]!.overdue));
+    const oldestFirst = (indexes: readonly number[]) =>
+      overdueFirst(interleaveFirstReads(indexes, subdayPacing, overdueNeverPostedPacing));
+    const unscheduled = firstReads.filter(index => !priority.has(index));
+    assignReadTurns(
+      {
+        backlog: [...opening, ...oldestFirst(unscheduled.filter(index => !opening.includes(index)))],
+        overdue: overdueFirst(unscheduled),
+        unreadable: rotatedReadOrder(unreadable, plans, options.revisionReadRotation?.unreadableAfter),
+        integrity: rotatedReadOrder(integrity, plans, options.revisionReadRotation?.integrityAfter),
+        newest,
+      },
+      turns,
+      turns.size ? savedPhase + 1 : savedPhase
+    );
+    for (const index of turns.keys()) priority.add(index);
     return [...priority, ...readOrder.filter(index => !priority.has(index))];
   };
-  // A slow scheduling lookup must never spend the explicit retry or pacing turn.
+  let oldestRead = options.revisionReadAfter;
+  let newestRead = options.revisionReadNewest;
+  let rotation = options.revisionReadRotation;
+  const takeTurn = (index: number) => {
+    const turn = turns.get(index);
+    if (!turn) return;
+    const plan = plans[index]!;
+    const slot = REVISION_READ_CYCLE[turn.phase];
+    rotation = {
+      ...rotation,
+      phase: (turn.phase + 1) % REVISION_READ_CYCLE.length,
+      ...(slot === 'unreadable' ? { unreadableAfter: readPositionOf(plan) } : {}),
+      ...(slot === 'integrity' ? { integrityAfter: readPositionOf(plan) } : {}),
+    };
+    if (slot === 'newest') newestRead = plan.reportingRevisionId;
+    else if ((slot === 'backlog' || slot === 'overdue') && !turn.keepsOldestPosition) {
+      oldestRead = plan.reportingRevisionId;
+    }
+  };
   let scheduled = [...priority];
   let priorityRead = false;
   const emptyCommits = options.client.commitEmptyRevisions
@@ -4930,7 +5159,8 @@ export async function reconcileReporting<TCredential = unknown>(
       options,
       readDeadline,
       now,
-      !!candidate
+      !!candidate,
+      () => takeTurn(index)
     );
     if (
       options.revisionReadPriorityOnly === true &&
@@ -4961,6 +5191,40 @@ export async function reconcileReporting<TCredential = unknown>(
     key: ReportingPendingConsumerStatusKey;
     pending: ReportingPendingConsumerStatus;
   }> = [];
+  const conflictingChains = new Set<string>();
+  if (pendingStatusBatch?.entries.length) {
+    const recordedById = new Map((ledger.consumerStatuses ?? []).map(status => [status.reporting_status_id, status]));
+    const plansByChain = new Map(
+      consumerStatuses.map(plan => [
+        canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan)),
+        plan,
+      ])
+    );
+    for (const { key, pending } of pendingStatusBatch.entries) {
+      const chain = canonical(key);
+      const plan = plansByChain.get(chain);
+      if (!plan) continue;
+      const statusId = pending.statement.reporting_status_id;
+      if (typeof statusId !== 'string') continue;
+      const recorded = recordedById.get(statusId);
+      if (!recorded) continue;
+      if (sameRecordedConsumerStatus(pending.statement, recorded)) {
+        confirmed.push({ key, pending });
+      } else {
+        conflictingChains.add(chain);
+        failedConsumerStatuses.push({
+          plan,
+          reportingStatusId: statusId,
+          errors: [
+            {
+              code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+              message: 'seller recorded different content for the pending reporting status ID',
+            },
+          ],
+        });
+      }
+    }
+  }
   // `batch_identity`: "A batch MUST contain at most one statement for each
   // logical chain ... sellers reject every duplicate-chain entry in that batch
   // without evaluating their supersession order." Two expected periods can
@@ -4983,6 +5247,8 @@ export async function reconcileReporting<TCredential = unknown>(
   const owed: ReportingConsumerStatusPlanV1[] = [];
   const claimedChains = new Set<string>();
   for (const plan of consumerStatuses) {
+    if (conflictingChains.has(canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan))))
+      continue;
     if (!postsNow(plan) || plan.suppressed !== undefined) continue;
     const chain = canonical(pendingConsumerStatusKey(pendingConsumerStatusScope, ledger.accountId, plan));
     if (claimedChains.has(chain)) {
@@ -5093,9 +5359,21 @@ export async function reconcileReporting<TCredential = unknown>(
       // buyer that silently loses one believes it discharged a duty it did not.
       posted.forEach((plan, index) => {
         const result = results[index] as
-          | { result?: string; reporting_status_id?: unknown; errors?: unknown }
+          | {
+              result?: string;
+              reporting_status_id?: unknown;
+              consumer_status?: ReportingConsumerStatus;
+              errors?: unknown;
+            }
           | undefined;
-        if (result && ['recorded', 'unchanged'].includes(result.result ?? '')) {
+        if (
+          result &&
+          ['recorded', 'unchanged'].includes(result.result ?? '') &&
+          result.consumer_status &&
+          sameRecordedConsumerStatus(wireStatuses[index]!, result.consumer_status) &&
+          (!Array.isArray(result.errors) || result.errors.length === 0) &&
+          normalizedInstant(result.consumer_status.recorded_at) !== undefined
+        ) {
           postedConsumerStatuses.push(plan);
           // Confirmed durable at the seller, so it is no longer pending. A
           // failure deliberately leaves it, because the next run must retry
@@ -5108,10 +5386,22 @@ export async function reconcileReporting<TCredential = unknown>(
         }
         failedConsumerStatuses.push({
           plan,
-          ...(typeof result?.reporting_status_id === 'string' ? { reportingStatusId: result.reporting_status_id } : {}),
+          ...(typeof result?.reporting_status_id === 'string'
+            ? { reportingStatusId: result.reporting_status_id }
+            : typeof result?.consumer_status?.reporting_status_id === 'string'
+              ? { reportingStatusId: result.consumer_status.reporting_status_id }
+              : {}),
           // Bounded: seller objects of arbitrary size and shape that land
           // wherever the adopter logs its reconciliation result.
-          errors: Array.isArray(result?.errors) ? result.errors.slice(0, 16) : [],
+          errors:
+            Array.isArray(result?.errors) && result.errors.length > 0
+              ? result.errors.slice(0, 16)
+              : [
+                  {
+                    code: 'CONSUMER_STATUS_CONTENT_CONFLICT',
+                    message: 'seller did not acknowledge the exact submitted reporting status',
+                  },
+                ],
         });
       });
     }
@@ -5124,6 +5414,10 @@ export async function reconcileReporting<TCredential = unknown>(
   return {
     ...evaluated,
     consumerStatuses,
+    ...(pendingStatusBatch?.cursor ? { pendingStatusCursor: pendingStatusBatch.cursor } : {}),
+    ...(oldestRead !== undefined ? { revisionReadAfter: oldestRead } : {}),
+    ...(newestRead !== undefined ? { revisionReadNewest: newestRead } : {}),
+    ...(rotation ? { revisionReadRotation: rotation } : {}),
     submittedReceipts: newReceipts,
     submittedAdjustmentReceipts: newAdjustmentReceipts,
     postedConsumerStatuses,
@@ -5253,7 +5547,8 @@ async function attestConsumerStatusPlan(
   options: ReconcileReportingOptions,
   deadline: number,
   now: Date,
-  deferEmptyCommit: boolean
+  deferEmptyCommit: boolean,
+  onReadStart: () => void
 ): Promise<AttestedConsumerStatusPlan> {
   if (!plan.requiresConsumption || !plan.reportingRevisionId) return plan;
   if (!options.client.getMediaBuyDelivery) {
@@ -5276,7 +5571,8 @@ async function attestConsumerStatusPlan(
       : undefined,
     deadline,
     now,
-    deferEmptyCommit
+    deferEmptyCommit,
+    onReadStart
   );
   const leaf = currentConsumerLeaf(consumerStatusChains, plan, plan.supersedesReportingStatusId);
 
@@ -5433,7 +5729,8 @@ async function consumeReportingRevision(
   reportingObligation: ReportingRevisionReadObligation | undefined,
   deadline: number,
   now: Date,
-  deferEmptyCommit: boolean
+  deferEmptyCommit: boolean,
+  onReadStart: () => void
 ): Promise<ConsumedReportingRevisionV1 | UnconsumableReportingRevisionV1 | ExhaustedReportingReadBudgetV1> {
   const read = options.client.getMediaBuyDelivery!;
   const maxPages = options.ledgerLimits?.maxPages ?? 1_000;
@@ -5462,8 +5759,9 @@ async function consumeReportingRevision(
       pages += 1;
       if (pages > maxPages) return { budgetExhausted: 'revision' };
       const response = await callBeforeDeadline(
-        signal =>
-          read(
+        signal => {
+          onReadStart();
+          return read(
             {
               ...(options.request.account ? { account: options.request.account } : {}),
               reporting_revision_id: reportingRevisionId,
@@ -5474,7 +5772,8 @@ async function consumeReportingRevision(
               ...(reportingObligation ? { reportingObligation: { ...reportingObligation } } : {}),
               ...(deferEmptyCommit ? { deferEmptyCommit: true } : {}),
             }
-          ),
+          );
+        },
         deadline,
         'CONSUMER_STATUS_READ_FAILED',
         'get_media_buy_delivery exceeded the reporting request deadline'
@@ -5751,6 +6050,43 @@ const REPLAYABLE_STATEMENT_KEYS = new Set([
   'failure_code',
 ]);
 
+function sameRecordedConsumerStatus(pending: Record<string, unknown>, recorded: ReportingConsumerStatus): boolean {
+  if (pending.reporting_status_id !== recorded.reporting_status_id) return false;
+  if (Object.keys(pending).some(key => !REPLAYABLE_STATEMENT_KEYS.has(key))) return false;
+  const recordedStatement = recorded as unknown as Record<string, unknown>;
+  const keys = [...REPLAYABLE_STATEMENT_KEYS].filter(
+    key => Object.hasOwn(pending, key) || Object.hasOwn(recordedStatement, key)
+  );
+  return keys.every(key =>
+    key === 'status_as_of'
+      ? sameRecordedInstant(pending[key], recordedStatement[key])
+      : key === 'period'
+        ? sameRecordedPeriod(pending[key], recordedStatement[key])
+        : same(pending[key], recordedStatement[key])
+  );
+}
+
+function sameRecordedInstant(left: unknown, right: unknown): boolean {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  try {
+    return compareReportingInstants(left, right) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function sameRecordedPeriod(left: unknown, right: unknown): boolean {
+  if (!isReportingPeriodShape(left) || !isReportingPeriodShape(right)) return false;
+  if (!sameRecordedInstant(left.start, right.start) || !sameRecordedInstant(left.end, right.end)) return false;
+  const leftDimensions: Record<string, unknown> = { ...left };
+  const rightDimensions: Record<string, unknown> = { ...right };
+  delete leftDimensions.start;
+  delete leftDimensions.end;
+  delete rightDimensions.start;
+  delete rightDimensions.end;
+  return same(leftDimensions, rightDimensions);
+}
+
 function replayMatchesPlan(
   statement: Record<string, unknown>,
   plan: ReportingConsumerStatusPlanV1,
@@ -5871,6 +6207,33 @@ function pendingConsumerStatusKey(
     reportDefinitionId: plan.reportDefinitionId,
     periodStart: plan.period.start,
     periodEnd: plan.period.end,
+  };
+}
+
+async function findPendingConsumerStatuses(
+  store: ReportingPendingConsumerStatusStore,
+  keys: ReportingPendingConsumerStatusKey[],
+  after: string | undefined
+): Promise<{
+  entries: Array<{ key: ReportingPendingConsumerStatusKey; pending: ReportingPendingConsumerStatus }>;
+  cursor?: string;
+}> {
+  if (store.findPending) return store.findPending(keys, after, PENDING_STATUS_CONFIRMATION_MAX);
+  const ordered = keys
+    .map(key => ({ key, hash: createHash('sha256').update(canonical(key)).digest('hex') }))
+    .sort(
+      (left, right) =>
+        Number(left.hash <= (after ?? '')) - Number(right.hash <= (after ?? '')) || left.hash.localeCompare(right.hash)
+    )
+    .slice(0, PENDING_STATUS_CONFIRMATION_MAX);
+  const pending = await Promise.all(ordered.map(({ key }) => store.get(key)));
+  return {
+    entries: ordered.flatMap(({ key }, index) => (pending[index] ? [{ key, pending: pending[index]! }] : [])),
+    ...(pending.some(Boolean) || keys.length > PENDING_STATUS_CONFIRMATION_MAX
+      ? { cursor: ordered[ordered.length - 1]!.hash }
+      : after
+        ? { cursor: after }
+        : {}),
   };
 }
 

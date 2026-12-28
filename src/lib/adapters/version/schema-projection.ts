@@ -14,6 +14,7 @@
  */
 
 import { getSchemaDocumentByRef, getToolSchemaDocument, type Direction } from '../../validation/schema-loader';
+import type { PayloadPath } from './payload-paths';
 
 type Schema = Record<string, unknown>;
 
@@ -38,6 +39,14 @@ export interface ProjectionDrop {
 export interface ProjectionResult<T = unknown> {
   value: T;
   dropped: ProjectionDrop[];
+}
+
+interface ProjectionReport {
+  dropped: ProjectionDrop[];
+  /** Paths of dropped fields whose object the older release leaves open to other fields. */
+  open?: Set<string>;
+  /** Paths of fields the older release does not declare that are sent all the same (see `sentAnyway`). */
+  kept?: string[];
 }
 
 const OMIT = Symbol('omit');
@@ -271,7 +280,7 @@ function project(
   source: SchemaNode[],
   target: SchemaNode[],
   path: string,
-  dropped: ProjectionDrop[],
+  report: ProjectionReport,
   depth: number,
   protectedKeys: ReadonlySet<string> = NO_PROTECTED_KEYS
 ): unknown {
@@ -287,7 +296,7 @@ function project(
     !sourceExpansions.some(e => e.unmatchedVariant) &&
     path !== ''
   ) {
-    dropped.push({ path, kind: 'variant' });
+    report.dropped.push({ path, kind: 'variant' });
     return OMIT;
   }
 
@@ -303,7 +312,7 @@ function project(
       // original it supersedes (`pass` for `passed`, adcontextprotocol/adcp#8915).
       const original = supersededOriginal(sourceNodes, value);
       if (original !== undefined && targetAllowed.some(allowed => Object.is(allowed, original))) return original;
-      dropped.push({ path, kind: 'enum_value' });
+      report.dropped.push({ path, kind: 'enum_value' });
       return OMIT;
     }
     return value;
@@ -316,7 +325,7 @@ function project(
     let changed = false;
     const items: unknown[] = [];
     value.forEach((item, index) => {
-      const projected = project(item, sourceItems, targetItems, `${path}[${index}]`, dropped, depth + 1);
+      const projected = project(item, sourceItems, targetItems, `${path}[${index}]`, report, depth + 1);
       if (projected !== item) changed = true;
       if (projected !== OMIT) items.push(projected);
     });
@@ -344,7 +353,14 @@ function project(
       continue;
     }
     if (sourceIndex.declares && targetIndex.declares && schemasForKey(sourceIndex, key) && !targetSchemas) {
-      dropped.push({ path: entryPath, kind: 'field' });
+      const open = !targetNodes.some(node => node.schema.additionalProperties === false);
+      if (open && report.kept && sentAnyway(value, key)) {
+        report.kept.push(entryPath);
+        out[key] = entry;
+        continue;
+      }
+      if (open) report.open?.add(entryPath);
+      report.dropped.push({ path: entryPath, kind: 'field' });
       changed = true;
       continue;
     }
@@ -352,7 +368,7 @@ function project(
       out[key] = entry;
       continue;
     }
-    const projected = project(entry, sourceSchemas, targetSchemas, entryPath, dropped, depth + 1);
+    const projected = project(entry, sourceSchemas, targetSchemas, entryPath, report, depth + 1);
     if (projected === OMIT) {
       changed = true;
       continue;
@@ -361,6 +377,17 @@ function project(
     out[key] = projected;
   }
   return changed ? out : value;
+}
+
+const RIGHTS_CHANNEL_LIMITS: ReadonlySet<string> = new Set(['channels', 'excluded_channels']);
+
+/**
+ * AdCP 3.3 added the channels a rights grant is limited to. Every release's
+ * `core/rights-constraint.json` accepts other fields, and a peer that never
+ * receives the limit may run the creative where the grant forbids it.
+ */
+function sentAnyway(value: Record<string, unknown>, key: string): boolean {
+  return RIGHTS_CHANNEL_LIMITS.has(key) && typeof value.rights_id === 'string' && isObject(value.rights_agent);
 }
 
 function toolRoot(toolName: string, direction: Direction, version: string): SchemaNode | undefined {
@@ -390,9 +417,192 @@ export function projectToolPayload<T>(
   const source = toolRoot(toolName, direction, fromVersion);
   const target = toolRoot(toolName, direction, toVersion);
   if (!source || !target || !isObject(payload)) return { value: payload, dropped: [] };
-  const dropped: ProjectionDrop[] = [];
-  const projected = project(payload, [source], [target], '', dropped, 0, envelopeKeys(toVersion));
-  return { value: (projected === OMIT ? payload : projected) as T, dropped };
+  const report: ProjectionReport = { dropped: [] };
+  const projected = project(payload, [source], [target], '', report, 0, envelopeKeys(toVersion));
+  return { value: (projected === OMIT ? payload : projected) as T, ...report };
+}
+
+/**
+ * {@link projectToolPayload}, except that a rights grant keeps the channels it
+ * is limited to (`kept`). `open` holds the dropped fields that the older
+ * release's schema would have accepted as undeclared ones.
+ */
+export function projectAnswer<T>(
+  toolName: string,
+  direction: Direction,
+  payload: T,
+  fromVersion: string,
+  toVersion: string
+): ProjectionResult<T> & { kept: string[]; open: ReadonlySet<string> } {
+  const source = toolRoot(toolName, direction, fromVersion);
+  const target = toolRoot(toolName, direction, toVersion);
+  const report = { dropped: [], kept: [], open: new Set<string>() } satisfies ProjectionReport;
+  if (!source || !target || !isObject(payload)) return { value: payload, ...report };
+  const projected = project(payload, [source], [target], '', report, 0, envelopeKeys(toVersion));
+  return { value: (projected === OMIT ? payload : projected) as T, ...report };
+}
+
+/**
+ * Walk the objects of a payload. `visit` gets each one with its place and the
+ * question which members the release's schema declares there.
+ */
+export function walkDeclared(
+  toolName: string,
+  direction: Direction,
+  version: string,
+  payload: unknown,
+  visit: (value: Record<string, unknown>, path: PayloadPath, declares: (member: string) => boolean) => void
+): void {
+  const root = toolRoot(toolName, direction, version);
+  if (!root) return;
+  const walk = (value: unknown, schemas: SchemaNode[], path: PayloadPath): void => {
+    if (path.length > MAX_DEPTH || value === null || typeof value !== 'object') return;
+    const nodes = schemas.flatMap(node => expand(node, value).nodes);
+    if (Array.isArray(value)) {
+      const items = nodes.map(node => child(node, node.schema.items)).filter((n): n is SchemaNode => !!n);
+      for (const [index, item] of ownEntries(value)) walk(item, items, [...path, Number(index)]);
+      return;
+    }
+    const index = indexProperties(nodes);
+    visit(value as Record<string, unknown>, path, member => schemasForKey(index, member) !== undefined);
+    for (const [key, entry] of ownEntries(value))
+      walk(entry, schemasForKey(index, key) ?? index.additional, [...path, key]);
+  };
+  walk(payload, [root], []);
+}
+
+/** Where a payload carries the channels a rights grant is limited to although the release does not declare them. */
+export function undeclaredChannelLimits(
+  toolName: string,
+  direction: Direction,
+  version: string,
+  payload: unknown,
+  except: ReadonlySet<object>
+): PayloadPath[] {
+  const paths: PayloadPath[] = [];
+  walkDeclared(toolName, direction, version, payload, (value, path, declares) => {
+    if (except.has(value)) return;
+    for (const key of RIGHTS_CHANNEL_LIMITS) {
+      if (value[key] !== undefined && sentAnyway(value, key) && !declares(key)) paths.push([...path, key]);
+    }
+  });
+  return paths;
+}
+
+/** Whether the release defines a root `member` for the call, and accepts it beside what `payload` holds. */
+export function hasRoomFor(
+  toolName: string,
+  direction: Direction,
+  version: string,
+  payload: object,
+  member: string
+): boolean {
+  const root = toolRoot(toolName, direction, version);
+  return (
+    root !== undefined &&
+    indexProperties(expand(root, payload).nodes).schemas.has(member) &&
+    !forbidsBeside(root, payload, member)
+  );
+}
+
+/**
+ * Whether the release rejects a root `member` beside what `payload` holds: a
+ * success shape that forbids it (`errors`, usually), or a union in which the
+ * member would select a second shape.
+ */
+function forbidsBeside(root: SchemaNode, payload: object, member: string): boolean {
+  const has = (schema: Schema): string[] => (Array.isArray(schema.required) ? schema.required.map(String) : []);
+  const fits = (schema: Schema): boolean => has(schema).every(name => name === member || Object.hasOwn(payload, name));
+  const rulesOut = (not: unknown): boolean =>
+    isObject(not) && ((has(not).length === 1 && has(not)[0] === member) || [not.anyOf].flat().some(rulesOut));
+  const nodes = expand(root, payload).nodes;
+  return nodes.some(({ schema, doc }) => {
+    if (fits(schema) && rulesOut(schema.not)) return true;
+    const arms = (Array.isArray(schema.oneOf) ? schema.oneOf : [])
+      .filter(isObject)
+      .map(arm => resolveRef({ schema: arm, doc }, 0).schema)
+      .filter(fits);
+    return arms.length > 1 && arms.some(arm => has(arm).includes(member));
+  });
+}
+
+/** Copy-on-write: a payload without the members that no release in `sources` declares and `toVersion` forbids. */
+export function withoutForeignMembers<T>(
+  toolName: string,
+  direction: Direction,
+  payload: T,
+  sources: readonly string[],
+  toVersion: string
+): T {
+  const source = sources.map(version => toolRoot(toolName, direction, version)).filter((n): n is SchemaNode => !!n);
+  const target = toolRoot(toolName, direction, toVersion);
+  if (source.length === 0 || !target) return payload;
+  const visit = (value: unknown, sourceSchemas: SchemaNode[], targetSchemas: SchemaNode[], depth: number): unknown => {
+    if (depth > MAX_DEPTH || value === null || typeof value !== 'object' || targetSchemas.length === 0) return value;
+    const sourceNodes = sourceSchemas.flatMap(node => expand(node, value, depth).nodes);
+    const targetNodes = targetSchemas.flatMap(node => expand(node, value, depth).nodes);
+    if (Array.isArray(value)) {
+      const items = (nodes: SchemaNode[]) =>
+        nodes.map(node => child(node, node.schema.items)).filter((n): n is SchemaNode => !!n);
+      const next = value.map(item => visit(item, items(sourceNodes), items(targetNodes), depth + 1));
+      return next.some((item, index) => item !== value[index]) ? next : value;
+    }
+    const sourceIndex = indexProperties(sourceNodes);
+    const targetIndex = indexProperties(targetNodes);
+    const closed = targetNodes.some(node => node.schema.additionalProperties === false);
+    let out = value as Record<string, unknown>;
+    for (const [key, entry] of ownEntries(value)) {
+      const known = schemasForKey(sourceIndex, key) ?? nonEmpty(sourceIndex.additional);
+      const accepted = schemasForKey(targetIndex, key) ?? nonEmpty(targetIndex.additional);
+      if (closed && !known && !accepted) {
+        const { [key]: _foreign, ...rest } = out;
+        out = rest;
+        continue;
+      }
+      const next = visit(entry, known ?? [], accepted ?? [], depth + 1);
+      if (next !== entry) out = { ...out, [key]: next };
+    }
+    return out;
+  };
+  return visit(payload, source, [target], 0) as T;
+}
+
+const declaredNames = new Map<string, ReadonlySet<string>>();
+
+/** Every property name the release's schema for the tool declares, at any depth. */
+export function propertyNamesOf(toolName: string, direction: Direction, version: string): ReadonlySet<string> {
+  const root = toolRoot(toolName, direction, version);
+  if (!root) return new Set();
+  const cacheKey = `${root.doc.base}\0${direction}`;
+  const cached = declaredNames.get(cacheKey);
+  if (cached) return cached;
+  const names = new Set<string>();
+  const seen = new Set<unknown>();
+  const visit = (value: unknown, doc: SchemaDocument): void => {
+    if (value === null || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (isObject(value)) {
+      if (isObject(value.properties)) for (const name of Object.keys(value.properties)) names.add(name);
+      if (typeof value.$ref === 'string') {
+        const target = resolveRef({ schema: value, doc }, 0);
+        if (target.schema !== value) visit(target.schema, target.doc);
+      }
+    }
+    for (const entry of Object.values(value)) visit(entry, doc);
+  };
+  visit(root.schema, root.doc);
+  if (declaredNames.size < 512) declaredNames.set(cacheKey, names);
+  return names;
+}
+
+/** Own enumerable data properties, read without running a getter or an iterator. */
+function ownEntries(value: object): Array<[string, unknown]> {
+  const entries: Array<[string, unknown]> = [];
+  for (const key of Object.keys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor && 'value' in descriptor) entries.push([key, descriptor.value]);
+  }
+  return entries;
 }
 
 function refRoot(schemaRef: string, version: string): SchemaNode | undefined {
@@ -423,9 +633,9 @@ export function projectSchemaPayload<T>(
   const source = refRoot(schemaRef, fromVersion);
   const target = refRoot(schemaRef, toVersion);
   if (!source || !target || !isObject(payload)) return { value: payload, dropped: [] };
-  const dropped: ProjectionDrop[] = [];
-  const projected = project(payload, [source], [target], '', dropped, 0);
-  return { value: (projected === OMIT ? payload : projected) as T, dropped };
+  const report: ProjectionReport = { dropped: [] };
+  const projected = project(payload, [source], [target], '', report, 0);
+  return { value: (projected === OMIT ? payload : projected) as T, ...report };
 }
 
 function typesObject(schema: Schema): boolean {
