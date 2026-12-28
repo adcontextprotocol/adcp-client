@@ -194,10 +194,15 @@ describe('over HTTP/2, where no header has to announce a body', () => {
       }),
   };
 
-  for (const [name, verify] of Object.entries(verifiers)) {
-    it(`${name} verifies a GET without a body and refuses one with a body nobody captured`, async () => {
+  const cases = Object.entries(verifiers).flatMap(([name, verify]) => [
+    [name, verify, undefined],
+    [name, verify, null],
+  ]);
+  for (const [name, verify, rawBody] of cases) {
+    it(`${name} verifies a GET without a body and refuses one with a body nobody captured, rawBody ${rawBody}`, async () => {
       const outcomes = [];
       const server = http2.createServer(async (req, res) => {
+        if (rawBody === null) req.rawBody = null;
         outcomes.push(await verify(req));
         res.end();
       });

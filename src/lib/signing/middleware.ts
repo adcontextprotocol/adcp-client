@@ -135,7 +135,7 @@ export function createExpressVerifier(options: ExpressMiddlewareOptions) {
         url,
         headers: req.headers,
         body,
-        bodyUncaptured: body === '' && req.rawBody === undefined && hasHttp2Body(req),
+        bodyUncaptured: body === '' && req.rawBody == null && hasHttp2Body(req),
       };
       const result = await verifyRequestSignature(requestLike, {
         ...options,
