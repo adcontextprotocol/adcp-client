@@ -1,5 +1,6 @@
 import { randomBytes } from 'crypto';
 import { buildNegativeRequest, buildPositiveRequest, type BuildOptions, type SignedHttpRequest } from './builder';
+import { createRequestTimer, type RequestTiming } from '../request-timing';
 import { initializeMcpSession, probeSignedRequest, type ProbeOptions, type ProbeResult } from './probe';
 import { loadRequestSigningVectors, selectRequestSigningVectors, type LoadVectorsOptions } from './vector-loader';
 import { captureA2aRequest, operationFromVectorUrl, type CapturedA2aRequest } from './a2a-dispatch';
@@ -226,6 +227,8 @@ export interface VectorGradeResult {
    */
   transport_error?: boolean;
   probe_duration_ms: number;
+  /** Set by the vectors that send more than one probe (016 and 020). */
+  request_timing?: RequestTiming;
   /**
    * For neg/016 (replayed-nonce) only: total number of (probe1, probe2)
    * pairs attempted by the K-pair grader.
@@ -960,6 +963,7 @@ async function gradeReplayWindow(
   // probeSignedRequest already closes its undici Agent on completion, so each
   // call gets a new TCP connection — no keep-alive pinning to the same upstream.
   let totalDurationMs = 0;
+  const requests = createRequestTimer();
   let rejectedCount = 0;
   let lastSecondStatus = 0;
   let lastSecondErrorCode: string | undefined;
@@ -976,6 +980,7 @@ async function gradeReplayWindow(
 
     const first = await probeSignedRequest(signed, probeOpts);
     totalDurationMs += first.duration_ms;
+    requests.record(first.duration_ms);
 
     if (first.status < 200 || first.status >= 300) {
       return {
@@ -991,6 +996,7 @@ async function gradeReplayWindow(
           '. Check runner JWKS registration with the agent.',
         ...(first.error !== undefined && { transport_error: true }),
         probe_duration_ms: totalDurationMs,
+        request_timing: requests.timing(),
         replay_pairs_tried: i + 1,
         replay_pairs_rejected: rejectedCount,
       };
@@ -998,6 +1004,7 @@ async function gradeReplayWindow(
 
     const second = await probeSignedRequest(signed, probeOpts);
     totalDurationMs += second.duration_ms;
+    requests.record(second.duration_ms);
     lastSecondStatus = second.status;
     lastSecondErrorCode = second.wwwAuthenticateErrorCode;
     if (second.error !== undefined) sawSecondTransportError = true;
@@ -1021,6 +1028,7 @@ async function gradeReplayWindow(
       // cannot be lost if that counting changes.
       ...(sawSecondTransportError && { transport_error: true }),
       probe_duration_ms: totalDurationMs,
+      request_timing: requests.timing(),
       replay_pairs_tried: pairCount,
       replay_pairs_rejected: pairCount,
     };
@@ -1036,6 +1044,7 @@ async function gradeReplayWindow(
     diagnostic: buildReplayWindowFailDiagnostic(vector, rejectedCount, pairCount),
     ...(sawSecondTransportError && { transport_error: true }),
     probe_duration_ms: totalDurationMs,
+    request_timing: requests.timing(),
     replay_pairs_tried: pairCount,
     replay_pairs_rejected: rejectedCount,
   };
@@ -1076,6 +1085,7 @@ async function gradeRateAbuse(
   // Fill the cap with cap distinct-nonce requests, then probe one more — that
   // (cap+1)th request is what the vector expects to be rejected.
   let durationMs = 0;
+  const requests = createRequestTimer();
   // A fill request that never completed means the cap was not actually
   // reached, so the (cap+1) response proves nothing about the limiter. Keep
   // the first failure's text, not just a flag: "the cap was never
@@ -1086,6 +1096,7 @@ async function gradeRateAbuse(
     const signed = buildNegativeRequest(vector, loaded.keys, { nonce, ...buildOpts });
     const probe = await probeSignedRequest(signed, probeOpts);
     durationMs += probe.duration_ms;
+    requests.record(probe.duration_ms);
     if (probe.error !== undefined && fillTransportError === undefined) {
       fillTransportError = `cap-fill request ${i + 1} of ${cap} never completed: ${probe.error}`;
     }
@@ -1094,6 +1105,7 @@ async function gradeRateAbuse(
   const capPlusOne = buildNegativeRequest(vector, loaded.keys, { nonce: finalNonce, ...buildOpts });
   const probe = await probeSignedRequest(capPlusOne, probeOpts);
   durationMs += probe.duration_ms;
+  requests.record(probe.duration_ms);
   // A correct (cap+1) rejection is only evidence when the cap was actually
   // reached. Without this the vector passes on a limiter that was never
   // exercised — the agent may simply reject every request with that code.
@@ -1113,6 +1125,7 @@ async function gradeRateAbuse(
         ') says nothing about the limiter, so this vector is ungraded rather than passing.',
     ...((probe.error !== undefined || !capEstablished) && { transport_error: true }),
     probe_duration_ms: durationMs,
+    request_timing: requests.timing(),
   };
 }
 

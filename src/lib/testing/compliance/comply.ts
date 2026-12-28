@@ -566,13 +566,25 @@ export function collectObservations(
       // would produce a spurious slow-response warning for a branch the
       // agent didn't take. `warnings` alone is not a stable proxy for
       // skipped — deprecation/governance warnings land there on real steps.
-      if (step.passed && !step.skipped && step.duration_ms > 10000) {
+      // A step that sent many requests is judged by its slowest one; its total
+      // duration is not a response time (adcontextprotocol/adcp#9844).
+      const { request_count: requests, max_request_duration_ms: slowest } = step;
+      const perRequest = requests !== undefined && requests > 1 && slowest !== undefined;
+      const responseMs = perRequest ? slowest : step.duration_ms;
+      if (step.passed && !step.skipped && responseMs > 10000) {
+        const seconds = `${(responseMs / 1000).toFixed(1)}s`;
         observations.push({
           category: 'performance',
           severity: 'warning',
           track,
-          message: `Step "${step.step}" took ${(step.duration_ms / 1000).toFixed(1)}s. Buyers expect sub-5s responses.`,
-          evidence: { step: step.step, duration_ms: step.duration_ms },
+          message: perRequest
+            ? `Step "${step.step}" took ${seconds} per request on its slowest of ${requests} requests. Buyers expect sub-5s responses.`
+            : `Step "${step.step}" took ${seconds}. Buyers expect sub-5s responses.`,
+          evidence: {
+            step: step.step,
+            duration_ms: step.duration_ms,
+            ...(perRequest && { request_count: requests, max_request_duration_ms: slowest }),
+          },
           source: {
             kind: 'storyboard_step',
             code: 'slow-response',
