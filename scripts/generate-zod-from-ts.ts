@@ -1128,6 +1128,34 @@ function postProcessUnionStringLengthConstraints(content: string): string {
   );
 }
 
+/**
+ * JSDoc stating that the webhook result union is structural.
+ *
+ * `core/async-response-data.json` is untagged, and the source says a
+ * terminal result MUST also be validated against its task's own schema. A
+ * Zod union keeps the first arm that parses, so the parsed `result` does not
+ * identify the task that sent it (adcp-client#3846). The schemas stay a 1:1
+ * projection of the source; the docs point to the dispatching helper.
+ */
+function postProcessWebhookResultUnionDocs(content: string): string {
+  const docs: ReadonlyArray<readonly [string, string]> = [
+    [
+      'AdCPAsyncResponseDataSchema',
+      "/**\n * Structural union of every async task result. It keeps the first arm that parses, so it cannot tell\n * which task sent a result. Validate webhooks with `parseMCPWebhookPayload` from `@adcp/sdk/webhooks`,\n * which checks a terminal result against the schema of the envelope's `task_type`.\n */\n",
+    ],
+    [
+      'MCPWebhookPayloadSchema',
+      '/**\n * MCP webhook envelope. `result` is the structural {@link AdCPAsyncResponseDataSchema} union: a parsed\n * result is not dispatched by `task_type` and must not be used to tell the task apart. Validate webhooks\n * with `parseMCPWebhookPayload` from `@adcp/sdk/webhooks` instead.\n */\n',
+    ],
+  ];
+  return docs.reduce((result, [schemaName, doc]) => {
+    const declaration = `export const ${schemaName} = `;
+    const start = result.indexOf(declaration);
+    if (start < 0) throw new Error(`postProcessWebhookResultUnionDocs: unable to locate ${schemaName}.`);
+    return result.slice(0, start) + doc + result.slice(start);
+  }, content);
+}
+
 /** TypeScript's string[] preserves the element type but loses its wire length bounds. */
 function postProcessRejectedProductSuggestions(content: string): string {
   for (const [name, file] of [
@@ -6956,6 +6984,7 @@ async function generateZodSchemas() {
 
     zodSchemas = postProcessNonemptyArrays(zodSchemas);
     zodSchemas = postProcessRejectedProductSuggestions(zodSchemas);
+    zodSchemas = postProcessWebhookResultUnionDocs(zodSchemas);
     zodSchemas = `import { nonemptyArray } from '../validation/nonempty-array';\n` + zodSchemas;
 
     // Post-process: Add explicit z.ZodType annotations to schemas that trip TS7056.
