@@ -172,9 +172,13 @@ for (const from of SERVERS) {
         revision: 2,
         affected_packages: [{ package_id: 'package-1', formats_to_provide: [video({ containers: ['mxf'] })] }],
       };
-      const { data } = answerTo('update_media_buy', answer, '3.2', from);
+      const { data, refused } = answerTo('update_media_buy', answer, '3.2', from);
+      assert.equal(refused, undefined);
       assertReadable('update_media_buy', data, '3.2');
+      assert.equal(data.status, 'completed');
+      assert.equal(data.media_buy_id, 'buy-1');
       assert.equal(data.revision, 2);
+      assert.deepEqual(data.affected_packages, [{ package_id: 'package-1' }]);
       assert.match(data.message, /^The call succeeded\. affected_packages\[0\]\.formats_to_provide was left out\./);
     });
 
@@ -1116,7 +1120,7 @@ for (const from of SERVERS) {
       }
     });
 
-    test('a refusal of the seller’s own beside an unreadable revision still arrives', () => {
+    test('a batch stays a success when the seller refused one source and the other’s revision is unreadable', () => {
       const declined = {
         source_proposal_id: 'y',
         outcome: 'unable',
@@ -1127,8 +1131,14 @@ for (const from of SERVERS) {
       const { data, refused } = answerTo('refine_proposals', answer, '3.2', from);
       assert.equal(refused, undefined);
       assertReadable('refine_proposals', data, '3.2');
+      assert.equal(data.status, 'completed');
       assert.deepEqual(data.results[1], declined);
       assert.equal(data.results[0].outcome, 'unable');
+      assert.match(data.results[0].reason, /^The seller did revise this proposal, but a draft \(x-1\) /);
+      assert.deepEqual(
+        data.errors.map(error => [error.code, error.field, error.details.proposal_id]),
+        [['VERSION_UNSUPPORTED', 'results[0].proposals', 'x-1']]
+      );
     });
 
     test('refine_proposals with no readable draft is an error that names them all', () => {
