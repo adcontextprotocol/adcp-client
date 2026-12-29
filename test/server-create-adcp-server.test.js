@@ -556,15 +556,17 @@ describe('createAdcpServer', () => {
       assert.deepStrictEqual(newer.specialisms, []);
     });
 
-    it('keeps both for a seller that takes audiences, events and catalogs but no creatives', async () => {
-      const server = social({
-        mediaBuy: { getProducts: async () => ({ products: [], cache_scope: 'public' }) },
-        eventTracking: { syncAudiences: async () => ({ audiences: [] }) },
+    for (const handler of ['syncAudiences', 'syncEventSources', 'logEvent', 'syncCatalogs']) {
+      it(`keeps both for a seller that takes no creatives but serves ${handler}`, async () => {
+        const server = social({
+          mediaBuy: { getProducts: async () => ({ products: [], cache_scope: 'public' }) },
+          eventTracking: { [handler]: async () => ({}) },
+        });
+        const newer = await capabilitiesAt(server, '3.3');
+        assert.deepStrictEqual(newer.supported_protocols, ['media_buy']);
+        assert.deepStrictEqual(newer.specialisms, ['sales-social']);
       });
-      const newer = await capabilitiesAt(server, '3.3');
-      assert.deepStrictEqual(newer.supported_protocols, ['media_buy']);
-      assert.deepStrictEqual(newer.specialisms, ['sales-social']);
-    });
+    }
 
     it('claims its other sales specialisms only in releases where it serves a buying tool', async () => {
       const server = social({
