@@ -171,6 +171,7 @@ import { normalizeValidationOnlyTasks, validateStoryboardShape, VALIDATION_ONLY_
 import { evaluatePhaseCondition, phaseConditionUsesContext } from './phase-condition';
 import { trustedStoryboardComplianceRoot } from './provenance';
 import { applyNativeA2AComplianceTransportOptions } from './native-a2a-compliance';
+import { createRequestTimer } from './request-timing';
 import { probeRequestSigningVector } from './request-signing/probe-dispatch';
 import { REQUEST_SIGNING_PROBE_TASK } from './request-signing/synthesize';
 import { createWebhookReceiver, type WebhookReceiver, type WebhookWaitResult } from './webhook-receiver';
@@ -9615,6 +9616,7 @@ async function executeStepUnclassified(
   let collectedPageValidations: ValidationResult[] = [];
   let actualCollectedResponse: unknown;
   let collectedRequestRecord: RunnerRequestRecord | undefined;
+  const pageRequests = createRequestTimer();
 
   // Parallel-dispatch fan-out: when the storyboard step declares
   // `parallel_dispatch`, the runner fires N concurrent dispatches against
@@ -9822,16 +9824,22 @@ async function executeStepUnclassified(
       let pagesPassed = true;
       const collection = await collectWholesaleProductPages(stepClient(), options, request, {
         retainRestartEvidence: true,
-        dispatch: pageRequest =>
-          executeStoryboardTask(stepClient(), effectiveStep.task, pageRequest, {
-            skipIdempotencyAutoInject: testsIdempotencyKeyOmission,
-            skipAccountValidation: testsMissingAccount,
-            skipRequestValidation: testsSchemaInvalidRequest,
-            preserveGovernedPayload: governedRequest,
-            responseProjection,
-            mediaBuyLifecycleCompatibility: options.mediaBuyLifecycleCompatibility,
-            signal: options.signal,
-          }),
+        dispatch: async pageRequest => {
+          const pageStarted = Date.now();
+          try {
+            return await executeStoryboardTask(stepClient(), effectiveStep.task, pageRequest, {
+              skipIdempotencyAutoInject: testsIdempotencyKeyOmission,
+              skipAccountValidation: testsMissingAccount,
+              skipRequestValidation: testsSchemaInvalidRequest,
+              preserveGovernedPayload: governedRequest,
+              responseProjection,
+              mediaBuyLifecycleCompatibility: options.mediaBuyLifecycleCompatibility,
+              signal: options.signal,
+            });
+          } finally {
+            pageRequests.record(Date.now() - pageStarted);
+          }
+        },
         onPage: async observation => {
           const physical = productPageStepResult(
             step,
@@ -10897,6 +10905,7 @@ async function executeStepUnclassified(
     passed: passed && allValidationsPassedFinal,
     expect_error: step.expect_error,
     duration_ms: stepResult.duration_ms,
+    ...pageRequests.timing(),
     // Legacy `response` field (new code reads `response_record`).
     // Redact in case a downstream consumer still keys off it; the
     // modern `response_record.payload` path is already redacted.
@@ -11377,13 +11386,18 @@ async function executeProbeStep(
         trip_target_sample_request: resolvedTargetRequest,
       };
       const targetTransport: Extract<RunnerTransport, 'mcp' | 'a2a'> = options.protocol === 'a2a' ? 'a2a' : 'mcp';
+      const requests = createRequestTimer();
       const observer = new RateLimitTripObserver(client, {
+        onRequest: requests.record,
         keyMinter: generateIdempotencyKey,
         correlationPrefix: step.id,
         transport: targetTransport,
       });
       const observation = await observer.run(resolvedSpec);
-      httpResult = rateLimitTripObservationToProbeResult(runState.agentUrl, observation);
+      httpResult = {
+        ...rateLimitTripObservationToProbeResult(runState.agentUrl, observation),
+        request_timing: requests.timing(),
+      };
       const observedRequest = observation.body.replay_request ?? observation.body.trip_request ?? resolvedTargetRequest;
       requestRecordOverride = {
         transport: targetTransport,
@@ -11550,6 +11564,7 @@ async function executeProbeStep(
     task: step.task,
     passed,
     duration_ms: duration,
+    ...httpResult?.request_timing,
     response: redactedHttpResult ?? undefined,
     validations,
     context,

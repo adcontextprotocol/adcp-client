@@ -411,6 +411,10 @@ export interface TestStepResult {
   task?: string;
   passed: boolean;
   duration_ms: number;
+  /** Number of requests the step sent, when the runner counted them. */
+  request_count?: number;
+  /** Duration of the slowest of those requests. Set together with `request_count`. */
+  max_request_duration_ms?: number;
   details?: string;
   /**
    * Compact runner verdicts; excludes request/response payloads and diagnostic values.

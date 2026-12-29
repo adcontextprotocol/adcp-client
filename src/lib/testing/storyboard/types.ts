@@ -1,4 +1,5 @@
 import type { CollectionSelectionSelector, CollectionWitnessKind } from './collection-selection';
+import type { RequestTiming } from './request-timing';
 import type {
   PreparedFixturesAuthorizer,
   PreparedFixturesPreparationAuthorizer,
@@ -1799,6 +1800,8 @@ export interface HttpProbeResult {
    * operator which of the two happened, and the remedies are opposites.
    */
   probe_error?: boolean;
+  /** Set by probes that send more than one request; copied onto the step result. */
+  request_timing?: RequestTiming;
   /**
    * Probe was intentionally skipped (e.g. operator opted out of a vector,
    * capability profile mismatch, or test-kit contract not in scope). When
@@ -3090,6 +3093,13 @@ export interface StoryboardStepResult {
   /** True when the step expected an error (inverted pass/fail) */
   expect_error?: boolean;
   duration_ms: number;
+  /**
+   * Number of requests the step sent, when the runner counted them (replay and
+   * rate-limit probes, product-page collection). Absent otherwise.
+   */
+  request_count?: number;
+  /** Duration of the slowest of those requests. Set together with `request_count`. */
+  max_request_duration_ms?: number;
   /** Raw parsed response body (legacy field; new code reads `response_record`). */
   response?: unknown;
   validations: ValidationResult[];
