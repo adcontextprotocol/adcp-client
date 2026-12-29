@@ -521,6 +521,51 @@ describe('createAdcpServer', () => {
     assert.deepStrictEqual(capabilities31.specialisms, ['sales-non-guaranteed']);
   });
 
+  describe('a social seller that limits get_products to an older release', () => {
+    const social = (config = {}) =>
+      createAdcpServer({
+        name: 'Social seller',
+        version: '1.0.0',
+        adcpVersion: '3.3.7',
+        capabilities: { supported_versions: ['3.1', '3.3'], specialisms: ['sales-social', 'sales-non-guaranteed'] },
+        toolVersions: { get_products: { max: '3.1' } },
+        mediaBuy: {
+          getProducts: async () => ({ products: [], cache_scope: 'public' }),
+          syncCreatives: async () => ({ creatives: [] }),
+        },
+        ...config,
+      });
+    const capabilitiesAt = (server, adcp_version) => callTool(server, 'get_adcp_capabilities', { adcp_version });
+
+    it('keeps sales-social and media_buy in newer releases, because it still takes creatives', async () => {
+      const server = social();
+      const older = await capabilitiesAt(server, '3.1');
+      assert.deepStrictEqual(older.supported_protocols, ['media_buy']);
+      assert.deepStrictEqual(older.specialisms, ['sales-social', 'sales-non-guaranteed']);
+      const newer = await capabilitiesAt(server, '3.3');
+      assert.deepStrictEqual(newer.supported_protocols, ['media_buy']);
+      assert.ok(newer.media_buy);
+      assert.deepStrictEqual(newer.specialisms, ['sales-social']);
+    });
+
+    it('loses both in a release that serves none of its media-buy tools', async () => {
+      const server = social({ toolVersions: { get_products: { max: '3.1' }, sync_creatives: { max: '3.1' } } });
+      const newer = await capabilitiesAt(server, '3.3');
+      assert.deepStrictEqual(newer.supported_protocols, []);
+      assert.strictEqual(newer.media_buy, undefined);
+      assert.deepStrictEqual(newer.specialisms, []);
+    });
+
+    it('does not keep media_buy for a seller that claims no social specialism', async () => {
+      const server = social({
+        capabilities: { supported_versions: ['3.1', '3.3'], specialisms: ['sales-non-guaranteed'] },
+      });
+      const newer = await capabilitiesAt(server, '3.3');
+      assert.deepStrictEqual(newer.supported_protocols, []);
+      assert.deepStrictEqual(newer.specialisms, []);
+    });
+  });
+
   describe('MCP media-buy tool profile', () => {
     const compactHandlers = {
       listProducts: async () => ({ outcome: 'listed', products: [], feed_version: 'feed-1', cache_scope: 'public' }),

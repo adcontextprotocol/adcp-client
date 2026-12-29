@@ -4148,6 +4148,8 @@ function specialismProtocol(specialism: string): string | undefined {
 }
 
 function specialismBaselineTools(specialism: string): readonly string[] {
+  // A social seller takes audiences, creatives and events; the specialism needs no product discovery.
+  if (specialism === 'sales-social') return [];
   if (specialism.startsWith('sales-')) return ['get_products'];
   if (specialism.startsWith('signal-')) return ['get_signals'];
   return [];
@@ -4182,8 +4184,14 @@ function filterCapabilitiesForToolAvailability(
   if (features.size > 0) data.experimental_features = [...features];
   else delete data.experimental_features;
   const unavailableProtocols = new Set<string>();
+  // The creative tools alone don't make a media-buy seller, unless it claims to be a social one.
+  const claimsSocial = data.specialisms?.includes('sales-social') ?? false;
   data.supported_protocols = data.supported_protocols.filter(protocol => {
-    const candidates = (PROTOCOL_VERSIONED_TOOLS[protocol] ?? []).filter(tool => registeredTools.has(tool));
+    const protocolTools =
+      protocol === 'media_buy' && claimsSocial
+        ? [...(PROTOCOL_VERSIONED_TOOLS.media_buy ?? []), ...MEDIA_BUY_ENTRIES.map(entry => entry.toolName)]
+        : (PROTOCOL_VERSIONED_TOOLS[protocol] ?? []);
+    const candidates = protocolTools.filter(tool => registeredTools.has(tool));
     const available = candidates.length === 0 || candidates.some(tool => isAvailable(tool, release));
     if (!available) unavailableProtocols.add(protocol);
     return available;
