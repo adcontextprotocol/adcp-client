@@ -410,6 +410,17 @@ test('routed seeding keeps the owner credential when two keys share one endpoint
 
 for (const adcpVersion of ['3.1.20', '3.1.23', ADCP_VERSION]) {
   describe(`routed applicability (${adcpVersion})`, () => {
+    test('an unmet step gate is non-failing even when another route has the tool', async () => {
+      const { result } = await run(
+        { a: [[], {}], b: [['sync_governance'], {}] },
+        storyboard([{ id: 'split', task: 'get_adcp_capabilities', requires_tool: 'sync_governance', agent: 'a' }]),
+        { adcpVersion }
+      );
+      assert.deepEqual(sets(result), { selected: [], skipped: [['split', 'missing_tool']], failed: [] });
+      assert.equal(result.overall_passed, true);
+      assert.equal(result.passed_count, 0);
+    });
+
     test('a prerequisite on another agent cannot authorize the selected agent', async () => {
       const { result, calls } = await run(
         { a: [[], {}], b: [['sync_governance'], {}] },

@@ -5057,6 +5057,9 @@ async function executeStoryboardPass(
   let failedCount = 0;
   let skippedCount = 0;
   const phaseCapabilitySkippedIds = new Set<string>();
+  // A missing task and an unmet requires_tool gate both report missing_tool.
+  // Keep the distinction on the actual result, using the routed agent's tools.
+  const toolGatedSkips = new Set<StoryboardStepResult>();
   // Per-phase stateful-cascade tracking (#1161).
   //
   // Map entry exists iff the phase tripped its stateful cascade — i.e.,
@@ -6290,6 +6293,8 @@ async function executeStoryboardPass(
 
       const selectedOptions = assignment?.options ?? options;
       const routedCapabilityDetail = routedStepCapabilitySkips.get(step);
+      const toolGateUnmet =
+        step.requires_tool && selectedOptions.agentTools && !selectedOptions.agentTools.includes(step.requires_tool);
 
       // Skip remaining steps if a stateful dependency failed (or
       // skipped for a missing-state reason). Before applying the
@@ -6314,7 +6319,7 @@ async function executeStoryboardPass(
         const resolvedTask = resolveTaskName(step, selectedOptions);
         const missingTool =
           selectedOptions.agentTools &&
-          (step.requires_tool && !selectedOptions.agentTools.includes(step.requires_tool)
+          (toolGateUnmet
             ? step.requires_tool
             : resolvedTask && !isRunnerOwnedTask(resolvedTask) && !selectedOptions.agentTools.includes(resolvedTask)
               ? resolvedTask
@@ -6340,6 +6345,7 @@ async function executeStoryboardPass(
             context,
             extraction: { path: 'none' },
           };
+          if (toolGateUnmet && missingReason === 'missing_tool') toolGatedSkips.add(missingToolResult);
           stepResults.push(missingToolResult);
           priorStepResults.set(step.id, missingToolResult);
           if (routingContext) {
@@ -6567,6 +6573,7 @@ async function executeStoryboardPass(
               stepExecutionState
             );
       const result: StoryboardStepResult = { ...rawResult, storyboard_id: storyboard.id };
+      if (toolGateUnmet && result.skip_reason === 'missing_tool') toolGatedSkips.add(result);
       if (routedCapabilityDetail !== undefined || result.skip_reason === 'capability_prerequisite_unavailable') {
         recordUnavailableOutputs(phase.id, step);
       }
@@ -6995,13 +7002,10 @@ async function executeStoryboardPass(
   }
 
   // Overall pass requires (a) no required-phase failures, (b) either an
-  // executed pass or every required step being skipped because it is canonically
-  // not_applicable or gated by an unavailable test-kit contract, and (c) no
-  // assertion failures. Without (b), a storyboard where every phase
-  // is optional or every required step is skipped for another reason (for
-  // example, missing_tool) would pass vacuously. Contract-gated storyboards
-  // are the deliberate exception: the runner has positively established that
-  // their opt-in adapter is out of scope, so the result is non-failing.
+  // executed pass or every required step being not applicable or gated by an
+  // unavailable test-kit contract or explicit requires_tool, and (c) no
+  // assertion failures. A missing task without an unmet gate is not evidence
+  // that the step was out of scope.
   // (c) makes assertions gating — a run with all validations green but a
   // cross-step invariant broken is not conformant.
   // When no phases had executable steps the storyboard result is a skip, not a
@@ -7044,7 +7048,10 @@ async function executeStoryboardPass(
         phaseResult.steps.length > 0 &&
         phaseResult.steps.every(
           step =>
-            step.skipped && (step.skip?.reason === 'not_applicable' || step.skip_reason === 'missing_test_kit_contract')
+            step.skipped &&
+            (step.skip?.reason === 'not_applicable' ||
+              step.skip_reason === 'missing_test_kit_contract' ||
+              toolGatedSkips.has(step))
         )
       );
     });
