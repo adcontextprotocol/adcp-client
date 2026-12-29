@@ -79,7 +79,7 @@ unversioned callers off 3.1:
 const server = createAdcpServer({
   adcpVersion: '3.2.1',
   defaultAdcpVersion: '3.1.24',
-  capabilities: { supported_versions: ['3.1.24', '3.2.1'] },
+  capabilities: { supported_versions: ['3.1', '3.2'] },
   // handlers...
 });
 ```
