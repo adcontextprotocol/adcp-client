@@ -4128,6 +4128,15 @@ const PROTOCOL_VERSIONED_TOOLS: Readonly<Record<string, readonly string[]>> = {
   brand: BRAND_RIGHTS_ENTRIES.map(entry => entry.toolName),
 };
 
+/**
+ * Media-buy tools for a seller that claims `sales-social`: it takes creatives, audiences, events and
+ * catalogs. For any other seller these tools alone don't make a media-buy seller.
+ */
+const SOCIAL_MEDIA_BUY_TOOLS: readonly string[] = [
+  ...(PROTOCOL_VERSIONED_TOOLS.media_buy ?? []),
+  ...[...MEDIA_BUY_ENTRIES, ...EVENT_TRACKING_ENTRIES].map(entry => entry.toolName),
+];
+
 function specialismProtocol(specialism: string): string | undefined {
   if (specialism.startsWith('sales-')) return 'media_buy';
   if (specialism.startsWith('signal-')) return 'signals';
@@ -4189,15 +4198,15 @@ function filterCapabilitiesForToolAvailability(
   if (features.size > 0) data.experimental_features = [...features];
   else delete data.experimental_features;
   const unavailableProtocols = new Set<string>();
-  // The creative tools alone don't make a media-buy seller, unless it claims to be a social one.
+  const servesSome = (tools: readonly string[]) => {
+    const candidates = tools.filter(tool => registeredTools.has(tool));
+    return candidates.length === 0 || candidates.some(tool => isAvailable(tool, release));
+  };
   const claimsSocial = data.specialisms?.includes('sales-social') ?? false;
   data.supported_protocols = data.supported_protocols.filter(protocol => {
-    const protocolTools =
-      protocol === 'media_buy' && claimsSocial
-        ? [...(PROTOCOL_VERSIONED_TOOLS.media_buy ?? []), ...MEDIA_BUY_ENTRIES.map(entry => entry.toolName)]
-        : (PROTOCOL_VERSIONED_TOOLS[protocol] ?? []);
-    const candidates = protocolTools.filter(tool => registeredTools.has(tool));
-    const available = candidates.length === 0 || candidates.some(tool => isAvailable(tool, release));
+    const available = servesSome(
+      protocol === 'media_buy' && claimsSocial ? SOCIAL_MEDIA_BUY_TOOLS : (PROTOCOL_VERSIONED_TOOLS[protocol] ?? [])
+    );
     if (!available) unavailableProtocols.add(protocol);
     return available;
   }) as GetAdCPCapabilitiesResponse['supported_protocols'];
@@ -4206,9 +4215,12 @@ function filterCapabilitiesForToolAvailability(
     delete (data as unknown as Record<string, unknown>)[protocol];
   }
   if (data.specialisms !== undefined) {
+    const servesBuying = servesSome(PROTOCOL_VERSIONED_TOOLS.media_buy ?? []);
     data.specialisms = data.specialisms.filter(specialism => {
       const protocol = specialismProtocol(specialism);
       if (protocol !== undefined && unavailableProtocols.has(protocol)) return false;
+      // `media_buy` can stay for the social tools alone; the other sales specialisms need a buying tool.
+      if (protocol === 'media_buy' && specialism !== 'sales-social' && !servesBuying) return false;
       const baselineTools = specialismBaselineTools(specialism).filter(tool => registeredTools.has(tool));
       if (baselineTools.every(tool => isAvailable(tool, release))) return true;
       return specialismReplacementTools(specialism).some(

@@ -556,6 +556,41 @@ describe('createAdcpServer', () => {
       assert.deepStrictEqual(newer.specialisms, []);
     });
 
+    it('keeps both for a seller that takes audiences, events and catalogs but no creatives', async () => {
+      const server = social({
+        mediaBuy: { getProducts: async () => ({ products: [], cache_scope: 'public' }) },
+        eventTracking: { syncAudiences: async () => ({ audiences: [] }) },
+      });
+      const newer = await capabilitiesAt(server, '3.3');
+      assert.deepStrictEqual(newer.supported_protocols, ['media_buy']);
+      assert.deepStrictEqual(newer.specialisms, ['sales-social']);
+    });
+
+    it('claims its other sales specialisms only in releases where it serves a buying tool', async () => {
+      const server = social({
+        capabilities: {
+          supported_versions: ['3.0', '3.1', '3.2', '3.3'],
+          specialisms: ['sales-social', 'sales-non-guaranteed', 'sales-guaranteed'],
+        },
+        toolVersions: undefined,
+        mediaBuy: {
+          listProducts: async () => ({ outcome: 'listed', products: [], feed_version: 'feed-1' }),
+          buyProducts: async () => ({ outcome: 'rejected', reason: 'fixture' }),
+          syncCreatives: async () => ({ creatives: [] }),
+        },
+      });
+      for (const [release, others] of [
+        ['3.0', []],
+        ['3.1', []],
+        ['3.2', ['sales-non-guaranteed', 'sales-guaranteed']],
+        ['3.3', ['sales-non-guaranteed', 'sales-guaranteed']],
+      ]) {
+        const capabilities = await capabilitiesAt(server, release);
+        assert.deepStrictEqual(capabilities.supported_protocols, ['media_buy'], release);
+        assert.deepStrictEqual(capabilities.specialisms, ['sales-social', ...others], release);
+      }
+    });
+
     it('does not keep media_buy for a seller that claims no social specialism', async () => {
       const server = social({
         capabilities: { supported_versions: ['3.1', '3.3'], specialisms: ['sales-non-guaranteed'] },
