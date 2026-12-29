@@ -4155,6 +4155,11 @@ function specialismBaselineTools(specialism: string): readonly string[] {
   return [];
 }
 
+/** Tools that stand in for a specialism's baseline tools in a release that doesn't serve them. */
+function specialismReplacementTools(specialism: string): readonly string[] {
+  return specialism.startsWith('sales-') ? ['list_products', 'request_proposals'] : [];
+}
+
 function filterCapabilitiesForToolAvailability(
   data: GetAdCPCapabilitiesResponse,
   registeredTools: ReadonlySet<string>,
@@ -4205,7 +4210,10 @@ function filterCapabilitiesForToolAvailability(
       const protocol = specialismProtocol(specialism);
       if (protocol !== undefined && unavailableProtocols.has(protocol)) return false;
       const baselineTools = specialismBaselineTools(specialism).filter(tool => registeredTools.has(tool));
-      return baselineTools.length === 0 || baselineTools.every(tool => isAvailable(tool, release));
+      if (baselineTools.every(tool => isAvailable(tool, release))) return true;
+      return specialismReplacementTools(specialism).some(
+        tool => registeredTools.has(tool) && isAvailable(tool, release)
+      );
     }) as GetAdCPCapabilitiesResponse['specialisms'];
   }
 }

@@ -1056,7 +1056,7 @@ instead, so `opts.capabilities.supported_versions` or
 const platform = {
   capabilities: {
     // specialisms, channels, ...
-    supported_versions: ['3.1.18', '3.2.1'],
+    supported_versions: ['3.1', '3.2'],
     overrides: { request_signing: { supported: true, covers_content_digest: 'required' } },
   },
   // accounts, sales, ...
