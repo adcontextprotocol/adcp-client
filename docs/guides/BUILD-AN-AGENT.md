@@ -192,7 +192,8 @@ dispatch, validation/projection, and capability discovery:
 const platform = definePlatform({
   capabilities: {
     specialisms: ['sales-non-guaranteed', 'signal-marketplace'] as const,
-    supported_versions: ['3.0.25', '3.1.18'],
+    // Releases, not patches: '3.1', never '3.1.18'.
+    supported_versions: ['3.0', '3.1'],
     // ...
   },
   // ...
@@ -210,6 +211,12 @@ createAdcpServerFromPlatform(platform, {
 This keeps compatible media-buy tools available to 3.0 buyers while hiding
 and rejecting only `get_signals` at 3.0. Unknown tool names, invalid releases,
 empty ranges, and `min > max` fail during server construction.
+
+`supported_versions` lists releases such as `'3.1'`, or `'4.0-beta.1'` for a
+prerelease. AdCP's schema doesn't allow a patch number there. A server that
+lists `'3.1.18'` fails `get_adcp_capabilities` in development and tests. In
+production, where response validation is off by default, it sends buyers a list
+they may reject.
 
 ### Customizing human-readable MCP response text
 

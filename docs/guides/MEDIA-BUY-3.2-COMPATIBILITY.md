@@ -51,9 +51,9 @@ const platform = {
   // accounts, statusMappers, ...
   capabilities: {
     // specialisms, channels, ...
-    // Releases this seller serves. Declare them here: the options of
-    // createAdcpServerFromPlatform don't accept `capabilities`.
-    supported_versions: ['3.1.18', '3.2.1'],
+    // Releases this seller serves, without a patch number. Declare them here:
+    // the options of createAdcpServerFromPlatform don't accept `capabilities`.
+    supported_versions: ['3.1', '3.2'],
   },
 
   mediaBuyLifecycle: {

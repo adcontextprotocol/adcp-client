@@ -127,6 +127,7 @@ temporary legacy compatibility harnesses rather than routine compliance runs.
 - `--schema-root <path>` — use a matching external schema bundle for request/response validation; pair it with `--compliance-dir` when the two directories are not co-located
 - `--webhook-receiver [loopback|proxy]` — host a webhook sink so async steps grade instead of skip
 - `--webhook-receiver-auto-tunnel` — autodetect `ngrok`/`cloudflared` on `PATH`, spawn and plug into proxy mode
+- `--max-webhook-window-seconds <seconds>` — cap every webhook observation window at `min(step window, seconds)` for local and CI runs against agents that deliver within seconds. The result records the cap and marks each shortened step, and a capped assessment carries no bundle verdicts. Hosted grading keeps the full windows
 - `--invariants <mod1,mod2>` — load custom cross-step assertion modules
 - `--multi-instance-strategy round-robin|multi-pass` — when paired with two or more `--url`s
 - `--brief <text>` — custom product-discovery brief (default varies by storyboard)

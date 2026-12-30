@@ -1,7 +1,12 @@
 const assert = require('node:assert/strict');
 const { before, after, describe, test } = require('node:test');
 const { Pool } = require('pg');
-const { PostgresReportingLedgerStore, REPORTING_LEDGER_MIGRATION } = require('@adcp/reporting-storage');
+const {
+  PostgresReportingLedgerStore,
+  REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
+  REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
+  REPORTING_LEDGER_MIGRATION,
+} = require('@adcp/reporting-storage');
 const { createReportingProducer } = require('@adcp/sdk/reporting/ledger');
 const {
   createInlineReportingSourceExecutor,
@@ -73,8 +78,14 @@ describe('PostgreSQL reporting history ownership', { skip: !databaseUrl && 'Post
         JSON.stringify(legacy),
       ]
     );
-    await pool.query(REPORTING_LEDGER_MIGRATION);
-    await pool.query(REPORTING_LEDGER_MIGRATION);
+    for (const migration of [
+      REPORTING_LEDGER_MIGRATION,
+      REPORTING_CONFIGURATION_PLANNING_END_MIGRATION,
+      REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION,
+    ]) {
+      await pool.query(migration);
+      await pool.query(migration);
+    }
     store = new PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true });
     const offering = structuredClone(redactedReportingSourceOfferingV1);
     producer = createReportingProducer({

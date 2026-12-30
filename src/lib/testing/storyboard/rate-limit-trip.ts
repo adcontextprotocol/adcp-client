@@ -81,6 +81,8 @@ export interface RateLimitTripObserverOptions {
   correlationPrefix?: string;
   /** Transport label for runner output diagnostics. */
   transport?: 'mcp' | 'a2a';
+  /** Called once per request sent, with how long it took. Excludes the retry_after wait. */
+  onRequest?: (durationMs: number) => void;
 }
 
 export interface RateLimitTripTaskOptions {
@@ -164,6 +166,15 @@ export class RateLimitTripObserver {
     const sleep = opts.sleep ?? this.defaults.sleep ?? defaultSleep;
     const correlationPrefix = opts.correlationPrefix ?? this.defaults.correlationPrefix ?? 'rate_limit_trip';
     const replayMaxWaitSeconds = spec.replay_max_wait_seconds ?? RATE_LIMIT_TRIP_DEFAULT_REPLAY_MAX_WAIT_SECONDS;
+    const onRequest = opts.onRequest ?? this.defaults.onRequest;
+    const send = async (request: Record<string, unknown>): Promise<TaskResult> => {
+      const started = Date.now();
+      try {
+        return await executeStoryboardTask(this.client, spec.trip_target_task, request);
+      } finally {
+        onRequest?.(Date.now() - started);
+      }
+    };
     const baseRequest = cloneRequest(spec.trip_target_sample_request);
     const baseBody: RateLimitTripStructuredResult = {
       attempts: 0,
@@ -187,7 +198,7 @@ export class RateLimitTripObserver {
       lastTripRequest = request;
       let response: TaskResult;
       try {
-        response = await executeStoryboardTask(this.client, spec.trip_target_task, request);
+        response = await send(request);
       } catch (err) {
         return transportFailureObservation(err, { ...baseBody, attempts: attempt, trip_request: request });
       }
@@ -256,7 +267,7 @@ export class RateLimitTripObserver {
     const replayRequest = withTripEnvelope(baseRequest, trip.idempotencyKey, `${correlationPrefix}#replay`);
     let replayResponse: TaskResult;
     try {
-      replayResponse = await executeStoryboardTask(this.client, spec.trip_target_task, replayRequest);
+      replayResponse = await send(replayRequest);
     } catch (err) {
       return transportFailureObservation(err, { ...commonBody, replay_request: replayRequest });
     }

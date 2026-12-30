@@ -106,6 +106,7 @@ describe('reporting snapshot compaction', { skip: !DATABASE_URL && 'PostgreSQL U
     pgPool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${pgSchema}"` });
     for (const db of [pool, pgPool]) {
       await db.query(ledger.REPORTING_LEDGER_MIGRATION);
+      await db.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
       await db.query(ledger.REPORTING_ROW_STORAGE_MIGRATION);
       await db.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
       await db.query(ledger.REPORTING_MANAGED_DELIVERY_MIGRATION);
