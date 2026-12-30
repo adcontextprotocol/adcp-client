@@ -7,10 +7,15 @@ import { withToolCallGuard } from '../../protocols/tool-call-guard';
 import type { TestClient } from '../client';
 import { accountAtPath } from './account-evidence';
 import { confirmProvisionedAccounts } from './account-resolution';
-import { isPlainObject, requiresAccountResolution, storyboardAccountFixtures } from './account-fixtures';
+import {
+  isPlainObject,
+  referenceIdentifiesFixture,
+  requiresAccountResolution,
+  storyboardAccountFixtures,
+} from './account-fixtures';
 import { resolveTaskName } from './agent-routing';
 import { applyContextInputs, injectContext, type RunnerVariables } from './context';
-import type { FixtureBindingRegistry } from './fixture-resolution';
+import { BRAND_FROM_ACCOUNT_TASKS, type FixtureBindingRegistry } from './fixture-resolution';
 import {
   activeSandboxAccountGuard,
   isReadOnlyProbe,
@@ -112,10 +117,17 @@ export function restoreAuthoredAccount(
   const { account: _account, brand: _brand, ...rest } = request;
   const restored = { ...rest, ...authored };
   const result = step.context_inputs?.length ? applyContextInputs(restored, step.context_inputs, context) : restored;
-  if (Object.hasOwn(result, 'account')) return result;
-  if (taskName === 'comply_test_controller') return { ...result, account: { sandbox: true } };
-  const inherits = acceptsAccount && !step.expect_error && !step.omit_account && !OWN_ACCOUNT_RULES.has(taskName);
-  return inherits && isPlainObject(context.account) ? { ...result, account: context.account } : result;
+  if (taskName === 'comply_test_controller' && !Object.hasOwn(result, 'account')) {
+    return { ...result, account: { sandbox: true } };
+  }
+  const mayInherit = acceptsAccount && !step.expect_error && !step.omit_account && !OWN_ACCOUNT_RULES.has(taskName);
+  const inherits = mayInherit && !Object.hasOwn(result, 'account') && isPlainObject(context.account);
+  const final: Record<string, unknown> = inherits ? { ...result, account: context.account } : result;
+  // The reference `context.account` had before it was replaced by an ID also named the brand.
+  const fromContext = inherits || source.account === '$context.account';
+  const reference = fromContext && isPlainObject(final.account) ? final.account : undefined;
+  const brand = activeSandboxAccountGuard()?.inheritedBrand(reference?.account_id);
+  return brand && final.brand === undefined && BRAND_FROM_ACCOUNT_TASKS.has(taskName) ? { ...final, brand } : final;
 }
 
 /** A runner task that would reach the seller outside the guarded tool-call path. */
@@ -154,6 +166,12 @@ export function unresolvedAccountValidation(description: string, expected: unkno
   };
 }
 
+const INCIDENT_ACTUAL = {
+  revoked: 'an account that is not a sandbox account',
+  response_account: 'another account',
+  unchecked: 'a response that could not be checked',
+};
+
 /** The validation a guard incident adds to its step. */
 export function incidentValidation(incident: SandboxGuardIncident): ValidationResult {
   if (incident.kind === 'blocked') return unresolvedAccountValidation(incident.detail, incident.expected);
@@ -163,7 +181,7 @@ export function incidentValidation(incident: SandboxGuardIncident): ValidationRe
     description: incident.detail,
     json_pointer: null,
     expected: 'only confirmed sandbox accounts',
-    actual: incident.kind === 'revoked' ? 'an account that is not a sandbox account' : 'another account',
+    actual: INCIDENT_ACTUAL[incident.kind],
     schema_id: null,
     schema_url: null,
   };
@@ -233,9 +251,18 @@ function inheritConfirmedAccount(
 ): void {
   if (context.account === before.account || step.context_outputs?.some(({ key }) => key === 'account')) return;
   const id = accountAtPath(response, 'accounts[0].account_id');
-  if (id !== undefined && guard.isConfirmed(id)) Reflect.set(context, 'account', { account_id: id });
-  else if (before.account !== undefined) Reflect.set(context, 'account', before.account);
-  else Reflect.deleteProperty(context, 'account');
+  const { account: earlier } = before;
+  const same = guard.bindings
+    .accountBindings()
+    .some(({ fixture, accountId }) => accountId === id && referenceIdentifiesFixture(earlier, fixture));
+  if (id !== undefined && guard.isConfirmed(id) && !same) {
+    guard.noteInheritedBrand(id, context.account);
+    Reflect.set(context, 'account', { account_id: id });
+  } else if (earlier !== undefined) {
+    Reflect.set(context, 'account', earlier);
+  } else {
+    Reflect.deleteProperty(context, 'account');
+  }
 }
 
 /** Webhooks that arrived after the last step. Nothing more is sent, but the run still answers for them. */

@@ -793,7 +793,7 @@ function nearestProductScope(target: RequestTarget): string | undefined {
 }
 
 /** Tasks that read the brand from a natural-key account when the request has no root `brand`. */
-const BRAND_FROM_ACCOUNT_TASKS: ReadonlySet<string> = new Set([
+export const BRAND_FROM_ACCOUNT_TASKS: ReadonlySet<string> = new Set([
   'buy_products',
   'request_proposals',
   'list_products',
