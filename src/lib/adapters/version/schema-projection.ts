@@ -8,9 +8,9 @@
  * Everything the projection removes is reported so callers can surface it.
  *
  * The projection is a diff of the two schemas, not a whitelist of the older
- * one. A property neither release declares (an adopter extension at an open
- * object, say) is left alone, as is anything under an object whose older
- * schema declares no properties (a free-form map such as `ext`).
+ * one. Properties neither release declares pass through, except for seller
+ * extensions on purchase bindings the buyer's schema closes. Free-form maps
+ * such as `ext` keep their contents.
  */
 
 import { getSchemaDocumentByRef, getToolSchemaDocument, type Direction } from '../../validation/schema-loader';
@@ -42,6 +42,8 @@ export interface ProjectionResult<T = unknown> {
 }
 
 interface ProjectionReport {
+  /** Commitment responses may include seller extensions on individual purchase bindings. */
+  purchaseBindings?: boolean;
   dropped: ProjectionDrop[];
   /** Paths of dropped fields whose object the older release leaves open to other fields. */
   open?: Set<string>;
@@ -334,6 +336,12 @@ function project(
 
   const sourceIndex = indexProperties(sourceNodes);
   const targetIndex = indexProperties(targetNodes);
+  // A 3.3 binding may carry seller fields that neither release declares. The
+  // 3.2 binding is closed, and sits outside the accepted proposal's terms.
+  const closedBinding =
+    report.purchaseBindings &&
+    /^purchase_bindings\[\d+\]$/.test(path) &&
+    targetNodes.some(node => node.schema.additionalProperties === false);
   let changed = false;
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
@@ -352,7 +360,12 @@ function project(
       out[key] = entry;
       continue;
     }
-    if (sourceIndex.declares && targetIndex.declares && schemasForKey(sourceIndex, key) && !targetSchemas) {
+    if (
+      sourceIndex.declares &&
+      targetIndex.declares &&
+      !targetSchemas &&
+      (closedBinding || schemasForKey(sourceIndex, key))
+    ) {
       const open = !targetNodes.some(node => node.schema.additionalProperties === false);
       if (open && report.kept && sentAnyway(value, key)) {
         report.kept.push(entryPath);
@@ -438,7 +451,16 @@ export function projectAnswer<T>(
   const target = toolRoot(toolName, direction, toVersion);
   const report = { dropped: [], kept: [], open: new Set<string>() } satisfies ProjectionReport;
   if (!source || !target || !isObject(payload)) return { value: payload, ...report };
-  const projected = project(payload, [source], [target], '', report, 0, envelopeKeys(toVersion));
+  const purchaseBindings = direction === 'sync' && (toolName === 'buy_products' || toolName === 'accept_proposal');
+  const projected = project(
+    payload,
+    [source],
+    [target],
+    '',
+    { ...report, purchaseBindings },
+    0,
+    envelopeKeys(toVersion)
+  );
   return { value: (projected === OMIT ? payload : projected) as T, ...report };
 }
 
