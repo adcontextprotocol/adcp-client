@@ -56,6 +56,26 @@ async function dispatchCapabilities(server, args = {}) {
 }
 
 describe('Capability projections — declarative capability blocks on DecisioningCapabilities', () => {
+  it('a social platform that limits get_products to 3.1 keeps sales-social at 3.3', async () => {
+    const server = createAdcpServerFromPlatform(
+      basePlatform({ specialisms: ['sales-social'], supported_versions: ['3.1', '3.3'] }),
+      {
+        name: 'social-platform',
+        version: '0.0.1',
+        adcpVersion: '3.3.7',
+        toolVersions: Object.fromEntries(
+          ['get_products', 'create_media_buy', 'update_media_buy', 'get_media_buy_delivery'].map(tool => [
+            tool,
+            { max: '3.1' },
+          ])
+        ),
+      }
+    );
+    const { structuredContent } = await dispatchCapabilities(server, { adcp_version: '3.3' });
+    assert.ok(structuredContent.supported_protocols.includes('media_buy'));
+    assert.deepStrictEqual(structuredContent.specialisms, ['sales-social']);
+  });
+
   it('modern platform servers advertise canonical creatives by default', async () => {
     const server = createAdcpServerFromPlatform(basePlatform(), {
       name: 'canonical-default',
