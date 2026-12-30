@@ -293,6 +293,10 @@ the exact identifier set, and requires authorization denials for a cross-list
 read and a name-changing update. Owner credentials, accounts, cookies, and
 signing keys are never forwarded into that session. The check needs no extra
 runner configuration beyond the storyboard's sandbox/controller setup.
+In a storyboard that requires `fixture_account_resolution_runner`, the check runs
+only against lists the storyboard itself created in a confirmed sandbox account.
+An issued token equal to one of the run's own credentials fails the check without
+being sent.
 It uses the MCP endpoint already discovered by the owner client, with a fresh
 transport that does not inherit the owner's `transport.trustedFetchFn`.
 

@@ -9,6 +9,8 @@ export interface GuardedToolCall {
   /** AdCP release the arguments are written for. */
   adcpVersion?: string;
   serverVersion?: string;
+  /** Sent with only a list credential the agent issued during the run, never the caller's own. */
+  issuedListCredential?: boolean;
 }
 
 /**

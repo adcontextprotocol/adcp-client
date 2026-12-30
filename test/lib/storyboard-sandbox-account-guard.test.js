@@ -146,15 +146,6 @@ describe('requests that can never name a sandbox account', () => {
     assert.equal(result.phases[0].steps[0].skip.requirement, 'fixture_account_resolution_runner');
     assert.equal(seller.calls.length, 0);
   });
-
-  test('a check that calls the seller outside the guarded client is refused', async () => {
-    const seller = createSeller({ accounts: [SANDBOX] });
-    const probe = readStep({ validations: [{ check: 'property_list_reference', description: 'lists resolve' }] });
-    const requires = ['property_list_reference_runner', 'fixture_account_resolution_runner'];
-    const result = await run(seller, storyboard({ requires, steps: [probe] }));
-    assert.equal(findStep(result, 'read_buys').skip_reason, 'not_applicable');
-    assert.equal(seller.calls.length, 0);
-  });
 });
 
 describe('requests blocked while the storyboard runs', () => {

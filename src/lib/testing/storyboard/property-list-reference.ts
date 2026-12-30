@@ -3,12 +3,14 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { sharedLegacyJsonSchemaValidator } from '../../protocols/mcp-schema-validator';
 import { createAgentTransportFetch } from '../../net';
+import { dispatchGuardedToolCall } from '../../protocols/tool-call-guard';
 import { terminateSessionBestEffort } from '../../protocols/session-termination';
 import { getSchemaValidatorByRef } from '../../validation/schema-loader';
 import { SECRET_KEY_PATTERN } from '../../utils/redact-secrets';
 import { globalAsyncLocalStorage } from '../../utils/global-async-local-storage';
 import { ADCP_VERSION } from '../../version';
 import { resolvePath } from './path';
+import { activeSandboxAccountGuard } from './sandbox-account-guard';
 import type { StoryboardValidation, ValidationResult, RunnerRequestRecord, RunnerResponseRecord } from './types';
 
 // Keep live credentials available for the probe, then scrub the ENTIRE report,
@@ -299,6 +301,9 @@ export async function verifyPropertyListReference(
       fail(`Issued list ID is missing at ${validation.list_id_path ?? 'list.list_id'}.`);
     if (typeof token !== 'string' || !token.trim())
       fail(`Issued reference credential is missing at ${validation.auth_token_path ?? 'auth_token'}.`);
+    // It would carry the owner's access to every account, so it is never sent without one.
+    if (options.redactValues?.includes(token as string))
+      fail('The issued reference credential is one the caller already holds, so it is not limited to the list.');
     const deniedId = validation.denied_list_id;
     if (
       typeof deniedId !== 'string' ||
@@ -308,6 +313,8 @@ export async function verifyPropertyListReference(
       deniedId.includes('{{')
     )
       fail('An existing, distinct control list ID is required.');
+    const blocked = activeSandboxAccountGuard()?.blockReferenceCheck([listId as string, deniedId as string]);
+    if (blocked) fail(`property_list_reference was not sent: ${blocked}`);
     const pageSize = validation.page_size;
     const maxPages = validation.max_pages;
     if (!Number.isInteger(pageSize) || pageSize! < 1 || pageSize! > 10_000)
@@ -467,7 +474,12 @@ export async function verifyPropertyListReference(
       operation = name;
       request = args;
       requireSchema(`property/${name.replaceAll('_', '-')}-request.json`, args);
-      return observe(() => client!.callTool({ name, arguments: args }, undefined, rpcOptions));
+      return observe(() =>
+        dispatchGuardedToolCall(
+          { agentUrl: endpoint.href, toolName: name, args, adcpVersion: version, issuedListCredential: true },
+          sent => client!.callTool({ name, arguments: sent }, undefined, rpcOptions)
+        )
+      );
     };
     const identifiers = new Set<string>();
     const cursors = new Set<string>();
