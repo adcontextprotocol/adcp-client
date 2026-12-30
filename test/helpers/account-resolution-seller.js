@@ -44,6 +44,8 @@ function createSeller({
   pageSize = 100,
   /** Return every account whatever the request asks for. */
   ignoreFilters = false,
+  /** Answer with structuredContent instead of text. The runner follows submitted tasks only this way. */
+  structured = false,
   /** Per-tool handlers. A handler may throw to drop the connection. */
   handlers = {},
 } = {}) {
@@ -128,7 +130,12 @@ function createSeller({
     if (!handler) throw new Error(`Unexpected tool ${name}`);
     const data = await handler(request, { state, defaults });
     const failed = data.adcp_error !== undefined;
-    return reply({ ...(failed && { isError: true }), content: [{ type: 'text', text: JSON.stringify(data) }] });
+    return reply({
+      ...(failed && { isError: true }),
+      ...(structured
+        ? { structuredContent: data, content: [] }
+        : { content: [{ type: 'text', text: JSON.stringify(data) }] }),
+    });
   };
 
   return {

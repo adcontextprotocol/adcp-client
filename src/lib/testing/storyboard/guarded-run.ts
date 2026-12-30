@@ -5,8 +5,10 @@
  */
 import { withToolCallGuard } from '../../protocols/tool-call-guard';
 import type { TestClient } from '../client';
+import { accountAtPath } from './account-evidence';
 import { confirmProvisionedAccounts } from './account-resolution';
 import { isPlainObject, requiresAccountResolution, storyboardAccountFixtures } from './account-fixtures';
+import { resolveTaskName } from './agent-routing';
 import { applyContextInputs, injectContext, type RunnerVariables } from './context';
 import type { FixtureBindingRegistry } from './fixture-resolution';
 import {
@@ -51,8 +53,12 @@ export async function withStoryboardAccountGuard<T>(
 ): Promise<T> {
   if (!requiresAccountResolution(storyboard)) return body();
   const guard = new SandboxAccountGuard(storyboardAccountFixtures(storyboard), storyboard);
+  guardForBindings.set(guard.bindings, guard);
   return withToolCallGuard(guard, async () => redact(await body(), guard));
 }
+
+/** The guard that filled a registry, so a prepared run also inherits which accounts to keep out of evidence. */
+const guardForBindings = new WeakMap<FixtureBindingRegistry, SandboxAccountGuard>();
 
 /** Give the guard what a prepared run already knows: the seller and the accounts preparation bound. */
 export function adoptPreparedAccounts(
@@ -62,6 +68,8 @@ export function adoptPreparedAccounts(
   const guard = activeSandboxAccountGuard();
   if (!guard) return;
   noteGuardedSeller(guard, options);
+  const earlier = bindings && guardForBindings.get(bindings);
+  if (earlier) guard.adopt(earlier);
   const bound = new Set(guard.bindings.accountBindings().map(({ fixture }) => fixture.handle));
   for (const binding of bindings?.accountBindings() ?? []) {
     if (!bound.has(binding.fixture.handle)) guard.bind(binding);
@@ -109,18 +117,20 @@ export function restoreAuthoredAccount(
 }
 
 /** A runner task that would reach the seller outside the guarded tool-call path. */
-export function unguardedProbe(step: StoryboardStep): string | undefined {
+export function unguardedProbe(step: StoryboardStep, options: StoryboardRunOptions): string | undefined {
   if (step.validations?.some(validation => validation.check === 'property_list_reference')) {
     return 'property_list_reference';
   }
-  if (!isRunnerOwnedTask(step.task)) return undefined;
+  // A test kit can resolve `$test_kit.auth.probe_task` to a runner probe.
+  const task = resolveTaskName(step, options) ?? step.task;
+  if (!isRunnerOwnedTask(task)) return undefined;
   const sendsNothing =
-    step.task === VALIDATION_ONLY_TASK ||
-    step.task === REPLAY_WEBHOOK_VECTOR_TASK ||
-    WEBHOOK_ASSERTION_TASKS.has(step.task) ||
-    isReadOnlyProbe(step.task);
+    task === VALIDATION_ONLY_TASK ||
+    task === REPLAY_WEBHOOK_VECTOR_TASK ||
+    WEBHOOK_ASSERTION_TASKS.has(task) ||
+    isReadOnlyProbe(task);
   // This burst goes through the ordinary guarded client.
-  return sendsNothing || step.task === 'expect_rate_limit_not_replayed' ? undefined : step.task;
+  return sendsNothing || task === 'expect_rate_limit_not_replayed' ? undefined : task;
 }
 
 /** Context for a dry build: a value a later step captures counts as present. */
@@ -194,6 +204,18 @@ export function phasesNeedingController(storyboard: Storyboard): ReadonlySet<str
   return needing;
 }
 
+/** Remember which captured values came from inside an account record: a number can't be recognised later. */
+function noteCaptures(
+  guard: SandboxAccountGuard,
+  step: StoryboardStep,
+  before: StoryboardContext,
+  { context, response }: StoryboardStepResult
+): void {
+  for (const { key, path } of step.context_outputs ?? []) {
+    if (path && context[key] !== before[key]) guard.noteCapture(key, accountAtPath(response, path));
+  }
+}
+
 /**
  * Run one step under the guard.
  *
@@ -237,7 +259,7 @@ export async function runGuardedStep(
       error: detail,
     };
   }
-  const probe = unguardedProbe(step);
+  const probe = unguardedProbe(step, run.options);
   if (probe) {
     const detail = `${probe} was not sent: the runner cannot tie this check to a confirmed sandbox account`;
     return { ...base, validations: [unresolvedAccountValidation(detail, 'account')], error: detail };
@@ -250,7 +272,10 @@ export async function runGuardedStep(
   const notices = takeProvisioningNotices(guard, storyboardId);
   const reported = notices.length > 0 ? { ...result, notices: [...(result.notices ?? []), ...notices] } : result;
   const incidents = guard.takeIncidents();
-  if (incidents.length === 0) return reported;
+  if (incidents.length === 0) {
+    noteCaptures(guard, step, before, result);
+    return reported;
+  }
 
   for (const key of Object.keys(context)) if (!Object.hasOwn(before, key)) Reflect.deleteProperty(context, key);
   for (const [key, value] of Object.entries(before)) if (context[key] !== value) Reflect.set(context, key, value);

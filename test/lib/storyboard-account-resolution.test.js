@@ -50,7 +50,7 @@ describe('discover', () => {
 
     assert.equal(result.overall_passed, true);
     assert.deepEqual(resolution(result).seller_ids, { account_id: 'sb_1' });
-    assert.deepEqual(resolution(result).excluded_accounts, undefined);
+    assert.deepEqual(resolution(result).excluded_accounts, { brand: 3 });
     assert.equal(seller.sent('list_accounts').length, 2);
     for (const { request } of seller.sent('list_accounts')) {
       assert.equal(request.sandbox, true);
@@ -92,6 +92,49 @@ describe('discover', () => {
       handlers: { list_accounts: () => ({ adcp_error: { code: 'ACCOUNT_NOT_FOUND', message: 'none' } }) },
     });
     unsatisfied(await run(seller, storyboard({ strategies: ['discover'] })), seller);
+  });
+
+  test('ACCOUNT_NOT_FOUND on a later page is an error, not the end of the list', async () => {
+    let pages = 0;
+    const seller = createSeller({
+      handlers: {
+        list_accounts: () =>
+          ++pages === 1
+            ? {
+                status: 'completed',
+                accounts: [account('sb_1')],
+                pagination: { has_more: true, cursor: '1' },
+              }
+            : { adcp_error: { code: 'ACCOUNT_NOT_FOUND', message: 'none' } },
+      },
+    });
+    const result = await run(seller, storyboard({ strategies: ['discover'] }));
+    assert.equal(resolution(result).status, 'failed');
+    assert.equal(seller.sent('get_media_buys').length, 0);
+  });
+
+  test('a fixture never attempted still gets a record', async () => {
+    const seller = createSeller();
+    const doc = storyboard({ strategies: ['discover'] });
+    doc.fixtures.accounts.push({
+      account_id: 'second',
+      fixture: { ...doc.fixtures.accounts[0].fixture, brand: { domain: 'second.example' } },
+    });
+    doc.account_resolution.push({ ...doc.account_resolution[0], handle: 'second' });
+    doc.fixtures.products = [{ product_id: 'p1', fixture: { name: 'x' } }];
+    doc.fixture_resolution = {
+      products: [{ handle: 'p1', strategies: ['discover'], match: [{ path: '/name', operator: 'present' }] }],
+    };
+    const result = await run(seller, doc);
+    assert.deepEqual(
+      result.fixture_resolutions.map(record => [record.handle, record.status]),
+      [
+        [HANDLE, 'unsatisfied'],
+        ['second', 'unsatisfied'],
+        ['p1', 'unsatisfied'],
+      ]
+    );
+    assert.equal(result.failed_count, 0);
   });
 
   test('brand: accepts no brand or a shared scope, rejects an account dedicated to another brand', async () => {
@@ -249,6 +292,61 @@ describe('construct', () => {
         assert.match(notices[0].message, /maybe_live/, name);
       }
     }
+  });
+
+  test('an account opened as sandbox that list_accounts calls production is reported', async () => {
+    const seller = createSeller({
+      handlers: {
+        list_accounts: () => ({
+          status: 'completed',
+          accounts: [account('maybe_live', { sandbox: false })],
+          pagination: { has_more: false },
+        }),
+        sync_accounts: () => ({
+          status: 'completed',
+          accounts: [
+            {
+              account_id: 'maybe_live',
+              brand: BRAND,
+              operator: OPERATOR,
+              billing: 'operator',
+              action: 'created',
+              status: 'active',
+              sandbox: true,
+            },
+          ],
+        }),
+      },
+    });
+    const result = await run(seller, storyboard({ strategies: ['construct'] }));
+    assert.equal(resolution(result).status, 'failed');
+    assert.equal(seller.sent('get_media_buys').length, 0);
+    assert.deepEqual(
+      result.notices.map(notice => [notice.code, notice.subject]),
+      [['production_account_may_have_been_opened', 'maybe_live']]
+    );
+  });
+
+  test('every account in a response with more rows than were asked for is reported', async () => {
+    const opened = account_id => ({
+      account_id,
+      brand: BRAND,
+      operator: OPERATOR,
+      billing: 'operator',
+      action: 'created',
+      status: 'active',
+      sandbox: true,
+    });
+    const seller = createSeller({
+      handlers: {
+        sync_accounts: () => ({ status: 'completed', accounts: [opened('maybe_live'), opened('other_live')] }),
+      },
+    });
+    const result = await run(seller, storyboard({ strategies: ['construct'] }));
+    assert.equal(seller.sent('get_media_buys').length, 0);
+    const reported = JSON.stringify(result.notices);
+    assert.match(reported, /maybe_live/);
+    assert.match(reported, /other_live/);
   });
 
   test('retries reuse the idempotency key', async () => {
@@ -465,6 +563,12 @@ describe('declarations', () => {
       assert.throws(() => parseStoryboard(JSON.stringify(storyboard(change))), message);
     });
   }
+
+  test('accepts match on a construct-only fixture, as the spec lint does', () => {
+    const doc = storyboard({ strategies: ['construct'] });
+    doc.account_resolution[0].match = [{ path: '/sandbox', operator: 'equals', value: true }];
+    assert.equal(parseStoryboard(JSON.stringify(doc)).account_resolution[0].handle, HANDLE);
+  });
 
   test('accepts a valid declaration', () => {
     assert.equal(parseStoryboard(JSON.stringify(storyboard())).account_resolution[0].handle, HANDLE);

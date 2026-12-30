@@ -41,7 +41,7 @@ const CONSTRUCT_UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
 type FailureEvidence = Pick<StoryboardStepResult, 'http_status' | 'adcp_error'>;
 
 export type AccountStrategyOutcome =
-  | { disposition: 'resolved'; detail: string; accountId: string }
+  | { disposition: 'resolved'; detail: string; accountId: string; excluded?: Record<string, number> }
   | { disposition: 'unavailable'; detail: string; excluded?: Record<string, number> }
   | { disposition: 'failed'; detail: string; evidence?: FailureEvidence };
 
@@ -82,11 +82,11 @@ export async function resolveAccountFixtures(input: AccountResolutionInput): Pro
     for (strategy of fixture.strategies) {
       const outcome = await runStrategy(strategy, fixture, claims, input);
       attempts.push({ strategy, disposition: outcome.disposition, detail: outcome.detail });
-      if (outcome.disposition === 'resolved') resolved = outcome;
-      else if (outcome.disposition === 'failed') failure = outcome;
+      if (outcome.disposition === 'failed') failure = outcome;
       else {
         excluded = outcome.excluded ?? excluded;
-        continue;
+        if (outcome.disposition === 'unavailable') continue;
+        resolved = outcome;
       }
       break;
     }
@@ -117,7 +117,28 @@ export async function resolveAccountFixtures(input: AccountResolutionInput): Pro
     });
     if (!resolved) break;
   }
+  // Every authored fixture gets a record, including those never attempted.
+  const stopped = results.at(-1);
+  for (const fixture of input.fixtures.slice(results.length)) {
+    results.push({
+      fixture,
+      task: TASK_FOR_STRATEGY[fixture.strategies[0]!],
+      durationMs: 0,
+      record: {
+        fixture_type: 'account',
+        handle: fixture.handle,
+        requirements: fixture.match,
+        strategies_attempted: [notAttempted(fixture.strategies[0]!, stopped!.fixture.handle)],
+        status: 'unsatisfied',
+      },
+    });
+  }
   return results;
+}
+
+/** The attempt recorded for a fixture that was never tried because an account did not resolve. */
+export function notAttempted(strategy: FixtureResolutionStrategy, accountHandle: string): FixtureResolutionAttempt {
+  return { strategy, disposition: 'unavailable', detail: `not attempted: account ${accountHandle} did not resolve` };
 }
 
 async function runStrategy(
@@ -205,7 +226,8 @@ async function listAccounts(
       options.signal?.throwIfAborted();
       return { ok: false, detail: 'list_accounts got no response', evidence: failureEvidence(undefined, error) };
     }
-    if (errorCode(result) === 'ACCOUNT_NOT_FOUND') return { ok: true, accounts: [] };
+    // The caller has no accounts. After a page of accounts it can't mean that.
+    if (page === 1 && errorCode(result) === 'ACCOUNT_NOT_FOUND') return { ok: true, accounts: [] };
     if (!result.success) {
       return { ok: false, detail: describeFailure('list_accounts', result), evidence: failureEvidence(result) };
     }
@@ -244,7 +266,7 @@ function compareUtf8(a: string, b: string): number {
 async function discoverAccount(
   fixture: AccountFixture,
   claims: ReadonlyMap<string, boolean>,
-  { client, storyboard, options }: AccountResolutionInput
+  { client, storyboard, options, guard }: AccountResolutionInput
 ): Promise<AccountStrategyOutcome> {
   const capabilities = sellerAccountCapabilities(options);
   if (!advertises(options, 'list_accounts')) {
@@ -264,6 +286,8 @@ async function discoverAccount(
   const candidates = pages.accounts.filter(account => {
     const reason =
       accountExclusion(account, fixture, seller) ??
+      // Another record for the same account says it is not a sandbox account.
+      (guard.isConfirmed(account.account_id as string) ? undefined : 'not_sandbox') ??
       (matchesFixtureRequirements(account, fixture.match) ? undefined : 'match') ??
       (canClaim(claims, account.account_id as string, fixture) ? undefined : 'already_bound');
     if (reason) excluded[reason] = (excluded[reason] ?? 0) + 1;
@@ -282,6 +306,7 @@ async function discoverAccount(
     disposition: 'resolved',
     detail: `selected 1 of ${candidates.length} qualifying sandbox account(s) from ${pages.accounts.length} returned`,
     accountId: selected,
+    excluded,
   };
 }
 
@@ -350,10 +375,16 @@ async function constructAccount(
   } catch (error) {
     return failedConstruct('sync_accounts got no response', guard, undefined, error);
   }
-  const code = errorCode(result);
   const rows = isPlainObject(result.data) && Array.isArray(result.data.accounts) ? result.data.accounts : [];
   const row: unknown = rows.length === 1 ? rows[0] : undefined;
+  if (isPlainObject(row) && row.action !== 'failed' && row.sandbox === true && row.status !== 'active') {
+    if (typeof row.account_id === 'string') guard.discardPending(row.account_id);
+    return { disposition: 'unavailable', detail: `the new sandbox account is ${String(row.status)}, not active` };
+  }
+  // Settle every account the response reports before any outcome below can end resolution.
+  await confirmProvisionedAccounts(client, options, guard);
   if (!isPlainObject(row)) {
+    const code = errorCode(result);
     if (code && CONSTRUCT_UNAVAILABLE_CODES.has(code)) {
       return { disposition: 'unavailable', detail: `sync_accounts returned ${code}` };
     }
@@ -376,12 +407,7 @@ async function constructAccount(
   if (row.sandbox !== true) {
     return failedConstruct('sync_accounts returned an account without sandbox: true', guard, result);
   }
-  if (row.status !== 'active') {
-    guard.discardPending(accountId);
-    return { disposition: 'unavailable', detail: `the new sandbox account is ${String(row.status)}, not active` };
-  }
   if (!accountId) return failedConstruct('sync_accounts returned an active account without an ID', guard, result);
-  await confirmProvisionedAccounts(client, options, guard);
   if (!guard.isConfirmed(accountId)) {
     return failedConstruct('list_accounts does not confirm the new account as sandbox', guard, result);
   }

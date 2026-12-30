@@ -30,6 +30,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { activeSandboxAccountGuard } from './sandbox-account-guard';
 import { webhookObservationKeys } from './webhook-receiver';
 import { injectContext, type RunnerVariables } from './context';
 import type {
@@ -848,6 +849,7 @@ async function runExpectWebhook(
     const first = await receiver.wait(filter, timeoutMs);
     matches = first.webhook ? [first.webhook] : [];
   }
+  matches.forEach(match => activeSandboxAccountGuard()?.noteForEvidence(match.body));
 
   if (matches.length === 0) {
     return singleFailure(

@@ -7,8 +7,9 @@
  * Spec: runner-output-contract.yaml > account_evidence (DR-0041).
  */
 import { isPlainObject } from './account-fixtures';
-import type { SandboxAccountGuard } from './sandbox-account-guard';
-import type { StoryboardResult, StoryboardStepResult, ValidationResult } from './types';
+import { resolvePath } from './path';
+import { accountIdOf, type SandboxAccountGuard } from './sandbox-account-guard';
+import type { StoryboardContext, StoryboardResult, StoryboardStepResult, ValidationResult } from './types';
 
 const OMITTED = '[omitted: from an account outside this run]';
 /** All that is reported about an account the run named or tried to open but could not confirm. */
@@ -54,14 +55,7 @@ class EvidenceRedactor {
       this.omittedFrom.add('');
       return { omitted: { [own]: 1 } };
     }
-    const accountRecord = key === 'accounts' || key === 'account';
-    if (
-      accountRecord &&
-      typeof value.account_id === 'string' &&
-      this.guard.evidenceFor(value.account_id) === 'reduced'
-    ) {
-      return reduceAccount(value);
-    }
+    if ((key === 'accounts' || key === 'account') && this.isReduced(value)) return reduceAccount(value);
     let changed = false;
     const result: Record<string, unknown> = {};
     for (const [name, item] of Object.entries(value)) {
@@ -78,6 +72,23 @@ class EvidenceRedactor {
       changed ||= result[name] !== item;
     }
     return changed ? result : value;
+  }
+
+  /** An account the run named or tried to open. A result row without an ID can't have been confirmed. */
+  private isReduced(record: Record<string, unknown>): boolean {
+    const id = accountIdOf(record.account_id);
+    if (id !== undefined) return this.guard.evidenceFor(id) === 'reduced';
+    return record.action !== undefined && record.account === undefined;
+  }
+
+  /** The run's own context. It holds captured values, so it is not a record even when it has an `account_id`. */
+  context(context: StoryboardContext): StoryboardContext {
+    return Object.fromEntries(
+      Object.entries(context).map(([key, item]) => [
+        key,
+        this.guard.isForeignCapture(key) ? OMITTED : this.value(item, key),
+      ])
+    );
   }
 
   private items(list: unknown[], name: string): { kept: unknown[]; omitted: Record<string, number> } {
@@ -101,18 +112,20 @@ class EvidenceRedactor {
 
   /** Why a record can't be reported, or undefined when it can. */
   private omission(record: Record<string, unknown>): string | undefined {
-    const id = record.account_id ?? (isRecord(record.account) ? record.account.account_id : undefined);
-    return typeof id === 'string' && this.guard.isForeign(id) ? this.guard.exclusionReason(id) : undefined;
+    const id = accountIdOf(record.account_id ?? (isRecord(record.account) ? record.account.account_id : undefined));
+    return id !== undefined && this.guard.isForeign(id) ? this.guard.exclusionReason(id) : undefined;
   }
 
   /** An `accounts` row without an ID is reported only when its brand is one the storyboard names. */
   private unnamedAccount(entry: Record<string, unknown>, name: string): string | undefined {
-    if (name !== 'accounts' || typeof entry.account_id === 'string' || isRecord(entry.account)) return undefined;
+    if (name !== 'accounts' || accountIdOf(entry.account_id) !== undefined || isRecord(entry.account)) return undefined;
     const ours = isRecord(entry.brand) ? this.guard.isAuthored(entry.brand.domain) : entry.action !== undefined;
     return ours && (entry.sandbox === true || entry.action !== undefined) ? undefined : 'no_account_id';
   }
 
   private text(value: string): string {
+    // Step titles, IDs and other text the storyboard wrote.
+    if (this.guard.isAuthored(value)) return value;
     if (this.foreignText.has(value)) return OMITTED;
     if (!this.foreignPattern) return value;
     const redacted = value.replace(this.foreignPattern, '[omitted]');
@@ -122,7 +135,8 @@ class EvidenceRedactor {
 
   private validation(validation: ValidationResult): ValidationResult {
     const redacted = this.value(validation) as ValidationResult;
-    if (validation.passed || this.omittedFrom.size === 0) return redacted;
+    if (validation.passed || this.omittedFrom.size === 0 || validation.check === 'sandbox_account_guard')
+      return redacted;
     // The value may come from an omitted record, as a number or enum no text match finds.
     const segments = (validation.json_pointer ?? '').split('/');
     if (!this.omittedFrom.has('') && !segments.some(segment => segment && this.omittedFrom.has(segment))) {
@@ -132,10 +146,11 @@ class EvidenceRedactor {
   }
 
   step<T extends StoryboardStepResult>(step: T): T {
-    const { validations, ...rest } = step;
+    const { validations, context, ...rest } = step;
     this.omittedFrom = new Set();
     return {
       ...(this.value(rest) as T),
+      ...(context && { context: this.context(context) }),
       validations: validations.map(validation => this.validation(validation)),
     };
   }
@@ -156,10 +171,25 @@ export function redactRunAccounts(result: StoryboardResult, guard: SandboxAccoun
   const redactor = new EvidenceRedactor(guard);
   const phases = (list: StoryboardResult['phases']) =>
     list.map(phase => ({ ...phase, steps: phase.steps.map(step => redactor.step(step)) }));
-  const { phases: runPhases, passes, ...rest } = result;
+  const { phases: runPhases, passes, context, ...rest } = result;
   return {
     ...(redactor.value(rest) as StoryboardResult),
+    ...(context && { context: redactor.context(context) }),
     phases: phases(runPhases),
     ...(passes && { passes: passes.map(pass => ({ ...pass, phases: phases(pass.phases) })) }),
   };
+}
+
+/** The ID of the innermost account record that `path` reads from inside, if any. */
+export function accountAtPath(response: unknown, path: string): string | undefined {
+  const segments = path.split(/(?=[.[])/);
+  for (let end = segments.length; end >= 0; end--) {
+    const holder = end === 0 ? response : resolvePath(response, segments.slice(0, end).join(''));
+    if (!isPlainObject(holder)) continue;
+    const id = accountIdOf(
+      holder.account_id ?? (isPlainObject(holder.account) ? holder.account.account_id : undefined)
+    );
+    if (id !== undefined) return id;
+  }
+  return undefined;
 }

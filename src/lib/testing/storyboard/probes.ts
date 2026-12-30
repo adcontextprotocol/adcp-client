@@ -429,7 +429,12 @@ export async function rawMcpProbe(options: {
   allowPrivateIp?: boolean;
   /** Trusted scoped fetch for every handshake and tool request; must enforce DNS-rebinding protection. */
   fetchFn?: typeof fetch;
-}): Promise<{ httpResult: HttpProbeResult; taskResult?: TaskResult }> {
+}): Promise<{
+  httpResult: HttpProbeResult;
+  taskResult?: TaskResult;
+  /** The tool result as sent. `taskResult.data` keeps only one of its two copies of the payload. */
+  toolResult?: object;
+}> {
   const { agentUrl, toolName, args, headers = {}, allowPrivateIp = false, fetchFn } = options;
   const initializeId = ++probeRequestId;
   const initialize = await postRawMcpJsonRpc({
@@ -527,7 +532,7 @@ export async function rawMcpProbe(options: {
       taskResult: taskResultFromPostFailure(posted),
     };
   }
-  return { httpResult, taskResult: taskResultFromRpc(httpResult, parsed) };
+  return { httpResult, taskResult: taskResultFromRpc(httpResult, parsed), toolResult: parsed.result };
 }
 
 // ---------------------------------------------------------------------------

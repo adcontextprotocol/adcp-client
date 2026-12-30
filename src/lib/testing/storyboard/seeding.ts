@@ -46,7 +46,7 @@ import { resolvePath } from './path';
 import { injectContext, applyContextInputs } from './context';
 import { applyBrandInvariant } from './account-policy';
 import { requiresAccountResolution, runnerAccountReference, type AccountFixture } from './account-fixtures';
-import { resolveAccountFixtures, type AccountStrategyOutcome } from './account-resolution';
+import { notAttempted, resolveAccountFixtures, type AccountStrategyOutcome } from './account-resolution';
 import { incidentValidation, noteGuardedSeller, takeProvisioningNotices } from './guarded-run';
 import { activeSandboxAccountGuard, type SandboxAccountGuard } from './sandbox-account-guard';
 import { isRunnerOwnedTask } from './runner-owned-task';
@@ -726,6 +726,19 @@ async function resolveGuardedFixtures(
       })
     );
   const failedCount = accounts.filter(({ record }) => record.status === 'failed').length;
+  const unresolved = accounts.find(({ record }) => record.status !== 'resolved');
+  const neverAttempted = unresolved
+    ? buildFixtureResolutionSpecs(storyboard).map(
+        (spec): FixtureResolutionRecord => ({
+          fixture_type: spec.entityType === 'product' ? 'product' : 'pricing_option',
+          handle: spec.handle,
+          ...(spec.parentProductHandle && { product_handle: spec.parentProductHandle }),
+          requirements: spec.clauses,
+          strategies_attempted: [notAttempted(spec.strategies[0]!, unresolved.fixture.handle)],
+          status: 'unsatisfied',
+        })
+      )
+    : [];
   const result: ControllerSeedingResult = {
     phase: {
       phase_id: CONTROLLER_SEEDING_PHASE_ID,
@@ -737,9 +750,9 @@ async function resolveGuardedFixtures(
     allPassed: failedCount === 0,
     passedCount: accounts.filter(({ record }) => record.status === 'resolved').length,
     failedCount,
-    fixtureUnsatisfied: accounts.some(({ record }) => record.status === 'unsatisfied'),
+    fixtureUnsatisfied: failedCount === 0 && unresolved !== undefined,
     bindings: guard.bindings,
-    resolutionRecords: accounts.map(({ record }) => record),
+    resolutionRecords: [...accounts.map(({ record }) => record), ...neverAttempted],
   };
   if (failedCount > 0 || result.fixtureUnsatisfied || options.skip_controller_seeding === true) return result;
 

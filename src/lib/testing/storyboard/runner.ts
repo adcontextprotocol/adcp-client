@@ -1682,6 +1682,7 @@ async function resolveTaskCompletionOutputs(
       return { attempted: true, timedOut: true, pollTimeoutMs: timeoutMs };
     }
     const webhookBody = waitResult.webhook.body as { status?: unknown; result?: unknown } | undefined;
+    activeSandboxAccountGuard()?.taskCompleted(taskId, webhookBody?.result, webhookBody?.status === 'failed');
     // Fail-closed on the success path: require `status === 'completed'`.
     // The framework's `buildTaskWebhookPayload` always emits `status`, so a
     // missing or non-completed value means either a malformed webhook or a
@@ -2400,7 +2401,7 @@ function findUnresolvedAccount(
   const base = createRunContext(storyboard, options).context;
   const release = options.adcpVersion ?? ADCP_VERSION;
   for (const step of steps) {
-    const probe = unguardedProbe(step);
+    const probe = unguardedProbe(step, options);
     if (probe) {
       return { step, reason: `${probe} cannot be tied to a confirmed sandbox account`, expected: 'account' };
     }
@@ -10067,8 +10068,7 @@ async function executeStepUnclassified(
           fetchFn: options.transport?.trustedFetchFn,
         });
         if (guard && probe.taskResult) {
-          const { success, data } = probe.taskResult;
-          guard.after(probeCall, { structuredContent: data, content: [], isError: !success });
+          guard.after(probeCall, { content: [], ...probe.toolResult, isError: !probe.taskResult.success });
         } else if (guard) {
           guard.failed(probeCall, new Error(probe.httpResult.error ?? 'the probe got no result'));
         }

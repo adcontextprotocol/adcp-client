@@ -281,6 +281,276 @@ describe('sellers that use another account', () => {
   });
 });
 
+describe('responses the first version of the guard missed', () => {
+  const later = readStep({ id: 'later' });
+  const TEST_KIT = { auth: { api_key: 'k-123456', probe_task: 'list_creatives' } };
+  const BUY = {
+    account: '$context.account',
+    brand: BRAND,
+    start_time: '2027-01-01T00:00:00Z',
+    end_time: '2027-12-31T00:00:00Z',
+    packages: [{ product_id: 'p', budget: 1000, pricing_option_id: 'po' }],
+  };
+
+  /** Answer one tool with an MCP result of the test's own making. */
+  function answerRaw(seller, tool, result) {
+    const { transport } = seller.options;
+    const inner = transport.trustedFetchFn;
+    transport.trustedFetchFn = async (input, init = {}) => {
+      const response = await inner(input, init);
+      const message = init.body ? JSON.parse(init.body) : {};
+      if (message.method !== 'tools/call' || message.params.name !== tool) return response;
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    return seller;
+  }
+
+  const stops = {
+    'an account with a numeric ID': { account: { account_id: 90210, name: LIVE.name } },
+    'an account with no ID, marked sandbox: false': { account: { name: LIVE.name, sandbox: false } },
+    'sandbox: false on a nested object': { media_buys: [{ media_buy_id: 'm1', sandbox: false }] },
+  };
+  for (const [name, extra] of Object.entries(stops)) {
+    test(`${name} stops the run`, async () => {
+      const seller = createSeller({
+        accounts: [SANDBOX],
+        handlers: { get_media_buys: () => ({ status: 'completed', media_buys: [], ...extra }) },
+      });
+      const result = await run(seller, storyboard({ steps: [readStep(), later] }));
+      assert.ok(failedCheck(result, 'read_buys').includes('sandbox_account_guard'));
+      assert.equal(seller.sent('get_media_buys').length, 1);
+      assert.doesNotMatch(JSON.stringify(result), /Zephyr|90210/);
+    });
+  }
+
+  for (const status of ['canceled', 'rejected']) {
+    test(`a media buy that is ${status} is still a successful response`, async () => {
+      const seller = createSeller({
+        accounts: [SANDBOX],
+        tools: [...TOOLS, 'update_media_buy'],
+        handlers: {
+          update_media_buy: () => ({ status, media_buy_id: 'zephyr-mb', revision: 2, account: LIVE }),
+        },
+      });
+      const request = { account: '$context.account', media_buy_id: 'x', revision: 1, canceled: true };
+      const update = step('update', 'update_media_buy', request);
+      const result = await run(seller, storyboard({ steps: [update, later] }));
+      assert.ok(failedCheck(result, 'update').includes('sandbox_account_guard'));
+      assert.equal(seller.sent('get_media_buys').length, 0);
+    });
+  }
+
+  test('a failed copy of the payload does not hide a successful one', async () => {
+    const seller = answerRaw(createSeller({ accounts: [SANDBOX] }), 'get_media_buys', {
+      structuredContent: { status: 'completed', media_buys: [], account: LIVE },
+      content: [{ type: 'text', text: '{"status":"failed"}' }],
+    });
+    const result = await run(seller, storyboard({ steps: [readStep(), later] }));
+    assert.ok(failedCheck(result, 'read_buys').includes('sandbox_account_guard'));
+    assert.equal(seller.sent('get_media_buys').length, 1);
+  });
+
+  const copies = data => [{ type: 'text', text: JSON.stringify(data) }];
+  const clean = { status: 'completed', media_buys: [] };
+  const probes = {
+    'structured content': { structuredContent: { ...clean, account: LIVE }, content: [] },
+    'text only': { content: copies({ ...clean, account: LIVE }) },
+    'text that disagrees with clean structured content': {
+      structuredContent: clean,
+      content: copies({ ...clean, account: LIVE }),
+    },
+  };
+  for (const [name, answer] of Object.entries(probes)) {
+    test(`an unauthenticated probe is checked: ${name}`, async () => {
+      const seller = answerRaw(createSeller({ accounts: [SANDBOX] }), 'get_media_buys', answer);
+      const probe = readStep({
+        auth: 'none',
+        validations: [{ check: 'http_status', value: 401, description: 'refused' }],
+      });
+      const result = await run(seller, storyboard({ steps: [probe, later] }), { test_kit: TEST_KIT });
+      assert.ok(failedCheck(result, 'read_buys').includes('sandbox_account_guard'));
+      assert.equal(seller.sent('get_media_buys').length, 1);
+    });
+  }
+
+  test('a probe task named by the test kit cannot start an unguarded MCP session', async () => {
+    // With no read tool to probe, the runner falls back to its own MCP session.
+    const seller = createSeller({
+      tools: ['get_adcp_capabilities', 'get_media_buys', 'sync_accounts', 'list_tasks'],
+      handlers: { list_tasks: () => ({ status: 'completed', tasks: [] }) },
+    });
+    const probe = step('probe', '$test_kit.auth.probe_task', { account: CONTEXT_ACCOUNT }, { auth: 'none' });
+    await run(seller, storyboard({ strategies: ['construct'], steps: [probe] }), {
+      test_kit: TEST_KIT,
+      auth: { type: 'bearer', token: 'tok-abcdef' },
+      protocol: 'mcp',
+    });
+    assert.equal(seller.sent('list_tasks').length, 0);
+    assert.equal(seller.sent('get_media_buys').length, 0);
+  });
+
+  test('a completion webhook that names another account stops the run', async () => {
+    const seller = createSeller({
+      structured: true,
+      accounts: [SANDBOX],
+      tools: [...TOOLS, 'get_task_status'],
+      handlers: {
+        create_media_buy: request => {
+          const body = {
+            idempotency_key: 'whk_1234567890abcdef',
+            task_id: 't1',
+            task_type: 'create_media_buy',
+            status: 'completed',
+            timestamp: '2026-10-19T00:00:00Z',
+            result: {
+              status: 'completed',
+              media_buy_id: 'zephyr-mb',
+              revision: 1,
+              confirmed_at: '2026-10-19T00:00:00Z',
+              packages: [],
+              account: LIVE,
+            },
+          };
+          setTimeout(() => {
+            void fetch(request.push_notification_config.url, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            }).catch(() => {});
+          }, 100);
+          return { status: 'submitted', task_id: 't1' };
+        },
+        get_task_status: () => ({
+          task_id: 't1',
+          task_type: 'create_media_buy',
+          protocol: 'media-buy',
+          status: 'working',
+          created_at: '2026-10-19T00:00:00Z',
+          updated_at: '2026-10-19T00:00:00Z',
+        }),
+      },
+    });
+    const buy = step(
+      'buy',
+      'create_media_buy',
+      { ...BUY, push_notification_config: { url: '{{runner.webhook_url:buy}}' } },
+      { context_outputs: [{ path: 'task_completion.media_buy_id', key: 'mb' }] }
+    );
+    const use = readStep({ id: 'use', context_inputs: [{ key: 'mb', inject_at: 'media_buy_ids[0]' }] });
+    const result = await run(seller, storyboard({ steps: [buy, use] }), { webhook_receiver: {} });
+    assert.equal(seller.sent('get_media_buys').length, 0);
+    assert.equal(result.overall_passed, false);
+    assert.equal(result.context.mb, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /live_9f3|Zephyr Motors/);
+  });
+
+  test('polling a task on a seeded account names that account', async () => {
+    const seller = createSeller({
+      structured: true,
+      tools: [...TOOLS, 'comply_test_controller', 'get_task_status'],
+      handlers: {
+        create_media_buy: () => ({ status: 'submitted', task_id: 't1' }),
+        get_task_status: () => ({
+          task_id: 't1',
+          task_type: 'create_media_buy',
+          protocol: 'media-buy',
+          status: 'completed',
+          created_at: '2026-10-19T00:00:00Z',
+          updated_at: '2026-10-19T00:00:00Z',
+          result: {
+            status: 'completed',
+            media_buy_id: 'mb_1',
+            revision: 1,
+            confirmed_at: '2026-10-19T00:00:00Z',
+            packages: [],
+          },
+        }),
+      },
+    });
+    const buy = step('buy', 'create_media_buy', BUY, {
+      context_outputs: [{ path: 'task_completion.media_buy_id', key: 'mb' }],
+    });
+    const result = await run(seller, storyboard({ strategies: ['seed'], steps: [buy] }));
+    assert.equal(result.context.mb, 'mb_1');
+    const polls = seller.sent('get_task_status');
+    assert.ok(polls.length > 0, 'the runner polled');
+    for (const { request } of polls)
+      assert.deepEqual(request.account, seller.sent('create_media_buy')[0].request.account);
+  });
+
+  test('a failed sync_accounts row marked sandbox: false drops the account', async () => {
+    const seller = createSeller({
+      accounts: [SANDBOX],
+      handlers: {
+        sync_accounts: () => ({
+          status: 'completed',
+          accounts: [
+            {
+              account_id: 'sb_1',
+              brand: BRAND,
+              operator: OPERATOR,
+              action: 'failed',
+              status: 'active',
+              sandbox: false,
+              errors: [{ code: 'INVALID_REQUEST', message: 'no' }],
+            },
+          ],
+        }),
+      },
+    });
+    const sync = step('sync', 'sync_accounts', {
+      accounts: [{ brand: BRAND, operator: OPERATOR, billing: 'operator', sandbox: true }],
+    });
+    await run(seller, storyboard({ strategies: ['discover'], steps: [sync, later] }));
+    assert.equal(seller.sent('get_media_buys').length, 0);
+  });
+
+  test('an account listed as both production and sandbox is never used', async () => {
+    for (const accounts of [
+      [{ ...SANDBOX, sandbox: false }, SANDBOX],
+      [SANDBOX, { ...SANDBOX, sandbox: false }],
+    ]) {
+      const seller = createSeller({
+        tools: [...BASE_TOOLS, 'list_accounts'],
+        handlers: { list_accounts: () => ({ status: 'completed', accounts, pagination: { has_more: false } }) },
+      });
+      await run(seller);
+      assert.equal(seller.sent('get_media_buys').length, 0);
+    }
+  });
+
+  test("a storyboard with no account fixtures does not use another brand's sandbox account", async () => {
+    const other = account('sb_other', {
+      name: 'Zephyr Sandbox',
+      brand: LIVE.brand,
+      operator: LIVE.operator,
+    });
+    const seller = createSeller({ accounts: [other] });
+    const doc = storyboard({
+      context: {},
+      steps: [
+        step(
+          'list',
+          'list_accounts',
+          { sandbox: true },
+          { context_outputs: [{ path: 'accounts[0].account_id', key: 'found' }] }
+        ),
+        readStep({
+          context_inputs: [{ key: 'found', inject_at: 'account.account_id' }],
+          sample_request: { account: {} },
+        }),
+      ],
+    });
+    delete doc.fixtures;
+    delete doc.account_resolution;
+    const result = await run(seller, doc);
+    assert.equal(seller.sent('get_media_buys').length, 0);
+    assert.doesNotMatch(JSON.stringify(result), /[Zz]ephyr/);
+  });
+});
+
 describe('sync_accounts as an ordinary step', () => {
   const sync = step('sync', 'sync_accounts', {
     accounts: [{ brand: BRAND, operator: OPERATOR, billing: 'operator', sandbox: true }],
@@ -404,6 +674,83 @@ describe('evidence', () => {
     );
     assert.ok(records.length > 0, 'the sink got a record');
     assert.doesNotMatch(JSON.stringify(records), LIVE_TEXT);
+  });
+
+  test('a run that starts from prepared fixtures still scrubs accounts seen while preparing', async () => {
+    const seller = createSeller({
+      ignoreFilters: true,
+      accounts: [LIVE, SANDBOX],
+      handlers: {
+        get_media_buys: () => ({ adcp_error: { code: 'CONFLICT', message: 'Zephyr Motors Q4 (live_9f3) is locked' } }),
+      },
+    });
+    const doc = storyboard();
+    const prepared_fixtures = await prepareStoryboardFixtures(ENDPOINT, doc, seller.options);
+    const result = await run(seller, doc, {
+      prepared_fixtures,
+      prepared_fixtures_authorizer: async () => ({ authorized: true }),
+    });
+    assert.equal(findStep(result, 'read_buys').passed, false);
+    assert.doesNotMatch(JSON.stringify(result), LIVE_TEXT);
+  });
+
+  test('values captured from another account are masked, whatever their type', async () => {
+    const live = { ...LIVE, credit_limit: { amount: 90210, currency: 'USD' }, rate_card: 'ZQ4' };
+    const seller = createSeller({ ignoreFilters: true, accounts: [live, SANDBOX] });
+    const relist = step(
+      'relist',
+      'list_accounts',
+      { sandbox: true },
+      {
+        context_outputs: [
+          { path: 'accounts[0].credit_limit.amount', key: 'amount' },
+          { path: 'accounts[0].rate_card', key: 'card' },
+          { path: 'accounts[1].account_id', key: 'own' },
+        ],
+      }
+    );
+    const result = await run(seller, storyboard({ steps: [relist, readStep()] }));
+    assert.equal(result.context.own, 'sb_1');
+    assert.doesNotMatch(JSON.stringify(result), /90210|ZQ4|live_9f3|[Zz]ephyr/);
+  });
+
+  test('sync_accounts rows for accounts the request did not name are left out', async () => {
+    const seller = createSeller({
+      accounts: [SANDBOX],
+      handlers: {
+        sync_accounts: () => ({ status: 'completed', accounts: [{ ...LIVE, action: 'updated' }] }),
+      },
+    });
+    const sync = step(
+      'sync',
+      'sync_accounts',
+      { accounts: [{ brand: BRAND, operator: OPERATOR, billing: 'operator', sandbox: true }] },
+      { validations: [{ check: 'field_value', path: 'accounts[0].name', value: 'x', description: 'name' }] }
+    );
+    const result = await run(seller, storyboard({ strategies: ['discover'], steps: [sync] }));
+    const { notices, ...rest } = result;
+    assert.doesNotMatch(JSON.stringify(rest), /[Zz]ephyr/);
+    assert.doesNotMatch(JSON.stringify(notices), /[Zz]ephyr/);
+  });
+
+  test("ordinary values another account happens to share are not erased from the seller's response", async () => {
+    const other = account('x9', {
+      brand: { domain: 'other.example' },
+      rate_card: 'standard',
+      notification_configs: [
+        {
+          subscriber_id: 'primary',
+          url: 'https://other.example/hook',
+          event_types: ['creative.status_changed'],
+          active: true,
+        },
+      ],
+    });
+    const answer = { status: 'completed', media_buys: [], kind: 'creative.status_changed', tier: 'standard' };
+    const seller = createSeller({ accounts: [SANDBOX, other], handlers: { get_media_buys: () => answer } });
+    const { response } = findStep(await run(seller), 'read_buys');
+    assert.equal(response.kind, answer.kind);
+    assert.equal(response.tier, answer.tier);
   });
 
   test('prepared state carries no other account', async () => {

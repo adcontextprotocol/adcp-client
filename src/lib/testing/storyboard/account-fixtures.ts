@@ -98,7 +98,6 @@ export function validateAccountResolutionDeclarations(storyboard: Storyboard): v
     const match = normalizeFixtureMatchExpression(entry.match, `${at}.match`);
     const discover = strategies.includes('discover');
     const construct = strategies.includes('construct');
-    if (!discover && entry.match !== undefined) throw new Error(`${at}.match: is only allowed with discover`);
     if (!discover && !construct) return;
 
     const own = storyboard.requires?.indexOf(ACCOUNT_RESOLUTION_REQUIREMENT) ?? -1;
@@ -167,14 +166,16 @@ export function referenceIdentifiesFixture(reference: unknown, fixture: AccountF
   return (reference.sandbox ?? false) === fixture.sandbox;
 }
 
+/** True when the account serves one brand only. An unknown scope is treated as dedicated. */
+export function isDedicatedToBrand(account: Record<string, unknown>): boolean {
+  return isPlainObject(account.brand) && account.account_scope !== 'operator' && account.account_scope !== 'agent';
+}
+
 /** True when the account serves one brand and the fixture names a different one. */
 export function accountBelongsToAnotherBrand(account: Record<string, unknown>, fixture: AccountFixture): boolean {
   const theirs = account.brand;
   const ours = fixture.fields.brand;
-  if (!isPlainObject(theirs) || !isPlainObject(ours)) return false;
-  const scope = account.account_scope;
-  // An unknown scope is treated as dedicated.
-  if (scope === 'operator' || scope === 'agent') return false;
+  if (!isPlainObject(theirs) || !isPlainObject(ours) || !isDedicatedToBrand(account)) return false;
   if (theirs.domain !== ours.domain) return true;
   return theirs.brand_id !== undefined && ours.brand_id !== undefined && theirs.brand_id !== ours.brand_id;
 }
