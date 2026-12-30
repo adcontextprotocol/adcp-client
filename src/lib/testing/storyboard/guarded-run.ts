@@ -20,11 +20,13 @@ import {
 import { VALIDATION_ONLY_TASK } from './loader';
 import { isRunnerOwnedTask, REPLAY_WEBHOOK_VECTOR_TASK } from './runner-owned-task';
 import { WEBHOOK_ASSERTION_TASKS } from './webhook-assertions';
+import type { CapturedWebhook } from './webhook-receiver';
 import type {
   RunnerNotice,
   Storyboard,
   StoryboardContext,
   StoryboardPhase,
+  StoryboardResult,
   StoryboardRunOptions,
   StoryboardStep,
   StoryboardStepResult,
@@ -170,13 +172,14 @@ export function incidentValidation(incident: SandboxGuardIncident): ValidationRe
 /** One notice for each account a provisioning request may have opened outside the sandbox. */
 export function takeProvisioningNotices(guard: SandboxAccountGuard, storyboardId: string): RunnerNotice[] {
   return guard.takeProvisioningProblems().map(problem => {
-    const account = problem.accountId ? `account ${problem.accountId}` : 'an account with no known ID';
+    const party = problem.party ? ` (${problem.party})` : '';
+    const account = problem.accountId ? `account ${problem.accountId}` : `an account with no known ID${party}`;
     const fixture = problem.handle ? ` for fixture ${problem.handle}` : '';
     return {
       severity: 'info',
       code: 'production_account_may_have_been_opened',
       message: `A production account may have been opened${fixture}: ${problem.detail}. Check ${account} with the seller.`,
-      subject: problem.accountId ?? problem.handle ?? storyboardId,
+      subject: problem.accountId ?? problem.handle ?? problem.party ?? storyboardId,
       storyboard_ids: [storyboardId],
     };
   });
@@ -212,8 +215,57 @@ function noteCaptures(
   { context, response }: StoryboardStepResult
 ): void {
   for (const { key, path } of step.context_outputs ?? []) {
-    if (path && context[key] !== before[key]) guard.noteCapture(key, accountAtPath(response, path));
+    if (path && context[key] !== before[key]) guard.noteCapture(key, accountAtPath(response, path), context[key]);
   }
+}
+
+/**
+ * Later steps inherit `context.account`, which a `sync_accounts` step sets from
+ * its first row. The row's fields need not match any reference the guard knows:
+ * a seller fills in a default currency. So the account goes in by ID, and only
+ * once it is confirmed.
+ */
+function inheritConfirmedAccount(
+  guard: SandboxAccountGuard,
+  step: StoryboardStep,
+  before: StoryboardContext,
+  { context, response }: StoryboardStepResult
+): void {
+  if (context.account === before.account || step.context_outputs?.some(({ key }) => key === 'account')) return;
+  const id = accountAtPath(response, 'accounts[0].account_id');
+  if (id !== undefined && guard.isConfirmed(id)) Reflect.set(context, 'account', { account_id: id });
+  else if (before.account !== undefined) Reflect.set(context, 'account', before.account);
+  else Reflect.deleteProperty(context, 'account');
+}
+
+/** Webhooks that arrived after the last step. Nothing more is sent, but the run still answers for them. */
+export function checkLateWebhooks(result: StoryboardResult, webhooks: readonly CapturedWebhook[]): StoryboardResult {
+  const guard = activeSandboxAccountGuard();
+  if (!guard) return result;
+  guard.noteWebhooks(webhooks);
+  const incidents = guard.takeIncidents();
+  if (incidents.length === 0) return result;
+  const id = 'sandbox_account_guard';
+  const step: StoryboardStepResult = {
+    storyboard_id: result.storyboard_id,
+    step_id: id,
+    phase_id: id,
+    title: 'Use only confirmed sandbox accounts',
+    task: incidents[0]!.toolName,
+    passed: false,
+    duration_ms: 0,
+    validations: incidents.map(incidentValidation),
+    context: {},
+    extraction: { path: 'none' },
+    error: incidents.map(incident => incident.detail).join('; '),
+  };
+  const phase = { phase_id: id, phase_title: 'Webhooks received after the last step', passed: false, duration_ms: 0 };
+  return {
+    ...result,
+    overall_passed: false,
+    failed_count: result.failed_count + 1,
+    phases: [...result.phases, { ...phase, steps: [step] }],
+  };
 }
 
 /**
@@ -233,6 +285,7 @@ export async function runGuardedStep(
     context: StoryboardContext;
     contextProvenance?: Map<string, unknown>;
     options: StoryboardRunOptions;
+    webhooks: () => readonly CapturedWebhook[];
   },
   execute: () => Promise<StoryboardStepResult>
 ): Promise<StoryboardStepResult> {
@@ -249,6 +302,13 @@ export async function runGuardedStep(
     context,
     extraction: { path: 'none' },
   };
+  // One may have arrived since the last step and named another account.
+  guard.noteWebhooks(run.webhooks());
+  const late = guard.takeIncidents();
+  if (late.length > 0) {
+    const error = late.map(incident => incident.detail).join('; ');
+    return { ...base, validations: late.map(incidentValidation), error };
+  }
   if (guard.stopped) {
     const detail = `Skipped: nothing more is sent for this storyboard. ${guard.stopped}.`;
     return {
@@ -268,12 +328,14 @@ export async function runGuardedStep(
   const before = { ...context };
   const provenanceBefore = new Map(contextProvenance);
   const result = await execute();
+  guard.noteWebhooks(run.webhooks());
   await confirmProvisionedAccounts(run.client, run.options, guard);
   const notices = takeProvisioningNotices(guard, storyboardId);
   const reported = notices.length > 0 ? { ...result, notices: [...(result.notices ?? []), ...notices] } : result;
   const incidents = guard.takeIncidents();
   if (incidents.length === 0) {
     noteCaptures(guard, step, before, result);
+    if (step.task === 'sync_accounts') inheritConfirmedAccount(guard, step, before, result);
     return reported;
   }
 

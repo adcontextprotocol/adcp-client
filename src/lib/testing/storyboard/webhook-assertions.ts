@@ -849,7 +849,7 @@ async function runExpectWebhook(
     const first = await receiver.wait(filter, timeoutMs);
     matches = first.webhook ? [first.webhook] : [];
   }
-  matches.forEach(match => activeSandboxAccountGuard()?.noteForEvidence(match.body));
+  activeSandboxAccountGuard()?.noteWebhooks(matches);
 
   if (matches.length === 0) {
     return singleFailure(

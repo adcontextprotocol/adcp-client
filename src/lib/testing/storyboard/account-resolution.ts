@@ -80,7 +80,11 @@ export async function resolveAccountFixtures(input: AccountResolutionInput): Pro
     let failure: ResolvedAccountFixture['failure'];
     let strategy = fixture.strategies[0]!;
     for (strategy of fixture.strategies) {
-      const outcome = await runStrategy(strategy, fixture, claims, input);
+      let outcome = await runStrategy(strategy, fixture, claims, input);
+      // Any strategy can end with an account another response reported as production.
+      if (outcome.disposition === 'resolved' && fixture.sandbox && input.guard.isRevoked(outcome.accountId)) {
+        outcome = { disposition: 'failed', detail: 'the seller also reports the account as not a sandbox account' };
+      }
       attempts.push({ strategy, disposition: outcome.disposition, detail: outcome.detail });
       if (outcome.disposition === 'failed') failure = outcome;
       else {

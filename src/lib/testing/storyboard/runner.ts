@@ -25,6 +25,7 @@ import {
 import {
   accountResolutionConflict,
   adoptPreparedAccounts,
+  checkLateWebhooks,
   contextWithPlaceholders,
   exemptsControllerSteps,
   phasesNeedingController,
@@ -1682,7 +1683,7 @@ async function resolveTaskCompletionOutputs(
       return { attempted: true, timedOut: true, pollTimeoutMs: timeoutMs };
     }
     const webhookBody = waitResult.webhook.body as { status?: unknown; result?: unknown } | undefined;
-    activeSandboxAccountGuard()?.taskCompleted(taskId, webhookBody?.result, webhookBody?.status === 'failed');
+    activeSandboxAccountGuard()?.noteWebhooks([waitResult.webhook]);
     // Fail-closed on the success path: require `status === 'completed'`.
     // The framework's `buildTaskWebhookPayload` always emits `status`, so a
     // missing or non-completed value means either a malformed webhook or a
@@ -7262,7 +7263,7 @@ async function executeStoryboardPass(
     ...collectCapabilityNotices(storyboard, profile ?? options._profile),
     ...collectStepNotices(phaseResults),
   ]);
-  const result: StoryboardResult = {
+  let result: StoryboardResult = {
     storyboard_id: storyboard.id,
     storyboard_title: storyboard.title,
     agent_url: redactOAuthUrlForOutput(agentUrls[0]!),
@@ -7317,7 +7318,10 @@ async function executeStoryboardPass(
     await closeScopedConnections(options.protocol);
   }
 
-  if (webhookReceiver) await webhookReceiver.close();
+  if (webhookReceiver) {
+    result = checkLateWebhooks(result, webhookReceiver.all());
+    await webhookReceiver.close();
+  }
 
   // An authorization refusal is an access-control error, not a grading
   // outcome. The record above is COMPLETE and unredacted — it is the
@@ -8081,7 +8085,8 @@ function buildPreparationFailedRunResult(
     runner_capability_version: RUNNER_CAPABILITY_VERSION,
     tested_at: new Date().toISOString(),
     strict_validation_summary: summarizeStrictValidation(phases),
-    notices: [],
+    // Preparation may have opened an account, and this result is the only report of it.
+    notices: mergeRunnerNotices(collectStepNotices(producerPhase ? [producerPhase] : [])),
   };
 }
 
@@ -9231,7 +9236,15 @@ async function executeStep(
   return runGuardedStep(
     guard,
     step,
-    { client, storyboardId, phaseId, context, contextProvenance: state?.contextProvenance, options },
+    {
+      client,
+      storyboardId,
+      phaseId,
+      context,
+      contextProvenance: state?.contextProvenance,
+      options,
+      webhooks: () => state?.webhookReceiver?.all() ?? [],
+    },
     execute
   );
 }
@@ -10067,6 +10080,7 @@ async function executeStepUnclassified(
           allowPrivateIp: options.allow_http === true,
           fetchFn: options.transport?.trustedFetchFn,
         });
+        guard?.noteForEvidence(probe.httpResult.body);
         if (guard && probe.taskResult) {
           guard.after(probeCall, { content: [], ...probe.toolResult, isError: !probe.taskResult.success });
         } else if (guard) {

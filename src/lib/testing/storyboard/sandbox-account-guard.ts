@@ -45,6 +45,8 @@ export interface ProvisioningProblem {
   /** Absent when the seller gave no ID, or no result arrived. */
   accountId?: string;
   handle?: string;
+  /** Which entry or row it was, for a request with several accounts and no ID to tell them apart. */
+  party?: string;
   /** The seller is still working on the request, so its task result replaces this. */
   taskId?: string;
   detail: string;
@@ -309,12 +311,22 @@ function parseJson(text: string): unknown {
   }
 }
 
+interface InspectedPayload {
+  body: Record<string, unknown>;
+  /** The seller says the call failed, so the payload proves nothing about where it was applied. */
+  failed: boolean;
+  /** Fields beside the AdCP payload, such as those next to an A2A `response`. They can still name an account. */
+  outer?: true;
+}
+
 /** Every AdCP payload in an MCP or A2A response, whichever envelope carries it. */
-export function responsePayloads(response: unknown): Record<string, unknown>[] {
+function inspectedPayloads(response: unknown): InspectedPayload[] {
   if (!isPlainObject(response)) return [];
+  const callFailed = response.isError === true || Boolean(response.error);
   const found: Record<string, unknown>[] = [];
-  const add = (value: unknown) => {
-    if (isPlainObject(value)) found.push(value);
+  const add = (value: unknown): void => {
+    if (Array.isArray(value)) value.forEach(add);
+    else if (isPlainObject(value)) found.push(value);
   };
   if (isPlainObject(response.structuredContent) || Array.isArray(response.content)) {
     add(response.structuredContent);
@@ -323,7 +335,7 @@ export function responsePayloads(response: unknown): Record<string, unknown>[] {
         if (isPlainObject(item) && typeof item.text === 'string') add(parseJson(item.text));
       }
     }
-    return found;
+    return found.map(body => ({ body, failed: callFailed || isFailedPayload(body) }));
   }
   const parts = (holder: unknown) => {
     if (!isPlainObject(holder) || !Array.isArray(holder.parts)) return;
@@ -340,30 +352,45 @@ export function responsePayloads(response: unknown): Record<string, unknown>[] {
     if (Array.isArray(holder.artifacts)) holder.artifacts.forEach(parts);
   }
   if (found.length === 0) add(task);
-  return found.map(payload => (isPlainObject(payload.response) ? payload.response : payload));
+  return found.flatMap(payload => {
+    const { response: inner, ...outer } = payload;
+    if (!isPlainObject(inner)) return [{ body: payload, failed: callFailed || isFailedPayload(payload) }];
+    const failed = callFailed || isFailedPayload(inner);
+    return [
+      { body: inner, failed },
+      { body: outer, failed: failed || isFailedPayload(outer), outer: true as const },
+    ];
+  });
 }
 
-interface InspectedPayload {
-  body: Record<string, unknown>;
-  /** The seller says the call failed, so the payload proves nothing about where it was applied. */
-  failed: boolean;
-}
+/** Fields of `core/protocol-envelope.json` and `core/version-envelope.json`, which an error carries as well. */
+const ENVELOPE_FIELDS: ReadonlySet<string> = new Set([
+  'adcp_error',
+  'adcp_major_version',
+  'adcp_version',
+  'context',
+  'context_id',
+  'errors',
+  'ext',
+  'governance_context',
+  'message',
+  'push_notification_config',
+  'replayed',
+  'status',
+  'success',
+  'task_id',
+  'timestamp',
+]);
 
 /**
  * Only an explicit failure counts. `rejected` and `canceled` are also states of
  * a media buy or creative in a successful response.
  */
 function isFailedPayload(payload: Record<string, unknown>): boolean {
-  if (isPlainObject(payload.adcp_error) || payload.status === 'failed') return true;
-  const data = Object.keys(payload).filter(
-    key => !['errors', 'context', 'ext', 'status', 'message', 'success'].includes(key)
-  );
-  return Array.isArray(payload.errors) && payload.errors.length > 0 && data.length === 0;
-}
-
-function inspectedPayloads(response: unknown): InspectedPayload[] {
-  const failed = isPlainObject(response) && (response.isError === true || response.error !== undefined);
-  return responsePayloads(response).map(body => ({ body, failed: failed || isFailedPayload(body) }));
+  if (isPlainObject(payload.adcp_error) && Object.keys(payload.adcp_error).length > 0) return true;
+  if (payload.status === 'failed') return true;
+  const hasData = Object.keys(payload).some(key => !ENVELOPE_FIELDS.has(key));
+  return Array.isArray(payload.errors) && payload.errors.length > 0 && !hasData;
 }
 
 /** Account references a request names, wherever its schema or a list filter puts them. */
@@ -386,6 +413,37 @@ const IDENTIFYING_FIELDS = [
   'billing_entity',
   'billing_proxy',
 ];
+/** The only fields whose value identifies an account when it is as short as "BMW". */
+const NAME_FIELDS = ['account_id', 'name', 'advertiser'];
+/** Words an account can be named after that also mean something in every response. */
+const PROTOCOL_WORDS: ReadonlySet<string> = new Set([
+  'account',
+  'accounts',
+  'active',
+  'advertiser',
+  'agent',
+  'brand',
+  'canceled',
+  'closed',
+  'completed',
+  'created',
+  'failed',
+  'operator',
+  'paused',
+  'pending',
+  'production',
+  'rejected',
+  'sandbox',
+  'seller',
+  'submitted',
+  'suspended',
+  'test',
+  'true',
+  'false',
+  'unchanged',
+  'updated',
+  'working',
+]);
 const SHARED_FIELDS: ReadonlySet<string> = new Set(['countries', 'country', 'industries']);
 
 function stringLeaves(value: unknown, skip: ReadonlySet<string> = new Set()): string[] {
@@ -397,7 +455,11 @@ function stringLeaves(value: unknown, skip: ReadonlySet<string> = new Set()): st
 
 function identifyingText(account: Record<string, unknown>): string[] {
   const addresses = stringLeaves(account).filter(text => /^[a-z][a-z0-9+.-]*:\/\/|@/i.test(text));
-  return [...IDENTIFYING_FIELDS.flatMap(field => stringLeaves(account[field], SHARED_FIELDS)), ...addresses];
+  const names = NAME_FIELDS.flatMap(field => stringLeaves(account[field])).filter(text => text.length > 1);
+  const fields = IDENTIFYING_FIELDS.flatMap(field => stringLeaves(account[field], SHARED_FIELDS));
+  return [...names, ...[...fields, ...addresses].filter(text => text.length > 3)].filter(
+    text => !PROTOCOL_WORDS.has(text)
+  );
 }
 
 /** The account ID in a response. The schema wants a string, but a number identifies an account as well. */
@@ -407,29 +469,65 @@ export function accountIdOf(value: unknown): string | undefined {
 }
 
 const HTTP_REFUSED: ReadonlySet<number> = new Set([400, 401, 403, 404, 405, 406, 415, 422, 429]);
+/** JSON-RPC: invalid request, method not found, invalid params. The tool never ran. */
+const RPC_REFUSED: ReadonlySet<unknown> = new Set([-32600, -32601, -32602]);
+const FAILED_TASK_STATUSES: ReadonlySet<unknown> = new Set(['failed', 'rejected', 'canceled']);
+
+/** An error and what caused it. */
+function errorChain(error: unknown): Record<string, unknown>[] {
+  const chain: Record<string, unknown>[] = [];
+  for (let next = error; isPlainObject(next) && chain.length < 5; next = next.cause) chain.push(next);
+  return chain;
+}
+
+/**
+ * What a guard learned about the seller's accounts. A prepared run shares it with
+ * every run that starts from it, so an account one of them loses stays lost.
+ */
+class AccountKnowledge {
+  /** Left the confirmed set. They can't rejoin. */
+  readonly revoked = new Set<string>();
+  readonly foreign = new Map<string, string>();
+  /** What each account in a response said about itself, by account ID. `''` holds accounts without one. */
+  readonly text = new Map<string, Set<string>>();
+  /** Accounts a request named, or a provisioning row returned. Reportable, reduced unless confirmed. */
+  readonly involved = new Set<string>();
+  /** Context values that came from inside an account record, with that account's ID. */
+  readonly captured = new Map<string, { accountId: string; value: unknown }>();
+  readonly agentHosts = new Set<string>();
+  stop: string | undefined;
+
+  absorb(other: AccountKnowledge): void {
+    for (const id of other.revoked) this.revoked.add(id);
+    for (const [id, reason] of other.foreign) this.foreign.set(id, reason);
+    for (const [id, text] of other.text) this.text.set(id, new Set([...text, ...(this.text.get(id) ?? [])]));
+    for (const id of other.involved) this.involved.add(id);
+    for (const [key, capture] of other.captured) this.captured.set(key, capture);
+    for (const host of other.agentHosts) this.agentHosts.add(host);
+    this.stop ??= other.stop;
+  }
+}
+
+/** Text evidence must hide, and text it must keep even when a hidden value is part of it. */
+export interface AccountText {
+  hidden: ReadonlySet<string>;
+  shown: ReadonlySet<string>;
+}
 
 export class SandboxAccountGuard implements ToolCallGuard {
   /** Account bindings for the run. Other fixture types are added to the same registry. */
   readonly bindings = new FixtureBindingRegistry();
+  private known = new AccountKnowledge();
   private readonly confirmed = new Set<string>();
-  /** Left the confirmed set. They can't rejoin during the run. */
-  private readonly revoked = new Set<string>();
   /** `sync_accounts` said sandbox; `list_accounts` has not confirmed it yet. */
   private readonly pending = new Set<string>();
   private readonly seeded: AccountFixture[] = [];
-  private readonly foreign = new Map<string, string>();
-  /** What each account in a response said about itself, by account ID. `''` holds accounts without one. */
-  private readonly accountText = new Map<string, Set<string>>();
   private readonly authored: ReadonlySet<string>;
-  /** Accounts a request named, or a provisioning row returned. Reportable, reduced unless confirmed. */
-  private readonly involved = new Set<string>();
   private readonly reportable = new Set<string>();
   private readonly tasks = new Map<string, StartedTask>();
-  /** Context keys whose value came from inside an account record, with that account's ID. */
-  private readonly captured = new Map<string, string>();
+  private readonly seenWebhooks = new Set<string>();
   private incidents: SandboxGuardIncident[] = [];
   private problems: ProvisioningProblem[] = [];
-  private stop: string | undefined;
   private declaresSandbox = false;
   private listsAccounts: boolean;
 
@@ -446,7 +544,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   /** Reason the storyboard may send nothing more, once an account turned out not to be sandbox. */
   get stopped(): string | undefined {
-    return this.stop;
+    return this.known.stop;
   }
 
   get sellerListsAccounts(): boolean {
@@ -455,6 +553,11 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   isConfirmed(accountId: string): boolean {
     return this.confirmed.has(accountId);
+  }
+
+  /** The seller also reported this account as something other than a sandbox account. */
+  isRevoked(accountId: string): boolean {
+    return this.known.revoked.has(accountId);
   }
 
   pendingAccountIds(): string[] {
@@ -485,53 +588,63 @@ export class SandboxAccountGuard implements ToolCallGuard {
   /** Pin a resolved account fixture, so requests may name it. */
   bind(binding: AccountBinding): void {
     const { fixture, strategy, accountId } = binding;
-    if (this.revoked.has(accountId)) throw new Error('the resolved account is no longer reported as sandbox');
     if (strategy === 'seed') this.seeded.push(fixture);
-    if (fixture.sandbox) this.confirmed.add(accountId);
+    // A prepared account can have been revoked by an earlier run. Requests that name it are then blocked.
+    if (fixture.sandbox && !this.known.revoked.has(accountId)) this.confirmed.add(accountId);
     this.reportable.add(accountId);
     this.bindings.bindAccount(binding);
   }
 
-  /** Carry over what an earlier phase of the same run learned about accounts that are not its own. */
+  /** Share what is known with the preparation this run starts from, in both directions. */
   adopt(earlier: SandboxAccountGuard): void {
-    if (earlier === this) return;
-    for (const [id, reason] of earlier.foreign) if (!this.foreign.has(id)) this.foreign.set(id, reason);
-    for (const [id, text] of earlier.accountText) {
-      this.accountText.set(id, new Set([...text, ...(this.accountText.get(id) ?? [])]));
-    }
-    for (const id of earlier.involved) this.involved.add(id);
-    for (const id of earlier.revoked) this.revoked.add(id);
-    for (const [key, id] of earlier.captured) this.captured.set(key, id);
+    if (earlier.known === this.known) return;
+    earlier.known.absorb(this.known);
+    this.known = earlier.known;
   }
 
   /** Record that a context value was read from inside an account record. */
-  noteCapture(key: string, accountId: string | undefined): void {
-    if (accountId === undefined) this.captured.delete(key);
-    else this.captured.set(key, accountId);
+  noteCapture(key: string, accountId: string | undefined, value: unknown): void {
+    if (accountId === undefined) this.known.captured.delete(key);
+    else this.known.captured.set(key, { accountId, value });
   }
 
   /** Whether a context value came from an account that stays out of evidence. */
-  isForeignCapture(key: string): boolean {
-    const id = this.captured.get(key);
-    return id !== undefined && this.isForeign(id);
+  isForeignCapture(key: string, value: unknown): boolean {
+    const capture = this.known.captured.get(key);
+    if (!capture || !this.isForeign(capture.accountId)) return false;
+    return value === capture.value || JSON.stringify(value) === JSON.stringify(capture.value);
+  }
+
+  /** Strings and numbers captured from accounts that stay out of evidence. */
+  foreignCaptures(): Set<unknown> {
+    const values = new Set<unknown>();
+    const collect = (value: unknown): void => {
+      if (Array.isArray(value)) value.forEach(collect);
+      else if (isPlainObject(value)) Object.values(value).forEach(collect);
+      else if (typeof value === 'number' ? Math.abs(value) >= 10 : typeof value === 'string' && value !== '') {
+        if (!PROTOCOL_WORDS.has(String(value)) && !this.isAuthored(value)) values.add(value);
+      }
+    };
+    for (const { accountId, value } of this.known.captured.values()) if (this.isForeign(accountId)) collect(value);
+    return values;
   }
 
   /** Account IDs evidence may show in full, only reduced, or not at all. */
   evidenceFor(accountId: string): 'full' | 'reduced' | 'omit' {
-    if (this.reportable.has(accountId) && !this.revoked.has(accountId)) return 'full';
+    if (this.reportable.has(accountId) && !this.known.revoked.has(accountId)) return 'full';
     // A seller's own account can have the same ID as an unresolved fixture handle.
-    const named = this.involved.has(accountId) || this.fixtures.some(fixture => fixture.handle === accountId);
+    const named = this.known.involved.has(accountId) || this.fixtures.some(fixture => fixture.handle === accountId);
     return named ? 'reduced' : 'omit';
   }
 
   /** Why an omitted account is not one of the run's own, for counts in evidence. */
   exclusionReason(accountId: string): string {
-    return this.foreign.get(accountId) ?? 'not_confirmed';
+    return this.known.foreign.get(accountId) ?? 'not_confirmed';
   }
 
   /** Whether the account belongs to somebody else and stays out of evidence. */
   isForeign(accountId: string): boolean {
-    return this.foreign.has(accountId) && this.evidenceFor(accountId) === 'omit';
+    return this.known.foreign.has(accountId) && this.evidenceFor(accountId) === 'omit';
   }
 
   isAuthored(text: unknown): boolean {
@@ -539,26 +652,29 @@ export class SandboxAccountGuard implements ToolCallGuard {
   }
 
   /** IDs, names and other values that identify an account evidence must not show in full. */
-  foreignAccountText(): Set<string> {
-    const text = new Set([...this.foreign.keys()].filter(id => this.isForeign(id)));
-    const shown = new Set<string>();
-    for (const [id, values] of this.accountText) {
+  accountText(): AccountText {
+    const hidden = new Set([...this.known.foreign.keys()].filter(id => this.isForeign(id)));
+    for (const value of this.foreignCaptures()) if (typeof value === 'string') hidden.add(value);
+    // An account can belong to the seller itself. Its host is in every URL the runner reports.
+    const shown = new Set<string>(this.known.agentHosts);
+    for (const id of this.reportable) if (this.evidenceFor(id) === 'full') shown.add(id);
+    for (const [id, values] of this.known.text) {
       const evidence = id === '' ? 'omit' : this.evidenceFor(id);
       for (const value of values) {
         // A reduced record still shows its ID.
         if (evidence === 'full' || (evidence === 'reduced' && value === id)) shown.add(value);
-        else text.add(value);
+        else hidden.add(value);
       }
     }
-    for (const value of [...text]) if (shown.has(value) || this.authored.has(value)) text.delete(value);
-    return text;
+    for (const value of [...hidden]) if (shown.has(value) || this.authored.has(value)) hidden.delete(value);
+    return { hidden, shown };
   }
 
   private noteText(account: Record<string, unknown>): void {
     const id = accountIdOf(account.account_id) ?? '';
-    const known = this.accountText.get(id) ?? new Set<string>();
-    for (const value of identifyingText(account)) if (value.length > 3) known.add(value);
-    this.accountText.set(id, known);
+    const known = this.known.text.get(id) ?? new Set<string>();
+    for (const value of identifyingText(account)) known.add(value);
+    this.known.text.set(id, known);
   }
 
   /**
@@ -573,7 +689,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
     if (!isPlainObject(value)) return;
     const id = accountIdOf(value.account_id);
     if (id !== undefined && !this.confirmed.has(id) && !this.authored.has(id)) {
-      if (!this.foreign.has(id)) this.foreign.set(id, 'not_confirmed');
+      if (!this.known.foreign.has(id)) this.known.foreign.set(id, 'not_confirmed');
       this.noteText(value);
     }
     Object.values(value).forEach(item => this.noteForEvidence(item));
@@ -607,9 +723,10 @@ export class SandboxAccountGuard implements ToolCallGuard {
   before(call: GuardedToolCall): Record<string, unknown> {
     let args = call.args;
     const release = releaseOf(call);
+    if (URL.canParse(call.agentUrl)) this.known.agentHosts.add(new URL(call.agentUrl).hostname);
     let blocked: Blocked | undefined;
-    if (this.stop) {
-      blocked = { reason: this.stop, expected: MISSING };
+    if (this.known.stop) {
+      blocked = { reason: this.known.stop, expected: MISSING };
     } else {
       if (TASK_POLL_TOOLS.has(call.toolName)) args = this.addPolledAccount(call, release);
       blocked = checkRequest(call.toolName, args, release, this.policy());
@@ -617,7 +734,10 @@ export class SandboxAccountGuard implements ToolCallGuard {
     if (blocked) {
       const detail = `${call.toolName} was not sent: ${blocked.reason}`;
       this.incidents.push({ kind: 'blocked', toolName: call.toolName, detail, expected: blocked.expected });
-      for (const id of accountIds(blocked.expected)) this.involved.add(id);
+      // An ID captured from another account is not one the storyboard named.
+      for (const id of accountIds(blocked.expected)) {
+        if (this.isAuthored(id) || !this.known.foreign.has(id)) this.known.involved.add(id);
+      }
       throw new SandboxAccountBlockedError(detail, blocked.expected);
     }
     for (const id of this.namedAccounts(call.toolName, args, release)) this.reportable.add(id);
@@ -625,31 +745,55 @@ export class SandboxAccountGuard implements ToolCallGuard {
   }
 
   failed(call: GuardedToolCall, error: unknown): void {
+    const chain = errorChain(error);
+    for (const { data, details, body } of chain) this.noteForEvidence([data, details, body]);
     if (call.toolName !== 'sync_accounts' || call.args.dry_run === true) return;
     const status = transportHttpStatusOf(error);
     if (status !== undefined && HTTP_REFUSED.has(status)) return;
-    this.reportUnknownOutcome(call.args, 'the request got no result');
+    if (chain.some(({ code }) => RPC_REFUSED.has(code))) return;
+    this.reportUnknownOutcome(provisioningEntries(call.args), 'the request got no result');
   }
 
   after(call: GuardedToolCall, response: unknown): void {
     this.inspect(call.toolName, call.args, releaseOf(call), inspectedPayloads(response));
   }
 
-  /** Check a task result that arrived by webhook as the response of the call that started the task. */
-  taskCompleted(taskId: string, result: unknown, failed: boolean): void {
-    const origin = this.tasks.get(taskId);
-    if (!isPlainObject(result)) return;
-    this.inspectTaskResult(origin, [{ body: result, failed: failed || isFailedPayload(result) }], taskId);
+  /** Check task results that arrived by webhook as the responses of the calls that started the tasks. */
+  noteWebhooks(webhooks: readonly { id: string; body?: unknown }[]): void {
+    for (const { id, body } of webhooks) {
+      if (this.seenWebhooks.has(id)) continue;
+      this.seenWebhooks.add(id);
+      if (!isPlainObject(body)) continue;
+      const { result, ...envelope } = body;
+      if (typeof body.task_id !== 'string') {
+        this.noteForEvidence(body);
+        continue;
+      }
+      const failed = FAILED_TASK_STATUSES.has(body.status);
+      const payloads: InspectedPayload[] = [{ body: envelope, failed, outer: true }];
+      if (isPlainObject(result)) payloads.unshift({ body: result, failed: failed || isFailedPayload(result) });
+      this.inspectTaskResult(this.tasks.get(body.task_id), payloads, body.task_id);
+    }
   }
 
   private inspectTaskResult(origin: StartedTask | undefined, payloads: InspectedPayload[], taskId: string): void {
-    if (origin?.toolName === 'sync_accounts') {
+    if (origin?.toolName === 'sync_accounts' && payloads.some(({ outer }) => !outer)) {
       this.problems = this.problems.filter(problem => problem.taskId !== taskId);
     }
     this.inspect(origin?.toolName ?? 'get_task_status', origin?.args ?? {}, origin?.release, payloads);
   }
 
   private inspect(
+    toolName: string,
+    args: Record<string, unknown>,
+    release: string | undefined,
+    payloads: InspectedPayload[]
+  ): void {
+    this.inspectByTool(toolName, args, release, payloads);
+    if (!isUpstreamTraffic(toolName, args)) payloads.forEach(({ body }) => this.noteForEvidence(body));
+  }
+
+  private inspectByTool(
     toolName: string,
     args: Record<string, unknown>,
     release: string | undefined,
@@ -669,7 +813,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
       return;
     }
     if (toolName === 'get_adcp_capabilities') {
-      for (const { body, failed } of payloads) if (!failed) this.noteCapabilities(body);
+      for (const { body, failed, outer } of payloads) if (!failed && !outer) this.noteCapabilities(body);
       return;
     }
     const account = namedReferences(toolName, args, release)[0];
@@ -687,12 +831,17 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   /** Confirmed accounts a request names, by ID or by the authored reference of a seeded fixture. */
   private namedAccounts(toolName: string, args: Record<string, unknown>, release: string | undefined): string[] {
-    const ids = namedReferences(toolName, args, release).map(reference => {
-      const direct = isPlainObject(reference) ? reference.account_id : undefined;
-      if (typeof direct === 'string') return direct;
-      return this.seeded.find(fixture => referenceIdentifiesFixture(reference, fixture))?.handle;
-    });
-    return ids.filter((id): id is string => id !== undefined && this.confirmed.has(id));
+    const ids = namedReferences(toolName, args, release).map(reference => this.confirmedAccount(reference));
+    return [...new Set(ids.filter((id): id is string => id !== undefined))];
+  }
+
+  private confirmedAccount(reference: unknown): string | undefined {
+    const direct = isPlainObject(reference) ? reference.account_id : undefined;
+    const id =
+      typeof direct === 'string'
+        ? direct
+        : this.seeded.find(fixture => referenceIdentifiesFixture(reference, fixture))?.handle;
+    return id !== undefined && this.confirmed.has(id) ? id : undefined;
   }
 
   private policy(): AccountPolicy {
@@ -703,7 +852,8 @@ export class SandboxAccountGuard implements ToolCallGuard {
       isPlainObject(value) &&
       value.sandbox === true &&
       this.seeded.some(
-        fixture => fixture.sandbox && !this.revoked.has(fixture.handle) && referenceIdentifiesFixture(value, fixture)
+        fixture =>
+          fixture.sandbox && !this.known.revoked.has(fixture.handle) && referenceIdentifiesFixture(value, fixture)
       );
     const confirmedReference = (value: unknown) => confirmedId(onlyId(value)) || seededReference(value);
     return {
@@ -742,18 +892,18 @@ export class SandboxAccountGuard implements ToolCallGuard {
       const id = accountIdOf(account.account_id);
       if (id === undefined) continue;
       if (account.sandbox !== true) {
-        this.foreign.set(id, 'not_sandbox');
+        this.known.foreign.set(id, 'not_sandbox');
         if (this.confirmed.has(id) || this.pending.has(id)) {
           this.revoke([id], 'list_accounts', 'list_accounts no longer reports the account as sandbox');
         }
         // A later record that says otherwise doesn't settle which one is right.
-        this.revoked.add(id);
+        this.known.revoked.add(id);
         continue;
       }
       const otherBrand = this.belongsToAnotherBrand(account);
-      if (!this.confirmed.has(id)) this.foreign.set(id, otherBrand ? 'brand' : 'not_selected');
+      if (!this.confirmed.has(id)) this.known.foreign.set(id, otherBrand ? 'brand' : 'not_selected');
       if (failed || typeof account.account_id !== 'string') continue;
-      if (this.revoked.has(id) || (otherBrand && !this.pending.has(id))) continue;
+      if (this.known.revoked.has(id) || (otherBrand && !this.pending.has(id))) continue;
       this.confirmed.add(id);
       if (this.pending.delete(id)) this.reportable.add(id);
     }
@@ -767,53 +917,67 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   private noteSyncedAccounts(args: Record<string, unknown>, payloads: InspectedPayload[]): void {
     const requested = (Array.isArray(args.accounts) ? args.accounts : []).filter(isPlainObject);
-    const provisions = requested.filter(entry => entry.account === undefined);
+    const provisions = provisioningEntries(args);
     const answer = payloads.find(({ body }) => Array.isArray(body.accounts));
     if (!answer) {
-      if (payloads.every(({ failed }) => failed) && payloads.length > 0) return;
-      if (provisions.length > 0 && args.dry_run !== true) {
+      const answers = payloads.filter(({ outer }) => !outer);
+      if (answers.length > 0 && answers.every(({ failed }) => failed)) return;
+      if (args.dry_run !== true) {
         const taskId = payloads.map(({ body }) => body.task_id).find(id => typeof id === 'string');
-        this.reportUnknownOutcome(args, 'the response has no accounts', taskId as string | undefined);
+        this.reportUnknownOutcome(provisions, 'the response has no accounts', taskId as string | undefined);
       }
       return;
     }
-    const rows = (answer.body.accounts as unknown[]).filter(isPlainObject);
+    const rows = agreedRows(answer.body.accounts as unknown[], payloads);
     const dryRun = args.dry_run === true && payloads.some(({ body }) => body.dry_run === true);
-    if (!answer.failed && !dryRun && provisions.length > 0 && rows.length < requested.length) {
-      this.reportUnknownOutcome(args, 'the response leaves out an account the request provisions');
-    }
-    // Once every entry has its own row, any other row is an account the request didn't ask about.
     const answers = (row: Record<string, unknown>, entry: Record<string, unknown>) =>
       isPlainObject(entry.account) && entry.account.account_id !== undefined
-        ? row.account_id === entry.account.account_id
+        ? rowAccountId(row) === entry.account.account_id
         : sameParties(row, isPlainObject(entry.account) ? entry.account : entry);
-    const allAnswered = requested.every(entry => rows.some(row => answers(row, entry)));
+    if (!answer.failed && !dryRun && rows.length < requested.length) {
+      const missing = provisions.filter(entry => !rows.some(({ row }) => answers(row, entry)));
+      // Entries that differ only in a unit or currency look answered by each other's row.
+      const unanswered = missing.length === 0 && rows.length < provisions.length ? provisions : missing;
+      this.reportUnknownOutcome(unanswered, 'the response leaves out an account the request provisions');
+    }
+    // Once every entry has its own row, any other row is an account the request didn't ask about.
+    const allAnswered = requested.every(entry => rows.some(({ row }) => answers(row, entry)));
 
-    for (const row of rows) {
-      const id = accountIdOf(row.account_id);
+    rows.forEach(({ row, sandbox }, index) => {
+      const id = rowAccountId(row);
+      const reference = isPlainObject(row.account) ? row.account : undefined;
       this.noteText(row);
-      const known = id !== undefined && this.confirmed.has(id);
-      if (known && row.sandbox === false) {
-        this.revoke([id], 'sync_accounts', 'sync_accounts reports the account as production');
-        continue;
+      if (reference) this.noteText(reference);
+      const known = id !== undefined ? this.confirmedAccount({ account_id: id }) : this.confirmedAccount(reference);
+      if (known !== undefined) {
+        if (sandbox === false || reference?.sandbox === false) {
+          this.revoke([known], 'sync_accounts', 'sync_accounts reports the account as production');
+        } else {
+          this.known.involved.add(known);
+        }
+        return;
       }
-      if (allAnswered && !known && !requested.some(entry => answers(row, entry))) {
-        if (id) this.foreign.set(id, row.sandbox === true ? 'not_selected' : 'not_sandbox');
-        continue;
+      // A row with `account` answers a settings change, which opens nothing.
+      if (reference || (allAnswered && !requested.some(entry => answers(row, entry)))) {
+        if (id) this.known.foreign.set(id, sandbox === true ? 'not_selected' : 'not_sandbox');
+        return;
       }
-      if (id) this.involved.add(id);
-      if (row.action === 'failed' || dryRun || known) continue;
-      if (row.sandbox !== true) {
-        if (id) this.foreign.set(id, 'not_sandbox');
+      if (id) this.known.involved.add(id);
+      if (row.action === 'failed' || dryRun || provisions.length === 0) return;
+      const which = { ...this.handleOf(row), party: partyOf(row, index) };
+      if (sandbox !== true) {
+        if (id) this.known.foreign.set(id, 'not_sandbox');
+        // Another record that says otherwise doesn't settle which one is right.
+        if (id && (sandbox === false || row.sandbox === true)) this.known.revoked.add(id);
         this.problems.push({
           ...(id && { accountId: id }),
-          ...this.handleOf(row),
+          ...which,
           detail: `the seller returned ${String(row.action ?? 'an account')} without sandbox: true`,
         });
       } else if (!id) {
-        if (row.status !== 'active') continue;
-        this.problems.push({ ...this.handleOf(row), detail: 'the seller returned an active account without an ID' });
-      } else if (this.revoked.has(id)) {
+        if (row.status !== 'active') return;
+        this.problems.push({ ...which, detail: 'the seller returned an active account without an ID' });
+      } else if (this.known.revoked.has(id)) {
         this.reportContradiction(id);
       } else if (this.listsAccounts) {
         this.pending.add(id);
@@ -821,7 +985,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
         this.confirmed.add(id);
         this.reportable.add(id);
       }
-    }
+    });
   }
 
   /** The row says the account isn't open yet, so the runner neither confirms nor uses it. */
@@ -847,13 +1011,15 @@ export class SandboxAccountGuard implements ToolCallGuard {
     });
   }
 
-  private reportUnknownOutcome(args: Record<string, unknown>, detail: string, taskId?: string): void {
-    const entries = (Array.isArray(args.accounts) ? args.accounts : []).filter(isPlainObject);
-    for (const entry of entries) {
-      if (entry.account === undefined) {
-        this.problems.push({ ...this.handleOf(entry), ...(taskId !== undefined && { taskId }), detail });
-      }
-    }
+  private reportUnknownOutcome(entries: readonly Record<string, unknown>[], detail: string, taskId?: string): void {
+    entries.forEach((entry, index) => {
+      this.problems.push({
+        ...this.handleOf(entry),
+        party: partyOf(entry, index),
+        ...(taskId !== undefined && { taskId }),
+        detail,
+      });
+    });
   }
 
   private handleOf(entry: Record<string, unknown>): { handle?: string } {
@@ -868,14 +1034,14 @@ export class SandboxAccountGuard implements ToolCallGuard {
     for (const id of ids) {
       this.confirmed.delete(id);
       if (this.pending.delete(id)) this.reportContradiction(id);
-      this.revoked.add(id);
-      this.involved.add(id);
+      this.known.revoked.add(id);
+      this.known.involved.add(id);
     }
     this.halt('revoked', toolName, `${detail}: ${ids.join(', ')}`);
   }
 
   private halt(kind: SandboxGuardIncident['kind'], toolName: string, detail: string): void {
-    this.stop ??= detail;
+    this.known.stop ??= detail;
     this.incidents.push({ kind, toolName, detail, expected: MISSING });
   }
 
@@ -896,40 +1062,63 @@ export class SandboxAccountGuard implements ToolCallGuard {
       if (id === undefined || id === seedHandle) return true;
       if (sandbox === false && this.confirmed.has(id)) revoked.add(id);
       if (sandbox === true || this.confirmed.has(id)) return true;
-      this.foreign.set(id, sandbox === false ? 'not_sandbox' : 'not_confirmed');
+      this.known.foreign.set(id, sandbox === false ? 'not_sandbox' : 'not_confirmed');
       return false;
+    };
+    /** `sandbox: false` with no account ID is about the account the request named, if it named only one. */
+    const checkUnnamed = (sandbox: unknown): boolean => {
+      if (sandbox !== false) return true;
+      if (named.length === 1) revoked.add(named[0]!);
+      return named.length < 2;
     };
     const checkAccount = (account: Record<string, unknown>): boolean => {
       if (accountIdOf(account.account_id) !== undefined) {
         this.noteText(account);
         return checkId(account.account_id, account.sandbox);
       }
-      if (account.sandbox === false) named.forEach(id => revoked.add(id));
+      checkUnnamed(account.sandbox);
       if (account.sandbox === true || Object.keys(account).length === 0) return true;
       this.noteText(account);
       return false;
     };
-    // A controller can return traffic it recorded upstream, where account_id
-    // means a platform's own account.
-    const deep = toolName !== 'comply_test_controller';
-    const walk = (value: unknown): boolean => {
-      if (Array.isArray(value)) return value.map(walk).every(Boolean);
-      if (!isPlainObject(value)) return true;
-      if (value.sandbox === false && value.account_id === undefined) named.forEach(id => revoked.add(id));
-      const own = [
-        checkId(value.account_id, value.sandbox),
-        ...(Array.isArray(value.account_ids) ? value.account_ids.map(id => checkId(id, undefined)) : []),
-        // `account` as a string is a platform account on a deployment or destination, not an AdCP account.
-        !isPlainObject(value.account) || checkAccount(value.account),
-      ];
-      if (!deep) return own.every(Boolean);
-      const nested = Object.entries(value).map(([key, item]) => {
-        if (key === 'account') return true;
-        if (key !== 'context' && key !== 'ext') return walk(item);
-        this.noteForEvidence(item);
-        return true;
+    // Recorded upstream traffic uses account_id for a platform's own account.
+    const deep = !isUpstreamTraffic(toolName, args);
+    const all = (values: unknown[], check: (value: unknown) => boolean) => values.map(check).every(Boolean);
+    const walkFields = (value: Record<string, unknown>): boolean =>
+      all(Object.entries(value), entry => {
+        const [key, item] = entry as [string, unknown];
+        if (key === 'account') return walkAccount(item);
+        if (key === 'context' || key === 'ext') return true;
+        if (key === 'accounts' && Array.isArray(item)) return all(item, walkAccountRow);
+        return walk(item);
       });
-      return [...own, ...nested].every(Boolean);
+    // `account` as a string is a platform account on a deployment or destination, not an AdCP account.
+    const walkAccount = (value: unknown): boolean => {
+      if (Array.isArray(value)) return all(value, walkAccount);
+      if (!isPlainObject(value)) return true;
+      return all([checkAccount(value), !deep || walkFields(value)], Boolean);
+    };
+    /** A row that describes an account itself, without an ID, rather than pointing at one. */
+    const walkAccountRow = (row: unknown): boolean => {
+      const describes =
+        isPlainObject(row) &&
+        row.account_id === undefined &&
+        row.account === undefined &&
+        (isPlainObject(row.brand) || typeof row.operator === 'string');
+      return describes ? walkAccount(row) : walk(row);
+    };
+    const walk = (value: unknown): boolean => {
+      if (Array.isArray(value)) return all(value, walk);
+      if (!isPlainObject(value)) return true;
+      return all(
+        [
+          checkId(value.account_id, value.sandbox),
+          value.account_id !== undefined || checkUnnamed(value.sandbox),
+          !Array.isArray(value.account_ids) || all(value.account_ids, id => checkId(id, undefined)),
+          deep ? walkFields(value) : walkAccount(value.account),
+        ],
+        Boolean
+      );
     };
     for (const { body, failed } of payloads) {
       if (!walk(body) && !failed) unconfirmed = true;
@@ -943,6 +1132,45 @@ export class SandboxAccountGuard implements ToolCallGuard {
       );
     }
   }
+}
+
+/** Traffic a controller recorded on its way to an ad platform. */
+function isUpstreamTraffic(toolName: string, args: Record<string, unknown>): boolean {
+  return toolName === 'comply_test_controller' && args.scenario === 'query_upstream_traffic';
+}
+
+/** Entries of a `sync_accounts` request that can open an account. */
+function provisioningEntries(args: Record<string, unknown>): Record<string, unknown>[] {
+  return (Array.isArray(args.accounts) ? args.accounts : []).filter(
+    (entry): entry is Record<string, unknown> => isPlainObject(entry) && entry.account === undefined
+  );
+}
+
+function rowAccountId(row: Record<string, unknown>): string | undefined {
+  return accountIdOf(row.account_id ?? (isPlainObject(row.account) ? row.account.account_id : undefined));
+}
+
+/** A name for an entry or row that has no account ID to report. */
+function partyOf(entry: Record<string, unknown>, index: number): string {
+  const domain = isPlainObject(entry.brand) ? entry.brand.domain : undefined;
+  const names = [domain, entry.operator].filter(name => typeof name === 'string');
+  return names.length > 0 ? names.join(' / ') : `entry ${index + 1}`;
+}
+
+/** Copies of one response can disagree, so a row is sandbox only when every copy of it says so. */
+function agreedRows(
+  accounts: unknown[],
+  payloads: readonly InspectedPayload[]
+): { row: Record<string, unknown>; sandbox: boolean | undefined }[] {
+  const copies = payloads.flatMap(({ body }) => (Array.isArray(body.accounts) ? body.accounts : []));
+  return accounts.filter(isPlainObject).map(row => {
+    const same = copies.filter(isPlainObject).filter(copy => {
+      const [a, b] = [rowAccountId(copy), rowAccountId(row)];
+      return copy === row || (a !== undefined && b !== undefined ? a === b : sameParties(copy, row));
+    });
+    if (same.some(copy => copy.sandbox === false)) return { row, sandbox: false };
+    return { row, sandbox: same.every(copy => copy.sandbox === true) ? true : undefined };
+  });
 }
 
 /** Whether a row and a provisioning entry name the same brand and operator. */

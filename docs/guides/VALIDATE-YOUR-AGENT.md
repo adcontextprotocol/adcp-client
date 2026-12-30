@@ -388,8 +388,9 @@ seller side checks that a test request targets a sandbox account:
 
 - The runner blocks a request that names an unconfirmed account, or names none where the task accepts
   one. The only exceptions are capability discovery and catalog reads or previews that use no stored data.
-- If a response shows that your agent used another account, the step fails with
-  `sandbox_account_guard` and the runner sends nothing more for that storyboard.
+- If a response or a task webhook shows that your agent used another account, the step fails with
+  `sandbox_account_guard` and the runner sends nothing more for that storyboard. The same applies to
+  later runs and single steps that reuse the same prepared fixtures.
 - `disable_sandbox`, `sandbox: false` and routed `agents` runs report `requirement_unmet` without
   contacting the seller.
 - Results leave out other accounts. `accounts_omitted` counts them by reason.

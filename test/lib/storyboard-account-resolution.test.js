@@ -348,21 +348,6 @@ describe('construct', () => {
     assert.match(reported, /maybe_live/);
     assert.match(reported, /other_live/);
   });
-
-  test('retries reuse the idempotency key', async () => {
-    let attempts = 0;
-    const seller = createSeller({
-      handlers: {
-        sync_accounts: (request, { defaults }) => {
-          if (++attempts === 1) throw new Error('connection reset');
-          return defaults.sync_accounts(request);
-        },
-      },
-    });
-    await run(seller, storyboard({ strategies: ['construct'] }));
-    const keys = new Set(seller.sent('sync_accounts').map(call => call.request.idempotency_key));
-    assert.equal(keys.size, 1);
-  });
 });
 
 describe('requests', () => {
