@@ -585,6 +585,7 @@ test('fixture handles resolve identically in approval payload and governed reque
     idempotency_key: 'buy-1',
   };
   const bindings = {
+    accountBindings: () => [],
     productId: value => (value === 'fixture-product' ? 'seller-product' : undefined),
     pricingOptionId: (value, product) =>
       value === 'fixture-price' && product === 'fixture-product' ? 'seller-price' : undefined,

@@ -16,6 +16,25 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { applyBrandInvariant } from './account-policy';
+import { redactAccounts, redactRunAccounts, redactStepAccounts } from './account-evidence';
+import {
+  ACCOUNT_RESOLUTION_REQUIREMENT,
+  requiresAccountResolution,
+  storyboardAccountFixtures,
+} from './account-fixtures';
+import {
+  accountResolutionConflict,
+  adoptPreparedAccounts,
+  contextWithPlaceholders,
+  exemptsControllerSteps,
+  phasesNeedingController,
+  restoreAuthoredAccount,
+  runGuardedStep,
+  unguardedProbe,
+  unresolvedAccountValidation,
+  withStoryboardAccountGuard,
+} from './guarded-run';
+import { activeSandboxAccountGuard, SandboxAccountGuard } from './sandbox-account-guard';
 import { isRunnerOwnedTask, REPLAY_WEBHOOK_VECTOR_TASK } from './runner-owned-task';
 import { prepareCreativeBuildProbe } from './creative-build-probe';
 import {
@@ -127,6 +146,7 @@ import {
 import { requestUsesIdempotency, generateIdempotencyKey } from '../../utils/idempotency';
 import { isAdcpVersionAtLeast } from '../../utils/adcp-version-config';
 import {
+  getRequestSchemaAccountPaths,
   getSchemaDefaultByPath,
   getSchemaValidatorByRef,
   resolveBundleKey,
@@ -1883,6 +1903,15 @@ async function runStoryboardGated(
             'Credential-isolated property-list references currently require MCP; A2A probe coverage is unavailable.'
           );
         }
+        const accountConflict = requiresAccountResolution(storyboard) ? accountResolutionConflict(options) : undefined;
+        if (accountConflict) {
+          return buildRequirementUnmetResult(
+            resolveBindingAgentUrls(agentUrlOrUrls, options),
+            storyboard,
+            ACCOUNT_RESOLUTION_REQUIREMENT,
+            accountConflict
+          );
+        }
         // Normalize BEFORE the gate: preparation and the standalone runner both
         // digest the NORMALIZED storyboard, so gating on the raw document made
         // any storyboard containing a validation-only step refuse its own
@@ -1935,6 +1964,14 @@ async function runStoryboardGated(
               );
             }
           }
+          const unresolvedAccount = findUnresolvedAccount(storyboard, options);
+          if (unresolvedAccount) {
+            return buildUnresolvedAccountResult(
+              resolveBindingAgentUrls(agentUrlOrUrls, options),
+              storyboard,
+              unresolvedAccount
+            );
+          }
           if (hasTestClientScope() && options._client && !options.agents) {
             const resolution = getOrCreateClientResolution(
               typeof agentUrlOrUrls === 'string' ? agentUrlOrUrls : agentUrlOrUrls[0]!,
@@ -1958,10 +1995,11 @@ async function runStoryboardGated(
             runStoryboardBody(agentUrlOrUrls, storyboard, options)
           );
         };
+        const guardedBody = () => withStoryboardAccountGuard(storyboard, gatedBody, redactRunAccounts);
         if (schemaRoot) {
-          return await withExternalSchemaRoot(schemaRoot.adcpVersion, schemaRoot.schemaRoot, gatedBody);
+          return await withExternalSchemaRoot(schemaRoot.adcpVersion, schemaRoot.schemaRoot, guardedBody);
         }
-        return await gatedBody();
+        return await guardedBody();
       },
       { isolate: !hasTestClientScope() }
     )
@@ -2342,6 +2380,71 @@ function buildCapabilityUnsupportedResult(
   };
 }
 
+interface UnresolvedAccount {
+  step: StoryboardStep;
+  reason: string;
+  expected: unknown;
+}
+
+/**
+ * The first request the sandbox account guard would block however the account
+ * fixtures resolve. Builds each request without sending it.
+ */
+function findUnresolvedAccount(
+  storyboard: Storyboard,
+  options: StoryboardRunOptions,
+  steps: readonly StoryboardStep[] = storyboard.phases.flatMap(phase => phase.steps)
+): UnresolvedAccount | undefined {
+  if (!requiresAccountResolution(storyboard)) return undefined;
+  const fixtures = storyboardAccountFixtures(storyboard);
+  const base = createRunContext(storyboard, options).context;
+  const release = options.adcpVersion ?? ADCP_VERSION;
+  for (const step of steps) {
+    const probe = unguardedProbe(step);
+    if (probe) {
+      return { step, reason: `${probe} cannot be tied to a confirmed sandbox account`, expected: 'account' };
+    }
+    const trip = step.task === 'expect_rate_limit_not_replayed' ? step.rate_limit_trip : undefined;
+    if (isRunnerOwnedTask(step.task) && !trip) continue;
+    const task = trip ? trip.trip_target_task : resolveTaskName(step, options);
+    if (!task) continue;
+    const target = trip ? { ...step, task, sample_request: trip.trip_target_sample_request } : { ...step, task };
+    let request: Record<string, unknown>;
+    try {
+      request = buildStepRequest(target, target, contextWithPlaceholders(step, base), options);
+    } catch {
+      // The step reports its own authoring error when it runs, and the guard still checks the request.
+      continue;
+    }
+    const blocked = SandboxAccountGuard.preflight(fixtures, task, request, release);
+    if (blocked) return { step, ...blocked };
+  }
+  return undefined;
+}
+
+/** A storyboard whose requests can't be tied to a sandbox account. Nothing was sent, so this is no seller verdict. */
+function buildUnresolvedAccountResult(
+  agentUrls: string[],
+  storyboard: Storyboard,
+  { step, reason, expected }: UnresolvedAccount
+): StoryboardResult {
+  const detail = `Step "${step.id}" (${step.task}) can't run against a sandbox account: ${reason}.`;
+  const result = buildCapabilityUnsupportedResult(agentUrls, storyboard, detail);
+  const phase = result.phases[0]!;
+  phase.phase_id = 'unresolved_account';
+  phase.phase_title = 'Account not resolvable';
+  Object.assign(phase.steps[0]!, {
+    step_id: step.id,
+    phase_id: phase.phase_id,
+    title: step.title,
+    task: step.task,
+    skip_reason: 'not_applicable',
+    skip: { reason: 'not_applicable', detail },
+    validations: [unresolvedAccountValidation(detail, expected)],
+  } satisfies Partial<StoryboardStepResult>);
+  return result;
+}
+
 function buildPhaseCapabilitySkippedSteps(
   storyboard: Storyboard,
   phase: StoryboardPhase,
@@ -2370,6 +2473,7 @@ const REQUIREMENT_TO_SKIP_REASON: Record<RequirementName, RunnerSkipReason> = {
   controller: 'requirement_unmet',
   collect_product_pages_runner: 'requirement_unmet',
   field_excludes_runner: 'requirement_unmet',
+  fixture_account_resolution_runner: 'requirement_unmet',
   test_kit_format_catalog_runner: 'requirement_unmet',
   seeded_state: 'requirement_unmet',
   real_wire: 'requirement_unmet',
@@ -2641,6 +2745,7 @@ async function checkRequires(
       case 'field_excludes_runner':
       case 'collect_product_pages_runner':
       case 'test_kit_format_catalog_runner':
+      case 'fixture_account_resolution_runner':
         // Intrinsic support in this SDK; older runners safely reject the
         // unknown requirement before they can seed or run a partial read.
         break;
@@ -3349,8 +3454,8 @@ function mergeRunnerNotices(notices: RunnerNotice[]): RunnerNotice[] {
   return [...byCode.values()];
 }
 
-function runnerNoticeKey(notice: RunnerNotice): string {
-  return notice.capability_pointer === undefined ? notice.code : `${notice.code}\u0000${notice.capability_pointer}`;
+export function runnerNoticeKey(notice: RunnerNotice): string {
+  return [notice.code, notice.capability_pointer ?? '', notice.subject ?? ''].join('\u0000');
 }
 
 function collectStepNotices(phases: StoryboardPhaseResult[]): RunnerNotice[] {
@@ -3579,9 +3684,22 @@ export async function prepareStoryboardFixtures(
         options = resolveDeclaredTestKit(storyboard, options);
         options = applyNativeA2AComplianceTransportOptions(options);
         const schemaRoot = getRunSchemaRoot(options);
+        const accountConflict = requiresAccountResolution(storyboard) ? accountResolutionConflict(options) : undefined;
+        if (accountConflict) {
+          return buildPreparedFixtures(storyboard, resolveBindingAgentUrls(agentUrl, options), options, undefined, {
+            status: 'unsupported',
+            reason: 'not_applicable',
+            detail: accountConflict,
+          });
+        }
+        // `finishPreparation` redacts: a copy of the returned state would lose its trust.
         const body = () =>
           withServedReleaseSchemaRoots(options.servedReleaseSchemaRoots, () =>
-            prepareStoryboardFixturesBody(agentUrl, storyboard, options)
+            withStoryboardAccountGuard(
+              storyboard,
+              () => prepareStoryboardFixturesBody(agentUrl, storyboard, options),
+              prepared => prepared
+            )
           );
         if (schemaRoot) {
           return await withExternalSchemaRoot(schemaRoot.adcpVersion, schemaRoot.schemaRoot, body);
@@ -3809,6 +3927,14 @@ async function prepareStoryboardFixturesBody(
     disposition: PreparedFixturesDisposition
   ) => {
     // Use the run view, not the flattened route view, for the scope comparison.
+    const guard = activeSandboxAccountGuard();
+    if (guard && seeding) {
+      seeding = {
+        ...seeding,
+        phase: { ...seeding.phase, steps: seeding.phase.steps.map(step => redactStepAccounts(step, guard)) },
+        ...(seeding.resolutionRecords && { resolutionRecords: redactAccounts(seeding.resolutionRecords, guard) }),
+      };
+    }
     if (!scopeStillMatches()) {
       return refusePreparation(driftRefusal, seeding ?? undefined);
     }
@@ -4005,6 +4131,11 @@ async function prepareStoryboardFixturesBody(
         },
         { status: 'unsupported', reason: 'not_applicable', detail: unmetDetail }
       );
+    }
+    const unresolvedAccount = findUnresolvedAccount(storyboard, options);
+    if (unresolvedAccount) {
+      const detail = `Step "${unresolvedAccount.step.id}" can't run against a sandbox account: ${unresolvedAccount.reason}.`;
+      return await finishPreparation(undefined, { status: 'unsupported', reason: 'not_applicable', detail });
     }
     const context = createRunContext(storyboard, options).context;
     const seeding = await runControllerSeeding(client, storyboard, options, context);
@@ -4585,6 +4716,7 @@ async function executeStoryboardPass(
     return buildDiscoveryFailedResult(agentUrls, storyboard, reusedDiscoveryFailure, profile);
   }
 
+  adoptPreparedAccounts(undefined, options);
   // A pinned graph is authoritative: resetting and re-seeding would discard
   // the very state the prepared run is supposed to execute against.
   if (preSeeded === undefined && !preparedGate.used) {
@@ -5061,6 +5193,11 @@ async function executeStoryboardPass(
   // A missing task and an unmet requires_tool gate both report missing_tool.
   // Keep the distinction on the actual result, using the routed agent's tools.
   const toolGatedSkips = new Set<StoryboardStepResult>();
+  // Account-resolution storyboards also run without a controller. Its absence
+  // then skips only the steps that need it (`controller_step_cascade_exemption`).
+  const controllerMissing =
+    exemptsControllerSteps(storyboard) && options.agentTools?.includes('comply_test_controller') === false;
+  const phasesWithoutController = controllerMissing ? phasesNeedingController(storyboard) : new Set<string>();
   // Per-phase stateful-cascade tracking (#1161).
   //
   // Map entry exists iff the phase tripped its stateful cascade — i.e.,
@@ -5502,6 +5639,7 @@ async function executeStoryboardPass(
       }
       preparedFixtureState = prepared.state;
       fixtureBindings = preparedBindingRegistryFor(prepared.state);
+      adoptPreparedAccounts(fixtureBindings, options);
       fixtureResolutionRecords = prepared.state.resolutions;
       const disposition = prepared.state.disposition;
       if (disposition.status === 'failed') {
@@ -6296,6 +6434,32 @@ async function executeStoryboardPass(
       const routedCapabilityDetail = routedStepCapabilitySkips.get(step);
       const toolGateUnmet =
         step.requires_tool && selectedOptions.agentTools && !selectedOptions.agentTools.includes(step.requires_tool);
+
+      if (
+        phasesWithoutController.has(phase.id) ||
+        (controllerMissing && step.requires_tool === 'comply_test_controller')
+      ) {
+        const skippedStep: StoryboardStepResult = {
+          storyboard_id: storyboard.id,
+          step_id: step.id,
+          phase_id: phase.id,
+          title: step.title,
+          task: step.task,
+          passed: true,
+          skipped: true,
+          skip_reason: 'missing_test_controller',
+          skip: buildSkip('missing_test_controller', SKIP_DETAILS.missing_test_controller),
+          duration_ms: 0,
+          validations: [],
+          context,
+          extraction: { path: 'none' },
+        };
+        toolGatedSkips.add(skippedStep);
+        stepResults.push(skippedStep);
+        priorStepResults.set(step.id, skippedStep);
+        skippedCount++;
+        continue;
+      }
 
       // Skip remaining steps if a stateful dependency failed (or
       // skipped for a missing-state reason). Before applying the
@@ -7610,7 +7774,11 @@ export async function runStoryboardStep(
         const schemaRoot = getRunSchemaRoot(options);
         const runBody = () =>
           withServedReleaseSchemaRoots(options.servedReleaseSchemaRoots, () =>
-            runStoryboardStepBody(agentUrl, storyboard, stepId, options)
+            withStoryboardAccountGuard(
+              storyboard,
+              () => runStoryboardStepBody(agentUrl, storyboard, stepId, options),
+              redactStepAccounts
+            )
           );
         if (schemaRoot) {
           return await withExternalSchemaRoot(schemaRoot.adcpVersion, schemaRoot.schemaRoot, runBody);
@@ -7697,6 +7865,9 @@ async function emitPreparedFixturesAudit(
 ): Promise<void> {
   const sink = options.prepared_fixtures_audit_sink;
   if (!sink) return;
+  // Another advertiser's account stays out of every record, this one included.
+  const guard = activeSandboxAccountGuard();
+  if (guard) record = 'phases' in record ? redactRunAccounts(record, guard) : redactStepAccounts(record, guard);
   try {
     const state = options.prepared_fixtures;
     const auditRecord =
@@ -8036,6 +8207,52 @@ function buildPreparedDispositionStepResult(
   };
 }
 
+/** A single step can use account resolution only with accounts that preparation already resolved. */
+function refuseStandaloneAccountStep(
+  storyboard: Storyboard,
+  stepId: string,
+  options: StoryboardRunOptions
+): StoryboardStepResult | undefined {
+  const found = flattenSteps(storyboard).find(entry => entry.step.id === stepId);
+  if (!found) throw new Error(`Step "${stepId}" not found in storyboard "${storyboard.id}".`);
+  const { step, phaseId } = found;
+  const skipped: StoryboardStepResult = {
+    storyboard_id: storyboard.id,
+    step_id: stepId,
+    phase_id: phaseId,
+    title: step.title,
+    task: step.task,
+    passed: true,
+    skipped: true,
+    duration_ms: 0,
+    validations: [],
+    context: createRunContext(storyboard, options).context,
+    extraction: { path: 'none' },
+  };
+  const needsAccounts = (storyboard.fixtures?.accounts ?? []).length > 0 && options.prepared_fixtures === undefined;
+  const conflict =
+    accountResolutionConflict(options) ??
+    (needsAccounts
+      ? 'A single step does not resolve accounts. Pass prepared_fixtures from prepareStoryboardFixtures().'
+      : undefined);
+  if (conflict) {
+    return {
+      ...skipped,
+      skip_reason: 'requirement_unmet',
+      skip: { reason: 'requirement_unmet', requirement: ACCOUNT_RESOLUTION_REQUIREMENT, detail: conflict },
+    };
+  }
+  const unresolved = findUnresolvedAccount(storyboard, options, [step]);
+  if (!unresolved) return undefined;
+  const detail = `This step can't run against a sandbox account: ${unresolved.reason}.`;
+  return {
+    ...skipped,
+    skip_reason: 'not_applicable',
+    skip: { reason: 'not_applicable', detail },
+    validations: [unresolvedAccountValidation(detail, unresolved.expected)],
+  };
+}
+
 async function runStoryboardStepBody(
   agentUrl: string,
   storyboard: Storyboard,
@@ -8134,6 +8351,10 @@ async function runStoryboardStepBody(
       extraction: { path: 'none' },
     };
   }
+  if (requiresAccountResolution(storyboard)) {
+    const refusal = refuseStandaloneAccountStep(storyboard, stepId, options);
+    if (refusal) return refusal;
+  }
   const clientResolution = getOrCreateClientResolution(agentUrl, options);
   const client = clientResolution.client;
 
@@ -8174,6 +8395,7 @@ async function runStoryboardStepBody(
     return buildDiscoveryFailedResult([agentUrl], storyboard, reusedDiscoveryFailure, profile).phases[0]!.steps[0]!;
   }
 
+  adoptPreparedAccounts(undefined, options);
   const standaloneRunContext = createRunContext(storyboard, options);
   const protectedWriter = standaloneRunContext.protectedWriter;
   const context: StoryboardContext = standaloneRunContext.context;
@@ -8407,6 +8629,7 @@ async function runStoryboardStepBody(
         };
       }
       runState.fixtureBindings = preparedBindingRegistryFor(prepared.state);
+      adoptPreparedAccounts(runState.fixtureBindings, options);
       runState.preparedFixtures = prepared.state;
     }
 
@@ -8829,6 +9052,23 @@ export function buildStepRequest(
   if (step.context_inputs?.length) {
     request = applyContextInputs(request, step.context_inputs, context);
   }
+  const accountsResolved = activeSandboxAccountGuard() !== undefined;
+  if (accountsResolved) {
+    if (governedFixture) return request;
+    const acceptsAccount = getRequestSchemaAccountPaths(effectiveStep.task, options.adcpVersion ?? ADCP_VERSION)?.some(
+      path => path.length === 1 && path[0] === 'account'
+    );
+    request = restoreAuthoredAccount(
+      request,
+      step,
+      effectiveStep.task,
+      context,
+      options,
+      runnerVars,
+      acceptsAccount === true
+    );
+    return finishStepRequest(request, step, effectiveStep, options, payloadBoundGovernance, false);
+  }
 
   if (governedFixture) {
     // Apply run-scoped fields symmetrically to the approval intent and the
@@ -8860,6 +9100,17 @@ export function buildStepRequest(
     request = applyDisableSandboxHint(request, effectiveStep.task);
   }
 
+  return finishStepRequest(request, step, effectiveStep, options, payloadBoundGovernance, true);
+}
+
+function finishStepRequest(
+  request: Record<string, unknown>,
+  step: StoryboardStep,
+  effectiveStep: StoryboardStep,
+  options: StoryboardRunOptions,
+  payloadBoundGovernance: boolean,
+  applyRunBrand: boolean
+): Record<string, unknown> {
   // Mutating AdCP requests require idempotency_key per spec. Storyboard
   // yamls generally omit it so authors don't have to remember it on every
   // mutating step — mint one here on the runner's behalf, matching how a
@@ -8877,9 +9128,10 @@ export function buildStepRequest(
     !Array.isArray(request.payload)
   ) {
     const toolName = typeof request.tool === 'string' ? request.tool : undefined;
-    const brandedPayload = applyBrandInvariant(request.payload as Record<string, unknown>, options, toolName, {
-      omit_account: true,
-    });
+    const authoredPayload = request.payload as Record<string, unknown>;
+    const brandedPayload = applyRunBrand
+      ? applyBrandInvariant(authoredPayload, options, toolName, { omit_account: true })
+      : authoredPayload;
     let payload = prepareGovernedStoryboardWireArgs(
       brandedPayload,
       toolName,
@@ -8962,6 +9214,28 @@ function taskResultHttpStatus(taskResult: TaskResult | undefined): number | unde
  *   their own `auth` override, keep their grade — they test auth handling.
  */
 async function executeStep(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- client type varies (TestClient)
+  client: any,
+  step: StoryboardStep,
+  storyboardId: string,
+  phaseId: string,
+  context: StoryboardContext,
+  allSteps: FlatStep[],
+  options: StoryboardRunOptions,
+  state?: ExecutionState
+): Promise<StoryboardStepResult> {
+  const guard = activeSandboxAccountGuard();
+  const execute = () => executeClassifiedStep(client, step, storyboardId, phaseId, context, allSteps, options, state);
+  if (!guard) return execute();
+  return runGuardedStep(
+    guard,
+    step,
+    { client, storyboardId, phaseId, context, contextProvenance: state?.contextProvenance, options },
+    execute
+  );
+}
+
+async function executeClassifiedStep(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- client type varies (TestClient)
   client: any,
   step: StoryboardStep,
@@ -9774,16 +10048,30 @@ async function executeStepUnclassified(
         }
         a2aEnvelope = rpcCapture && !crossOriginRpcCapture ? parseLastA2aMessageSendCapture([rpcCapture]) : undefined;
       } else {
-        const probe = await rawMcpProbe({
+        const guard = activeSandboxAccountGuard();
+        const probeCall = {
           agentUrl: runState.agentUrl,
           toolName: effectiveStep.task,
           args: governedRequest
             ? prepareGovernedStoryboardWireArgs(request, effectiveStep.task, runState.agentUrl, options)
             : request,
+          adcpVersion: options.adcpVersion ?? ADCP_VERSION,
+        };
+        if (guard) probeCall.args = guard.before(probeCall);
+        const probe = await rawMcpProbe({
+          agentUrl: probeCall.agentUrl,
+          toolName: probeCall.toolName,
+          args: probeCall.args,
           headers: rawProbeHeaders,
           allowPrivateIp: options.allow_http === true,
           fetchFn: options.transport?.trustedFetchFn,
         });
+        if (guard && probe.taskResult) {
+          const { success, data } = probe.taskResult;
+          guard.after(probeCall, { structuredContent: data, content: [], isError: !success });
+        } else if (guard) {
+          guard.failed(probeCall, new Error(probe.httpResult.error ?? 'the probe got no result'));
+        }
         httpResult = probe.httpResult;
         taskResult = probe.taskResult;
         const durationMs = Date.now() - started;

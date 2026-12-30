@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ADCP_VERSION } from '../../version';
-import { getRequestSchemaEntityPaths, type SchemaEntityPath } from '../../validation/schema-loader';
+import {
+  getRequestSchemaAccountPaths,
+  getRequestSchemaEntityPaths,
+  type SchemaEntityPath,
+} from '../../validation/schema-loader';
 import { productCanonicalFormatSatisfies } from './canonical-format-satisfaction';
 import {
   COLLECTION_WITNESS_KINDS,
@@ -10,6 +14,11 @@ import {
   type CollectionSelectionWitness,
   type CollectionWitnessKind,
 } from './collection-selection';
+import {
+  referenceIdentifiesFixture,
+  validateAccountResolutionDeclarations,
+  type AccountFixture,
+} from './account-fixtures';
 import { parsePath } from './path';
 import { assertWellFormedProtectedKey, isProtectedContextKey } from './protected-context';
 import type {
@@ -285,12 +294,16 @@ export function normalizeFixtureContextOutputs(
 
 /** Loader/runtime authoring validation for the AdCP 3.2 declaration block. */
 export function validateFixtureResolutionDeclarations(storyboard: Storyboard): void {
+  validateAccountResolutionDeclarations(storyboard);
   const root = storyboard.fixture_resolution;
   if (root === undefined) {
     assertNoReservedOrdinaryKeys(storyboard);
     return;
   }
   assertPlainObject(root, `[${storyboard.id}] fixture_resolution`);
+  if (Object.hasOwn(root, 'accounts')) {
+    throw new Error(`[${storyboard.id}] fixture_resolution.accounts: declare accounts under account_resolution`);
+  }
   const unknownRoot = Object.keys(root).filter(key => key !== 'products' && key !== 'pricing_options');
   if (unknownRoot.length > 0) {
     throw new Error(`[${storyboard.id}] fixture_resolution: unknown key(s): ${unknownRoot.join(', ')}`);
@@ -646,12 +659,33 @@ export function buildFixtureResolutionSpecs(storyboard: Storyboard): FixtureReso
   return specs;
 }
 
+/** The seller account a resolved account fixture stands for. */
+export interface AccountBinding {
+  fixture: AccountFixture;
+  strategy: FixtureResolutionStrategy;
+  accountId: string;
+}
+
 /** Run-scoped, pinned handle bindings. */
 export class FixtureBindingRegistry {
+  private readonly accounts = new Map<string, AccountBinding>();
   private readonly products = new Map<string, string>();
   private readonly productHandlesBySellerId = new Map<string, Set<string>>();
   private readonly pricingOptions = new Map<string, string>();
   private readonly pricingScopesByHandle = new Map<string, Set<string>>();
+
+  bindAccount(binding: AccountBinding): void {
+    const { handle } = binding.fixture;
+    const existing = this.accounts.get(handle);
+    if (existing && existing.accountId !== binding.accountId) {
+      throw new Error(`fixture account handle "${handle}" is already pinned to "${existing.accountId}"`);
+    }
+    this.accounts.set(handle, binding);
+  }
+
+  accountBindings(): AccountBinding[] {
+    return [...this.accounts.values()];
+  }
 
   bindProduct(handle: string, sellerProductId: string): void {
     const existing = this.products.get(handle);
@@ -758,6 +792,63 @@ function nearestProductScope(target: RequestTarget): string | undefined {
   return undefined;
 }
 
+/** Tasks that read the brand from a natural-key account when the request has no root `brand`. */
+const BRAND_FROM_ACCOUNT_TASKS: ReadonlySet<string> = new Set([
+  'buy_products',
+  'request_proposals',
+  'list_products',
+  'get_products',
+]);
+
+/**
+ * Replace each authored reference to a discovered or constructed account with
+ * the seller's account. The whole reference is replaced: the natural-key form
+ * excludes `account_id`. A seeded account keeps its authored reference.
+ */
+function applyAccountBindings(
+  request: Record<string, unknown>,
+  toolName: string,
+  bindings: readonly AccountBinding[],
+  version: string
+): Record<string, unknown> {
+  if (bindings.every(binding => binding.strategy === 'seed')) return request;
+  const clone = JSON.parse(JSON.stringify(request)) as Record<string, unknown>;
+  const bindingFor = (reference: unknown): AccountBinding | undefined => {
+    const matches = bindings.filter(binding => referenceIdentifiesFixture(reference, binding.fixture));
+    if (matches.length > 1) {
+      const handles = matches.map(match => match.fixture.handle).join(', ');
+      throw new Error(`ambiguous account reference identifies several fixtures: ${handles}`);
+    }
+    return matches[0]?.strategy === 'seed' ? undefined : matches[0];
+  };
+
+  if (toolName === 'comply_test_controller' && isRecord(clone.account)) {
+    const binding = bindingFor(clone.account) ?? bindingFor({ account_id: clone.account.account_id });
+    if (binding) clone.account = { account_id: binding.accountId, sandbox: true };
+  }
+  const references = getRequestSchemaAccountPaths(toolName, version) ?? [];
+  for (const path of references) {
+    for (const target of targetsAtPath(clone, path)) {
+      const binding = bindingFor(target.value);
+      if (!binding) continue;
+      (target.parent as Record<string | number, unknown>)[target.key] = { account_id: binding.accountId };
+      if (path.length > 1 || clone.brand !== undefined || !BRAND_FROM_ACCOUNT_TASKS.has(toolName)) continue;
+      if (isRecord(target.value) && isRecord(target.value.brand)) {
+        const { countries: _countries, ...brand } = target.value.brand;
+        clone.brand = brand;
+      }
+    }
+  }
+  for (const { path, xEntity } of getRequestSchemaEntityPaths(toolName, version)) {
+    if (xEntity !== 'account') continue;
+    for (const target of targetsAtPath(clone, path)) {
+      const binding = bindings.find(({ fixture, strategy }) => strategy !== 'seed' && fixture.handle === target.value);
+      if (binding) (target.parent as Record<string | number, unknown>)[target.key] = binding.accountId;
+    }
+  }
+  return clone;
+}
+
 /**
  * Replace exact handles only at request-schema leaves carrying the matching
  * `x-entity` annotation. Pricing-option replacement runs first so its parent
@@ -771,6 +862,7 @@ export function applyFixtureBindingsToRequest(
   entityPaths?: readonly SchemaEntityPath[]
 ): Record<string, unknown> {
   if (!bindings) return request;
+  request = applyAccountBindings(request, toolName, bindings.accountBindings(), version);
   const paths = entityPaths ?? getRequestSchemaEntityPaths(toolName, version);
   if (paths.length === 0) return request;
   const clone = JSON.parse(JSON.stringify(request)) as Record<string, unknown>;

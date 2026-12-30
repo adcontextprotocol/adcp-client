@@ -8,6 +8,7 @@
 import type { TestClient } from './client';
 import { getLogger, resolveAccount } from './client';
 import { ProtocolFeatureUnsupportedError } from '../errors';
+import { activeSandboxAccountGuard } from './storyboard/sandbox-account-guard';
 import type { AgentProfile, TaskResult, TestOptions } from './types';
 import type { RecordedCall } from '../upstream-recorder/types';
 import type {
@@ -70,6 +71,9 @@ const DEFAULT_SANDBOX_ACCOUNT = { brand: { domain: 'test.example' }, operator: '
  * Uses the same resolution as test scenarios so entities are in the same session.
  */
 function buildAccount(options?: TestOptions): Record<string, unknown> {
+  // The run's own brand names an account nobody confirmed. The seller checks
+  // the sandbox flag, which is all these calls need.
+  if (activeSandboxAccountGuard()) return { sandbox: true };
   if (options) {
     const account = resolveAccount(options);
     // Ensure sandbox is set — controller requires it

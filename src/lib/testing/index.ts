@@ -341,6 +341,7 @@ export {
   type FixtureResolutionDeclaration,
   type ProductFixtureResolutionDeclaration,
   type PricingOptionFixtureResolutionDeclaration,
+  type AccountFixtureResolutionDeclaration,
   type FixtureResolutionStatus,
   type FixtureResolutionRecord,
   type FixtureResolutionAttempt,

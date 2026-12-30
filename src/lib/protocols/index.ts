@@ -77,6 +77,7 @@ import { resolveBundleKey, toReleasePrecisionWire, validateAdcpVersionWire } fro
 import { buildAgentSigningContext, CAPABILITY_OP, ensureCapabilityLoaded } from '../signing/client';
 import { withResponseSizeLimit } from './responseSizeLimit';
 import { preparedProtocolToolCallFor } from './prepared-call-context';
+import { dispatchGuardedToolCall } from './tool-call-guard';
 import { isAdcpVersionAtLeast } from '../utils/adcp-version-config';
 import {
   withTransportDiagnostics,
@@ -592,23 +593,8 @@ export class ProtocolClient {
     args: Record<string, unknown>,
     options: CallToolOptions = {}
   ): Promise<unknown> {
-    const {
-      debugLogs = [],
-      webhookUrl,
-      webhookSecret,
-      webhookToken,
-      operationId,
-      serverVersion,
-      session,
-      adcpVersion,
-      wireAdcpVersion,
-      versionEnvelope: versionEnvelopeMode = 'auto',
-      transport: requestedTransport,
-      signal,
-      onTransportActivity,
-      transportActivityContext,
-    } = options;
-    const transport = normalizeTransportOptions(requestedTransport);
+    const { webhookUrl, webhookSecret, webhookToken, operationId, serverVersion, adcpVersion, wireAdcpVersion } =
+      options;
     const preparedCall =
       preparedProtocolToolCallFor(agent, toolName, args) ??
       prepareProtocolToolCall(agent, args, {
@@ -620,8 +606,40 @@ export class ProtocolClient {
         serverVersion,
         adcpVersion,
         wireAdcpVersion,
-        versionEnvelope: versionEnvelopeMode,
+        versionEnvelope: options.versionEnvelope ?? 'auto',
       });
+    return dispatchGuardedToolCall(
+      {
+        agentUrl: agent.agent_uri,
+        toolName,
+        args: preparedCall.args,
+        adcpVersion: wireAdcpVersion ?? adcpVersion ?? ADCP_VERSION,
+        serverVersion,
+      },
+      guardedArgs =>
+        ProtocolClient.dispatchPreparedToolCall(agent, toolName, { ...preparedCall, args: guardedArgs }, options)
+    );
+  }
+
+  private static async dispatchPreparedToolCall(
+    agent: AgentConfig,
+    toolName: string,
+    preparedCall: PreparedProtocolToolCall,
+    options: CallToolOptions
+  ): Promise<unknown> {
+    const {
+      debugLogs = [],
+      serverVersion,
+      session,
+      adcpVersion,
+      wireAdcpVersion,
+      versionEnvelope: versionEnvelopeMode = 'auto',
+      transport: requestedTransport,
+      signal,
+      onTransportActivity,
+      transportActivityContext,
+    } = options;
+    const transport = normalizeTransportOptions(requestedTransport);
     // Enter the response-size-limit ALS slot once for this call. The slot is
     // read by `wrapFetchWithSizeLimit` in both protocol transports, so the
     // cap applies regardless of which path (MCP / A2A / OAuth refresh) the
@@ -1017,18 +1035,20 @@ export const createMCPClient = (
     callTool: async (toolName: string, args: Record<string, unknown>, debugLogs?: DebugLogEntry[]) =>
       withMCPConnectionPolicy(transport, () =>
         withResponseSizeLimit(transport?.maxResponseBytes, () =>
-          callMCPToolWithTasks(
-            agentUrl,
-            toolName,
-            applyPublishedSchemaCompatibility(toolName, applyVersionEnvelope(args, versionEnvelope), args),
-            authToken,
-            debugLogs,
-            headers,
+          dispatchGuardedToolCall(
             {
-              ...(transport?.requestTimeoutMs !== undefined && { requestTimeoutMs: transport.requestTimeoutMs }),
-              ...(transport?.trustedFetchFn && { fetchFn: transport.trustedFetchFn }),
-              ...(transport?.allowPrivateIp !== undefined && { allowPrivateIp: transport.allowPrivateIp }),
-            }
+              agentUrl,
+              toolName,
+              args: applyPublishedSchemaCompatibility(toolName, applyVersionEnvelope(args, versionEnvelope), args),
+              adcpVersion: adcpVersion ?? ADCP_VERSION,
+              serverVersion,
+            },
+            wireArgs =>
+              callMCPToolWithTasks(agentUrl, toolName, wireArgs, authToken, debugLogs, headers, {
+                ...(transport?.requestTimeoutMs !== undefined && { requestTimeoutMs: transport.requestTimeoutMs }),
+                ...(transport?.trustedFetchFn && { fetchFn: transport.trustedFetchFn }),
+                ...(transport?.allowPrivateIp !== undefined && { allowPrivateIp: transport.allowPrivateIp }),
+              })
           )
         )
       ),
@@ -1050,21 +1070,35 @@ export const createA2AClient = (
     callTool: async (toolName: string, parameters: Record<string, unknown>, debugLogs?: DebugLogEntry[]) =>
       withMCPConnectionPolicy(transport, () =>
         withResponseSizeLimit(transport?.maxResponseBytes, () =>
-          callA2ATool(
-            agentUrl,
-            toolName,
-            applyPublishedSchemaCompatibility(toolName, applyVersionEnvelope(parameters, versionEnvelope), parameters),
-            authToken,
-            debugLogs,
-            undefined,
-            headers,
-            undefined,
-            undefined,
-            undefined,
-            transport?.requestTimeoutMs,
-            transport?.trustedFetchFn,
-            transport?.allowPrivateIp,
-            transport?.legacyCompat
+          dispatchGuardedToolCall(
+            {
+              agentUrl,
+              toolName,
+              args: applyPublishedSchemaCompatibility(
+                toolName,
+                applyVersionEnvelope(parameters, versionEnvelope),
+                parameters
+              ),
+              adcpVersion: adcpVersion ?? ADCP_VERSION,
+              serverVersion,
+            },
+            wireArgs =>
+              callA2ATool(
+                agentUrl,
+                toolName,
+                wireArgs,
+                authToken,
+                debugLogs,
+                undefined,
+                headers,
+                undefined,
+                undefined,
+                undefined,
+                transport?.requestTimeoutMs,
+                transport?.trustedFetchFn,
+                transport?.allowPrivateIp,
+                transport?.legacyCompat
+              )
           )
         )
       ),

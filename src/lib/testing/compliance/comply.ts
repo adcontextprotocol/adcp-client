@@ -29,6 +29,7 @@ import {
   attachStoryboardVerdictExplanation,
   collectCapabilityNotices,
   runStoryboard,
+  runnerNoticeKey,
   storyboardCapabilityGateUnmet,
   storyboardRequiresCapabilityEvidence,
   storyboardAllowsCapabilityDiagnostic,
@@ -2886,7 +2887,7 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
     );
 
     // Aggregate notices from all storyboard runs. Dedup is by `code`, or by
-    // (`code`, `capability_pointer`) for schema-validation notices, while the per-occurrence
+    // `capability_pointer` or `subject` too when the notice has one, while the per-occurrence
     // `storyboard_ids` arrays are merged so auditors can see how widespread
     // a deprecation or future-required signal is without re-walking the
     // per-storyboard arrays. Order is stable: first occurrence wins for
@@ -2895,8 +2896,7 @@ async function complyImpl(agentUrl: string, options: ComplyOptions): Promise<Com
     const aggregatedNotices = new Map<string, RunnerNotice>();
     for (const sbResult of storyboardResults) {
       for (const notice of sbResult.notices) {
-        const noticeKey =
-          notice.capability_pointer === undefined ? notice.code : `${notice.code}\u0000${notice.capability_pointer}`;
+        const noticeKey = runnerNoticeKey(notice);
         const existing = aggregatedNotices.get(noticeKey);
         if (existing) {
           for (const sid of notice.storyboard_ids) {

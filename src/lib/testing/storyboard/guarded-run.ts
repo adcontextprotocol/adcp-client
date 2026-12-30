@@ -1,0 +1,270 @@
+/**
+ * How the runner applies the sandbox account guard to a storyboard run.
+ *
+ * Spec: runner-output-contract.yaml > sandbox_account_guard (DR-0041).
+ */
+import { withToolCallGuard } from '../../protocols/tool-call-guard';
+import type { TestClient } from '../client';
+import { confirmProvisionedAccounts } from './account-resolution';
+import { isPlainObject, requiresAccountResolution, storyboardAccountFixtures } from './account-fixtures';
+import { applyContextInputs, injectContext, type RunnerVariables } from './context';
+import type { FixtureBindingRegistry } from './fixture-resolution';
+import {
+  activeSandboxAccountGuard,
+  isReadOnlyProbe,
+  SandboxAccountGuard,
+  type SandboxGuardIncident,
+} from './sandbox-account-guard';
+import { VALIDATION_ONLY_TASK } from './loader';
+import { isRunnerOwnedTask, REPLAY_WEBHOOK_VECTOR_TASK } from './runner-owned-task';
+import { WEBHOOK_ASSERTION_TASKS } from './webhook-assertions';
+import type {
+  RunnerNotice,
+  Storyboard,
+  StoryboardContext,
+  StoryboardPhase,
+  StoryboardRunOptions,
+  StoryboardStep,
+  StoryboardStepResult,
+  ValidationResult,
+} from './types';
+
+/** Tasks whose own rules decide the account, so `context.account` is not added. */
+const OWN_ACCOUNT_RULES: ReadonlySet<string> = new Set(['list_accounts', 'sync_accounts', 'comply_test_controller']);
+
+/** Why this run can't use account resolution at all. Checked before the seller is contacted. */
+export function accountResolutionConflict(options: StoryboardRunOptions): string | undefined {
+  if (options.disable_sandbox === true || options.sandbox === false) {
+    return 'This storyboard only runs against sandbox accounts, and this run asks the seller to leave its sandbox.';
+  }
+  if (options.agents) {
+    return 'Account resolution binds the accounts of one agent, and this run routes steps to several.';
+  }
+  return undefined;
+}
+
+/** Run `body` under a guard when the storyboard requires one. */
+export async function withStoryboardAccountGuard<T>(
+  storyboard: Storyboard,
+  body: () => Promise<T>,
+  redact: (result: T, guard: SandboxAccountGuard) => T
+): Promise<T> {
+  if (!requiresAccountResolution(storyboard)) return body();
+  const guard = new SandboxAccountGuard(storyboardAccountFixtures(storyboard), storyboard);
+  return withToolCallGuard(guard, async () => redact(await body(), guard));
+}
+
+/** Give the guard what a prepared run already knows: the seller and the accounts preparation bound. */
+export function adoptPreparedAccounts(
+  bindings: FixtureBindingRegistry | undefined,
+  options: StoryboardRunOptions
+): void {
+  const guard = activeSandboxAccountGuard();
+  if (!guard) return;
+  noteGuardedSeller(guard, options);
+  const bound = new Set(guard.bindings.accountBindings().map(({ fixture }) => fixture.handle));
+  for (const binding of bindings?.accountBindings() ?? []) {
+    if (!bound.has(binding.fixture.handle)) guard.bind(binding);
+  }
+}
+
+export function noteGuardedSeller(guard: SandboxAccountGuard, options: StoryboardRunOptions): void {
+  guard.noteSeller({
+    tools: options.agentTools ?? options._profile?.tools,
+    capabilities: options._profile?.raw_capabilities,
+  });
+}
+
+/**
+ * Put back the account and brand the storyboard authored.
+ *
+ * Request builders fill gaps from the run's brand. Here that would name an
+ * account nobody confirmed, so a gap stays a gap unless `context.account` fills it.
+ */
+export function restoreAuthoredAccount(
+  request: Record<string, unknown>,
+  step: StoryboardStep,
+  taskName: string,
+  context: StoryboardContext,
+  options: StoryboardRunOptions,
+  runnerVars: RunnerVariables | undefined,
+  acceptsAccount: boolean
+): Record<string, unknown> {
+  const source = options.request ?? step.sample_request ?? {};
+  const authored = injectContext(
+    {
+      ...(Object.hasOwn(source, 'account') && { account: source.account }),
+      ...(Object.hasOwn(source, 'brand') && { brand: source.brand }),
+    },
+    context,
+    runnerVars
+  );
+  const { account: _account, brand: _brand, ...rest } = request;
+  const restored = { ...rest, ...authored };
+  const result = step.context_inputs?.length ? applyContextInputs(restored, step.context_inputs, context) : restored;
+  if (Object.hasOwn(result, 'account')) return result;
+  if (taskName === 'comply_test_controller') return { ...result, account: { sandbox: true } };
+  const inherits = acceptsAccount && !step.expect_error && !step.omit_account && !OWN_ACCOUNT_RULES.has(taskName);
+  return inherits && isPlainObject(context.account) ? { ...result, account: context.account } : result;
+}
+
+/** A runner task that would reach the seller outside the guarded tool-call path. */
+export function unguardedProbe(step: StoryboardStep): string | undefined {
+  if (step.validations?.some(validation => validation.check === 'property_list_reference')) {
+    return 'property_list_reference';
+  }
+  if (!isRunnerOwnedTask(step.task)) return undefined;
+  const sendsNothing =
+    step.task === VALIDATION_ONLY_TASK ||
+    step.task === REPLAY_WEBHOOK_VECTOR_TASK ||
+    WEBHOOK_ASSERTION_TASKS.has(step.task) ||
+    isReadOnlyProbe(step.task);
+  // This burst goes through the ordinary guarded client.
+  return sendsNothing || step.task === 'expect_rate_limit_not_replayed' ? undefined : step.task;
+}
+
+/** Context for a dry build: a value a later step captures counts as present. */
+export function contextWithPlaceholders(step: StoryboardStep, context: StoryboardContext): StoryboardContext {
+  const missing = (step.context_inputs ?? []).filter(input => !Object.hasOwn(context, input.key));
+  return { ...context, ...Object.fromEntries(missing.map(input => [input.key, `$context.${input.key}`])) };
+}
+
+export function unresolvedAccountValidation(description: string, expected: unknown): ValidationResult {
+  return {
+    check: 'unresolved_substitution',
+    passed: false,
+    description,
+    json_pointer: null,
+    expected,
+    actual: null,
+    schema_id: null,
+    schema_url: null,
+  };
+}
+
+/** The validation a guard incident adds to its step. */
+export function incidentValidation(incident: SandboxGuardIncident): ValidationResult {
+  if (incident.kind === 'blocked') return unresolvedAccountValidation(incident.detail, incident.expected);
+  return {
+    check: 'sandbox_account_guard',
+    passed: false,
+    description: incident.detail,
+    json_pointer: null,
+    expected: 'only confirmed sandbox accounts',
+    actual: incident.kind === 'revoked' ? 'an account that is not a sandbox account' : 'another account',
+    schema_id: null,
+    schema_url: null,
+  };
+}
+
+/** One notice for each account a provisioning request may have opened outside the sandbox. */
+export function takeProvisioningNotices(guard: SandboxAccountGuard, storyboardId: string): RunnerNotice[] {
+  return guard.takeProvisioningProblems().map(problem => {
+    const account = problem.accountId ? `account ${problem.accountId}` : 'an account with no known ID';
+    const fixture = problem.handle ? ` for fixture ${problem.handle}` : '';
+    return {
+      severity: 'info',
+      code: 'production_account_may_have_been_opened',
+      message: `A production account may have been opened${fixture}: ${problem.detail}. Check ${account} with the seller.`,
+      subject: problem.accountId ?? problem.handle ?? storyboardId,
+      storyboard_ids: [storyboardId],
+    };
+  });
+}
+
+/** Whether a missing controller skips only the steps that need it (`controller_step_cascade_exemption`). */
+export function exemptsControllerSteps(storyboard: Storyboard): boolean {
+  return requiresAccountResolution(storyboard) && !storyboard.requires?.includes('controller');
+}
+
+/** Phases that skip whole because they depend on a phase with a controller step. */
+export function phasesNeedingController(storyboard: Storyboard): ReadonlySet<string> {
+  const needing = new Set<string>();
+  const hasControllerStep = (phase: StoryboardPhase) =>
+    phase.steps.some(step => step.requires_tool === 'comply_test_controller');
+  const direct = new Set(storyboard.phases.filter(hasControllerStep).map(phase => phase.id));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const phase of storyboard.phases) {
+      if (needing.has(phase.id) || !phase.depends_on?.some(id => direct.has(id) || needing.has(id))) continue;
+      needing.add(phase.id);
+      grew = true;
+    }
+  }
+  return needing;
+}
+
+/**
+ * Run one step under the guard.
+ *
+ * An incident fails the step whatever it was graded, and nothing it produced
+ * reaches a later step: an ID from another account could otherwise be used
+ * with the sandbox account.
+ */
+export async function runGuardedStep(
+  guard: SandboxAccountGuard,
+  step: StoryboardStep,
+  run: {
+    client: TestClient;
+    storyboardId: string;
+    phaseId: string;
+    context: StoryboardContext;
+    contextProvenance?: Map<string, unknown>;
+    options: StoryboardRunOptions;
+  },
+  execute: () => Promise<StoryboardStepResult>
+): Promise<StoryboardStepResult> {
+  const { context, contextProvenance, storyboardId } = run;
+  const base: StoryboardStepResult = {
+    storyboard_id: storyboardId,
+    step_id: step.id,
+    phase_id: run.phaseId,
+    title: step.title,
+    task: step.task,
+    passed: false,
+    duration_ms: 0,
+    validations: [],
+    context,
+    extraction: { path: 'none' },
+  };
+  if (guard.stopped) {
+    const detail = `Skipped: nothing more is sent for this storyboard. ${guard.stopped}.`;
+    return {
+      ...base,
+      skipped: true,
+      skip_reason: 'prerequisite_failed',
+      skip: { reason: 'prerequisite_failed', detail },
+      error: detail,
+    };
+  }
+  const probe = unguardedProbe(step);
+  if (probe) {
+    const detail = `${probe} was not sent: the runner cannot tie this check to a confirmed sandbox account`;
+    return { ...base, validations: [unresolvedAccountValidation(detail, 'account')], error: detail };
+  }
+
+  const before = { ...context };
+  const provenanceBefore = new Map(contextProvenance);
+  const result = await execute();
+  await confirmProvisionedAccounts(run.client, run.options, guard);
+  const notices = takeProvisioningNotices(guard, storyboardId);
+  const reported = notices.length > 0 ? { ...result, notices: [...(result.notices ?? []), ...notices] } : result;
+  const incidents = guard.takeIncidents();
+  if (incidents.length === 0) return reported;
+
+  for (const key of Object.keys(context)) if (!Object.hasOwn(before, key)) Reflect.deleteProperty(context, key);
+  for (const [key, value] of Object.entries(before)) if (context[key] !== value) Reflect.set(context, key, value);
+  if (contextProvenance) {
+    contextProvenance.clear();
+    provenanceBefore.forEach((value, key) => contextProvenance.set(key, value));
+  }
+  const { skipped: _skipped, skip_reason: _skipReason, skip: _skip, ...graded } = reported;
+  return {
+    ...graded,
+    passed: false,
+    context,
+    extraction: { path: 'none' },
+    validations: [...graded.validations, ...incidents.map(incidentValidation)],
+    error: incidents.map(incident => incident.detail).join('; '),
+  };
+}

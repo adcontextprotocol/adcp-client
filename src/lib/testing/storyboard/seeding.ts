@@ -45,6 +45,10 @@ import { readCollectionWitness, type CollectionSelectionWitness } from './collec
 import { resolvePath } from './path';
 import { injectContext, applyContextInputs } from './context';
 import { applyBrandInvariant } from './account-policy';
+import { requiresAccountResolution, runnerAccountReference, type AccountFixture } from './account-fixtures';
+import { resolveAccountFixtures, type AccountStrategyOutcome } from './account-resolution';
+import { incidentValidation, noteGuardedSeller, takeProvisioningNotices } from './guarded-run';
+import { activeSandboxAccountGuard, type SandboxAccountGuard } from './sandbox-account-guard';
 import { isRunnerOwnedTask } from './runner-owned-task';
 import { redactSecrets } from '../../utils/redact-secrets';
 import { canonicalize } from '../../utils/jcs';
@@ -73,6 +77,18 @@ function storyboardSeedScope(
   options: StoryboardRunOptions,
   call: SeedCall
 ): Record<string, unknown> {
+  const guard = activeSandboxAccountGuard();
+  if (guard) {
+    const account = runnerAccountReference(context, guard.bindings.accountBindings());
+    if (call.scenario === 'seed_account' || !account) return { account: { sandbox: true } };
+    const request = applyFixtureBindingsToRequest(
+      { account },
+      'comply_test_controller',
+      guard.bindings,
+      options.adcpVersion ?? ADCP_VERSION
+    );
+    return { account: { ...(request.account as Record<string, unknown>), sandbox: true } };
+  }
   if (call.scenario !== 'seed_product' && call.scenario !== 'seed_pricing_option') return {};
   if (context.account !== undefined) {
     if (!isPlainRecord(context.account) || /\$(?:context\.|generate:)/.test(JSON.stringify(context.account))) {
@@ -560,8 +576,213 @@ export async function runControllerSeeding(
     options: StoryboardRunOptions;
   }
 ): Promise<ControllerSeedingResult | null> {
+  if (requiresAccountResolution(storyboard)) {
+    return runGuardedFixtureSeeding(client, storyboard, options, context, discoveryClient);
+  }
   if (options.skip_controller_seeding === true) return null;
+  return seedFixtures(
+    client,
+    storyboard,
+    options,
+    context,
+    buildSeedCalls(storyboard.fixtures),
+    discoveryClient,
+    resolveFixtureAgent
+  );
+}
+
+/** Resolve accounts first: every other fixture call needs one to be scoped to. */
+async function runGuardedFixtureSeeding(
+  client: TestClient,
+  storyboard: Storyboard,
+  options: StoryboardRunOptions,
+  context: StoryboardContext,
+  discoveryClient: TestClient
+): Promise<ControllerSeedingResult | null> {
+  const guard = activeSandboxAccountGuard();
+  if (!guard) throw new Error('Account resolution needs an active sandbox account guard');
+  const result = await resolveGuardedFixtures(guard, client, storyboard, options, context, discoveryClient);
+  const incidents = guard.takeIncidents();
+  const notices = takeProvisioningNotices(guard, storyboard.id);
+  if (incidents.length === 0 && notices.length === 0) return result;
+
+  const phase = result?.phase ?? {
+    phase_id: CONTROLLER_SEEDING_PHASE_ID,
+    phase_title: 'Fixture resolution (pre-flight)',
+    passed: true,
+    steps: [],
+    duration_ms: 0,
+  };
+  const steps = [...phase.steps];
+  let added = 0;
+  let reported = steps.findIndex(step => !step.passed && !step.skipped);
+  if (reported === -1) {
+    // Nothing failed yet. A notice alone describes a request with no usable
+    // result, so it needs a row of its own only when an incident stopped the run.
+    if (incidents.length > 0) {
+      added = 1;
+      steps.push({
+        storyboard_id: storyboard.id,
+        step_id: 'sandbox_account_guard',
+        phase_id: phase.phase_id,
+        title: 'Use only confirmed sandbox accounts',
+        task: incidents[0]!.toolName,
+        passed: false,
+        duration_ms: 0,
+        validations: [],
+        context,
+        extraction: { path: 'none' },
+        error: incidents.map(incident => incident.detail).join('; '),
+      });
+    }
+    reported = steps.length - 1;
+  }
+  const row = steps[reported];
+  if (row) {
+    steps[reported] = {
+      ...row,
+      validations: [...row.validations, ...incidents.map(incidentValidation)],
+      ...(notices.length > 0 && { notices: [...(row.notices ?? []), ...notices] }),
+    };
+  }
+  const failedCount = (result?.failedCount ?? 0) + added;
+  return {
+    passedCount: 0,
+    ...result,
+    phase: { ...phase, steps, passed: failedCount === 0 },
+    allPassed: failedCount === 0,
+    failedCount,
+  };
+}
+
+async function resolveGuardedFixtures(
+  guard: SandboxAccountGuard,
+  client: TestClient,
+  storyboard: Storyboard,
+  options: StoryboardRunOptions,
+  context: StoryboardContext,
+  discoveryClient: TestClient
+): Promise<ControllerSeedingResult | null> {
+  noteGuardedSeller(guard, options);
+  const started = Date.now();
   const calls = buildSeedCalls(storyboard.fixtures);
+  const accountCalls = calls.filter(call => call.scenario === 'seed_account');
+  const invalid = buildAuthoringErrorResult(storyboard, accountCalls, context, started);
+  if (invalid) return invalid;
+
+  const declared = new Set(storyboard.account_resolution?.map(entry => entry.handle));
+  const seedsAll = storyboard.prerequisites?.controller_seeding === true;
+  const fixtures = guard.fixtures.filter(fixture => seedsAll || declared.has(fixture.handle));
+  const seedContext = { correlation_id: `${storyboardCorrelationPrefix(storyboard)}--__seeding__` };
+  const seed = async (fixture: AccountFixture): Promise<AccountStrategyOutcome> => {
+    const call = accountCalls.find(candidate => candidate.params.account_id === fixture.handle);
+    if (!call) throw new Error(`fixtures.accounts has no entry for "${fixture.handle}"`);
+    if (options.skip_controller_seeding === true) {
+      return { disposition: 'unavailable', detail: 'controller seeding is turned off for this run' };
+    }
+    const tools = options.agentTools ?? options._profile?.tools;
+    if (tools && !tools.includes('comply_test_controller')) {
+      return { disposition: 'unavailable', detail: 'comply_test_controller is not advertised' };
+    }
+    const scenarios =
+      controllerScenarioSetFromOptions(options) ?? (await fetchControllerScenarioSet(client, options, seedContext));
+    if (scenarios && !scenarios.has('seed_account')) {
+      return { disposition: 'unavailable', detail: 'list_scenarios did not advertise seed_account' };
+    }
+    const { step } = await executeLegacySeedCall(client, storyboard, call, options, context, seedContext);
+    if (step.skipped && !scenarios) {
+      return { disposition: 'unavailable', detail: 'seed_account returned UNKNOWN_SCENARIO' };
+    }
+    if (step.skipped || !step.passed) {
+      const { http_status, adcp_error } = step;
+      return {
+        disposition: 'failed',
+        detail: step.error ?? 'seed_account is advertised but returned UNKNOWN_SCENARIO',
+        evidence: { ...(http_status !== undefined && { http_status }), ...(adcp_error && { adcp_error }) },
+      };
+    }
+    return {
+      disposition: 'resolved',
+      detail: 'seed_account accepted the authored literal id',
+      accountId: fixture.handle,
+    };
+  };
+  const accounts = await resolveAccountFixtures({ client, storyboard, options, guard, fixtures, seed });
+  const steps = accounts
+    .filter(({ record }) => record.status !== 'unsatisfied')
+    .map(
+      ({ fixture, task, durationMs, failure }): StoryboardStepResult => ({
+        storyboard_id: storyboard.id,
+        step_id: `resolve_account.${fixture.handle}`,
+        phase_id: CONTROLLER_SEEDING_PHASE_ID,
+        title: `Resolve account ${fixture.handle}`,
+        task,
+        passed: failure === undefined,
+        duration_ms: durationMs,
+        validations: [],
+        context,
+        extraction: { path: 'none' },
+        ...(failure && { error: failure.detail, ...failure.evidence }),
+      })
+    );
+  const failedCount = accounts.filter(({ record }) => record.status === 'failed').length;
+  const result: ControllerSeedingResult = {
+    phase: {
+      phase_id: CONTROLLER_SEEDING_PHASE_ID,
+      phase_title: 'Fixture resolution (pre-flight)',
+      passed: failedCount === 0,
+      steps,
+      duration_ms: Date.now() - started,
+    },
+    allPassed: failedCount === 0,
+    passedCount: accounts.filter(({ record }) => record.status === 'resolved').length,
+    failedCount,
+    fixtureUnsatisfied: accounts.some(({ record }) => record.status === 'unsatisfied'),
+    bindings: guard.bindings,
+    resolutionRecords: accounts.map(({ record }) => record),
+  };
+  if (failedCount > 0 || result.fixtureUnsatisfied || options.skip_controller_seeding === true) return result;
+
+  const others = await seedFixtures(
+    client,
+    storyboard,
+    options,
+    context,
+    calls.filter(call => call.scenario !== 'seed_account'),
+    discoveryClient,
+    undefined,
+    guard.bindings
+  );
+  if (!others) return accounts.length > 0 ? result : null;
+  return {
+    ...others,
+    phase: {
+      ...others.phase,
+      steps: [...steps, ...others.phase.steps],
+      duration_ms: Date.now() - started,
+    },
+    passedCount: result.passedCount + others.passedCount,
+    bindings: guard.bindings,
+    resolutionRecords: [...result.resolutionRecords!, ...(others.resolutionRecords ?? [])],
+  };
+}
+
+async function seedFixtures(
+  client: TestClient,
+  storyboard: Storyboard,
+  options: StoryboardRunOptions,
+  context: StoryboardContext,
+  calls: SeedCall[],
+  discoveryClient: TestClient,
+  resolveFixtureAgent?: (
+    task: 'comply_test_controller' | 'get_products',
+    call?: SeedCall
+  ) => {
+    client: TestClient;
+    options: StoryboardRunOptions;
+  },
+  accountBindings?: FixtureBindingRegistry
+): Promise<ControllerSeedingResult | null> {
   if (calls.length === 0) return null;
   if (storyboard.fixture_resolution !== undefined) {
     const resolutionCalls =
@@ -576,7 +797,8 @@ export async function runControllerSeeding(
       options,
       context,
       resolutionCalls,
-      resolveFixtureAgent
+      resolveFixtureAgent,
+      accountBindings
     );
   }
   if (storyboard.prerequisites?.controller_seeding !== true) return null;
@@ -853,7 +1075,8 @@ async function runDeclaredFixtureResolution(
   ) => {
     client: TestClient;
     options: StoryboardRunOptions;
-  }
+  },
+  bindings: FixtureBindingRegistry = new FixtureBindingRegistry()
 ): Promise<ControllerSeedingResult> {
   const start = Date.now();
   const authoringErrorResult = buildAuthoringErrorResult(storyboard, calls, context, start);
@@ -882,7 +1105,6 @@ async function runDeclaredFixtureResolution(
     resolutionSpecForCall(call, specByKey) ? orderedDeclaredCalls[declaredCallIndex++]! : call
   );
 
-  const bindings = new FixtureBindingRegistry();
   const records: FixtureResolutionRecord[] = [];
   const steps: StoryboardStepResult[] = [];
   const claimedProducts = new Map<string, boolean>();
@@ -1734,6 +1956,26 @@ async function discoverProductCatalog(
   options: StoryboardRunOptions,
   context: StoryboardContext
 ): Promise<DiscoveryCatalogResult> {
+  const guard = activeSandboxAccountGuard();
+  const canonicalWire = resolveCreativeFormatWireMode(
+    options._profile?.raw_capabilities,
+    options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION
+  ) === 'canonical' && { ext: { adcp: { creative_wire: 'canonical' } } };
+  if (guard) {
+    const account = runnerAccountReference(context, guard.bindings.accountBindings());
+    const query = {
+      buying_mode: 'wholesale',
+      ...(account && { account }),
+      pagination: { max_results: 100 },
+      ...canonicalWire,
+    };
+    const version = options.adcpVersion ?? ADCP_VERSION;
+    return collectWholesaleProductPages(
+      client,
+      options,
+      applyFixtureBindingsToRequest(query, 'get_products', guard.bindings, version)
+    );
+  }
   const contextAccount = isPlainRecord(context.account) ? context.account : undefined;
   const baseAccount = contextAccount ?? resolveAccount(options);
   const account: Record<string, unknown> = { ...baseAccount };
@@ -1747,10 +1989,7 @@ async function discoverProductCatalog(
     brand,
     account,
     pagination: { max_results: 100 },
-    ...(resolveCreativeFormatWireMode(
-      options._profile?.raw_capabilities,
-      options._serverAdcpVersion ?? options.adcpVersion ?? ADCP_VERSION
-    ) === 'canonical' && { ext: { adcp: { creative_wire: 'canonical' } } }),
+    ...canonicalWire,
   });
   return collectWholesaleProductPages(client, options, query);
 }
@@ -2479,7 +2718,12 @@ async function fetchControllerScenarioSet(
   seedContext: Record<string, unknown>
 ): Promise<Set<string> | null> {
   try {
-    const raw = await callControllerRaw(client, { scenario: 'list_scenarios', context: seedContext }, options);
+    const guarded = activeSandboxAccountGuard() !== undefined;
+    const raw = await callControllerRaw(
+      client,
+      { ...(guarded && { account: { sandbox: true } }), scenario: 'list_scenarios', context: seedContext },
+      options
+    );
     const data = raw.data as { success?: boolean; scenarios?: unknown } | undefined;
     if (!raw.success || data?.success !== true) return null;
     if (Array.isArray(data.scenarios)) {
