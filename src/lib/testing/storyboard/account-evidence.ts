@@ -12,7 +12,7 @@ import {
   accountIdOf,
   accountIdsOf,
   embeddedJson,
-  identifiesAccount,
+  serializedAccountIds,
   type AccountText,
   type SandboxAccountGuard,
 } from './sandbox-account-guard';
@@ -61,6 +61,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** "US" or "ctv" is somebody's account name and also an ordinary value. Only text around it tells which. */
 const isSharedWord = (value: string, key: string): boolean => value.length < 4 && !/account|advertiser/i.test(key);
+
+/** Omissions by path segment: a response can lose thousands of records and fail thousands of schema checks. */
+interface OmissionNode {
+  inside: Map<string, OmissionNode>;
+  /** A record was omitted here. */
+  omitted?: true;
+  /** A record was reduced here. */
+  reduced?: true;
+}
+
+function omissionTree(omissions: readonly Omission[]): OmissionNode {
+  const root: OmissionNode = { inside: new Map() };
+  for (const { at, reduced } of omissions) {
+    let node = root;
+    for (const segment of at) {
+      const next = node.inside.get(segment) ?? { inside: new Map() };
+      node.inside.set(segment, next);
+      node = next;
+    }
+    node[reduced ? 'reduced' : 'omitted'] = true;
+  }
+  return root;
+}
+
+/** Whether `path` reads from an omission below `node`, or from something that contains one. */
+function readsFrom(node: OmissionNode, path: readonly string[], index = 0): boolean {
+  if (node.omitted || index === path.length) return true;
+  // A reduced record still shows a few of its fields.
+  if (node.reduced && !(index === path.length - 1 && REDUCED_KEYS.includes(path[index]!))) return true;
+  if (path[index] === '*') return [...node.inside.values()].some(inside => readsFrom(inside, path, index + 1));
+  const inside = node.inside.get(path[index]!);
+  return inside !== undefined && readsFrom(inside, path, index + 1);
+}
 
 interface Omission {
   /** Where in the response the record was, as JSON pointer segments. */
@@ -317,9 +350,11 @@ class AccountTextIndex {
   /** `acct_live_9` also shows up as `gam_acct_live_9_usd`, but `acct_live_95` is another account. */
   private isWhole(value: string, start: number, found: string): boolean {
     const generatedId = found.length >= 6 && /\d/.test(found);
-    // A name inside `gam_Zephyr Motors_usd` is still that name. A lower-case word like `display` has to stand alone.
+    // A name inside `gam_Zephyr Motors_usd` is still that name. A lower-case word like `display` has to stand alone,
+    // and so does a domain: `acme-outdoor.example` is not `outdoor.example`.
+    const isDomain = /^[^\s@]+\.[^\s@]+$/.test(found);
     const isName = /[\s.@]/.test(found) || (/^\p{Lu}/u.test(found) && this.hidden.has(found));
-    const joins = generatedId || isName ? ALPHANUMERIC : WORD_CHARACTER;
+    const joins = generatedId || (isName && !isDomain) ? ALPHANUMERIC : WORD_CHARACTER;
     const before = value.slice(Math.max(0, start - 3), start);
     const startsInWord = joins.test(found.charAt(0)) && joins.test(before.slice(-1)) && !/%[0-9a-f]{2}$/i.test(before);
     return !startsInWord && !(joins.test(found.slice(-1)) && joins.test(value.charAt(start + found.length)));
@@ -334,6 +369,7 @@ class EvidenceRedactor {
   private readonly keyOmissions = new Map<string, string | undefined>();
   /** Records the current step's response lost. */
   private omissions: Omission[] = [];
+  private omissionTree: OmissionNode | undefined;
   /** Set where a value copied from another account can appear outside its record. */
   private maskNumbers = false;
   private maskedNumber = false;
@@ -512,8 +548,7 @@ class EvidenceRedactor {
     const ids = accountIdsOf(record.account_id ?? account?.account_id);
     const foreign = ids.find(id => this.guard.isForeign(id));
     if (foreign !== undefined) return this.guard.exclusionReason(foreign);
-    if (!account || ids.length > 0 || !identifiesAccount(account)) return undefined;
-    return isRecord(account.brand) && this.guard.isAuthored(account.brand.domain) ? undefined : 'no_account_id';
+    return !account || ids.length > 0 || this.guard.isOwnAccount(account) ? undefined : 'no_account_id';
   }
 
   /** An `accounts` row without an ID is reported only when its brand is one the storyboard names. */
@@ -536,28 +571,26 @@ class EvidenceRedactor {
     return this.index.replace(plain) === plain ? value : OMITTED;
   }
 
-  /** Whether text holds a serialized account without an ID, which the guard can't have noted. */
+  /** Whether text holds a serialized account the guard can't look for: one without an ID, or cut off. */
   private holdsUnnamedAccount(value: string): boolean {
+    if (this.guard.quotesAccountWord(value)) return true;
     if (!/accounts?\\*["']\s*:\s*[[{]/i.test(value)) return false;
     const parsed = embeddedJson(value);
-    if (parsed === undefined) return !/account_id/i.test(value);
-    return this.value(parsed) !== parsed;
+    if (parsed !== undefined) return this.value(parsed) !== parsed;
+    // The text can end inside a name or an ID, which then matches nothing.
+    const ids = serializedAccountIds(value);
+    return ids.length === 0 || ids.some(id => this.guard.evidenceFor(id) !== 'full');
   }
 
   /** Whether `pointer` reads from an omitted record, or from something that contained one. */
   private readsOmitted(pointer: string | null | undefined): boolean {
     const path = segmentsOf(pointer ?? '');
-    return this.omissions.some(({ at, reduced }) => {
-      // Nothing is graded from these, so they don't make a verdict on the whole response unsafe.
-      if (path.length === 0) return at[0] !== 'context' && at[0] !== 'ext';
-      return [path, withoutPrefix(path)].some(segments => {
-        const shared = Math.min(segments.length, at.length);
-        for (let index = 0; index < shared; index++) {
-          if (segments[index] !== at[index] && segments[index] !== '*') return false;
-        }
-        return !(reduced && segments.length === at.length + 1 && REDUCED_KEYS.includes(segments[at.length]!));
-      });
-    });
+    if (this.omissions.length === 0) return false;
+    // Nothing is graded from these, so they don't make a verdict on the whole response unsafe.
+    if (path.length === 0) return this.omissions.some(({ at }) => at[0] !== 'context' && at[0] !== 'ext');
+    this.omissionTree ??= omissionTree(this.omissions);
+    const tree = this.omissionTree;
+    return [path, withoutPrefix(path)].some(segments => readsFrom(tree, segments));
   }
 
   /** Schema errors keep their location. The message can quote the value. */

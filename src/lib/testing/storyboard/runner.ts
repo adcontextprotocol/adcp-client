@@ -7319,7 +7319,7 @@ async function executeStoryboardPass(
   }
 
   if (webhookReceiver) {
-    result = checkLateWebhooks(result, webhookReceiver.all());
+    result = checkLateWebhooks(result, webhookReceiver);
     await webhookReceiver.close();
   }
 
@@ -9243,7 +9243,7 @@ async function executeStep(
       context,
       contextProvenance: state?.contextProvenance,
       options,
-      webhooks: () => state?.webhookReceiver?.all() ?? [],
+      webhookReceiver: state?.webhookReceiver,
     },
     execute
   );

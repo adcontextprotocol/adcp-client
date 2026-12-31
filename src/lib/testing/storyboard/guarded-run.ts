@@ -25,7 +25,7 @@ import {
 import { VALIDATION_ONLY_TASK } from './loader';
 import { isRunnerOwnedTask, REPLAY_WEBHOOK_VECTOR_TASK } from './runner-owned-task';
 import { WEBHOOK_ASSERTION_TASKS } from './webhook-assertions';
-import type { CapturedWebhook } from './webhook-receiver';
+import type { WebhookReceiver } from './webhook-receiver';
 import type {
   RunnerNotice,
   Storyboard,
@@ -266,10 +266,10 @@ function inheritConfirmedAccount(
 }
 
 /** Webhooks that arrived after the last step. Nothing more is sent, but the run still answers for them. */
-export function checkLateWebhooks(result: StoryboardResult, webhooks: readonly CapturedWebhook[]): StoryboardResult {
+export function checkLateWebhooks(result: StoryboardResult, receiver: WebhookReceiver): StoryboardResult {
   const guard = activeSandboxAccountGuard();
   if (!guard) return result;
-  guard.noteWebhooks(webhooks);
+  guard.noteWebhooks(receiver.all(), receiver.dropped?.());
   const incidents = guard.takeIncidents();
   if (incidents.length === 0) return result;
   const id = 'sandbox_account_guard';
@@ -312,7 +312,7 @@ export async function runGuardedStep(
     context: StoryboardContext;
     contextProvenance?: Map<string, unknown>;
     options: StoryboardRunOptions;
-    webhooks: () => readonly CapturedWebhook[];
+    webhookReceiver?: WebhookReceiver;
   },
   execute: () => Promise<StoryboardStepResult>
 ): Promise<StoryboardStepResult> {
@@ -329,8 +329,12 @@ export async function runGuardedStep(
     context,
     extraction: { path: 'none' },
   };
+  const noteWebhooks = () => {
+    const receiver = run.webhookReceiver;
+    if (receiver) guard.noteWebhooks(receiver.all(), receiver.dropped?.());
+  };
   // One may have arrived since the last step and named another account.
-  guard.noteWebhooks(run.webhooks());
+  noteWebhooks();
   const late = guard.takeIncidents();
   if (late.length > 0) {
     const error = late.map(incident => incident.detail).join('; ');
@@ -354,23 +358,32 @@ export async function runGuardedStep(
 
   const before = { ...context };
   const provenanceBefore = new Map(contextProvenance);
+  guard.takeOtherAccountInError();
   const result = await execute();
-  guard.noteWebhooks(run.webhooks());
+  noteWebhooks();
   await confirmProvisionedAccounts(run.client, run.options, guard);
   const notices = takeProvisioningNotices(guard, storyboardId);
   const reported = notices.length > 0 ? { ...result, notices: [...(result.notices ?? []), ...notices] } : result;
   const incidents = guard.takeIncidents();
+  const restore = (target: StoryboardContext, key: string): void => {
+    if (!Object.hasOwn(before, key)) Reflect.deleteProperty(target, key);
+    else if (target[key] !== before[key]) Reflect.set(target, key, before[key]);
+    if (provenanceBefore.has(key)) contextProvenance?.set(key, provenanceBefore.get(key));
+    else contextProvenance?.delete(key);
+  };
   if (incidents.length === 0) {
+    // An expected error can carry an ID from the account it names. That must not reach a later request.
+    if (guard.takeOtherAccountInError()) {
+      for (const { key, path } of step.context_outputs ?? []) if (path) restore(result.context, key);
+    }
     noteCaptures(guard, step, before, result);
     if (step.task === 'sync_accounts') inheritConfirmedAccount(guard, step, before, result);
     return reported;
   }
 
-  for (const key of Object.keys(context)) if (!Object.hasOwn(before, key)) Reflect.deleteProperty(context, key);
-  for (const [key, value] of Object.entries(before)) if (context[key] !== value) Reflect.set(context, key, value);
-  if (contextProvenance) {
-    contextProvenance.clear();
-    provenanceBefore.forEach((value, key) => contextProvenance.set(key, value));
+  const changed = [context, before].flatMap(Object.keys);
+  for (const key of [...changed, ...provenanceBefore.keys(), ...(contextProvenance?.keys() ?? [])]) {
+    restore(context, key);
   }
   const { skipped: _skipped, skip_reason: _skipReason, skip: _skip, ...graded } = reported;
   return {

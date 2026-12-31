@@ -174,6 +174,8 @@ export interface WebhookReceiver {
   readonly bind_host?: string;
   /** All webhooks captured so far, in arrival order. */
   all(): CapturedWebhook[];
+  /** How many deliveries were not captured, because a cap was reached or the body was too large. */
+  dropped?(): number;
   /** Schema-valid proof-of-control challenges, kept separate from event deliveries. */
   challenges(): CapturedWebhookChallenge[];
   /** Webhooks matching a filter, in arrival order. */
@@ -268,6 +270,7 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
   const retryPolicies = new Map<string, { policy: RetryReplayPolicy; delivered: number }>();
   const deliveryCounts = new Map<string, number>();
   const challengeCounts = new Map<string, number>();
+  let dropped = 0;
   let closed = false;
 
   const requestListener = (req: IncomingMessage, res: ServerResponse) =>
@@ -278,6 +281,7 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
       retryPolicies,
       deliveryCounts,
       challengeCounts,
+      noteDropped: () => void dropped++,
       routePrefix,
     });
   const server = options.tls
@@ -317,6 +321,7 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
     mode,
     bind_host: host,
     all: () => captured.slice(),
+    dropped: () => dropped,
     challenges: () => challenges.slice(),
     matching: filter => captured.filter(w => matchesFilter(w, filter)),
     set_retry_replay: (key, policy) => {
@@ -361,6 +366,7 @@ interface HandlerState {
   retryPolicies: Map<string, { policy: RetryReplayPolicy; delivered: number }>;
   deliveryCounts: Map<string, number>;
   challengeCounts: Map<string, number>;
+  noteDropped: () => void;
   routePrefix: string;
 }
 
@@ -386,6 +392,7 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
   req.on('data', (chunk: Buffer) => {
     size += chunk.length;
     if (size > MAX_BODY_BYTES) {
+      if (!tooLarge) state.noteDropped();
       tooLarge = true;
       req.destroy();
       return;
@@ -462,6 +469,7 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
     // retries after the runner has already reached its memory bound (#2653).
     const perKey = state.deliveryCounts.get(key) ?? 0;
     if (state.captured.length + state.challenges.length >= MAX_CAPTURED_TOTAL || perKey >= MAX_CAPTURED_PER_KEY) {
+      state.noteDropped();
       res.statusCode = status;
       if (status === 429 || status >= 500) res.setHeader('retry-after', '1');
       res.end();
