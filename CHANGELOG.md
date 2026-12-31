@@ -128,6 +128,18 @@
 
 - c74c3f6: fix(runner): accept an HTTP 401/403 with a JSON-RPC error body as an authorization denial
 
+## 17.8.3
+
+### Patch Changes
+
+- 6fec01b: Preserve delivery results with advisory warnings when an AdCP 3.2 or later seller omits the deprecated top-level currency in get_media_buy_delivery.
+
+## 17.8.2
+
+### Patch Changes
+
+- d8ed432: Allow reporting consumers to complete large ledger walks when a later revision-read checkpoint exceeds the PostgreSQL state limit. The last stored page remains available for a retry, and notification acknowledgement still follows successful reconciliation.
+
 ## 17.8.1
 
 ### Patch Changes

@@ -17,26 +17,26 @@ const {
 const { withMCPConnectionScope } = require('../../dist/lib/protocols');
 const { loadStoryboardFile, runStoryboard } = require('../../dist/lib/testing/storyboard');
 
-function writeCache() {
+function writeCache(boards = ['first', 'second', 'third'].map(id => ({ id }))) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'adcp-discovery-reuse-'));
   fs.mkdirSync(path.join(dir, 'universal'));
   fs.writeFileSync(
     path.join(dir, 'index.json'),
     JSON.stringify({
       adcp_version: DEFAULT_ADCP_VERSION,
-      universal: ['first', 'second', 'third'],
+      universal: boards.map(board => board.id),
       protocols: [],
       specialisms: [],
     })
   );
-  for (const id of ['first', 'second', 'third']) {
+  for (const { id, track = 'core', phase = 'flow', steps = ['one', 'two', 'three'], field = 'probed' } of boards) {
     fs.writeFileSync(
       path.join(dir, 'universal', `${id}.yaml`),
       `id: ${id}
 version: 1.0.0
 title: ${id}
 category: testing
-track: core
+track: ${track}
 summary: ''
 narrative: ''
 agent:
@@ -47,10 +47,10 @@ caller:
 invariants:
   disable: [status.monotonic, impairment.coherence]
 phases:
-  - id: flow
+  - id: ${phase}
     title: Flow
     steps:
-${['one', 'two', 'three']
+${steps
   .map(
     step => `      - id: ${step}
         title: ${step}
@@ -58,7 +58,7 @@ ${['one', 'two', 'three']
         sample_request: {}
         validations:
           - check: field_present
-            path: probed
+            path: ${field}
             description: probe answered
 `
   )
@@ -356,6 +356,56 @@ describe('comply() discovery reuse', () => {
     assert.equal(peer.count('tools/list'), 2);
     assert.equal(peer.count('get_adcp_capabilities'), 1);
   });
+
+  for (const rejected of [false, true]) {
+    test(`reports security separately from transport with ${rejected ? 'rejected' : 'successful'} discovery (#4148)`, async t => {
+      agent.reset();
+      agent.state.rejected = rejected;
+      // Keep the published IDs but use a probe with a deliberately failing validation.
+      const boards = [
+        {
+          id: 'comply_controller_mode_gate',
+          track: 'security',
+          phase: 'live_account_denial',
+          steps: ['deny_live_caller'],
+          field: 'missing',
+        },
+        { id: 'security_baseline', track: 'security', steps: ['baseline'] },
+        { id: 'transport_probe', track: 'security_transport', steps: ['transport'] },
+      ];
+      const dir = writeCache(boards);
+      t.after(() => {
+        agent.reset();
+        fs.rmSync(dir, { recursive: true, force: true });
+      });
+      const result = await comply(agent.url, { allow_http: true, complianceDir: dir });
+      assert.deepEqual(result.storyboards_executed.slice().sort(), boards.map(b => b.id).sort());
+      for (const tracks of [result.tracks, result.tested_tracks]) {
+        assert.deepEqual(
+          tracks.map(t => t.track),
+          ['security', 'security_transport']
+        );
+      }
+      const [security, transport] = result.tracks;
+      // All-skipped boards may also have a diagnostic scenario with no steps.
+      const phases = track =>
+        track.scenarios
+          .filter(s => s.steps.length)
+          .map(s => s.scenario)
+          .sort();
+      assert.deepEqual(phases(security), ['comply_controller_mode_gate/live_account_denial', 'security_baseline/flow']);
+      assert.deepEqual(phases(transport), ['transport_probe/flow']);
+      const denial = security.scenarios.find(s => s.scenario.endsWith('/live_account_denial')).steps[0];
+      assert.equal(denial.step_id, 'deny_live_caller');
+      if (rejected) {
+        assert.equal(denial.skipped, true);
+      } else {
+        assert.equal(denial.passed, false);
+        assert.equal(transport.status, 'pass');
+      }
+      assert.equal(security.status, 'partial');
+    });
+  }
 
   test('auth-rejected discovery still executes the degraded-profile storyboards', async () => {
     agent.reset();

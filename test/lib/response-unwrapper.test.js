@@ -1328,6 +1328,58 @@ describe('Response Unwrapper', () => {
       assert.strictEqual(isAdcpSuccess(partialSuccess, 'report_usage'), true);
     });
 
+    describe('get_media_buy_delivery advisory warnings', () => {
+      const tool = 'get_media_buy_delivery';
+      const delivery = {
+        status: 'completed',
+        reporting_period: { start: '2026-12-01T00:00:00Z', end: '2026-12-02T00:00:00Z' },
+        media_buy_deliveries: [
+          {
+            media_buy_id: 'mb_1',
+            status: 'active',
+            currency: 'EUR',
+            totals: { impressions: 1000, spend: 5 },
+            by_package: [],
+          },
+        ],
+        errors: [{ code: 'REPORTING_DELAYED', message: 'Figures are partial.' }],
+      };
+
+      test('3.2 and 3.3 preserve delivery figures and warnings without root currency', () => {
+        for (const version of ['3.2', '3.3']) {
+          assert.strictEqual(isTerminalAdcpError(delivery, tool, version), false, version);
+          assert.strictEqual(isAdcpSuccess(delivery, tool, version), true, version);
+          const result = unwrapProtocolResponse({ structuredContent: delivery }, tool, 'mcp', {
+            responseAdcpVersion: version,
+          });
+          assert.strictEqual(result.media_buy_deliveries[0].totals.impressions, 1000);
+          assert.deepStrictEqual(result.errors, delivery.errors);
+        }
+      });
+
+      test('the declared version takes precedence; legacy and unknown versions still need root currency', () => {
+        for (const version of ['3.0', '3.1', undefined, 'unknown']) {
+          assert.strictEqual(isTerminalAdcpError(delivery, tool, version), true, version);
+          assert.strictEqual(isTerminalAdcpError({ ...delivery, currency: 'EUR' }, tool, version), false, version);
+        }
+        assert.strictEqual(isTerminalAdcpError({ ...delivery, adcp_version: '3.1' }, tool, '3.3'), true);
+        assert.strictEqual(isTerminalAdcpError({ ...delivery, adcp_version: '3.2.8' }, tool, '3.1'), false);
+      });
+
+      test('errors without both delivery fields and explicit failures remain terminal', () => {
+        for (const response of [
+          { errors: delivery.errors },
+          { errors: delivery.errors, reporting_period: delivery.reporting_period },
+          { errors: delivery.errors, media_buy_deliveries: delivery.media_buy_deliveries },
+          { ...delivery, status: 'failed' },
+          { ...delivery, status: 'rejected' },
+          { ...delivery, success: false },
+        ]) {
+          assert.strictEqual(isTerminalAdcpError(response, tool, '3.3'), true);
+        }
+      });
+    });
+
     test('compact media-buy success discriminators preserve advisory errors[]', () => {
       const advisory = [{ code: 'PARTIAL_AVAILABILITY', message: 'One alternative was unavailable' }];
       const cases = [
