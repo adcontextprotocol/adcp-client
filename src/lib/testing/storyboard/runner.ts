@@ -10094,7 +10094,8 @@ async function executeStepUnclassified(
           guard.failed(probeCall, new SyntaxError('the tool result is not valid JSON'));
         } else if (guard) {
           const { toolResults = [], rpcErrors = [] } = probe;
-          const { status, error } = probe.httpResult;
+          const { error } = probe.httpResult;
+          const status = probe.refusedStatus ?? probe.httpResult.status;
           if (toolResults.length > 0 && status < 400) {
             guard.after(probeCall, [
               ...toolResults,

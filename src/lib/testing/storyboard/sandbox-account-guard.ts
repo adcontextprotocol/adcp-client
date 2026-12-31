@@ -9,6 +9,7 @@
  *
  * Spec: runner-output-contract.yaml > sandbox_account_guard (DR-0041).
  */
+import { isDeepStrictEqual } from 'node:util';
 import { activeToolCallGuard, type GuardedToolCall, type ToolCallGuard } from '../../protocols/tool-call-guard';
 import { getRequestSchemaAccountPaths, getRequestSchemaEntityPaths } from '../../validation/schema-loader';
 import { transportHttpStatusOf } from '../../errors';
@@ -562,7 +563,7 @@ function isFailedPayload(payload: Record<string, unknown>): boolean {
 
 /** Whether a payload is an error, or a finished task that holds one. */
 const holdsError = ({ body, failed }: InspectedPayload): boolean =>
-  failed || (isPlainObject(body.result) && isFailedPayload(body.result));
+  failed || (isPlainObject(body.result) && (isFailedPayload(body.result) || !isAdcpOperationSuccess(body.result)));
 
 /** The results a task in `status` reports, whether as data or as JSON text. */
 function taskResults(result: unknown, status?: unknown, callFailed = false): InspectedPayload[] {
@@ -682,19 +683,25 @@ function holdsNumber(value: unknown): boolean {
 /** How many values the guard reads from the accounts in one response. Nested accounts repeat each other's. */
 const MAX_ACCOUNT_VALUES = 5_000_000;
 
-/** An account inside another one, which is read on its own. */
+/** Whether a field says whose account it is in. */
+const namesAccount = (field: string): boolean =>
+  [...NAME_FIELDS, ...IDENTIFYING_FIELDS].includes(field) || NAMING_FIELD.test(field);
+
+/** An account inside another one, which is read on its own. One with a blank ID is not. */
 const isInnerAccount = (key: string, item: unknown): boolean =>
-  isPlainObject(item) && (key === 'account' || item.account_id !== undefined);
+  isPlainObject(item) && (key === 'account' || accountIdsOf(item.account_id).length > 0);
 
 function identifyingText(account: Record<string, unknown>, read?: () => void): string[] {
   const strings = stringLeaves(account, isInnerAccount, read);
   const addresses = strings.filter(text => /^[a-z][a-z0-9+.-]*:\/\/|@/i.test(text));
   const nameFields = [...NAME_FIELDS, ...Object.keys(account).filter(field => NAMING_FIELD.test(field))];
-  const names = nameFields.flatMap(field => stringLeaves(account[field])).filter(text => text.length > 1);
-  const fields = IDENTIFYING_FIELDS.flatMap(field => stringLeaves(account[field], key => SHARED_FIELDS.has(key)));
-  return [...names, ...[...fields, ...addresses].filter(text => text.length > 3)].filter(
-    text => !PROTOCOL_WORDS.has(text)
-  );
+  const names = nameFields.flatMap(field => stringLeaves(account[field], isInnerAccount, read));
+  const isShared = (key: string, item: unknown) => SHARED_FIELDS.has(key) || isInnerAccount(key, item);
+  const fields = IDENTIFYING_FIELDS.flatMap(field => stringLeaves(account[field], isShared, read));
+  return [
+    ...names.filter(text => text.length > 1),
+    ...[...fields, ...addresses].filter(text => text.length > 3),
+  ].filter(text => !PROTOCOL_WORDS.has(text));
 }
 
 /** Whether an account object says whose account it is, in text `isOwn` doesn't know. */
@@ -856,6 +863,8 @@ function readBody(raw: string): string[] {
 /** Text evidence must hide, and text it must keep even when a hidden value is part of it. */
 export interface AccountText {
   hidden: ReadonlySet<string>;
+  /** Which of the hidden texts are account IDs. */
+  ids: ReadonlySet<string>;
   shown: ReadonlySet<string>;
 }
 
@@ -876,6 +885,10 @@ export class SandboxAccountGuard implements ToolCallGuard {
   private readonly tasks = new Map<string, StartedTask>();
   private readonly seenWebhooks = new Set<string>();
   private droppedWebhooks = 0;
+  /** A response was too much to read to the end, so it can hold accounts that evidence doesn't recognise. */
+  private stoppedReading = false;
+  /** `account` in the seller's latest capabilities. */
+  private accountCapabilities: Record<string, unknown> | undefined;
   private otherAccountInError = false;
   private incidents: SandboxGuardIncident[] = [];
   private problems: ProvisioningProblem[] = [];
@@ -898,6 +911,11 @@ export class SandboxAccountGuard implements ToolCallGuard {
   /** Reason the storyboard may send nothing more, once an account turned out not to be sandbox. */
   get stopped(): string | undefined {
     return this.known.stop;
+  }
+
+  /** Whether evidence can show accounts the guard never got to. */
+  get missesAccounts(): boolean {
+    return this.stoppedReading;
   }
 
   get sellerListsAccounts(): boolean {
@@ -1034,7 +1052,8 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   /** IDs, names and other values that identify an account evidence must not show in full. */
   accountText(): AccountText {
-    const hidden = new Set([...this.known.foreign.keys()].filter(id => this.isForeign(id)));
+    const ids = new Set([...this.known.foreign.keys()].filter(id => this.isForeign(id)));
+    const hidden = new Set(ids);
     for (const value of this.foreignCaptures()) if (typeof value === 'string') hidden.add(value);
     // An account can belong to the seller itself. Its host is in every URL the runner reports.
     const shown = new Set<string>(this.known.agentHosts);
@@ -1049,12 +1068,12 @@ export class SandboxAccountGuard implements ToolCallGuard {
     }
     for (const value of [...hidden])
       if (shown.has(value) || this.authored.has(value) || PROTOCOL_WORDS.has(value)) hidden.delete(value);
-    return { hidden, shown };
+    return { hidden, ids, shown };
   }
 
   /** Whether an account reference without an ID can be shown: it is ours, and nothing in it could be somebody else's. */
   isOwnReference(account: Record<string, unknown>): boolean {
-    if (isCapabilityBlock(account)) return true;
+    if (this.isCapabilities(account)) return true;
     if (isPlainObject(account.brand) && this.isAuthored(account.brand.domain)) return true;
     // Evidence asks about an account inside this one on its own.
     const fields = Object.entries(account).filter(
@@ -1064,15 +1083,20 @@ export class SandboxAccountGuard implements ToolCallGuard {
     return known && !fields.some(([, value]) => holdsNumber(value)) && this.isOwnAccount(account);
   }
 
+  /** Whether this is what the seller supports for accounts. In its own capabilities it can add fields to the schema's. */
+  private isCapabilities(account: Record<string, unknown>): boolean {
+    return isCapabilityBlock(account) || isDeepStrictEqual(account, this.accountCapabilities);
+  }
+
   /** Whether an account without an ID is one the storyboard describes. */
   private isOwnAccount(account: Record<string, unknown>, read?: () => void): boolean {
-    if (isCapabilityBlock(account)) return true;
+    if (this.isCapabilities(account)) return true;
     if (isPlainObject(account.brand) && this.isAuthored(account.brand.domain)) return true;
     return !identifiesAccount(account, text => this.isAuthored(text), read);
   }
 
   private readonly countRead = (): void => {
-    if (--this.valuesLeft < 0) throw new Error('the response repeats too many accounts');
+    if (--this.valuesLeft < 0) throw new RangeError('the response repeats too many accounts');
   };
 
   private noteText(account: Record<string, unknown>, holds = (_text: string): boolean => true): void {
@@ -1258,7 +1282,9 @@ export class SandboxAccountGuard implements ToolCallGuard {
     try {
       check();
       return true;
-    } catch {
+    } catch (error) {
+      // As when a response is nested too deeply for the stack.
+      this.stoppedReading ||= error instanceof RangeError;
       this.haltUnchecked(call.toolName);
       return false;
     }
@@ -1330,7 +1356,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
   }
 
   private noteTaskEvent(event: Record<string, unknown>, depth = 0): void {
-    if (depth > MAX_EVENT_DEPTH) throw new Error('the webhook nests too many events');
+    if (depth > MAX_EVENT_DEPTH) throw new RangeError('the webhook nests too many events');
     const { payload } = event;
     const inner = isPlainObject(payload) && payload.$case !== undefined ? payload.value : payload;
     const wrapped = [event.task, event.statusUpdate, event.artifactUpdate, event.message, inner].filter(isPlainObject);
@@ -1459,7 +1485,9 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   private noteCapabilities(capabilities: unknown): void {
     if (!isPlainObject(capabilities)) return;
-    this.declaresSandbox = isPlainObject(capabilities.account) && capabilities.account.sandbox === true;
+    const { account } = capabilities;
+    this.declaresSandbox = isPlainObject(account) && account.sandbox === true;
+    if (isPlainObject(account) && !Object.keys(account).some(namesAccount)) this.accountCapabilities = account;
   }
 
   /** A failed response can still take an account's sandbox status away, but never grants it. */
@@ -1524,8 +1552,9 @@ export class SandboxAccountGuard implements ToolCallGuard {
       );
       this.reportUnknownOutcome(unanswered, 'the response leaves out an account the request provisions');
     }
-    // The seller can spell the parties its own way. With an ID for every entry, no account is still being opened.
-    const allOpened = rows.filter(({ row }) => rowAccountId(row) !== undefined).length >= provisions.length;
+    // The seller can spell the parties its own way. When every entry has a row and every row an ID, no account is
+    // still being opened. A row without one can be for an account that waits for approval.
+    const allOpened = rows.length >= requested.length && rows.every(({ row }) => rowAccountId(row) !== undefined);
     for (const [parties, entries] of groupBy(provisions, entry => partiesOf(entry) ?? '')) {
       const opened = rows.filter(({ row }) => rowAccountId(row) !== undefined && answers(row, entries[0]!));
       if (allOpened || opened.length >= entries.length) this.known.opening.delete(parties);

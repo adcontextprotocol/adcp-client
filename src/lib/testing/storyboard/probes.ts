@@ -251,6 +251,8 @@ interface RawJsonRpcPostResult {
   text?: string;
   /** The server answered with more than the probe reads. */
   tooLarge?: boolean;
+  /** The status of a response whose body the probe didn't take. `httpResult` has 0 for it. */
+  refusedStatus?: number;
 }
 
 async function postRawMcpJsonRpc(options: {
@@ -314,9 +316,10 @@ async function postRawMcpJsonRpc(options: {
   } catch (err) {
     httpResult.error = err instanceof Error ? err.message : String(err);
     // A page that comes with an HTTP error is no result, however long it is.
+    const refusedStatus = err instanceof SsrfRefusedError ? err.status : undefined;
     const tooLarge =
-      err instanceof SsrfRefusedError && err.code === 'body_exceeds_limit' && !((err.status ?? 0) >= 400);
-    return { httpResult, ...(tooLarge && { tooLarge }) };
+      err instanceof SsrfRefusedError && err.code === 'body_exceeds_limit' && !((refusedStatus ?? 0) >= 400);
+    return { httpResult, tooLarge, refusedStatus };
   }
 }
 
@@ -381,6 +384,8 @@ interface RawToolReply {
   rpcErrors?: unknown[];
   /** The tool ran, but its reply is cut off, too long, or otherwise has no result anyone can read. */
   unreadable?: boolean;
+  /** The status of a reply that is too long to read. `httpResult` has 0 for it. */
+  refusedStatus?: number;
 }
 
 /**
@@ -605,12 +610,12 @@ export async function rawMcpProbe(options: {
     protocolVersion: negotiatedProtocolVersion,
     responseId: requestId,
   });
-  const { httpResult, parsed, text, tooLarge } = posted;
+  const { httpResult, parsed, text, tooLarge, refusedStatus } = posted;
   const taskResult = parsed ? taskResultFromRpc(httpResult, parsed) : taskResultFromPostFailure(posted);
   const reply = text === undefined ? {} : readToolReply(text, httpResult);
   // The step can go on with its own reading of the reply, so that one has to be checkable.
   const isUnchecked = taskResult.success && !reply.toolResults?.length;
-  return { httpResult, taskResult, ...reply, unreadable: reply.unreadable || tooLarge || isUnchecked };
+  return { httpResult, taskResult, ...reply, unreadable: reply.unreadable || tooLarge || isUnchecked, refusedStatus };
 }
 
 // ---------------------------------------------------------------------------

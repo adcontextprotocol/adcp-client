@@ -239,11 +239,13 @@ class AccountTextIndex {
   /** Lower case. A single ordinary word only counts in its own spelling: an account can be called "Reach". */
   private readonly hiddenInAnyCase = new Set<string>();
   private readonly shown: ReadonlySet<string>;
+  private readonly ids: ReadonlySet<string>;
   private readonly groups = new Map<string, TextGroup>();
   /** Characters that may still be compared. */
   private budget = 100_000_000;
 
   constructor(text: AccountText) {
+    this.ids = text.ids;
     for (const value of text.hidden) {
       // A short number is also a count or a price, and one letter is part of anything.
       if (value.length < 2 || (value.length < 4 && /^\d+$/.test(value))) continue;
@@ -351,8 +353,8 @@ class AccountTextIndex {
   private isWhole(value: string, start: number, found: string): boolean {
     const generatedId = found.length >= 6 && /\d/.test(found);
     // A name inside `gam_Zephyr Motors_usd` is still that name. A lower-case word like `display` has to stand alone,
-    // and so does a domain: `acme-outdoor.example` is not `outdoor.example`. An ID can have a dot as well: `acct.9f3`.
-    const isDomain = /^[^\s@]+\.[a-z]{2,}$/i.test(found);
+    // and so does a domain: `acme-outdoor.example` is not `outdoor.example`. An ID can look like one: `live_9.prod`.
+    const isDomain = !this.ids.has(found) && /^[^\s@]+\.[a-z]{2,}$/i.test(found);
     const isName = /[\s.@]/.test(found) || (/^\p{Lu}/u.test(found) && this.hidden.has(found));
     const joins = generatedId || isName || isDomain ? ALPHANUMERIC : WORD_CHARACTER;
     const before = value.slice(Math.max(0, start - 3), start);

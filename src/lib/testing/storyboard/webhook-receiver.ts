@@ -33,14 +33,17 @@ const MAX_CHALLENGE_BODY_BYTES = 16_384; // 16 KiB; challenge envelopes are tiny
 
 /**
  * Caps on cumulative capture state. `MAX_CAPTURED_TOTAL` bounds the total
- * number of webhooks retained for the run; `MAX_CAPTURED_PER_KEY` bounds
- * per-(step_id, operation_id) deliveries — a publisher stuck in a retry
- * loop can't exhaust memory. Once a cap is hit the receiver stops retaining
- * bodies but continues the configured retry-status sequence (or returns 204
- * when no rejection remains), so the cap cannot trap a sender in a retry loop.
+ * number of webhooks retained for the run, `MAX_CAPTURED_PER_KEY` bounds
+ * per-(step_id, operation_id) deliveries, and `MAX_CAPTURED_BYTES` bounds the
+ * size of all bodies kept — a publisher stuck in a retry loop can't exhaust
+ * memory. Once a cap is hit the receiver stops retaining bodies but continues
+ * the configured retry-status sequence (or returns 204 when no rejection
+ * remains), so the cap cannot trap a sender in a retry loop.
  */
 const MAX_CAPTURED_TOTAL = 1000;
 const MAX_CAPTURED_PER_KEY = 100;
+/** Parsed, a body can take more than ten times its size. */
+const MAX_CAPTURED_BYTES = 64 * 1024 * 1024;
 
 /**
  * HTTP transport hardening. Defaults in Node 20 are generous (headers
@@ -276,6 +279,13 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
   const challengeCounts = new Map<string, number>();
   const refused: { id: string; raw_body: string; body?: unknown }[] = [];
   let dropped = 0;
+  let keptBytes = 0;
+  const keep = (raw: string): boolean => {
+    const size = Buffer.byteLength(raw);
+    if (keptBytes + size > MAX_CAPTURED_BYTES) return false;
+    keptBytes += size;
+    return true;
+  };
   let closed = false;
 
   const requestListener = (req: IncomingMessage, res: ServerResponse) =>
@@ -286,10 +296,11 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
       retryPolicies,
       deliveryCounts,
       challengeCounts,
+      keep,
       noteDropped: () => void dropped++,
       noteRefused: (raw_body, headers) => {
         if (raw_body === '') return;
-        if (refused.length >= MAX_CAPTURED_PER_KEY) dropped++;
+        if (refused.length >= MAX_CAPTURED_PER_KEY || !keep(raw_body)) dropped++;
         else refused.push({ id: randomUUID(), raw_body, ...parseBody(raw_body, headers['content-type']) });
       },
       routePrefix,
@@ -377,6 +388,8 @@ interface HandlerState {
   retryPolicies: Map<string, { policy: RetryReplayPolicy; delivered: number }>;
   deliveryCounts: Map<string, number>;
   challengeCounts: Map<string, number>;
+  /** Count a body as kept, unless there is no room for it. */
+  keep: (raw: string) => boolean;
   noteDropped: () => void;
   noteRefused: (raw: string, headers: Record<string, string>) => void;
   routePrefix: string;
@@ -406,6 +419,8 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
         req.destroy();
       } else {
         // The rest is read but not kept. A reset could stop the answer from arriving.
+        // The sender must not put its next webhook on a connection that may be closed under it.
+        if (!res.headersSent) res.setHeader('connection', 'close');
         res.statusCode = refusal;
         res.end();
         if (size > MAX_REFUSED_BYTES) req.destroy();
@@ -490,7 +505,9 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
     // here masks the policy's eventual 2xx forever and can amplify a sender's
     // retries after the runner has already reached its memory bound (#2653).
     const perKey = state.deliveryCounts.get(key) ?? 0;
-    if (state.captured.length + state.challenges.length >= MAX_CAPTURED_TOTAL || perKey >= MAX_CAPTURED_PER_KEY) {
+    const isFull =
+      state.captured.length + state.challenges.length >= MAX_CAPTURED_TOTAL || perKey >= MAX_CAPTURED_PER_KEY;
+    if (isFull || !state.keep(raw)) {
       state.noteDropped();
       res.statusCode = status;
       if (status === 429 || status >= 500) res.setHeader('retry-after', '1');

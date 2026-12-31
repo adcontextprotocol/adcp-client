@@ -396,12 +396,16 @@ export async function runGuardedStep(
   for (const key of [...changed, ...provenanceBefore.keys(), ...(contextProvenance?.keys() ?? [])]) {
     restore(context, key);
   }
-  const { skipped: _skipped, skip_reason: _skipReason, skip: _skip, ...graded } = reported;
+  // What the step took from the response can only be shown when every account in it is known.
+  const shown = guard.missesAccounts
+    ? { ...base, duration_ms: result.duration_ms, ...(notices.length > 0 && { notices }) }
+    : reported;
+  const { skipped: _skipped, skip_reason: _skipReason, skip: _skip, ...graded } = shown;
   return {
     ...graded,
     passed: false,
     context,
-    ...(graded.next && { next: run.preview(context) }),
+    ...(reported.next && { next: run.preview(context) }),
     extraction: { path: 'none' },
     validations: [...graded.validations, ...incidents.map(incidentValidation)],
     error: incidents.map(incident => incident.detail).join('; '),
