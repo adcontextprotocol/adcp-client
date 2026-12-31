@@ -70,6 +70,11 @@ interface Omission {
 }
 
 const segmentsOf = (pointer: string): string[] => pointer.split('/').slice(1);
+/** Where in the response a pointer into a wrapped copy of it reads from. */
+function withoutPrefix(path: string[]): string[] {
+  if (path[0] === 'body') return path.slice(1);
+  return path[0] === 'product_page_collection' && path[1] === 'logical_response' ? path.slice(2) : path;
+}
 const pointerSegment = (key: string | number): string => String(key).replace(/~/g, '~0').replace(/\//g, '~1');
 
 /** Fields of a runner result that hold what the seller or the storyboard sent. The rest is the runner's own. */
@@ -77,15 +82,18 @@ const SELLER_FIELDS: ReadonlySet<string> = new Set([
   'accepted_values',
   'actual',
   'adcp_error',
+  'authorization_required',
   'context',
   'expected',
   'headers',
+  'logical_response',
   'observations',
   'payload',
   'rejected_value',
   'request',
   'response',
   'sample_request',
+  'seller_ids',
 ]);
 /** Fields of a runner result whose value is a fixed word or a storyboard ID. A seller can name an account after one. */
 const RUNNER_WORDS: ReadonlySet<string> = new Set([
@@ -93,16 +101,20 @@ const RUNNER_WORDS: ReadonlySet<string> = new Set([
   'check',
   'code',
   'context_key',
+  'disposition',
+  'expected_variant',
   'fixture_type',
   'handle',
   'id',
   'keyword',
   'kind',
   'multi_instance_strategy',
+  'observed_variant',
   'operation',
   'operator',
   'phase_id',
   'reason',
+  'requested_variant',
   'requirement',
   'runner_capability_version',
   'schema_id',
@@ -120,6 +132,7 @@ const RUNNER_WORDS: ReadonlySet<string> = new Set([
   'tested_at',
   'tool',
   'transport',
+  'variant',
   'verdict_reason',
   'violation',
 ]);
@@ -144,6 +157,16 @@ function fold(text: string): string {
   const lower = text.toLowerCase();
   if (lower.length === text.length) return lower;
   return [...text].map(char => (char.toLowerCase().length === char.length ? char.toLowerCase() : char)).join('');
+}
+
+/** `text` with one spelling of spaces and quotes, which a seller's templates can change. */
+function plainText(text: string): string {
+  return text
+    .normalize('NFC')
+    .replace(/[\u00ad\u200b\u2060]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"');
 }
 
 /** `text` with JSON and HTML escapes undone. */
@@ -191,7 +214,7 @@ class AccountTextIndex {
     for (const value of text.hidden) {
       // A short number is also a count or a price, and one letter is part of anything.
       if (value.length < 2 || (value.length < 4 && /^\d+$/.test(value))) continue;
-      const plain = value.normalize('NFC');
+      const plain = plainText(value).trim();
       // Half a surrogate pair can't be URL-encoded.
       const encoded = encodeURIComponent(Buffer.from(plain).toString());
       for (const form of new Set([plain, encoded, encoded.replaceAll('%20', '+')])) {
@@ -199,7 +222,7 @@ class AccountTextIndex {
         if (!/^\p{L}+$/u.test(form)) this.hiddenInAnyCase.add(fold(form));
       }
     }
-    this.shown = new Set(this.hidden.size > 0 ? [...text.shown].map(value => value.normalize('NFC')) : []);
+    this.shown = new Set(this.hidden.size > 0 ? [...text.shown].map(value => plainText(value).trim()) : []);
     const leads = new Map<string, Map<string, Set<string>>>();
     for (const value of [...this.hidden, ...this.shown]) {
       const tokens = [...value.matchAll(TOKENS)].filter(([token]) => !/^%./.test(token));
@@ -231,7 +254,7 @@ class AccountTextIndex {
   /** `value` without account text, or undefined when that took too long to find out. */
   replace(value: string): string | undefined {
     if (this.hidden.size === 0) return value;
-    const text = value.normalize('NFC');
+    const text = plainText(value);
     const folded = fold(text);
     let result = '';
     let done = 0;
@@ -294,7 +317,9 @@ class AccountTextIndex {
   /** `acct_live_9` also shows up as `gam_acct_live_9_usd`, but `acct_live_95` is another account. */
   private isWhole(value: string, start: number, found: string): boolean {
     const generatedId = found.length >= 6 && /\d/.test(found);
-    const joins = generatedId ? ALPHANUMERIC : WORD_CHARACTER;
+    // A name inside `gam_Zephyr Motors_usd` is still that name. A lower-case word like `display` has to stand alone.
+    const isName = /[\s.@]/.test(found) || (/^\p{Lu}/u.test(found) && this.hidden.has(found));
+    const joins = generatedId || isName ? ALPHANUMERIC : WORD_CHARACTER;
     const before = value.slice(Math.max(0, start - 3), start);
     const startsInWord = joins.test(found.charAt(0)) && joins.test(before.slice(-1)) && !/%[0-9a-f]{2}$/i.test(before);
     return !startsInWord && !(joins.test(found.slice(-1)) && joins.test(value.charAt(start + found.length)));
@@ -326,6 +351,7 @@ class EvidenceRedactor {
    */
   own(value: unknown, key = ''): unknown {
     if (typeof value === 'string') return RUNNER_WORDS.has(key) ? value : this.text(value, key);
+    if (key === 'extraction') return value;
     if (Array.isArray(value)) {
       const kept = value.map(item => this.own(item, key));
       return kept.every((item, index) => item === value[index]) ? value : kept;
@@ -410,8 +436,9 @@ class EvidenceRedactor {
   private findKeyOmission(name: string): string | undefined {
     if (this.guard.isAuthored(name)) return undefined;
     if (this.guard.isForeign(name)) return this.guard.exclusionReason(name);
-    // A field name can also be a word in somebody's account name.
-    return !/^[a-z][a-z_]*$/i.test(name) && this.index.replace(name) !== name ? 'not_confirmed' : undefined;
+    // A field name can also be a word in somebody's account name, and "US" a key in any map.
+    const fieldName = /^[a-z][a-zA-Z_]*$/.test(name) || (name.length < 4 && /^[a-z]+$/i.test(name));
+    return !fieldName && this.index.replace(name) !== name ? 'not_confirmed' : undefined;
   }
 
   private isReducedAt(record: Record<string, unknown>, key: string | undefined): boolean {
@@ -485,7 +512,7 @@ class EvidenceRedactor {
     const ids = accountIdsOf(record.account_id ?? account?.account_id);
     const foreign = ids.find(id => this.guard.isForeign(id));
     if (foreign !== undefined) return this.guard.exclusionReason(foreign);
-    if (!account || ids.length > 0 || account.sandbox === true || !identifiesAccount(account)) return undefined;
+    if (!account || ids.length > 0 || !identifiesAccount(account)) return undefined;
     return isRecord(account.brand) && this.guard.isAuthored(account.brand.domain) ? undefined : 'no_account_id';
   }
 
@@ -523,7 +550,7 @@ class EvidenceRedactor {
     return this.omissions.some(({ at, reduced }) => {
       // Nothing is graded from these, so they don't make a verdict on the whole response unsafe.
       if (path.length === 0) return at[0] !== 'context' && at[0] !== 'ext';
-      return [path, path[0] === 'body' ? path.slice(1) : path].some(segments => {
+      return [path, withoutPrefix(path)].some(segments => {
         const shared = Math.min(segments.length, at.length);
         for (let index = 0; index < shared; index++) {
           if (segments[index] !== at[index] && segments[index] !== '*') return false;

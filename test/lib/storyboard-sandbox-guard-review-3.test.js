@@ -286,7 +286,8 @@ describe('accounts that may have been opened', () => {
   for (const [name, rows, missing] of [
     ['one entry answered twice', [row('n1', 'nova.example'), row('n1', 'nova.example')], /vega/],
     ['one entry answered by two accounts', [row('n1', 'nova.example'), row('n2', 'nova.example')], /vega/],
-    ['an account the run already has', [row('n1', 'nova.example'), existing], /vega/],
+    // It can also be the account of a shared or canonicalised entry, which looks the same.
+    ['an account the run already has', [row('n1', 'nova.example'), existing], undefined],
     ['a brand the seller spells differently', [row('n1', 'nova.example'), row('n2', 'www.vega.example')], undefined],
   ]) {
     test(`as many rows as entries, with ${name}`, () => {
