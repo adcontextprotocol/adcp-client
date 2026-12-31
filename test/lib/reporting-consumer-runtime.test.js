@@ -1445,7 +1445,7 @@ describe('Reliable Reporting buyer runtime', () => {
     await restarted.stop();
   });
 
-  test('settles a ledger walk above 32 MiB from its last bounded checkpoint', async () => {
+  async function runOversizedWalk(changedValidation, untaggablePrefix) {
     const {
       createPostgresReportingConsumerRuntimeV1,
       createReliableReportingConsumerV1,
@@ -1466,6 +1466,15 @@ describe('Reliable Reporting buyer runtime', () => {
     const originalPut = persistence.revisionReadStateStore.put;
     const reads = [];
     const savedPages = [];
+    const acknowledged = [];
+    const statusWrites = [];
+    const processed = [];
+    const originalMarkProcessed = persistence.notifications.markProcessed;
+    persistence.notifications.markProcessed = async input => {
+      processed.push(input);
+      await originalMarkProcessed(input);
+    };
+    const key = `${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`;
     let run = 1;
     persistence.revisionReadStateStore.put = async (key, state, lease) => {
       const bytes = Buffer.byteLength(JSON.stringify(state), 'utf8');
@@ -1479,11 +1488,12 @@ describe('Reliable Reporting buyer runtime', () => {
       async getReportingStatus({ pagination, view }) {
         const cursor = pagination?.cursor;
         if (view === 'periods') reads.push({ run, cursor });
-        if (cursor === 'walk-2' && run === 1) throw new Error('seller read interrupted');
+        if (cursor === 'walk-1' && run === 1) throw new Error('seller read interrupted');
         return {
           ...revisionLedgerPage(work),
           periods: cursor === undefined ? [work[0].obligation] : [],
           revisions: cursor === 'walk-1' ? [work[0].revision] : [],
+          consumer_statuses: [...acknowledged],
           pagination: {
             total_count: 2,
             has_more: cursor !== 'walk-2',
@@ -1498,6 +1508,8 @@ describe('Reliable Reporting buyer runtime', () => {
         return { status: 'completed', results: [] };
       },
       async syncReportingStatus({ statuses }) {
+        statusWrites.push(...statuses);
+        acknowledged.push(...statuses);
         return {
           status: 'completed',
           results: statuses.map(status => ({ result: 'recorded', reporting_status_id: status.reporting_status_id })),
@@ -1532,19 +1544,205 @@ describe('Reliable Reporting buyer runtime', () => {
     assert.ok(Buffer.byteLength(JSON.stringify(work[0].revision), 'utf8') > maxStateBytes);
     assert.equal([...persistence.revisionReads.values()][0].ledgerWalk.cursor, 'walk-1');
     assert.equal(persistence.cursors.size, 0);
+    if (untaggablePrefix) {
+      persistence.revisionReadStateStore.maxStateBytes = Buffer.byteLength(
+        JSON.stringify(persistence.revisionReads.get(key)),
+        'utf8'
+      );
+    }
+    const originalAdvance = persistence.changesCheckpointStore.compareAndSet;
+    let beforeAdvance;
+    let conflict = true;
+    persistence.changesCheckpointStore.compareAndSet = async (...args) => {
+      beforeAdvance = structuredClone(persistence.revisionReads.get(key));
+      if (conflict) {
+        conflict = false;
+        return 'conflict';
+      }
+      return originalAdvance(...args);
+    };
     run = 2;
     const second = createReliableReportingConsumerV1({ ...options, ownerToken: 'oversized-second' });
     try {
-      assert.equal((await second.handleAuthenticatedNotification(notification, AUTHENTICATION)).state, 'reconciled');
+      await assert.rejects(second.handleAuthenticatedNotification(notification, AUTHENTICATION), {
+        code: 'CHANGES_CHECKPOINT_CONFLICT',
+      });
       assert.deepEqual(
         reads.filter(read => read.run === 2).map(read => read.cursor),
         ['walk-1', 'walk-2']
       );
-      assert.deepEqual(savedPages, [1]);
-      assert.equal([...persistence.revisionReads.values()][0].ledgerWalk, undefined);
-      assert.equal((await second.handleAuthenticatedNotification(notification, AUTHENTICATION)).state, 'duplicate');
+      assert.deepEqual(savedPages, untaggablePrefix ? [1] : [1, 1]);
+      if (untaggablePrefix) {
+        assert.equal(beforeAdvance.ledgerWalk, undefined);
+        assert.equal(persistence.revisionReads.get(key).ledgerWalk, undefined);
+      } else {
+        assert.equal(beforeAdvance.ledgerWalk.cursor, 'walk-1');
+        assert.ok(beforeAdvance.ledgerWalk.validatedAgainst);
+        assert.deepEqual(persistence.revisionReads.get(key).ledgerWalk, beforeAdvance.ledgerWalk);
+      }
+      assert.equal(processed.length, 0);
     } finally {
       await second.stop();
+    }
+    if (changedValidation) {
+      options.accounts[0].reconciliation.expectedPeriods = [
+        { ...work[0].expected, coverageRequirement: 'allow_partial' },
+      ];
+    }
+    if (untaggablePrefix) {
+      options.accounts[0].reconciliation.request = {
+        account: { account_id: ACCOUNT_ID },
+        period: { start: work[0].obligation.period.start, end: work[0].obligation.period.end },
+      };
+    }
+    run = 3;
+    const third = createReliableReportingConsumerV1({ ...options, ownerToken: 'oversized-third' });
+    try {
+      const completed = await third.handleAuthenticatedNotification(notification, AUTHENTICATION);
+      assert.equal(completed.state, 'reconciled');
+      assert.equal(completed.reconciliation.consumerStatuses[0].consumerStatus, 'received');
+      assert.equal(completed.reconciliation.failedConsumerStatuses.length, 0);
+      assert.equal(statusWrites.length, 1);
+      assert.equal(Boolean(beforeAdvance.ledgerWalk?.validatedAgainst), !untaggablePrefix);
+      assert.deepEqual(
+        reads.filter(read => read.run === 3).map(read => read.cursor),
+        changedValidation || untaggablePrefix ? [undefined, 'walk-1', 'walk-2'] : ['walk-1', 'walk-2']
+      );
+      assert.equal(persistence.cursors.get(key).checkpoint, 'runtime-revision-checkpoint');
+      assert.equal(persistence.revisionReads.get(key).ledgerWalk, undefined);
+      assert.equal(processed.length, 1);
+      assert.equal((await third.handleAuthenticatedNotification(notification, AUTHENTICATION)).state, 'duplicate');
+      assert.equal(processed.length, 1);
+    } finally {
+      await third.stop();
+    }
+  }
+
+  for (const [name, changedValidation, untaggablePrefix] of [
+    ['stable validation', false, false],
+    ['changed validation', true, false],
+    ['untaggable prefix and changed request', false, true],
+  ]) {
+    test(`settles a ledger walk above 32 MiB after a conflict with ${name}`, () =>
+      runOversizedWalk(changedValidation, untaggablePrefix));
+  }
+
+  for (const failure of ['advance', 'clear']) {
+    test(`does not acknowledge a validated walk without a fitting prefix when checkpoint ${failure} fails`, async () => {
+      const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+      const persistence = memoryPersistence();
+      persistence.revisionReadStateStore.maxStateBytes = 1;
+      const key = `${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`;
+      const processed = [];
+      const originalMarkProcessed = persistence.notifications.markProcessed;
+      persistence.notifications.markProcessed = async input => {
+        processed.push(input);
+        await originalMarkProcessed(input);
+      };
+      const failureError = new Error(`${failure} failed`);
+      if (failure === 'advance') {
+        persistence.changesCheckpointStore.compareAndSet = async () => 'conflict';
+      } else {
+        persistence.cursors.set(key, { checkpoint: 'previous', generation: 1 });
+        persistence.changesCheckpointStore.clear = async () => {
+          throw failureError;
+        };
+      }
+      const client = {
+        async getReportingStatus({ pagination }) {
+          return page({
+            checkpoint: failure === 'advance' ? 'current' : undefined,
+            cursor: pagination?.cursor ? undefined : 'next',
+            hasMore: !pagination?.cursor,
+          });
+        },
+        async syncReportingReceipts() {
+          return { status: 'completed', results: [] };
+        },
+      };
+      const consumer = createReliableReportingConsumerV1({
+        accounts: [account(client)],
+        persistence,
+        ownerToken: `no-prefix-${failure}`,
+        runOnStart: false,
+      });
+      try {
+        const work = consumer.handleAuthenticatedNotification(
+          {
+            notification_type: 'reporting.ledger_changed',
+            account_id: ACCOUNT_ID,
+            idempotency_key: `no-prefix-checkpoint-${failure}`,
+          },
+          AUTHENTICATION
+        );
+        if (failure === 'advance') await assert.rejects(work, { code: 'CHANGES_CHECKPOINT_CONFLICT' });
+        else await assert.rejects(work, error => error === failureError);
+        assert.equal(processed.length, 0);
+        assert.equal(persistence.revisionReads.get(key)?.ledgerWalk, undefined);
+      } finally {
+        await consumer.stop();
+      }
+    });
+  }
+
+  test('reports an ordinary final revision-state failure after a successful checkpoint advance', async () => {
+    const { createReliableReportingConsumerV1 } = require('../../dist/lib/reporting/index.js');
+    const persistence = memoryPersistence();
+    const finalFailure = new Error('final revision state write failed');
+    const reported = [];
+    const processed = [];
+    let advanced = false;
+    const originalAdvance = persistence.changesCheckpointStore.compareAndSet;
+    persistence.changesCheckpointStore.compareAndSet = async (...args) => {
+      const result = await originalAdvance(...args);
+      advanced = result === 'applied';
+      return result;
+    };
+    const originalPut = persistence.revisionReadStateStore.put;
+    persistence.revisionReadStateStore.put = async (key, state) => {
+      if (advanced && !state.ledgerWalk) throw finalFailure;
+      await originalPut(key, state);
+    };
+    const originalMarkProcessed = persistence.notifications.markProcessed;
+    persistence.notifications.markProcessed = async input => {
+      processed.push(input);
+      await originalMarkProcessed(input);
+    };
+    const client = {
+      async getReportingStatus({ pagination, view }) {
+        if (view !== 'periods') return page({ checkpoint: 'current' });
+        return page({
+          checkpoint: 'current',
+          cursor: pagination?.cursor ? undefined : 'next',
+          hasMore: !pagination?.cursor,
+        });
+      },
+      async syncReportingReceipts() {
+        return { status: 'completed', results: [] };
+      },
+    };
+    const consumer = createReliableReportingConsumerV1({
+      accounts: [account(client)],
+      persistence,
+      ownerToken: 'ordinary-final-state-failure',
+      runOnStart: false,
+      onError: error => reported.push(error),
+    });
+    try {
+      const result = await consumer.handleAuthenticatedNotification(
+        {
+          notification_type: 'reporting.ledger_changed',
+          account_id: ACCOUNT_ID,
+          idempotency_key: 'ordinary-final-state-failure',
+        },
+        AUTHENTICATION
+      );
+      assert.equal(result.state, 'reconciled');
+      assert.deepEqual(reported, [finalFailure]);
+      assert.equal(processed.length, 1);
+      assert.equal(persistence.cursors.get(`${AUTHENTICATION.consumerScope}|${ACCOUNT_ID}`).checkpoint, 'current');
+    } finally {
+      await consumer.stop();
     }
   });
 
