@@ -871,14 +871,22 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       const run = active.get(accountKey);
       const saveWalk = async (checkpoint: ReportingLedgerWalkCheckpointV1 | undefined) => {
         if (!accounts.has(accountKey) || leaseLost) return;
-        await persistRevisionReadState({
+        const state: ReportingRevisionReadStateV1 = {
           ...revisionReadPosition(revisionReadState),
           ...(revisionReadState?.pendingStatusCursor
             ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
             : {}),
           ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
           ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
-        });
+        };
+        if (
+          checkpoint &&
+          revisionReadStateStore.maxStateBytes !== undefined &&
+          Buffer.byteLength(JSON.stringify(state), 'utf8') > revisionReadStateStore.maxStateBytes
+        ) {
+          return;
+        }
+        await persistRevisionReadState(state);
         if (run) run.savedLedgerPage = checkpoint !== undefined && !checkpoint.validatedAgainst;
       };
       const saved = revisionReadState?.ledgerWalk;
