@@ -27,6 +27,8 @@ import { getSchemaValidatorByRef } from '../../validation/schema-loader';
  * with oversize payloads shouldn't be able to exhaust the runner's memory.
  */
 const MAX_BODY_BYTES = 1_048_576; // 1 MiB
+/** How much of a refused request is read, so that its sender gets the answer. */
+const MAX_REFUSED_BYTES = 4 * MAX_BODY_BYTES;
 const MAX_CHALLENGE_BODY_BYTES = 16_384; // 16 KiB; challenge envelopes are tiny
 
 /**
@@ -406,6 +408,7 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
         // The rest is read but not kept. A reset could stop the answer from arriving.
         res.statusCode = refusal;
         res.end();
+        if (size > MAX_REFUSED_BYTES) req.destroy();
       }
       return;
     }

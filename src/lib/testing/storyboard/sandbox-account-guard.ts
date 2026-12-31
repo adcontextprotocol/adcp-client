@@ -12,7 +12,7 @@
 import { activeToolCallGuard, type GuardedToolCall, type ToolCallGuard } from '../../protocols/tool-call-guard';
 import { getRequestSchemaAccountPaths, getRequestSchemaEntityPaths } from '../../validation/schema-loader';
 import { transportHttpStatusOf } from '../../errors';
-import { hasTerminalTaskWithDataArtifact } from '../../utils/response-unwrapper';
+import { hasTerminalTaskWithDataArtifact, isAdcpOperationSuccess } from '../../utils/response-unwrapper';
 import { FixtureBindingRegistry, type AccountBinding } from './fixture-resolution';
 import {
   accountBelongsToAnotherBrand,
@@ -387,9 +387,13 @@ function taskState(state: unknown): unknown {
     .replaceAll('_', '-');
 }
 
-/** Every AdCP payload in an MCP or A2A response, or a list of them, whichever envelope carries it. */
-function inspectedPayloads(response: unknown): InspectedPayload[] {
-  if (Array.isArray(response)) return response.flatMap(inspectedPayloads);
+/**
+ * Every AdCP payload in an MCP or A2A response, or a list of them, whichever
+ * envelope carries it. `isOpen` says that an MCP result is the progress of an
+ * unfinished task.
+ */
+function inspectedPayloads(response: unknown, isOpen = false): InspectedPayload[] {
+  if (Array.isArray(response)) return response.flatMap(item => inspectedPayloads(item, isOpen));
   if (!isPlainObject(response)) return [];
   const found: Record<string, unknown>[] = [];
   const beside: Record<string, unknown>[] = [];
@@ -443,11 +447,12 @@ function inspectedPayloads(response: unknown): InspectedPayload[] {
     else add(structuredContent);
     add(meta, beside);
     for (const item of [content].flat()) {
-      if (typeof item === 'string') addText(item);
+      const readItem = (text: string) => (isOpen && !isSerialized(text) ? addMessage(text, true) : addText(text));
+      if (typeof item === 'string') readItem(item);
       if (!isPlainObject(item)) continue;
       add(item._meta, beside);
       const text = isPlainObject(item.resource) ? item.resource.text : item.text;
-      if (typeof text === 'string') addText(text);
+      if (typeof text === 'string') readItem(text);
     }
     requireReadable();
     // The client passes any other field on, and takes the payload from there when it is nowhere else.
@@ -522,13 +527,18 @@ const ENVELOPE_FIELDS: ReadonlySet<string> = new Set([
   'timestamp',
 ]);
 
-/** Whether JSON in a message is a result, rather than an account or an error it refers to. */
+/** Fields a seller fills in. An example of what the buyer should send doesn't have them. */
+const RESULT_FIELD =
+  /_(?:at|status|deliveries)$|^(?:affected_packages|media_buy|media_buy_id|media_buys|products|proposals|results?|revision|signals|valid_actions)$/;
+/** Whether JSON in a message is a result, rather than an account, an error or an example. */
 const holdsResult = (body: unknown): boolean =>
-  isPlainObject(body) &&
-  Object.keys(body).some(key => !ENVELOPE_FIELDS.has(key) && !/^(?:accounts?|account_ids?|sandbox)$/.test(key));
+  isPlainObject(body) && Object.keys(body).some(key => RESULT_FIELD.test(key));
 
+/** A value left for the buyer to fill in: `<amount>`, or `...` with more after it. */
+const BLANK_VALUE = /["']\s*:\s*(?:<[^<>"']*>|\.{3}|\u2026)\s*[,}]/;
 /** Whether text with broken JSON in it was a result. That has several fields. An example like `{"format": ...}` has one. */
-const isBrokenResult = (text: string): boolean => isSerialized(text) || /["']\s*:[^]*["']\s*:/.test(text);
+const isBrokenResult = (text: string): boolean =>
+  isSerialized(text) || (/["']\s*:[^]*["']\s*:/.test(text) && !BLANK_VALUE.test(text));
 
 /** A task in one of these states can still succeed. Its `errors` are advisory. */
 const OPEN_TASK_STATUSES: ReadonlySet<unknown> = new Set(['submitted', 'working', 'input-required', 'auth-required']);
@@ -543,8 +553,10 @@ function isFailedPayload(payload: Record<string, unknown>): boolean {
   if (payload.status === 'failed' || (isPlainObject(error) && typeof error.code === 'string')) return true;
   // A task that waits for credentials and reports only errors was refused.
   if (OPEN_TASK_STATUSES.has(payload.status) && payload.status !== 'auth-required') return false;
-  const hasData = Object.keys(payload).some(key => !ENVELOPE_FIELDS.has(key));
-  const reported = [error, payload.errors].some(value => typeof value === 'object' && !isEmpty(value));
+  const hasData = Object.keys(payload).some(key => !ENVELOPE_FIELDS.has(key) && key !== 'error');
+  const reported =
+    (typeof payload.error === 'string' && payload.error !== '') ||
+    [error, payload.error, payload.errors].some(value => typeof value === 'object' && !isEmpty(value));
   return reported && !hasData;
 }
 
@@ -565,7 +577,12 @@ function taskResults(result: unknown, status?: unknown, callFailed = false): Ins
     // A whole MCP result, whose payload can be in its text alone.
     ...bodies(read.payload)
       .filter(({ content }) => Array.isArray(content))
-      .flatMap(({ content, isError }) => inspectedPayloads({ content, isError: failed || isError === true })),
+      .flatMap(({ content, structuredContent, isError }) =>
+        inspectedPayloads(
+          { content, structuredContent, isError: failed || isError === true },
+          OPEN_TASK_STATUSES.has(status)
+        )
+      ),
     ...bodies(read.quoted)
       .filter(body => !isMessage || holdsResult(body))
       .map(body => ({
@@ -573,7 +590,6 @@ function taskResults(result: unknown, status?: unknown, callFailed = false): Ins
         failed: failed || isFailedPayload(body),
         outer: true as const,
         quoted: true as const,
-        aside: true as const,
       })),
   ];
 }
@@ -638,9 +654,14 @@ const REFERENCE_FIELDS: ReadonlySet<string> = new Set([
 ]);
 const SHARED_FIELDS: ReadonlySet<string> = new Set(['countries', 'country', 'industries']);
 
-function stringLeaves(value: unknown, skip: (key: string, item: unknown) => boolean = () => false): string[] {
+function stringLeaves(
+  value: unknown,
+  skip: (key: string, item: unknown) => boolean = () => false,
+  read: () => void = () => {}
+): string[] {
   const leaves: string[] = [];
   const collect = (item: unknown): void => {
+    read();
     if (typeof item === 'string') leaves.push(item);
     else if (Array.isArray(item)) item.forEach((inner, index) => skip(String(index), inner) || collect(inner));
     else if (isPlainObject(item))
@@ -654,16 +675,19 @@ const isEmpty = (value: object | null): boolean => value === null || Object.keys
 
 function holdsNumber(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(holdsNumber);
-  return typeof value === 'number' || (isPlainObject(value) && Object.values(value).some(holdsNumber));
+  if (!isPlainObject(value)) return typeof value === 'number';
+  return Object.entries(value).some(([key, item]) => !isInnerAccount(key, item) && holdsNumber(item));
 }
 
-/** How many strings the guard reads from the accounts in one response. Nested accounts repeat each other's. */
-const MAX_ACCOUNT_STRINGS = 1_000_000;
+/** How many values the guard reads from the accounts in one response. Nested accounts repeat each other's. */
+const MAX_ACCOUNT_VALUES = 5_000_000;
 
-function identifyingText(account: Record<string, unknown>, read: (strings: number) => void = () => {}): string[] {
-  // An account inside this one is read on its own.
-  const strings = stringLeaves(account, (_, item) => isPlainObject(item) && item.account_id !== undefined);
-  read(strings.length);
+/** An account inside another one, which is read on its own. */
+const isInnerAccount = (key: string, item: unknown): boolean =>
+  isPlainObject(item) && (key === 'account' || item.account_id !== undefined);
+
+function identifyingText(account: Record<string, unknown>, read?: () => void): string[] {
+  const strings = stringLeaves(account, isInnerAccount, read);
   const addresses = strings.filter(text => /^[a-z][a-z0-9+.-]*:\/\/|@/i.test(text));
   const nameFields = [...NAME_FIELDS, ...Object.keys(account).filter(field => NAMING_FIELD.test(field))];
   const names = nameFields.flatMap(field => stringLeaves(account[field])).filter(text => text.length > 1);
@@ -674,14 +698,38 @@ function identifyingText(account: Record<string, unknown>, read: (strings: numbe
 }
 
 /** Whether an account object says whose account it is, in text `isOwn` doesn't know. */
-export function identifiesAccount(account: Record<string, unknown>, isOwn: (text: string) => boolean): boolean {
-  return !identifyingText(account).every(isOwn);
+export function identifiesAccount(
+  account: Record<string, unknown>,
+  isOwn: (text: string) => boolean,
+  read?: () => void
+): boolean {
+  return !identifyingText(account, read).every(isOwn);
 }
 
-/** `account` in a capabilities response says what the seller supports. It is not anybody's account. */
+/** Every field of `account` in `protocol/get-adcp-capabilities-response.json`, in any release. */
+const CAPABILITY_FIELDS: ReadonlySet<string> = new Set([
+  'account_financials',
+  'agent_onboarding',
+  'authorization_endpoint',
+  'change_feed',
+  'identity_updates',
+  'notifications',
+  'require_operator_auth',
+  'requests',
+  'required_for_products',
+  'sandbox',
+  'stable_account_id',
+  'supported_account_currency_modes',
+  'supported_billing',
+  'timezone',
+]);
+/**
+ * `account` in a capabilities response says what the seller supports. It is not
+ * anybody's account. An account to connect can have the same fields among others.
+ */
 const isCapabilityBlock = (account: Record<string, unknown>): boolean =>
   ['supported_billing', 'require_operator_auth', 'authorization_endpoint'].some(field => field in account) &&
-  !Object.keys(account).some(field => IDENTIFYING_FIELDS.includes(field) || NAMING_FIELD.test(field));
+  Object.keys(account).every(field => CAPABILITY_FIELDS.has(field));
 
 /** What an example in an error message puts where an account ID belongs. */
 const PLACEHOLDER_ID =
@@ -729,7 +777,7 @@ const RPC_REFUSED: ReadonlySet<unknown> = new Set([-32600, -32601, -32602]);
  * doesn't fit the tool's `outputSchema`. Only the text tells the two apart.
  */
 const RESULT_REJECTED =
-  /^JSON-RPC response ID mismatch for method|has an output schema but did not return|does not match the tool's output schema|Failed to validate structured content|^Response body .*response size cap|Unexpected content type: |^Invalid response: missing payload/;
+  /^JSON-RPC response ID mismatch for method|has an output schema but did not return|does not match the tool's output schema|Failed to validate structured content|^Response body .*response size cap|^Streamable HTTP error: Unexpected content type: |^Invalid response: missing payload/;
 
 const UNEXPECTED_SHAPE = /^Cannot read propert(?!.*'jsonrpc')|^Cannot use 'in' operator|\.map is not a function$/;
 
@@ -795,6 +843,9 @@ interface ReceivedWebhook {
   raw_body?: string;
 }
 
+/** How many events a webhook can wrap in each other. Each one is checked whole. */
+const MAX_EVENT_DEPTH = 8;
+
 /** What a webhook body holds that the receiver did not parse as JSON. */
 function readBody(raw: string): string[] {
   // Compressed or otherwise encoded.
@@ -830,8 +881,8 @@ export class SandboxAccountGuard implements ToolCallGuard {
   private problems: ProvisioningProblem[] = [];
   private declaresSandbox = false;
   private listsAccounts: boolean;
-  /** Strings that may still be read from the accounts in the current response. */
-  private stringsLeft = MAX_ACCOUNT_STRINGS;
+  /** Values that may still be read from the accounts in the current response. */
+  private valuesLeft = MAX_ACCOUNT_VALUES;
 
   constructor(
     readonly fixtures: readonly AccountFixture[],
@@ -1005,30 +1056,29 @@ export class SandboxAccountGuard implements ToolCallGuard {
   isOwnReference(account: Record<string, unknown>): boolean {
     if (isCapabilityBlock(account)) return true;
     if (isPlainObject(account.brand) && this.isAuthored(account.brand.domain)) return true;
-    const known = Object.entries(account).every(
-      ([field, value]) => REFERENCE_FIELDS.has(field) || stringLeaves(value).every(text => this.isAuthored(text))
+    // Evidence asks about an account inside this one on its own.
+    const fields = Object.entries(account).filter(
+      ([field, value]) => !REFERENCE_FIELDS.has(field) && !isInnerAccount(field, value)
     );
-    const numbers = Object.entries(account).some(
-      ([field, value]) => !REFERENCE_FIELDS.has(field) && holdsNumber(value)
-    );
-    return known && !numbers && this.isOwnAccount(account);
+    const known = fields.every(([, value]) => stringLeaves(value, isInnerAccount).every(text => this.isAuthored(text)));
+    return known && !fields.some(([, value]) => holdsNumber(value)) && this.isOwnAccount(account);
   }
 
   /** Whether an account without an ID is one the storyboard describes. */
-  isOwnAccount(account: Record<string, unknown>): boolean {
+  private isOwnAccount(account: Record<string, unknown>, read?: () => void): boolean {
     if (isCapabilityBlock(account)) return true;
     if (isPlainObject(account.brand) && this.isAuthored(account.brand.domain)) return true;
-    return !identifiesAccount(account, text => this.isAuthored(text));
+    return !identifiesAccount(account, text => this.isAuthored(text), read);
   }
+
+  private readonly countRead = (): void => {
+    if (--this.valuesLeft < 0) throw new Error('the response repeats too many accounts');
+  };
 
   private noteText(account: Record<string, unknown>, holds = (_text: string): boolean => true): void {
     const id = accountIdOf(account.account_id) ?? '';
     const known = this.known.text.get(id) ?? new Set<string>();
-    const read = (strings: number): void => {
-      this.stringsLeft -= strings;
-      if (this.stringsLeft < 0) throw new Error('the response repeats too much account text');
-    };
-    for (const value of identifyingText(account, read)) if (holds(value)) known.add(value);
+    for (const value of identifyingText(account, this.countRead)) if (holds(value)) known.add(value);
     this.known.text.set(id, known);
   }
 
@@ -1056,7 +1106,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
     }
     if (Array.isArray(value.account_ids)) accountIdsOf(value.account_ids).forEach(id => this.noteOther(id, quote));
     const { account } = value;
-    if (isPlainObject(account) && account.account_id === undefined && !this.isOwnAccount(account)) {
+    if (isPlainObject(account) && account.account_id === undefined && !this.isOwnAccount(account, this.countRead)) {
       this.noteText(account, text => quote === undefined || !isPlainWord(text));
     }
     Object.values(value).forEach(item => this.noteForEvidence(item, quote));
@@ -1095,7 +1145,8 @@ export class SandboxAccountGuard implements ToolCallGuard {
       accountIdsOf(value.account_id).some(id => isOther(id, value.sandbox)) ||
       (Array.isArray(value.account_ids) && accountIdsOf(value.account_ids).some(id => isOther(id))) ||
       unnamed.some(
-        account => rowAccountId(account) === undefined && account.sandbox !== true && !this.isOwnAccount(account)
+        account =>
+          rowAccountId(account) === undefined && account.sandbox !== true && !this.isOwnAccount(account, this.countRead)
       ) ||
       Object.entries(value).some(([key, item]) => key !== 'context' && key !== 'ext' && this.namesOther(item, quote))
     );
@@ -1176,6 +1227,11 @@ export class SandboxAccountGuard implements ToolCallGuard {
     this.reportUnknownOutcome(provisioningEntries(call.args), 'the request got no result');
   }
 
+  /** Keep other accounts in the reply to a raw probe out of evidence. */
+  noteReply(call: GuardedToolCall, body: unknown): void {
+    this.checked(call, () => this.noteForEvidence(body));
+  }
+
   after(call: GuardedToolCall, response: unknown): void {
     const upstream = isUpstreamTraffic(call.toolName, call.args);
     const done = this.checked(call, () => {
@@ -1183,7 +1239,9 @@ export class SandboxAccountGuard implements ToolCallGuard {
       this.inspectByTool(call.toolName, call.args, releaseOf(call), payloads);
       // The step reads its values from the result, not from an old error in the history or in a message.
       const results = payloads.filter(({ aside }) => !aside);
-      if (!upstream && (results.length > 0 ? results : payloads).some(holdsError)) {
+      // The client also takes a payload with data in it for an error, for example one with `success: false`.
+      const refused = results.some(({ body }) => !isAdcpOperationSuccess(body, call.toolName, releaseOf(call)));
+      if (!upstream && (refused || (results.length > 0 ? results : payloads).some(holdsError))) {
         this.otherAccountInError ||= this.namesOther(response);
       }
     });
@@ -1196,7 +1254,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   /** A response the guard can't read could name any account, so it stops the run like one that does. */
   private checked(call: { toolName: string }, check: () => void): boolean {
-    this.stringsLeft = MAX_ACCOUNT_STRINGS;
+    this.valuesLeft = MAX_ACCOUNT_VALUES;
     try {
       check();
       return true;
@@ -1253,7 +1311,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
     if (id === undefined || this.confirmed.has(id) || this.pending.has(id) || this.known.involved.has(id)) return;
     // The seller can send it before it returns the ID of the account, or refuse the account afterwards.
     const isOpening = [...this.known.opening.values()].some(ids => ids.has(challenge.subscriber_id));
-    if (isOpening && !this.known.revoked.has(id)) return;
+    if (isOpening && !this.known.revoked.has(id) && !this.known.production.has(id)) return;
     this.halt(
       'response_account',
       'webhook',
@@ -1271,12 +1329,13 @@ export class SandboxAccountGuard implements ToolCallGuard {
     }
   }
 
-  private noteTaskEvent(event: Record<string, unknown>): void {
+  private noteTaskEvent(event: Record<string, unknown>, depth = 0): void {
+    if (depth > MAX_EVENT_DEPTH) throw new Error('the webhook nests too many events');
     const { payload } = event;
     const inner = isPlainObject(payload) && payload.$case !== undefined ? payload.value : payload;
     const wrapped = [event.task, event.statusUpdate, event.artifactUpdate, event.message, inner].filter(isPlainObject);
     // A2A 1.0 wraps each kind of event in a field of its own.
-    wrapped.forEach(item => this.noteTaskEvent(item));
+    wrapped.forEach(item => this.noteTaskEvent(item, depth + 1));
     const holdsParts = [event.artifacts, event.parts].some(Array.isArray);
     if (isPlainObject(event.status) || isPlainObject(event.artifact) || holdsParts) {
       // An A2A task, update or message, rather than AdCP's own envelope.
@@ -1465,9 +1524,11 @@ export class SandboxAccountGuard implements ToolCallGuard {
       );
       this.reportUnknownOutcome(unanswered, 'the response leaves out an account the request provisions');
     }
+    // The seller can spell the parties its own way. With an ID for every entry, no account is still being opened.
+    const allOpened = rows.filter(({ row }) => rowAccountId(row) !== undefined).length >= provisions.length;
     for (const [parties, entries] of groupBy(provisions, entry => partiesOf(entry) ?? '')) {
       const opened = rows.filter(({ row }) => rowAccountId(row) !== undefined && answers(row, entries[0]!));
-      if (opened.length >= entries.length) this.known.opening.delete(parties);
+      if (allOpened || opened.length >= entries.length) this.known.opening.delete(parties);
     }
     // Once every entry has its own row, any other row is an account the request didn't ask about.
     const allAnswered = requested.every(entry => rows.some(({ row }) => answers(row, entry)));
@@ -1634,7 +1695,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
       }
       checkUnnamed(account.sandbox);
       if (Object.keys(account).length === 0) return true;
-      const ours = account.sandbox === true && this.isOwnAccount(account);
+      const ours = account.sandbox === true && this.isOwnAccount(account, this.countRead);
       if (!ours) this.noteText(account);
       return account.sandbox === true;
     };

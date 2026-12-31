@@ -313,7 +313,9 @@ async function postRawMcpJsonRpc(options: {
     }
   } catch (err) {
     httpResult.error = err instanceof Error ? err.message : String(err);
-    const tooLarge = err instanceof SsrfRefusedError && err.code === 'body_exceeds_limit';
+    // A page that comes with an HTTP error is no result, however long it is.
+    const tooLarge =
+      err instanceof SsrfRefusedError && err.code === 'body_exceeds_limit' && !((err.status ?? 0) >= 400);
     return { httpResult, ...(tooLarge && { tooLarge }) };
   }
 }
@@ -361,7 +363,7 @@ function parseMcpJsonRpcResponse(text: string, contentType: string | undefined, 
 /** The data of each server-sent event. An event can spread it over several lines. */
 function eventData(text: string): string[] {
   return text
-    .split(/(?:\r\n|\r|\n){2,}/)
+    .split(/(?:\r\n|\r(?!\n)|\n){2,}/)
     .map(event =>
       event
         .split(/\r\n|\r|\n/)
@@ -369,7 +371,16 @@ function eventData(text: string): string[] {
         .map(line => line.slice('data:'.length).replace(/^ /, ''))
         .join('\n')
     )
-    .filter(data => data.trim() !== '');
+    .filter(data => data.trim() !== '' && data.trim() !== '[DONE]');
+}
+
+interface RawToolReply {
+  /** Every tool result in the reply, as sent. `taskResult.data` keeps only one copy of one payload. */
+  toolResults?: object[];
+  /** Every JSON-RPC error in the reply. */
+  rpcErrors?: unknown[];
+  /** The tool ran, but its reply is cut off, too long, or otherwise has no result anyone can read. */
+  unreadable?: boolean;
 }
 
 /**
@@ -377,39 +388,53 @@ function eventData(text: string): string[] {
  * where they are: beside an error, in a batch, or without an envelope. A server
  * that replies like that has still run the tool.
  */
-function toolResultsIn(text: string, httpResult: HttpProbeResult): { toolResults?: object[]; unreadable?: true } {
+function toolResultsIn(text: string, httpResult: HttpProbeResult): RawToolReply {
   const { status, headers } = httpResult;
-  const isStream = headers['content-type']?.toLowerCase().includes('text/event-stream') === true;
+  const body = text.replace(/^\ufeff/, '');
+  const events = headers['content-type']?.toLowerCase().includes('text/event-stream') ? eventData(body) : [];
   const toolResults: object[] = [];
+  const rpcErrors: unknown[] = [];
   let unreadable = false;
+  const add = (result: object) => toolResults.push({ content: [], ...result });
   const read = (message: unknown): void => {
     if (Array.isArray(message)) return message.forEach(read);
-    if (typeof message === 'string') return void toolResults.push({ content: [{ type: 'text', text: message }] });
+    if (typeof message === 'string') return void add({ content: [{ type: 'text', text: message }] });
     if (!isPlainObject(message)) return;
     const { jsonrpc, id: _id, method, result, error, ...bare } = message;
-    if (isPlainObject(result))
-      toolResults.push({ content: [], ...result, isError: status >= 400 || result.isError === true });
+    if (isPlainObject(result)) add(result);
     else if (typeof result === 'string') read(result);
-    else if (result != null) toolResults.push({ content: [], result });
-    else if (error != null) toolResults.push({ content: [], error, isError: true });
+    else if (result != null) add({ result });
+    else if (error != null) rpcErrors.push(error);
     // Progress, or a request from the server.
-    else if (method === undefined && jsonrpc === undefined)
-      toolResults.push({ content: [], ...bare, isError: status >= 400 });
+    else if (method !== undefined || jsonrpc !== undefined) return;
+    if (Object.keys(bare).length > 0) add(bare);
   };
-  for (const body of isStream ? eventData(text) : [text.replace(/^\ufeff/, '')]) {
+  // JSON can also arrive labelled as a stream.
+  for (const data of events.length > 0 ? events : [body]) {
     try {
-      read(JSON.parse(body));
+      read(JSON.parse(data));
     } catch {
       // A server can print a warning before its JSON.
-      const embedded = embeddedJson(body);
+      const embedded = embeddedJson(data);
       if (embedded !== undefined) read(embedded);
-      else unreadable ||= /^\s*[[{"]|"(?:jsonrpc|result|content|structuredContent)"\s*:/.test(body);
+      // The scripts of a sign-in page can hold any field but the first.
+      else unreadable ||= /^\s*[[{"]|"jsonrpc"\s*:|^\s*[^\s<][^]*"(?:result|content|structuredContent)"\s*:/.test(data);
     }
   }
   // The response itself is missing from a stream that has only progress, or from JSON that is only `null`.
-  if (toolResults.length === 0) unreadable ||= isStream ? eventData(text).length > 0 : /^\s*(?:[[{"]|null)/.test(text);
-  if (unreadable && status >= 200 && status < 300) return { unreadable };
-  return toolResults.length > 0 ? { toolResults } : {};
+  if (toolResults.length + rpcErrors.length === 0) unreadable ||= events.length > 0 || /^\s*(?:[[{"]|null)/.test(body);
+  // The client reads past an event it can't parse, as long as there is a result.
+  if (unreadable && toolResults.length === 0 && status >= 200 && status < 300) return { unreadable };
+  return { toolResults, rpcErrors };
+}
+
+/** `toolResultsIn`, for a reply that can be nested too deeply to read. */
+function readToolReply(text: string, httpResult: HttpProbeResult): RawToolReply {
+  try {
+    return toolResultsIn(text, httpResult);
+  } catch {
+    return { unreadable: httpResult.status < 400 };
+  }
 }
 
 function taskResultFromRpc(httpResult: HttpProbeResult, rpc: JsonRpcEnvelope): TaskResult {
@@ -490,14 +515,7 @@ export async function rawMcpProbe(options: {
   allowPrivateIp?: boolean;
   /** Trusted scoped fetch for every handshake and tool request; must enforce DNS-rebinding protection. */
   fetchFn?: typeof fetch;
-}): Promise<{
-  httpResult: HttpProbeResult;
-  taskResult?: TaskResult;
-  /** Every tool result in the reply, as sent. `taskResult.data` keeps only one copy of one payload. */
-  toolResults?: object[];
-  /** The tool ran, but its reply is cut off, too long, or otherwise has no result anyone can read. */
-  unreadable?: true;
-}> {
+}): Promise<RawToolReply & { httpResult: HttpProbeResult; taskResult?: TaskResult }> {
   const { agentUrl, toolName, args, headers = {}, allowPrivateIp = false, fetchFn } = options;
   const initializeId = ++probeRequestId;
   const initialize = await postRawMcpJsonRpc({
@@ -588,12 +606,11 @@ export async function rawMcpProbe(options: {
     responseId: requestId,
   });
   const { httpResult, parsed, text, tooLarge } = posted;
-  return {
-    httpResult,
-    taskResult: parsed ? taskResultFromRpc(httpResult, parsed) : taskResultFromPostFailure(posted),
-    ...(text !== undefined && toolResultsIn(text, httpResult)),
-    ...(tooLarge && { unreadable: true }),
-  };
+  const taskResult = parsed ? taskResultFromRpc(httpResult, parsed) : taskResultFromPostFailure(posted);
+  const reply = text === undefined ? {} : readToolReply(text, httpResult);
+  // The step can go on with its own reading of the reply, so that one has to be checkable.
+  const isUnchecked = taskResult.success && !reply.toolResults?.length;
+  return { httpResult, taskResult, ...reply, unreadable: reply.unreadable || tooLarge || isUnchecked };
 }
 
 // ---------------------------------------------------------------------------

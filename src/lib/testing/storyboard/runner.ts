@@ -10089,13 +10089,23 @@ async function executeStepUnclassified(
           allowPrivateIp: options.allow_http === true,
           fetchFn: options.transport?.trustedFetchFn,
         });
-        guard?.noteForEvidence(probe.httpResult.body);
+        guard?.noteReply(probeCall, probe.httpResult.body);
         if (guard && probe.unreadable) {
           guard.failed(probeCall, new SyntaxError('the tool result is not valid JSON'));
-        } else if (guard && probe.taskResult) {
-          guard.after(probeCall, probe.toolResults ?? { content: [], isError: !probe.taskResult.success });
         } else if (guard) {
-          guard.failed(probeCall, new Error(probe.httpResult.error ?? 'the probe got no result'));
+          const { toolResults = [], rpcErrors = [] } = probe;
+          const { status, error } = probe.httpResult;
+          if (toolResults.length > 0 && status < 400) {
+            guard.after(probeCall, [
+              ...toolResults,
+              ...rpcErrors.map(rpc => ({ content: [], error: rpc, isError: true })),
+            ]);
+          } else {
+            // As for any other call, the status and the code tell whether the seller can have run the tool.
+            const { code } = (rpcErrors[0] ?? {}) as { code?: unknown };
+            const details = [...toolResults, ...rpcErrors];
+            guard.failed(probeCall, Object.assign(new Error(error ?? 'no result'), { status, code, details }));
+          }
         }
         httpResult = probe.httpResult;
         taskResult = probe.taskResult;

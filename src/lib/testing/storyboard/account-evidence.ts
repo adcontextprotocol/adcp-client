@@ -351,12 +351,12 @@ class AccountTextIndex {
   private isWhole(value: string, start: number, found: string): boolean {
     const generatedId = found.length >= 6 && /\d/.test(found);
     // A name inside `gam_Zephyr Motors_usd` is still that name. A lower-case word like `display` has to stand alone,
-    // and so does a domain: `acme-outdoor.example` is not `outdoor.example`.
-    const isDomain = found.slice(1, -1).includes('.') && !/[\s@]/.test(found);
+    // and so does a domain: `acme-outdoor.example` is not `outdoor.example`. An ID can have a dot as well: `acct.9f3`.
+    const isDomain = /^[^\s@]+\.[a-z]{2,}$/i.test(found);
     const isName = /[\s.@]/.test(found) || (/^\p{Lu}/u.test(found) && this.hidden.has(found));
     const joins = generatedId || isName || isDomain ? ALPHANUMERIC : WORD_CHARACTER;
     const before = value.slice(Math.max(0, start - 3), start);
-    if (isDomain && !generatedId && before.endsWith('-')) return false;
+    if (isDomain && before.endsWith('-')) return false;
     const startsInWord = joins.test(found.charAt(0)) && joins.test(before.slice(-1)) && !/%[0-9a-f]{2}$/i.test(before);
     return !startsInWord && !(joins.test(found.slice(-1)) && joins.test(value.charAt(start + found.length)));
   }

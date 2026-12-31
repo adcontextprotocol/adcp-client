@@ -516,7 +516,7 @@ describe('a response cannot stall the runner', () => {
     let nested = { list: Array.from({ length: 5000 }, (_, index) => `a@${index}`) };
     for (let level = 0; level < 250; level++) nested = { account: { name: `n${level}`, nested } };
     assert.ok(timed(() => guard.after(readCall, { structuredContent: { ...nested, media_buys: [] } })) < 4000);
-    assert.match(guard.stopped, /could not check/);
+    assert.match(guard.stopped, /not a confirmed sandbox account/);
   });
 
   test('but many large responses do not count together', () => {
