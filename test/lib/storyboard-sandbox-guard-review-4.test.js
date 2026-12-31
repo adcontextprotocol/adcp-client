@@ -13,7 +13,6 @@ const { SandboxAccountGuard } = require('../../dist/lib/testing/storyboard/sandb
 const { redactAccounts, redactStepAccounts } = require('../../dist/lib/testing/storyboard/account-evidence.js');
 const {
   account,
-  BRAND,
   createSeller,
   ENDPOINT,
   findStep,
@@ -118,7 +117,7 @@ describe('sellers that conform get no notice about an opened account', () => {
         handlers: {
           sync_accounts: (request, { state }) => {
             const accounts = handler(request);
-            for (const { action, ...added } of accounts) {
+            for (const { action: _action, ...added } of accounts) {
               if (!state.accounts.some(known => known.account_id === added.account_id)) state.accounts.push(added);
             }
             return { status: 'completed', accounts };

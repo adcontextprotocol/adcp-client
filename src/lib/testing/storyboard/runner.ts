@@ -1683,7 +1683,7 @@ async function resolveTaskCompletionOutputs(
       return { attempted: true, timedOut: true, pollTimeoutMs: timeoutMs };
     }
     const webhookBody = waitResult.webhook.body as { status?: unknown; result?: unknown } | undefined;
-    activeSandboxAccountGuard()?.noteWebhooks([waitResult.webhook]);
+    activeSandboxAccountGuard()?.noteCompletion(waitResult.webhook);
     // Fail-closed on the success path: require `status === 'completed'`.
     // The framework's `buildTaskWebhookPayload` always emits `status`, so a
     // missing or non-completed value means either a malformed webhook or a
@@ -6932,7 +6932,15 @@ async function executeStoryboardPass(
         // detected the agent IS advertising OAuth, subsequent validation
         // failures in this phase are hard failures (adcp-client#677). An
         // agent that serves PRM MUST serve it correctly.
-        if (!phase.optional || (routingContext ? routedOauthPresent.has(assignment.instanceIndex) : presenceDetected)) {
+        // So is an order on somebody else's account, whichever branch it was in.
+        const wrongAccount = result.validations.some(
+          validation => validation.check === 'sandbox_account_guard' && !validation.passed
+        );
+        if (
+          wrongAccount ||
+          !phase.optional ||
+          (routingContext ? routedOauthPresent.has(assignment.instanceIndex) : presenceDetected)
+        ) {
           failedCount++;
           countedAsFailed.add(result);
         } else if (!result.validations.some(validation => validation.check === 'assertion' && !validation.passed)) {
@@ -9244,6 +9252,7 @@ async function executeStep(
       contextProvenance: state?.contextProvenance,
       options,
       webhookReceiver: state?.webhookReceiver,
+      preview: left => getNextStepPreview(step.id, allSteps, left, state?.runnerVars),
     },
     execute
   );
@@ -10081,7 +10090,9 @@ async function executeStepUnclassified(
           fetchFn: options.transport?.trustedFetchFn,
         });
         guard?.noteForEvidence(probe.httpResult.body);
-        if (guard && probe.taskResult) {
+        if (guard && probe.unreadable) {
+          guard.failed(probeCall, new SyntaxError('the tool result is not valid JSON'));
+        } else if (guard && probe.taskResult) {
           guard.after(probeCall, { content: [], ...probe.toolResult, isError: !probe.taskResult.success });
         } else if (guard) {
           guard.failed(probeCall, new Error(probe.httpResult.error ?? 'the probe got no result'));

@@ -434,6 +434,8 @@ export async function rawMcpProbe(options: {
   taskResult?: TaskResult;
   /** The tool result as sent. `taskResult.data` keeps only one of its two copies of the payload. */
   toolResult?: object;
+  /** The tool ran, but its reply is cut off or otherwise not valid JSON. */
+  unreadable?: true;
 }> {
   const { agentUrl, toolName, args, headers = {}, allowPrivateIp = false, fetchFn } = options;
   const initializeId = ++probeRequestId;
@@ -527,9 +529,13 @@ export async function rawMcpProbe(options: {
   const { httpResult, parsed } = posted;
   if (httpResult.error) return { httpResult, taskResult: taskResultFromPostFailure(posted) };
   if (!parsed) {
+    const text = typeof httpResult.body === 'string' ? httpResult.body.trimStart() : '';
+    // A page of HTML is not a result.
+    const unreadable = httpResult.status < 400 && !text.startsWith('<') && /\{\s*"/.test(text);
     return {
       httpResult,
       taskResult: taskResultFromPostFailure(posted),
+      ...(unreadable && { unreadable }),
     };
   }
   return { httpResult, taskResult: taskResultFromRpc(httpResult, parsed), toolResult: parsed.result };

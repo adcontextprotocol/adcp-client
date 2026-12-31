@@ -174,8 +174,10 @@ export interface WebhookReceiver {
   readonly bind_host?: string;
   /** All webhooks captured so far, in arrival order. */
   all(): CapturedWebhook[];
-  /** How many deliveries were not captured, because a cap was reached or the body was too large. */
+  /** How many deliveries were not captured: a cap was reached, the body was too large, or it never fully arrived. */
   dropped?(): number;
+  /** Requests answered with an error, which are neither deliveries nor challenges. */
+  refused?(): { id: string; raw_body: string; body?: unknown }[];
   /** Schema-valid proof-of-control challenges, kept separate from event deliveries. */
   challenges(): CapturedWebhookChallenge[];
   /** Webhooks matching a filter, in arrival order. */
@@ -270,6 +272,7 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
   const retryPolicies = new Map<string, { policy: RetryReplayPolicy; delivered: number }>();
   const deliveryCounts = new Map<string, number>();
   const challengeCounts = new Map<string, number>();
+  const refused: { id: string; raw_body: string; body?: unknown }[] = [];
   let dropped = 0;
   let closed = false;
 
@@ -282,6 +285,11 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
       deliveryCounts,
       challengeCounts,
       noteDropped: () => void dropped++,
+      noteRefused: (raw_body, headers) => {
+        if (raw_body === '') return;
+        if (refused.length >= MAX_CAPTURED_PER_KEY) dropped++;
+        else refused.push({ id: randomUUID(), raw_body, ...parseBody(raw_body, headers['content-type']) });
+      },
       routePrefix,
     });
   const server = options.tls
@@ -322,6 +330,7 @@ export async function createWebhookReceiver(options: CreateWebhookReceiverOption
     bind_host: host,
     all: () => captured.slice(),
     dropped: () => dropped,
+    refused: () => refused.slice(),
     challenges: () => challenges.slice(),
     matching: filter => captured.filter(w => matchesFilter(w, filter)),
     set_retry_replay: (key, policy) => {
@@ -367,23 +376,20 @@ interface HandlerState {
   deliveryCounts: Map<string, number>;
   challengeCounts: Map<string, number>;
   noteDropped: () => void;
+  noteRefused: (raw: string, headers: Record<string, string>) => void;
   routePrefix: string;
 }
 
 function handleRequest(req: IncomingMessage, res: ServerResponse, state: HandlerState): void {
-  if (req.method !== 'POST') {
-    res.statusCode = 405;
-    res.end();
-    return;
-  }
-
   const pathParts = parseStepPath(req.url ?? '', state.routePrefix);
-  if (!pathParts) {
-    res.statusCode = 404;
+  const refusal = req.method !== 'POST' ? 405 : pathParts ? undefined : 404;
+  const ours = requestPathname(req.url ?? '').startsWith(`${state.routePrefix}/`);
+  if (refusal !== undefined && !ours) {
+    // Anyone can reach a public address.
+    res.statusCode = refusal;
     res.end();
     return;
   }
-  const { step_id, operation_id, logical_path } = pathParts;
 
   let size = 0;
   const chunks: Buffer[] = [];
@@ -410,6 +416,17 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
     }
     const raw = Buffer.concat(chunks).toString('utf8');
     const headers = normalizeHeaders(req.headers);
+    const refuse = (status: number): void => {
+      state.noteRefused(raw, headers);
+      res.statusCode = status;
+      if (status === 429) res.setHeader('retry-after', '1');
+      res.end();
+    };
+    if (refusal !== undefined || !pathParts) {
+      refuse(refusal ?? 404);
+      return;
+    }
+    const { step_id, operation_id, logical_path } = pathParts;
     const parsedBody = parseBody(raw, headers['content-type']);
 
     // Notification-config proof is POSTed to the configured webhook URL
@@ -419,8 +436,7 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
     // event delivery.
     if (isWebhookChallenge(parsedBody.body)) {
       if (Buffer.byteLength(raw, 'utf8') > MAX_CHALLENGE_BODY_BYTES) {
-        res.statusCode = 413;
-        res.end();
+        refuse(413);
         return;
       }
       const challenge = parsedBody.body.challenge;
@@ -428,16 +444,13 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
         parsedBody.body.scope === 'agent' ? 'core/agent-webhook-challenge.json' : 'core/webhook-challenge.json';
       const validate = getSchemaValidatorByRef(schemaRef);
       if (!validate || !validate(parsedBody.body) || typeof challenge !== 'string') {
-        res.statusCode = 400;
-        res.end();
+        refuse(400);
         return;
       }
       const key = retryKeyString({ step_id, operation_id });
       const perKey = state.challengeCounts.get(key) ?? 0;
       if (state.captured.length + state.challenges.length >= MAX_CAPTURED_TOTAL || perKey >= MAX_CAPTURED_PER_KEY) {
-        res.statusCode = 429;
-        res.setHeader('retry-after', '1');
-        res.end();
+        refuse(429);
         return;
       }
       state.challengeCounts.set(key, perKey + 1);
@@ -506,6 +519,11 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
 
     res.statusCode = status;
     res.end();
+  });
+
+  req.on('close', () => {
+    // The sender hung up partway.
+    if (!req.complete && size > 0 && !tooLarge) state.noteDropped();
   });
 
   req.on('error', () => {

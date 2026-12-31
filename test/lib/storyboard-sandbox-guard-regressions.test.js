@@ -220,7 +220,7 @@ describe('webhooks', () => {
     const late = [{ id: 'w1', body: webhook({ result: { ...completed, account: LIVE } }) }];
     const result = await withStoryboardAccountGuard(
       storyboard(),
-      async () => checkLateWebhooks(passed, { all: () => late }),
+      async () => checkLateWebhooks(passed, { all: () => late, challenges: () => [] }),
       value => value
     );
     assert.equal(result.overall_passed, false);

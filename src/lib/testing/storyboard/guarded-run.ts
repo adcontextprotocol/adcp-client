@@ -265,11 +265,16 @@ function inheritConfirmedAccount(
   }
 }
 
+function noteReceived(guard: SandboxAccountGuard, receiver: WebhookReceiver): void {
+  const received = [...receiver.all(), ...receiver.challenges(), ...(receiver.refused?.() ?? [])];
+  guard.noteWebhooks(received, receiver.dropped?.());
+}
+
 /** Webhooks that arrived after the last step. Nothing more is sent, but the run still answers for them. */
 export function checkLateWebhooks(result: StoryboardResult, receiver: WebhookReceiver): StoryboardResult {
   const guard = activeSandboxAccountGuard();
   if (!guard) return result;
-  guard.noteWebhooks(receiver.all(), receiver.dropped?.());
+  noteReceived(guard, receiver);
   const incidents = guard.takeIncidents();
   if (incidents.length === 0) return result;
   const id = 'sandbox_account_guard';
@@ -313,6 +318,8 @@ export async function runGuardedStep(
     contextProvenance?: Map<string, unknown>;
     options: StoryboardRunOptions;
     webhookReceiver?: WebhookReceiver;
+    /** The next step as it looks with the context that is left. */
+    preview: (context: StoryboardContext) => StoryboardStepResult['next'];
   },
   execute: () => Promise<StoryboardStepResult>
 ): Promise<StoryboardStepResult> {
@@ -330,8 +337,7 @@ export async function runGuardedStep(
     extraction: { path: 'none' },
   };
   const noteWebhooks = () => {
-    const receiver = run.webhookReceiver;
-    if (receiver) guard.noteWebhooks(receiver.all(), receiver.dropped?.());
+    if (run.webhookReceiver) noteReceived(guard, run.webhookReceiver);
   };
   // One may have arrived since the last step and named another account.
   noteWebhooks();
@@ -360,6 +366,7 @@ export async function runGuardedStep(
   const provenanceBefore = new Map(contextProvenance);
   guard.takeOtherAccountInError();
   const result = await execute();
+  const errorNamesOther = guard.takeOtherAccountInError();
   noteWebhooks();
   await confirmProvisionedAccounts(run.client, run.options, guard);
   const notices = takeProvisioningNotices(guard, storyboardId);
@@ -372,11 +379,15 @@ export async function runGuardedStep(
     else contextProvenance?.delete(key);
   };
   if (incidents.length === 0) {
-    // An expected error can carry an ID from the account it names. That must not reach a later request.
-    if (guard.takeOtherAccountInError()) {
-      for (const { key, path } of step.context_outputs ?? []) if (path) restore(result.context, key);
-    }
     noteCaptures(guard, step, before, result);
+    // An expected error can carry an ID from the account it names. That must not reach a later request.
+    if (errorNamesOther) {
+      const generated = new Set((step.context_outputs ?? []).filter(({ path }) => !path).map(({ key }) => key));
+      for (const key of new Set([...Object.keys(before), ...Object.keys(result.context)])) {
+        if (!generated.has(key)) restore(result.context, key);
+      }
+      return { ...reported, ...(reported.next && { next: run.preview(result.context) }) };
+    }
     if (step.task === 'sync_accounts') inheritConfirmedAccount(guard, step, before, result);
     return reported;
   }
@@ -390,6 +401,7 @@ export async function runGuardedStep(
     ...graded,
     passed: false,
     context,
+    ...(graded.next && { next: run.preview(context) }),
     extraction: { path: 'none' },
     validations: [...graded.validations, ...incidents.map(incidentValidation)],
     error: incidents.map(incident => incident.detail).join('; '),

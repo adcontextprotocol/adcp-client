@@ -352,10 +352,11 @@ class AccountTextIndex {
     const generatedId = found.length >= 6 && /\d/.test(found);
     // A name inside `gam_Zephyr Motors_usd` is still that name. A lower-case word like `display` has to stand alone,
     // and so does a domain: `acme-outdoor.example` is not `outdoor.example`.
-    const isDomain = /^[^\s@]+\.[^\s@]+$/.test(found);
+    const isDomain = found.slice(1, -1).includes('.') && !/[\s@]/.test(found);
     const isName = /[\s.@]/.test(found) || (/^\p{Lu}/u.test(found) && this.hidden.has(found));
-    const joins = generatedId || (isName && !isDomain) ? ALPHANUMERIC : WORD_CHARACTER;
+    const joins = generatedId || isName || isDomain ? ALPHANUMERIC : WORD_CHARACTER;
     const before = value.slice(Math.max(0, start - 3), start);
+    if (isDomain && before.endsWith('-')) return false;
     const startsInWord = joins.test(found.charAt(0)) && joins.test(before.slice(-1)) && !/%[0-9a-f]{2}$/i.test(before);
     return !startsInWord && !(joins.test(found.slice(-1)) && joins.test(value.charAt(start + found.length)));
   }
@@ -367,9 +368,8 @@ class EvidenceRedactor {
   private readonly index: AccountTextIndex;
   private readonly foreignNumbers: ReadonlySet<unknown>;
   private readonly keyOmissions = new Map<string, string | undefined>();
-  /** Records the current step's response lost. */
-  private omissions: Omission[] = [];
-  private omissionTree: OmissionNode | undefined;
+  /** Records the current step's response lost. `tree` is built when a validation first asks about them. */
+  private lost: { omissions: Omission[]; tree?: OmissionNode } = { omissions: [] };
   /** Set where a value copied from another account can appear outside its record. */
   private maskNumbers = false;
   private maskedNumber = false;
@@ -431,11 +431,11 @@ class EvidenceRedactor {
   private record(value: Record<string, unknown>, key: string | undefined, at: string[] | undefined): unknown {
     const own = this.omission(value);
     if (own) {
-      if (at) this.omissions.push({ at, reduced: false });
+      if (at) this.lost.omissions.push({ at, reduced: false });
       return { omitted: { [own]: 1 } };
     }
     if (this.isReducedAt(value, key)) {
-      if (at) this.omissions.push({ at, reduced: true });
+      if (at) this.lost.omissions.push({ at, reduced: true });
       return this.reduced(value);
     }
     let changed = false;
@@ -447,7 +447,7 @@ class EvidenceRedactor {
       if (reason) {
         // A map keyed by account.
         omittedKeys[reason] = (omittedKeys[reason] ?? 0) + 1;
-        if (inside) this.omissions.push({ at: inside, reduced: false });
+        if (inside) this.lost.omissions.push({ at: inside, reduced: false });
         changed = true;
         continue;
       }
@@ -527,7 +527,7 @@ class EvidenceRedactor {
       const reason = this.itemOmission(entry, name);
       if (reason === undefined) return [this.value(entry, name, inside)];
       omitted[reason] = (omitted[reason] ?? 0) + 1;
-      if (inside) this.omissions.push({ at: inside, reduced: false });
+      if (inside) this.lost.omissions.push({ at: inside, reduced: false });
       return [];
     });
     const same = kept.length === list.length && kept.every((entry, index) => entry === list[index]);
@@ -548,7 +548,7 @@ class EvidenceRedactor {
     const ids = accountIdsOf(record.account_id ?? account?.account_id);
     const foreign = ids.find(id => this.guard.isForeign(id));
     if (foreign !== undefined) return this.guard.exclusionReason(foreign);
-    return !account || ids.length > 0 || this.guard.isOwnAccount(account) ? undefined : 'no_account_id';
+    return !account || ids.length > 0 || this.guard.isOwnReference(account) ? undefined : 'no_account_id';
   }
 
   /** An `accounts` row without an ID is reported only when its brand is one the storyboard names. */
@@ -585,11 +585,11 @@ class EvidenceRedactor {
   /** Whether `pointer` reads from an omitted record, or from something that contained one. */
   private readsOmitted(pointer: string | null | undefined): boolean {
     const path = segmentsOf(pointer ?? '');
-    if (this.omissions.length === 0) return false;
+    const { omissions } = this.lost;
+    if (omissions.length === 0) return false;
     // Nothing is graded from these, so they don't make a verdict on the whole response unsafe.
-    if (path.length === 0) return this.omissions.some(({ at }) => at[0] !== 'context' && at[0] !== 'ext');
-    this.omissionTree ??= omissionTree(this.omissions);
-    const tree = this.omissionTree;
+    if (path.length === 0) return omissions.some(({ at }) => at[0] !== 'context' && at[0] !== 'ext');
+    const tree = (this.lost.tree ??= omissionTree(omissions));
     return [path, withoutPrefix(path)].some(segments => readsFrom(tree, segments));
   }
 
@@ -618,7 +618,7 @@ class EvidenceRedactor {
     };
     const generic = redacted.error !== undefined && { error: 'schema or value mismatch' };
     if (this.maskedNumber) return { ...redacted, ...generic };
-    if (validation.passed || this.omissions.length === 0 || GUARD_CHECKS.has(validation.check)) return redacted;
+    if (validation.passed || this.lost.omissions.length === 0 || GUARD_CHECKS.has(validation.check)) return redacted;
     // The value may come from an omitted record, as a number or enum no text match finds.
     if (isSchemaErrors(actual) && actual.length > 0) {
       const unsafe = actual.filter(error => this.readsOmitted(error.instance_path));
@@ -631,7 +631,7 @@ class EvidenceRedactor {
 
   step<T extends StoryboardStepResult>(step: T): T {
     const { validations, context, response, response_record: record, request, next, ...rest } = step;
-    this.omissions = [];
+    this.lost = { omissions: [] };
     return {
       ...(this.own(rest) as T),
       ...(response !== undefined && { response: this.value(response, undefined, []) }),
