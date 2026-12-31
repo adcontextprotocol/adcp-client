@@ -64,6 +64,7 @@ export interface ReportingRevisionReadStateV1 {
 }
 
 export interface ReportingRevisionReadStateStoreV1 {
+  readonly maxStateBytes?: number;
   get(key: ReportingChangesCheckpointKeyV1): Promise<ReportingRevisionReadStateV1 | undefined>;
   put(
     key: ReportingChangesCheckpointKeyV1,
@@ -493,6 +494,7 @@ export function createPostgresReportingConsumerRuntimeV1(
   };
 
   const revisionReadStateStore: ReportingRevisionReadStateStoreV1 = {
+    maxStateBytes: MAX_LEDGER_WALK_STATE_BYTES,
     async get(key) {
       const keySha = revisionReadStateKey(key);
       const result = await query<{ value: ReportingRevisionReadStateV1 }>(

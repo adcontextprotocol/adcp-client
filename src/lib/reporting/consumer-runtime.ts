@@ -540,6 +540,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       runId?: string;
       retryOwner: 'scheduler' | 'notification' | 'lease';
       savedLedgerPage?: boolean;
+      oversizedWalkReported?: boolean;
     }
   >();
   let activeSlots = 0;
@@ -869,17 +870,34 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         });
       const currentRequest = withoutChangesAfter(account.reconciliation.request);
       const run = active.get(accountKey);
+      let oversizedValidatedWalk = false;
       const saveWalk = async (checkpoint: ReportingLedgerWalkCheckpointV1 | undefined) => {
-        if (!accounts.has(accountKey) || leaseLost) return;
-        await persistRevisionReadState({
+        if (!accounts.has(accountKey) || leaseLost) return false;
+        const state: ReportingRevisionReadStateV1 = {
           ...revisionReadPosition(revisionReadState),
           ...(revisionReadState?.pendingStatusCursor
             ? { pendingStatusCursor: revisionReadState.pendingStatusCursor }
             : {}),
           ...(revisionReadState?.retryRevisionId ? { retryRevisionId: revisionReadState.retryRevisionId } : {}),
           ...(checkpoint ? { ledgerWalk: checkpoint } : {}),
-        });
+        };
+        if (
+          checkpoint &&
+          revisionReadStateStore.maxStateBytes !== undefined &&
+          Buffer.byteLength(JSON.stringify(state), 'utf8') > revisionReadStateStore.maxStateBytes
+        ) {
+          if (!run?.oversizedWalkReported) {
+            if (run) run.oversizedWalkReported = true;
+            await reportError(
+              consumerError('LEDGER_WALK_CHECKPOINT_SKIPPED', 'reporting ledger walk checkpoint exceeds storage limit'),
+              context
+            );
+          }
+          return false;
+        }
+        await persistRevisionReadState(state);
         if (run) run.savedLedgerPage = checkpoint !== undefined && !checkpoint.validatedAgainst;
+        return true;
       };
       const saved = revisionReadState?.ledgerWalk;
       if (
@@ -919,10 +937,33 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         revisionReadPriorityOnly: revisionReadState?.retryRevisionId !== undefined,
         ledgerWalk: {
           checkpoint: revisionReadState?.ledgerWalk,
-          save: saveWalk,
+          save: async checkpoint => {
+            await saveWalk(checkpoint);
+          },
           validated: async checkpoint => {
             if (checkpoint.validatedAgainst) return;
-            await saveWalk({ ...checkpoint, validatedAgainst: validationKey() });
+            const validatedAgainst = validationKey();
+            if (await saveWalk({ ...checkpoint, validatedAgainst })) return;
+            oversizedValidatedWalk = true;
+            const prefix = revisionReadState?.ledgerWalk;
+            const matchingPrefix =
+              prefix &&
+              prefix.requestSha256 === checkpoint.requestSha256 &&
+              prefix.ledgerSnapshotId === checkpoint.ledgerSnapshotId &&
+              prefix.ledgerAsOf === checkpoint.ledgerAsOf &&
+              prefix.accountId === checkpoint.accountId &&
+              prefix.changesCheckpointPresent === checkpoint.changesCheckpointPresent &&
+              prefix.changesCheckpoint === checkpoint.changesCheckpoint &&
+              prefix.totalCountPresent === checkpoint.totalCountPresent &&
+              prefix.totalCount === checkpoint.totalCount &&
+              prefix.pageCount < checkpoint.pageCount &&
+              checkpoint.seenCursors.includes(prefix.cursor) &&
+              canonicalJsonSha256(prefix.scope) === canonicalJsonSha256(checkpoint.scope);
+            if (matchingPrefix && prefix.validatedAgainst === validatedAgainst) return;
+            if (matchingPrefix && !prefix.validatedAgainst) {
+              if (await saveWalk({ ...prefix, validatedAgainst })) return;
+            }
+            if (prefix) await saveWalk(undefined);
           },
         },
         request,
@@ -1015,7 +1056,8 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
         }
       };
       const retainedWalk = revisionReadState?.ledgerWalk?.validatedAgainst;
-      if (!retainedWalk) await finishRevisionReads();
+      const checkpointMustSucceed = Boolean(retainedWalk || oversizedValidatedWalk);
+      if (!checkpointMustSucceed) await finishRevisionReads();
       else if (reconciliation.pendingStatusCursor !== revisionReadState?.pendingStatusCursor)
         await finishRevisionReads(true);
       const checkpoint = reconciliation.ledger.changesCheckpoint;
@@ -1034,7 +1076,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           );
           checkpointAdvanced = true;
         } catch (error) {
-          if (retainedWalk) throw error;
+          if (checkpointMustSucceed) throw error;
           await reportError(error, context);
         }
       } else if (!pendingCommit && previous && options.persistence.changesCheckpointStore.clear) {
@@ -1043,17 +1085,17 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           const cleared = await withPageContext(previous.checkpoint, () =>
             options.persistence.changesCheckpointStore.clear!(key, previous.checkpoint, lease)
           );
-          if (retainedWalk && !cleared)
+          if (checkpointMustSucceed && !cleared)
             throw consumerError(
               'CHANGES_CHECKPOINT_CONFLICT',
               'reporting changes checkpoint was concurrently advanced'
             );
         } catch (error) {
-          if (retainedWalk) throw error;
+          if (checkpointMustSucceed) throw error;
           await reportError(error, context);
         }
       }
-      if (retainedWalk) await finishRevisionReads();
+      if (checkpointMustSucceed) await finishRevisionReads();
       const completed: ReliableReportingConsumerRunResultV1 = {
         ...context,
         state: 'reconciled',
