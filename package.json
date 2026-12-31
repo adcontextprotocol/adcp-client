@@ -909,7 +909,7 @@
     "structured-headers": "2.0.3",
     "tldts": "^7.0.0",
     "undici": "^6.28.0",
-    "ws": "^8.23.0",
+    "ws": "^8.23.2",
     "yaml": "^2.9.0"
   },
   "peerDependencies": {
@@ -982,7 +982,7 @@
     "launch-editor": "^2.14.2",
     "markdown-it": "^14.3.3",
     "cross-spawn": "^7.1.0",
-    "ws": "^8.23.0"
+    "ws": "^8.23.2"
   },
   "adcp_version": "3.3.0",
   "sideEffects": [
