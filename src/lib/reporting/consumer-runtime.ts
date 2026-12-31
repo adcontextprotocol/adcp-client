@@ -540,6 +540,7 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
       runId?: string;
       retryOwner: 'scheduler' | 'notification' | 'lease';
       savedLedgerPage?: boolean;
+      oversizedWalkReported?: boolean;
     }
   >();
   let activeSlots = 0;
@@ -885,6 +886,13 @@ export function createReliableReportingConsumerV1<TCredential = unknown>(
           revisionReadStateStore.maxStateBytes !== undefined &&
           Buffer.byteLength(JSON.stringify(state), 'utf8') > revisionReadStateStore.maxStateBytes
         ) {
+          if (!run?.oversizedWalkReported) {
+            if (run) run.oversizedWalkReported = true;
+            await reportError(
+              consumerError('LEDGER_WALK_CHECKPOINT_SKIPPED', 'reporting ledger walk checkpoint exceeds storage limit'),
+              context
+            );
+          }
           return false;
         }
         await persistRevisionReadState(state);
