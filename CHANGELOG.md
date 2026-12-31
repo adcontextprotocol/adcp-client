@@ -1,5 +1,20 @@
 # Changelog
 
+## 17.8.2
+
+### Patch Changes
+
+- d8ed432: Allow reporting consumers to complete large ledger walks when a later revision-read checkpoint exceeds the PostgreSQL state limit. The last stored page remains available for a retry, and notification acknowledgement still follows successful reconciliation.
+
+## 17.8.1
+
+### Patch Changes
+
+- 7c78798: docs: list releases, not patches, in the `supported_versions` examples. Four examples used values such as `'3.1.18'`, which AdCP's schema doesn't allow. A server that copied them failed `get_adcp_capabilities` in development and tests, and sent buyers an invalid list in production.
+- f2b2030: Keep `sales-social` and the `media_buy` protocol in `get_adcp_capabilities` for a social seller that limits `get_products` to an older release with `toolVersions`. A social seller takes audiences, creatives and events, and its specialism needs no product discovery. Before, buyers on newer releases were told that the seller had neither, although it still served its creative, audience, event or catalog tools. A social seller's other sales specialisms still need a buying tool in the release.
+- 3034572: Keep a seller's `sales-*` specialisms in `get_adcp_capabilities` for a release where `get_products` isn't available but `list_products` or `request_proposals` is. Before, a seller that offered both sets of tasks and limited `get_products` to an older release with `toolVersions`, for example to 3.1, reported no sales specialisms to buyers on newer releases.
+- c1f8885: Do not fail a storyboard with `no_executed_steps` when every required step is out of scope, including steps skipped because an explicit `requires_tool` gate was unmet. Missing tasks without an unmet gate still count as coverage gaps.
+
 ## 17.8.0
 
 ### Minor Changes
