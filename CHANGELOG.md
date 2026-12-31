@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.8.2
+
+### Patch Changes
+
+- d8ed432: Allow reporting consumers to complete large ledger walks when a later revision-read checkpoint exceeds the PostgreSQL state limit. The last stored page remains available for a retry, and notification acknowledgement still follows successful reconciliation.
+
 ## 17.8.1
 
 ### Patch Changes
