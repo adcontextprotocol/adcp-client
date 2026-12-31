@@ -41,6 +41,8 @@ import {
   isAlwaysBlocked as sharedIsAlwaysBlocked,
   isPrivateIp as sharedIsPrivateIp,
 } from '../../net';
+import { isPlainObject } from './account-fixtures';
+import { embeddedJson } from './sandbox-account-guard';
 import { MCP_SESSION_PROBE_TASK } from './types';
 import { PROBE_TASK_ALLOWLIST_SUMMARY } from './test-kit';
 import type { HttpProbeResult } from './types';
@@ -245,6 +247,10 @@ interface RawJsonRpcPostResult {
   httpResult: HttpProbeResult;
   parsed?: JsonRpcEnvelope;
   parseError?: boolean;
+  /** The body as received. */
+  text?: string;
+  /** The server answered with more than the probe reads. */
+  tooLarge?: boolean;
 }
 
 async function postRawMcpJsonRpc(options: {
@@ -300,14 +306,15 @@ async function postRawMcpJsonRpc(options: {
     try {
       const parsed = parseMcpJsonRpcResponse(text, httpResult.headers['content-type'], responseId);
       httpResult.body = parsed;
-      return { httpResult, parsed };
+      return { httpResult, parsed, text };
     } catch {
       httpResult.body = text;
-      return { httpResult, parseError: true };
+      return { httpResult, parseError: true, text };
     }
   } catch (err) {
     httpResult.error = err instanceof Error ? err.message : String(err);
-    return { httpResult };
+    const tooLarge = err instanceof SsrfRefusedError && err.code === 'body_exceeds_limit';
+    return { httpResult, ...(tooLarge && { tooLarge }) };
   }
 }
 
@@ -349,6 +356,60 @@ function parseMcpJsonRpcResponse(text: string, contentType: string | undefined, 
     return parsed;
   }
   return JSON.parse(text) as JsonRpcEnvelope;
+}
+
+/** The data of each server-sent event. An event can spread it over several lines. */
+function eventData(text: string): string[] {
+  return text
+    .split(/(?:\r\n|\r|\n){2,}/)
+    .map(event =>
+      event
+        .split(/\r\n|\r|\n/)
+        .filter(line => line.startsWith('data:'))
+        .map(line => line.slice('data:'.length).replace(/^ /, ''))
+        .join('\n')
+    )
+    .filter(data => data.trim() !== '');
+}
+
+/**
+ * Every tool result in a reply, including those that JSON-RPC doesn't allow
+ * where they are: beside an error, in a batch, or without an envelope. A server
+ * that replies like that has still run the tool.
+ */
+function toolResultsIn(text: string, httpResult: HttpProbeResult): { toolResults?: object[]; unreadable?: true } {
+  const { status, headers } = httpResult;
+  const isStream = headers['content-type']?.toLowerCase().includes('text/event-stream') === true;
+  const toolResults: object[] = [];
+  let unreadable = false;
+  const read = (message: unknown): void => {
+    if (Array.isArray(message)) return message.forEach(read);
+    if (typeof message === 'string') return void toolResults.push({ content: [{ type: 'text', text: message }] });
+    if (!isPlainObject(message)) return;
+    const { jsonrpc, id: _id, method, result, error, ...bare } = message;
+    if (isPlainObject(result))
+      toolResults.push({ content: [], ...result, isError: status >= 400 || result.isError === true });
+    else if (typeof result === 'string') read(result);
+    else if (result != null) toolResults.push({ content: [], result });
+    else if (error != null) toolResults.push({ content: [], error, isError: true });
+    // Progress, or a request from the server.
+    else if (method === undefined && jsonrpc === undefined)
+      toolResults.push({ content: [], ...bare, isError: status >= 400 });
+  };
+  for (const body of isStream ? eventData(text) : [text.replace(/^\ufeff/, '')]) {
+    try {
+      read(JSON.parse(body));
+    } catch {
+      // A server can print a warning before its JSON.
+      const embedded = embeddedJson(body);
+      if (embedded !== undefined) read(embedded);
+      else unreadable ||= /^\s*[[{"]|"(?:jsonrpc|result|content|structuredContent)"\s*:/.test(body);
+    }
+  }
+  // The response itself is missing from a stream that has only progress, or from JSON that is only `null`.
+  if (toolResults.length === 0) unreadable ||= isStream ? eventData(text).length > 0 : /^\s*(?:[[{"]|null)/.test(text);
+  if (unreadable && status >= 200 && status < 300) return { unreadable };
+  return toolResults.length > 0 ? { toolResults } : {};
 }
 
 function taskResultFromRpc(httpResult: HttpProbeResult, rpc: JsonRpcEnvelope): TaskResult {
@@ -432,9 +493,9 @@ export async function rawMcpProbe(options: {
 }): Promise<{
   httpResult: HttpProbeResult;
   taskResult?: TaskResult;
-  /** The tool result as sent. `taskResult.data` keeps only one of its two copies of the payload. */
-  toolResult?: object;
-  /** The tool ran, but its reply is cut off or otherwise not valid JSON. */
+  /** Every tool result in the reply, as sent. `taskResult.data` keeps only one copy of one payload. */
+  toolResults?: object[];
+  /** The tool ran, but its reply is cut off, too long, or otherwise has no result anyone can read. */
   unreadable?: true;
 }> {
   const { agentUrl, toolName, args, headers = {}, allowPrivateIp = false, fetchFn } = options;
@@ -526,19 +587,13 @@ export async function rawMcpProbe(options: {
     protocolVersion: negotiatedProtocolVersion,
     responseId: requestId,
   });
-  const { httpResult, parsed } = posted;
-  if (httpResult.error) return { httpResult, taskResult: taskResultFromPostFailure(posted) };
-  if (!parsed) {
-    const text = typeof httpResult.body === 'string' ? httpResult.body.trimStart() : '';
-    // A page of HTML is not a result.
-    const unreadable = httpResult.status < 400 && !text.startsWith('<') && /\{\s*"/.test(text);
-    return {
-      httpResult,
-      taskResult: taskResultFromPostFailure(posted),
-      ...(unreadable && { unreadable }),
-    };
-  }
-  return { httpResult, taskResult: taskResultFromRpc(httpResult, parsed), toolResult: parsed.result };
+  const { httpResult, parsed, text, tooLarge } = posted;
+  return {
+    httpResult,
+    taskResult: parsed ? taskResultFromRpc(httpResult, parsed) : taskResultFromPostFailure(posted),
+    ...(text !== undefined && toolResultsIn(text, httpResult)),
+    ...(tooLarge && { unreadable: true }),
+  };
 }
 
 // ---------------------------------------------------------------------------

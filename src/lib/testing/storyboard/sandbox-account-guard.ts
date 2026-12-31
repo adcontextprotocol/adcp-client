@@ -343,6 +343,8 @@ interface InspectedPayload {
   outer?: true;
   /** JSON found inside other text, which can be an example. */
   quoted?: true;
+  /** Not where the client takes the step's result from: metadata, history or text around the result. */
+  aside?: true;
 }
 
 /**
@@ -385,8 +387,9 @@ function taskState(state: unknown): unknown {
     .replaceAll('_', '-');
 }
 
-/** Every AdCP payload in an MCP or A2A response, whichever envelope carries it. */
+/** Every AdCP payload in an MCP or A2A response, or a list of them, whichever envelope carries it. */
 function inspectedPayloads(response: unknown): InspectedPayload[] {
+  if (Array.isArray(response)) return response.flatMap(inspectedPayloads);
   if (!isPlainObject(response)) return [];
   const found: Record<string, unknown>[] = [];
   const beside: Record<string, unknown>[] = [];
@@ -404,40 +407,51 @@ function inspectedPayloads(response: unknown): InspectedPayload[] {
     // The client doesn't take this as the payload, but it can still name an account.
     add(read.quoted, quoted);
     if (to === found) unreadable ||= read.unreadable === true;
-    else unreadableHistory ||= read.unreadable === true && isSerialized(text);
+    else unreadableHistory ||= read.unreadable === true && isBrokenResult(text);
   };
-  /** A message to the buyer. What it quotes is no result, and an unfinished task has none to quote. */
+  /** A message to the buyer. While the task is unfinished it can quote an example or a cut-off text. */
   const addMessage = (text: string, open: boolean): void => {
     const read = readText(text);
     add(read.payload);
-    if (open) return;
-    add(read.quoted, quoted);
-    unreadable ||= read.unreadable === true && isSerialized(text);
+    add(open ? [read.quoted].flat().filter(holdsResult) : read.quoted, quoted);
+    if (!open) unreadable ||= read.unreadable === true && isBrokenResult(text);
   };
   /** Cut-off JSON where the payload should be can name any account. */
   const requireReadable = (): void => {
     if (unreadable && !callFailed && found.length === 0) throw new Error('the response is not valid JSON');
   };
   const besidePayloads = (): InspectedPayload[] => [
-    ...beside.map(body => ({ body, failed: callFailed || isFailedPayload(body), outer: true as const })),
+    ...beside.map(body => ({
+      body,
+      failed: callFailed || isFailedPayload(body),
+      outer: true as const,
+      aside: true as const,
+    })),
     ...quoted.map(body => ({
       body,
       failed: callFailed || isFailedPayload(body),
       outer: true as const,
       quoted: true as const,
+      aside: true as const,
     })),
   ];
-  if (isPlainObject(response.structuredContent) || Array.isArray(response.content)) {
+  const { content, structuredContent, _meta: meta, isError, ...rest } = response;
+  if (content !== undefined || structuredContent !== undefined) {
     // The client goes by `isError` alone, so an `error` beside a result doesn't make the call a failure.
-    callFailed = response.isError === true;
-    add(response.structuredContent);
-    add(response._meta, beside);
-    for (const item of (Array.isArray(response.content) ? response.content : []).filter(isPlainObject)) {
+    callFailed = isError === true;
+    if (typeof structuredContent === 'string') addText(structuredContent);
+    else add(structuredContent);
+    add(meta, beside);
+    for (const item of [content].flat()) {
+      if (typeof item === 'string') addText(item);
+      if (!isPlainObject(item)) continue;
       add(item._meta, beside);
       const text = isPlainObject(item.resource) ? item.resource.text : item.text;
       if (typeof text === 'string') addText(text);
     }
     requireReadable();
+    // The client passes any other field on, and takes the payload from there when it is nowhere else.
+    if (!isEmpty(rest)) add(rest, found.length === 0 ? found : beside);
     return [...found.map(body => ({ body, failed: callFailed || isFailedPayload(body) })), ...besidePayloads()];
   }
   callFailed = Boolean(response.error) && !hasTerminalTaskWithDataArtifact(response);
@@ -461,10 +475,12 @@ function inspectedPayloads(response: unknown): InspectedPayload[] {
     parts(holder.artifact);
     if (isPlainObject(holder.status)) {
       const state = taskState(holder.status.state);
-      const unfinished = OPEN_TASK_STATUSES.has(state) || NO_TASK_STATE.has(state);
+      const unfinished = OPEN_TASK_STATUSES.has(state);
       callFailed ||= FAILED_TASK_STATUSES.has(state);
-      open ||= unfinished;
-      parts(holder.status.message, found, unfinished ? text => addMessage(text, true) : undefined);
+      const stateless = NO_TASK_STATE.has(state);
+      open ||= unfinished || stateless;
+      const readMessage = unfinished || stateless ? (text: string) => addMessage(text, unfinished) : undefined;
+      parts(holder.status.message, found, readMessage);
     }
     if (Array.isArray(holder.artifacts)) holder.artifacts.forEach(artifact => parts(artifact));
     if (Array.isArray(holder.history)) {
@@ -506,6 +522,14 @@ const ENVELOPE_FIELDS: ReadonlySet<string> = new Set([
   'timestamp',
 ]);
 
+/** Whether JSON in a message is a result, rather than an account or an error it refers to. */
+const holdsResult = (body: unknown): boolean =>
+  isPlainObject(body) &&
+  Object.keys(body).some(key => !ENVELOPE_FIELDS.has(key) && !/^(?:accounts?|account_ids?|sandbox)$/.test(key));
+
+/** Whether text with broken JSON in it was a result. That has several fields. An example like `{"format": ...}` has one. */
+const isBrokenResult = (text: string): boolean => isSerialized(text) || /["']\s*:[^]*["']\s*:/.test(text);
+
 /** A task in one of these states can still succeed. Its `errors` are advisory. */
 const OPEN_TASK_STATUSES: ReadonlySet<unknown> = new Set(['submitted', 'working', 'input-required', 'auth-required']);
 const FAILED_TASK_STATUSES: ReadonlySet<unknown> = new Set(['failed', 'rejected', 'canceled']);
@@ -538,12 +562,19 @@ function taskResults(result: unknown, status?: unknown, callFailed = false): Ins
   const bodies = (value: unknown) => [value].flat().filter(isPlainObject);
   return [
     ...bodies(read.payload).map(body => ({ body, failed: failed || isFailedPayload(body) })),
-    ...bodies(isMessage ? undefined : read.quoted).map(body => ({
-      body,
-      failed: failed || isFailedPayload(body),
-      outer: true as const,
-      quoted: true as const,
-    })),
+    // A whole MCP result, whose payload can be in its text alone.
+    ...bodies(read.payload)
+      .filter(({ content }) => Array.isArray(content))
+      .flatMap(({ content, isError }) => inspectedPayloads({ content, isError: failed || isError === true })),
+    ...bodies(read.quoted)
+      .filter(body => !isMessage || holdsResult(body))
+      .map(body => ({
+        body,
+        failed: failed || isFailedPayload(body),
+        outer: true as const,
+        quoted: true as const,
+        aside: true as const,
+      })),
   ];
 }
 
@@ -647,6 +678,11 @@ export function identifiesAccount(account: Record<string, unknown>, isOwn: (text
   return !identifyingText(account).every(isOwn);
 }
 
+/** `account` in a capabilities response says what the seller supports. It is not anybody's account. */
+const isCapabilityBlock = (account: Record<string, unknown>): boolean =>
+  ['supported_billing', 'require_operator_auth', 'authorization_endpoint'].some(field => field in account) &&
+  !Object.keys(account).some(field => IDENTIFYING_FIELDS.includes(field) || NAMING_FIELD.test(field));
+
 /** What an example in an error message puts where an account ID belongs. */
 const PLACEHOLDER_ID =
   /^(?:account_?id|example|id|integer|null|number|string|undefined|uuid|value|xxx+|\.{2,}|\u2026|<[^>]*>)$/i;
@@ -693,7 +729,7 @@ const RPC_REFUSED: ReadonlySet<unknown> = new Set([-32600, -32601, -32602]);
  * doesn't fit the tool's `outputSchema`. Only the text tells the two apart.
  */
 const RESULT_REJECTED =
-  /^JSON-RPC response ID mismatch for method|has an output schema but did not return|does not match the tool's output schema|Failed to validate structured content/;
+  /^JSON-RPC response ID mismatch for method|has an output schema but did not return|does not match the tool's output schema|Failed to validate structured content|^Response body .*response size cap|Unexpected content type: |^Invalid response: missing payload/;
 
 const UNEXPECTED_SHAPE = /^Cannot read propert(?!.*'jsonrpc')|^Cannot use 'in' operator|\.map is not a function$/;
 
@@ -733,6 +769,8 @@ class AccountKnowledge {
   readonly text = new Map<string, Set<string>>();
   /** Accounts a request named, or a provisioning row returned. Reportable, reduced unless confirmed. */
   readonly involved = new Set<string>();
+  /** Subscribers a request set up on accounts whose IDs the seller hasn't returned yet, by brand and operator. */
+  readonly opening = new Map<string, ReadonlySet<unknown>>();
   /** Ordinary words quoted as account IDs. They are only hidden where text presents them as one. */
   readonly quotedWords = new Set<string>();
   readonly agentHosts = new Set<string>();
@@ -745,6 +783,7 @@ class AccountKnowledge {
     for (const [id, reason] of other.foreign) this.foreign.set(id, reason);
     for (const [id, text] of other.text) this.text.set(id, new Set([...text, ...(this.text.get(id) ?? [])]));
     for (const id of other.involved) this.involved.add(id);
+    for (const [parties, subscribers] of other.opening) this.opening.set(parties, subscribers);
     for (const host of other.agentHosts) this.agentHosts.add(host);
     this.stop ??= other.stop;
   }
@@ -964,6 +1003,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   /** Whether an account reference without an ID can be shown: it is ours, and nothing in it could be somebody else's. */
   isOwnReference(account: Record<string, unknown>): boolean {
+    if (isCapabilityBlock(account)) return true;
     if (isPlainObject(account.brand) && this.isAuthored(account.brand.domain)) return true;
     const known = Object.entries(account).every(
       ([field, value]) => REFERENCE_FIELDS.has(field) || stringLeaves(value).every(text => this.isAuthored(text))
@@ -976,6 +1016,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   /** Whether an account without an ID is one the storyboard describes. */
   isOwnAccount(account: Record<string, unknown>): boolean {
+    if (isCapabilityBlock(account)) return true;
     if (isPlainObject(account.brand) && this.isAuthored(account.brand.domain)) return true;
     return !identifiesAccount(account, text => this.isAuthored(text));
   }
@@ -1113,6 +1154,7 @@ export class SandboxAccountGuard implements ToolCallGuard {
       throw new SandboxAccountBlockedError(detail, blocked.expected);
     }
     for (const id of this.namedAccounts(call.toolName, args, release)) this.reportable.add(id);
+    if (call.toolName === 'sync_accounts' && args.dry_run !== true) this.noteOpening(provisioningEntries(args));
     return args;
   }
 
@@ -1139,7 +1181,11 @@ export class SandboxAccountGuard implements ToolCallGuard {
     const done = this.checked(call, () => {
       const payloads = inspectedPayloads(response);
       this.inspectByTool(call.toolName, call.args, releaseOf(call), payloads);
-      if (!upstream && payloads.some(holdsError)) this.otherAccountInError ||= this.namesOther(response);
+      // The step reads its values from the result, not from an old error in the history or in a message.
+      const results = payloads.filter(({ aside }) => !aside);
+      if (!upstream && (results.length > 0 ? results : payloads).some(holdsError)) {
+        this.otherAccountInError ||= this.namesOther(response);
+      }
     });
     // Also when that failed: the runner's error can quote a response it could not read.
     if (!upstream) this.checked(call, () => this.noteForEvidence(response));
@@ -1205,8 +1251,9 @@ export class SandboxAccountGuard implements ToolCallGuard {
   private checkChallenge(challenge: Record<string, unknown>): void {
     const id = accountIdOf(challenge.account_id);
     if (id === undefined || this.confirmed.has(id) || this.pending.has(id) || this.known.involved.has(id)) return;
-    // It can also be for an account that a `sync_accounts` task is still opening.
-    if ([...this.tasks.values()].some(({ toolName }) => toolName === 'sync_accounts')) return;
+    // The seller can send it before it returns the ID of the account, or refuse the account afterwards.
+    const isOpening = [...this.known.opening.values()].some(ids => ids.has(challenge.subscriber_id));
+    if (isOpening && !this.known.revoked.has(id)) return;
     this.halt(
       'response_account',
       'webhook',
@@ -1214,8 +1261,19 @@ export class SandboxAccountGuard implements ToolCallGuard {
     );
   }
 
+  private noteOpening(entries: readonly Record<string, unknown>[]): void {
+    for (const entry of entries) {
+      const configs = [entry.notification_configs].flat().filter(isPlainObject);
+      if (configs.length === 0) continue;
+      const parties = partiesOf(entry) ?? '';
+      const subscribers = configs.map(config => config.subscriber_id).filter(id => typeof id === 'string');
+      this.known.opening.set(parties, new Set([...(this.known.opening.get(parties) ?? []), ...subscribers]));
+    }
+  }
+
   private noteTaskEvent(event: Record<string, unknown>): void {
-    const inner = isPlainObject(event.payload) && event.payload.$case !== undefined ? event.payload.value : undefined;
+    const { payload } = event;
+    const inner = isPlainObject(payload) && payload.$case !== undefined ? payload.value : payload;
     const wrapped = [event.task, event.statusUpdate, event.artifactUpdate, event.message, inner].filter(isPlainObject);
     // A2A 1.0 wraps each kind of event in a field of its own.
     wrapped.forEach(item => this.noteTaskEvent(item));
@@ -1406,6 +1464,10 @@ export class SandboxAccountGuard implements ToolCallGuard {
         answers
       );
       this.reportUnknownOutcome(unanswered, 'the response leaves out an account the request provisions');
+    }
+    for (const [parties, entries] of groupBy(provisions, entry => partiesOf(entry) ?? '')) {
+      const opened = rows.filter(({ row }) => rowAccountId(row) !== undefined && answers(row, entries[0]!));
+      if (opened.length >= entries.length) this.known.opening.delete(parties);
     }
     // Once every entry has its own row, any other row is an account the request didn't ask about.
     const allAnswered = requested.every(entry => rows.some(({ row }) => answers(row, entry)));

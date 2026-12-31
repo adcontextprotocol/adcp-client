@@ -10093,7 +10093,7 @@ async function executeStepUnclassified(
         if (guard && probe.unreadable) {
           guard.failed(probeCall, new SyntaxError('the tool result is not valid JSON'));
         } else if (guard && probe.taskResult) {
-          guard.after(probeCall, { content: [], ...probe.toolResult, isError: !probe.taskResult.success });
+          guard.after(probeCall, probe.toolResults ?? { content: [], isError: !probe.taskResult.success });
         } else if (guard) {
           guard.failed(probeCall, new Error(probe.httpResult.error ?? 'the probe got no result'));
         }

@@ -400,7 +400,13 @@ function handleRequest(req: IncomingMessage, res: ServerResponse, state: Handler
     if (size > MAX_BODY_BYTES) {
       if (!tooLarge) state.noteDropped();
       tooLarge = true;
-      req.destroy();
+      if (refusal === undefined) {
+        req.destroy();
+      } else {
+        // The rest is read but not kept. A reset could stop the answer from arriving.
+        res.statusCode = refusal;
+        res.end();
+      }
       return;
     }
     chunks.push(chunk);

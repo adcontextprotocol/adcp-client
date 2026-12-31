@@ -820,7 +820,11 @@ describe('webhooks the receiver turns down or cannot read', () => {
 
   test('a challenge for an account that is still being opened does not stop the run', () => {
     const guard = guardWith();
-    guard.after(syncCall, { structuredContent: { status: 'submitted', task_id: 't1' } });
+    const [entry] = syncCall.args.accounts;
+    const accounts = [{ ...entry, notification_configs: [{ subscriber_id: 'sub1' }] }];
+    const subscribing = call('sync_accounts', { accounts });
+    guard.before(subscribing);
+    guard.after(subscribing, { structuredContent: { status: 'submitted', task_id: 't1' } });
     guard.noteWebhooks([{ id: 'w1', body: challenge('n1') }]);
     expectStop(guard.stopped);
   });
