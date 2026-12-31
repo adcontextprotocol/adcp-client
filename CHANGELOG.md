@@ -1,5 +1,11 @@
 # Changelog
 
+## 17.8.3
+
+### Patch Changes
+
+- 6fec01b: Preserve delivery results with advisory warnings when an AdCP 3.2 or later seller omits the deprecated top-level currency in get_media_buy_delivery.
+
 ## 17.8.2
 
 ### Patch Changes
