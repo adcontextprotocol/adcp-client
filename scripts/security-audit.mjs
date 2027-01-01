@@ -15,7 +15,7 @@
 
 import { spawnSync } from 'node:child_process';
 
-// node-tar, accepted 2026-12-02, topped up 2026-12-03. Sixteen high advisories
+// node-tar, accepted 2026-12-02, extended through 2026-12-08. Sixteen high advisories
 // landed against node-tar on 2026-12-01/02; every one of them is fixed only in
 // tar 8.x.
 //
@@ -26,9 +26,18 @@ import { spawnSync } from 'node:child_process';
 // no reachable patch short of tar 8. Same justification and same revisit
 // condition as the rest.
 //
-// 2026-12-04: backported unchanged to the 16.x maintenance line (main #3841 and
-// #3845). The justification below holds there as-is: 16.x has the same Node
-// floor, the same dev-only `tar` dependency and the same single call site.
+// 2026-12-05: GHSA-9239-v992-p74f (denial of service via unbounded memory
+// allocation bypassing maxDecompressionRatio) was published, also `tar
+// <8.0.0`, bringing the list to nineteen. Same justification and same revisit
+// condition as the rest.
+//
+// 2026-12-08: GHSA-5qxq-cgm8-6j7r and GHSA-343g-5v7x-x325 also affect
+// `tar <8.0.0`, bringing the list to twenty-one. They retain the same dev-only
+// exposure and Node 20 revisit condition as the rest.
+//
+// 2026-12-31: backported unchanged to the 16.x maintenance line, which has the
+// same Node floor, the same dev-only `tar` dependency and the same single call
+// site.
 //
 // Why the exposure is acceptable:
 //   `tar` is a devDependency only. It is absent from the production and
@@ -62,12 +71,15 @@ const TAR_DEV_ONLY =
   'tar is a devDependency only (absent from `npm audit --omit=dev` and from the published package), ' +
   'reached solely by scripts/sync-schemas.ts to unpack a bundle it downloads itself. Fixed only in ' +
   'tar 8.x, which requires Node >=22 while this package still supports ^20.19.0. Accepted 2026-12-02, ' +
-  'extended 2026-12-03; remove and bump tar to ^8.0.2 when Node 20 support is dropped.';
+  'extended 2026-12-08; remove and bump tar to ^8.0.2 when Node 20 support is dropped.';
 
 const ACCEPTED_ADVISORIES = new Map([
   ['GHSA-25mm-r35j-6hgm', { package: 'tar', reason: TAR_DEV_ONLY }],
+  ['GHSA-9239-v992-p74f', { package: 'tar', reason: TAR_DEV_ONLY }],
+  ['GHSA-343g-5v7x-x325', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-3wwj-8j6r-q339', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-4pf9-5fpx-xmr6', { package: 'tar', reason: TAR_DEV_ONLY }],
+  ['GHSA-5qxq-cgm8-6j7r', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-6wwr-g865-f46r', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-72fp-85cc-g945', { package: 'tar', reason: TAR_DEV_ONLY }],
   ['GHSA-7c32-79xj-j3jp', { package: 'tar', reason: TAR_DEV_ONLY }],
