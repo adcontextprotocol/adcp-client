@@ -721,7 +721,7 @@ const TERMINAL_A2A_STATES: ReadonlySet<string> = new Set(['completed', 'failed',
  * unwrapper defers to the canonical envelope when a non-conformant seller
  * surfaces both a top-level transport error and the AdCP artifact.
  */
-function hasTerminalTaskWithDataArtifact(response: unknown): boolean {
+export function hasTerminalTaskWithDataArtifact(response: unknown): boolean {
   if (!response || typeof response !== 'object') return false;
   const result = (response as { result?: unknown }).result;
   if (!result || typeof result !== 'object') return false;

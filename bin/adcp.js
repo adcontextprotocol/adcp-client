@@ -4134,6 +4134,7 @@ async function handleLocalAgentStoryboardRun(modulePath, args, opts) {
 
   const { runAgainstLocalAgent } = await import('../dist/lib/testing/index.js');
   const { setAgentTesterLogger } = await import('../dist/lib/testing/client.js');
+  const { runnerNoticeKey } = await import('../dist/lib/testing/storyboard/runner.js');
   const { resolveOptions } = parseComplianceSelection(args);
   if (!debug && !jsonOutput) {
     setAgentTesterLogger({ info: () => {}, error: () => {}, warn: () => {}, debug: () => {} });
@@ -4233,19 +4234,20 @@ async function handleLocalAgentStoryboardRun(modulePath, args, opts) {
     `\n${overallIcon} ${result.passed_count} passed, ${result.failed_count} failed, ${result.skipped_count} skipped across ${result.results.length} storyboard(s)${hintTail}`
   );
   printStrictSummary(aggregateStrictSummaries(result.results.map(r => r.strict_validation_summary)));
-  // Aggregate notices across all storyboards in the run, deduped by `code`
+  // Aggregate notices across all storyboards in the run, deduped by code, capability and subject
   // (matches ComplianceResult.notices semantics). Storyboard_ids on each
   // notice carry which storyboards triggered it, so the rollup stays clean.
   const aggregatedNotices = new Map();
   for (const sb of result.results || []) {
     for (const n of sb.notices || []) {
-      const existing = aggregatedNotices.get(n.code);
+      const key = runnerNoticeKey(n);
+      const existing = aggregatedNotices.get(key);
       if (existing) {
         for (const sid of n.storyboard_ids || []) {
           if (!existing.storyboard_ids.includes(sid)) existing.storyboard_ids.push(sid);
         }
       } else {
-        aggregatedNotices.set(n.code, { ...n, storyboard_ids: [...(n.storyboard_ids || [])] });
+        aggregatedNotices.set(key, { ...n, storyboard_ids: [...(n.storyboard_ids || [])] });
       }
     }
   }
@@ -4283,7 +4285,8 @@ function printFixtureResolution(records, coverageGaps) {
     const scope = record.product_handle ? `${record.product_handle}/` : '';
     if (record.status === 'resolved') {
       const ids = record.seller_ids || {};
-      const sellerId = ids.pricing_option_id || ids.product_id || ids.capability_id || ids.format_id?.id || '?';
+      const sellerId =
+        ids.pricing_option_id || ids.product_id || ids.capability_id || ids.format_id?.id || ids.account_id || '?';
       console.log(`  ✅ ${record.fixture_type} ${scope}${record.handle} → ${sellerId} (${record.strategy})`);
     } else if (record.status === 'unsatisfied') {
       continue;

@@ -98,14 +98,21 @@ export class SsrfRefusedError extends Error {
   readonly url: string;
   readonly hostname?: string;
   readonly address?: string;
+  /** The HTTP status, when the response had started. */
+  readonly status?: number;
 
-  constructor(code: SsrfRefusedCode, message: string, meta: { url: string; hostname?: string; address?: string }) {
+  constructor(
+    code: SsrfRefusedCode,
+    message: string,
+    meta: { url: string; hostname?: string; address?: string; status?: number }
+  ) {
     super(message);
     this.name = 'SsrfRefusedError';
     this.code = code;
     this.url = meta.url;
     this.hostname = meta.hostname;
     this.address = meta.address;
+    this.status = meta.status;
   }
 }
 
@@ -395,6 +402,7 @@ export async function ssrfSafeFetch(url: string, options: SsrfFetchOptions = {})
           url,
           hostname: parsed.hostname,
           ...(pinned && { address: pinned.address }),
+          status: res.status,
         });
       }
       chunks.push(value);

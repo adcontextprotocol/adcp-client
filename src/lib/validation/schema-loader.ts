@@ -394,7 +394,7 @@ interface LoaderState {
   validators: Map<string, ValidateFunction>;
   /** The root's parsed documents, shared with its schema-ref validators (see {@link documentStore}). */
   documents: DocumentStore;
-  entityPaths: Map<string, SchemaEntityPath[]>;
+  entityPaths: Map<string, RequestSchemaPositions>;
   schemaIdFiles?: Map<string, string>;
   root: string;
   coreLoaded: boolean;
@@ -4248,16 +4248,46 @@ export function getRequestSchemaEntityPaths(
   toolName: string,
   version: string = ADCP_VERSION
 ): readonly SchemaEntityPath[] {
+  return readRequestSchemaPositions(toolName, version)?.entities ?? [];
+}
+
+/**
+ * Return every request position whose schema is an AdCP account reference
+ * (`core/account-ref.json` or `core/canonical-account-ref.json`).
+ *
+ * `undefined` means the version has no readable request schema for the tool.
+ * That is different from an empty list, which means the tool's schema accepts
+ * no account reference; the sandbox account guard blocks both, with different
+ * reasons.
+ */
+export function getRequestSchemaAccountPaths(
+  toolName: string,
+  version: string = ADCP_VERSION
+): readonly (readonly string[])[] | undefined {
+  return readRequestSchemaPositions(toolName, version)?.accountRefs;
+}
+
+const ACCOUNT_REF_SCHEMAS: ReadonlySet<string> = new Set(['core/account-ref.json', 'core/canonical-account-ref.json']);
+/** Bundled schemas inline those files, and keep only their titles. */
+const ACCOUNT_REF_TITLES: ReadonlySet<unknown> = new Set(['Account Reference', 'Canonical Account Reference']);
+
+interface RequestSchemaPositions {
+  entities: readonly SchemaEntityPath[];
+  accountRefs: readonly (readonly string[])[];
+}
+
+function readRequestSchemaPositions(toolName: string, version: string): RequestSchemaPositions | undefined {
   try {
     const s = ensureInit(version);
     const cacheKey = `${toolName}::request`;
     const cached = s.entityPaths.get(cacheKey);
     if (cached) return cached;
     const file = s.fileIndex.get(cacheKey);
-    if (!file) return [];
+    if (!file) return undefined;
 
     const root = readStoredDocument(s.documents, file) as Record<string, unknown>;
     const found = new Map<string, SchemaEntityPath>();
+    const accountRefs = new Map<string, string[]>();
     const stack = new Set<string>();
 
     const resolvePointer = (document: unknown, fragment: string): unknown => {
@@ -4338,9 +4368,19 @@ export function getRequestSchemaEntityPaths(
         found.set(`${entityPath.path.join('.')}\0${entityPath.xEntity}`, entityPath);
       }
 
+      if (propertyPath.length > 0 && ACCOUNT_REF_TITLES.has(obj.title)) {
+        accountRefs.set(JSON.stringify(propertyPath), [...propertyPath]);
+      }
+
       if (typeof obj.$ref === 'string') {
         const target = resolveRef(obj.$ref, currentFile, currentDocument);
         if (target && target.node !== undefined) {
+          if (
+            propertyPath.length > 0 &&
+            ACCOUNT_REF_SCHEMAS.has(path.relative(s.root, target.file).split(path.sep).join('/'))
+          ) {
+            accountRefs.set(JSON.stringify(propertyPath), [...propertyPath]);
+          }
           const guard = `${target.key}\0${propertyPath.join('.')}`;
           if (!stack.has(guard)) {
             stack.add(guard);
@@ -4373,14 +4413,17 @@ export function getRequestSchemaEntityPaths(
     };
 
     walk(root, [], file, root, 0);
-    const result = [...found.values()].sort((a, b) => {
-      const byPath = a.path.join('.').localeCompare(b.path.join('.'));
-      return byPath || a.xEntity.localeCompare(b.xEntity);
-    });
+    const result: RequestSchemaPositions = {
+      entities: [...found.values()].sort((a, b) => {
+        const byPath = a.path.join('.').localeCompare(b.path.join('.'));
+        return byPath || a.xEntity.localeCompare(b.xEntity);
+      }),
+      accountRefs: [...accountRefs.values()],
+    };
     s.entityPaths.set(cacheKey, result);
     return result;
   } catch {
-    return [];
+    return undefined;
   }
 }
 

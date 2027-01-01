@@ -115,6 +115,10 @@ export interface Storyboard {
    *     all-page steps; unavailable on older runners that ignore this metadata.
    *   - `field_excludes_runner` — intrinsic full-response negative membership support;
    *     older runners skip before seeding instead of ignoring an unknown check.
+   *   - `fixture_account_resolution_runner` — intrinsic support for
+   *     `account_resolution`. It also turns on the sandbox account guard: no
+   *     request leaves the runner unless every account it names is a confirmed
+   *     sandbox account. Unmet when the run disables sandbox accounts.
    *   - `test_kit_format_catalog_runner` — intrinsic support for explicitly
    *     selecting offline legacy declarations from `test_kit.creative_formats`.
    *   - `real_wire` — always available. Tag scenarios that observe
@@ -335,6 +339,15 @@ export interface Storyboard {
    * Omitted handles retain the compatibility strategy `["seed"]`.
    */
   fixture_resolution?: StoryboardFixtureResolution;
+  /**
+   * How the runner may obtain each account in `fixtures.accounts`: `seed` it,
+   * `discover` a sandbox account the seller already has, or `construct` one
+   * with a sandbox `sync_accounts` call. A root key of its own because older
+   * runners reject an unknown `fixture_resolution` type but ignore an unknown
+   * root key and report the `fixture_account_resolution_runner` requirement as
+   * unmet. Omitted handles keep `["seed"]`. Spec: DR-0041.
+   */
+  account_resolution?: AccountFixtureResolutionDeclaration[];
   /** Opt-in runner preparation; does not add an agent protocol capability. */
   creative_build_probe?: CreativeBuildProbeSpec;
   /**
@@ -464,7 +477,7 @@ export interface StoryboardFixtures {
 }
 
 /** Ordered setup strategies supported by the first AdCP 3.2 runner slice. */
-export type FixtureResolutionStrategy = 'seed' | 'discover';
+export type FixtureResolutionStrategy = 'seed' | 'discover' | 'construct';
 
 /** Operators supported by the closed AdCP 3.2 fixture predicate DSL. */
 export type FixtureMatchOperator =
@@ -550,6 +563,17 @@ export type FixtureContextOutput =
    */
   | { key: string; snapshot: 'selected_entity'; path?: never; witness?: never };
 
+/** One `account_resolution` entry. The handle names an account in `fixtures.accounts`. */
+export interface AccountFixtureResolutionDeclaration {
+  handle: string;
+  /** Ordered strategy ladder. */
+  strategies: FixtureResolutionStrategy[];
+  /** Predicates over a `list_accounts` record. Required with `discover`; must require `/sandbox` true. */
+  match?: FixtureMatchClause[];
+  /** Default false: one seller account cannot satisfy two handles. */
+  allow_reuse?: boolean;
+}
+
 export interface FixtureResolutionDeclaration {
   /** Authored run-scoped fixture handle. */
   handle: string;
@@ -594,7 +618,7 @@ export type FixtureResolutionEvidence = FixtureResolutionAttempt;
 
 /** Machine-readable record emitted exactly once for every fixture handle. */
 export interface FixtureResolutionRecord {
-  fixture_type: 'product' | 'pricing_option' | 'creative_format';
+  fixture_type: 'account' | 'product' | 'pricing_option' | 'creative_format';
   handle: string;
   product_handle?: string;
   requirements: FixtureMatchClause[];
@@ -602,11 +626,16 @@ export interface FixtureResolutionRecord {
   status: FixtureResolutionStatus;
   strategy?: FixtureResolutionStrategy;
   seller_ids?: {
+    account_id?: string;
     product_id?: string;
     pricing_option_id?: string;
     capability_id?: string;
     format_id?: Record<string, unknown>;
   };
+  /** Account results only: the fields of the seller's record that qualify it. */
+  matched_candidate?: { account_id: string; sandbox: true; status: 'active' };
+  /** Account results only: accounts the seller returned that this run may not report, counted by reason. */
+  excluded_accounts?: Record<string, number>;
   /** SDK diagnostic: the resolution failed because the runner exhausted its observation budget, not a seller verdict. */
   unavailable_reason?: 'runner_budget_exhausted';
 }
@@ -2762,6 +2791,7 @@ export type RequirementName =
   | 'controller'
   | 'collect_product_pages_runner'
   | 'field_excludes_runner'
+  | 'fixture_account_resolution_runner'
   | 'test_kit_format_catalog_runner'
   | 'seeded_state'
   | 'real_wire'
@@ -2784,6 +2814,7 @@ export const KNOWN_REQUIREMENTS: ReadonlySet<RequirementName> = new Set([
   'controller',
   'collect_product_pages_runner',
   'field_excludes_runner',
+  'fixture_account_resolution_runner',
   'test_kit_format_catalog_runner',
   'seeded_state',
   'real_wire',
@@ -2849,7 +2880,13 @@ export type NoticeCode =
    * unauthenticated, so those steps were skipped as `needs_credentials`
    * instead of failing.
    */
-  | 'needs_credentials';
+  | 'needs_credentials'
+  /**
+   * A sandbox `sync_accounts` request may have opened a production account:
+   * the seller's result did not confirm a sandbox account, or no result
+   * arrived. `subject` names the account, so each one gets its own notice.
+   */
+  | 'production_account_may_have_been_opened';
 
 /**
  * Severity of a runner notice. Deliberately separate from `ObservationSeverity`
@@ -2873,8 +2910,9 @@ export type NoticeSeverity = 'info' | 'deprecation' | 'future_required';
  * like "DEPRECATION" or "FUTURE-REQUIRED" without parsing prose strings.
  *
  * `ComplianceResult.notices` aggregates these across all storyboard runs,
- * deduplicated by `code`, or by (`code`, `capability_pointer`) when a pointer
- * is present. This preserves one schema-invalid notice per response location.
+ * deduplicated by `code` plus `capability_pointer` and `subject` when present.
+ * This preserves one schema-invalid notice per response location, and one
+ * notice per account a request may have opened.
  *
  * Spec: adcp-client#1704.
  */
@@ -2904,6 +2942,12 @@ export interface RunnerNotice {
    */
   capability_pointer?: string;
   /**
+   * What the notice is about when one run can emit the same `code` for several
+   * things, such as the account a request may have opened. Part of the dedupe
+   * key when present.
+   */
+  subject?: string;
+  /**
    * Click-through URL for adopters to read the underlying spec section,
    * migration guide, or AdCP issue. Optional; consumers that surface
    * notices in dashboards or CI output use this to deep-link the
@@ -2915,7 +2959,7 @@ export interface RunnerNotice {
    * this is always a single-element array (the storyboard the notice came
    * from). On `ComplianceResult.notices` (the deduplicated cross-storyboard
    * rollup) this aggregates every storyboard that emitted the same dedupe key
-   * (`code`, or `code` + `capability_pointer` when present), so auditors can
+   * (`code`, plus `capability_pointer` and `subject` when present), so auditors can
    * see "how widespread" a signal is without re-walking the per-storyboard
    * arrays. Order is stable across runs (storyboard execution order).
    */

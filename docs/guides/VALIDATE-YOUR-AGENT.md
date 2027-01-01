@@ -366,6 +366,40 @@ provide an explicit `context.account` for its seeds; unresolved or ambiguous sco
 fails setup rather than seeding a different default account. This is account
 scoping, not a sandbox reset: fixtures for the same account may still coexist.
 
+### Storyboards that find or open their own sandbox account
+
+A storyboard that declares `requires: [fixture_account_resolution_runner]` no longer needs
+`seed_account`. Its `account_resolution` block lists how the runner may get each account:
+
+| Strategy | What the runner does | What your agent needs |
+|---|---|---|
+| `seed` | Calls `comply_test_controller` with `seed_account` | The controller |
+| `discover` | Calls `list_accounts` with `sandbox: true` | `list_accounts`, and `account.sandbox: true` in `get_adcp_capabilities` |
+| `construct` | Calls `sync_accounts` with `sandbox: true`, then confirms the account with `list_accounts` if you have it | `sync_accounts`, and `account.sandbox: true` in `get_adcp_capabilities` |
+
+Return `sandbox: true` on every sandbox account in `list_accounts` and `sync_accounts` responses. The
+runner never uses an account without it. If no strategy works, the storyboard is `fixture_unsatisfied`.
+
+The runner replaces the authored account with `{ account_id }` in later requests, so your agent must
+accept the `account_id` values it returned.
+
+These storyboards run under a **sandbox account guard**, because without a controller nothing on the
+seller side checks that a test request targets a sandbox account:
+
+- The runner blocks a request that names an unconfirmed account, or names none where the task accepts
+  one. The only exceptions are capability discovery and catalog reads or previews that use no stored data.
+- If a response or a task webhook shows that your agent used another account, the step fails with
+  `sandbox_account_guard` and the runner sends nothing more for that storyboard. The same applies to
+  later runs and single steps that reuse the same prepared fixtures.
+- `disable_sandbox`, `sandbox: false` and routed `agents` runs report `requirement_unmet` without
+  contacting the seller.
+- Results leave out other accounts. `accounts_omitted` counts them by reason.
+- A `production_account_may_have_been_opened` notice means `sync_accounts` did not confirm that the new
+  account is a sandbox account. Check the account it names.
+
+The guard relies on what your agent reports. It cannot detect an agent that marks a production account
+as a sandbox account, or that uses a different account and does not say so.
+
 ### `comply_test_controller` responses are graded now
 
 Earlier SDK packages did not ship `compliance/comply-test-controller-{request,response}.json`, so
