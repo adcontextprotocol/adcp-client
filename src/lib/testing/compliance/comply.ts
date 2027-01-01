@@ -112,6 +112,7 @@ const TRACK_ORDER: ComplianceTrack[] = [
   'audiences',
   'error_handling',
   'brand',
+  'security',
   'security_transport',
 ];
 

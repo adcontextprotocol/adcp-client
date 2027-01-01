@@ -29,6 +29,7 @@ export type ComplianceTrack =
   | 'audiences' // CRM audience sync
   | 'error_handling' // Error response structure and transport compliance
   | 'brand' // Brand identity, rights licensing, creative approval
+  | 'security' // Authentication baseline and controller access
   | 'security_transport'; // OAuth/signing transport security
 
 /**
