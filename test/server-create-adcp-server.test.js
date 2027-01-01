@@ -603,6 +603,55 @@ describe('createAdcpServer', () => {
     });
   });
 
+  describe('a seller that limits get_products to an older release', () => {
+    const specialisms = ['sales-non-guaranteed', 'sales-guaranteed'];
+    const seller = (mediaBuy, toolVersions = {}) =>
+      createAdcpServer({
+        name: 'Seller of both task sets',
+        version: '1.0.0',
+        adcpVersion: '3.3.7',
+        capabilities: { supported_versions: ['3.0', '3.1', '3.2', '3.3'], specialisms },
+        toolVersions: { get_products: { max: '3.1' }, ...toolVersions },
+        mediaBuy: {
+          getProducts: async () => ({ products: [], cache_scope: 'public' }),
+          getMediaBuys: async () => ({ media_buys: [] }),
+          ...mediaBuy,
+        },
+      });
+    const specialismsAt = async (server, adcp_version) => {
+      const capabilities = await callTool(server, 'get_adcp_capabilities', { adcp_version });
+      assert.ok(capabilities.supported_protocols.includes('media_buy'));
+      return capabilities.specialisms;
+    };
+    const listProducts = async () => ({ outcome: 'listed', products: [], feed_version: 'feed-1' });
+    const requestProposals = async () => ({ outcome: 'rejected', reason: 'fixture' });
+
+    for (const [name, handlers] of [
+      ['list_products', { listProducts }],
+      ['request_proposals', { requestProposals }],
+    ]) {
+      it(`keeps its sales specialisms in newer releases when it serves ${name}`, async () => {
+        const server = seller(handlers);
+        for (const release of ['3.1', '3.2', '3.3']) {
+          assert.deepStrictEqual(await specialismsAt(server, release), specialisms, release);
+        }
+      });
+    }
+
+    it('loses them in newer releases when it serves no other way to find products', async () => {
+      const server = seller({});
+      assert.deepStrictEqual(await specialismsAt(server, '3.1'), specialisms);
+      assert.deepStrictEqual(await specialismsAt(server, '3.3'), []);
+    });
+
+    it('loses them in a release that serves neither get_products nor its replacement', async () => {
+      const server = seller({ listProducts }, { get_products: { min: '3.1', max: '3.1' } });
+      assert.deepStrictEqual(await specialismsAt(server, '3.0'), []);
+      assert.deepStrictEqual(await specialismsAt(server, '3.1'), specialisms);
+      assert.deepStrictEqual(await specialismsAt(server, '3.3'), specialisms);
+    });
+  });
+
   describe('a seller that limits get_products to 3.x', () => {
     const specialisms = ['sales-non-guaranteed', 'sales-guaranteed'];
     const seller = (mediaBuy, toolVersions = {}) =>

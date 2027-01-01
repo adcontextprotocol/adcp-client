@@ -20,7 +20,7 @@ const RESULT_PATH = '/result';
 const TERMINAL_RESULT_STATUSES: ReadonlySet<unknown> = new Set(['completed', 'failed']);
 
 export interface ParseMCPWebhookPayloadOptions {
-  /** Trusted release negotiated with the sender. Defaults to the SDK pin; never read from the body. */
+  /** Trusted release negotiated with the sender. Defaults to `DEFAULT_ADCP_VERSION`; never read from the body. */
   adcpVersion?: string;
 }
 
