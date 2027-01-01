@@ -37,8 +37,6 @@ const discovered = steps => storyboard({ strategies: ['discover'], steps });
 const run = (seller, doc, extra) => runStoryboard(ENDPOINT, doc, { ...seller.options, ...extra });
 const reply = (body, type = 'application/json', status = 200) =>
   new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': type } });
-const expectStop = (stopped, expected) =>
-  expected === undefined ? assert.equal(stopped, undefined) : assert.match(stopped ?? 'no stop', expected);
 
 const call = (toolName, args) => ({ agentUrl: ENDPOINT, toolName, args, adcpVersion: '3.3.0' });
 /** A guard that has confirmed `sb_1`. */
@@ -62,10 +60,6 @@ const own = {
   confirmed_at: '2026-10-19T00:00:00Z',
   packages: [],
 };
-const other = { ...own, media_buy_id: 'mb_other_77', account: { ...LIVE, status: 'active' } };
-const OTHER = JSON.stringify(other);
-const fenced = text => `Order placed:\n\`\`\`json\n${text}\n\`\`\``;
-const cutOff = OTHER.slice(0, -9);
 
 const buy = extra => ({
   id: 'buy',
