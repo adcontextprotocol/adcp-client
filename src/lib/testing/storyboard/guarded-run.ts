@@ -132,9 +132,6 @@ export function restoreAuthoredAccount(
 
 /** A runner task that would reach the seller outside the guarded tool-call path. */
 export function unguardedProbe(step: StoryboardStep, options: StoryboardRunOptions): string | undefined {
-  if (step.validations?.some(validation => validation.check === 'property_list_reference')) {
-    return 'property_list_reference';
-  }
   // A test kit can resolve `$test_kit.auth.probe_task` to a runner probe.
   const task = resolveTaskName(step, options) ?? step.task;
   if (!isRunnerOwnedTask(task)) return undefined;

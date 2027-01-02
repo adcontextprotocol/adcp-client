@@ -135,6 +135,32 @@ function mayOmitAccount(toolName: string, args: Record<string, unknown>): boolea
   return toolName === 'preview_creative' && isInlinePreview(args);
 }
 
+const UNOWNED_LIST = 'the run did not create the list in a confirmed sandbox account';
+/** The only fields a property-list reference check sends, by task. None can point at another account. */
+const REFERENCE_CHECK_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  get_property_list: ['list_id', 'resolve', 'pagination'],
+  update_property_list: ['list_id', 'name', 'idempotency_key'],
+};
+
+/**
+ * A reference check must work without an account. What stands in for one: its
+ * credential was issued for a list the run created in a sandbox account, and it
+ * names only such lists.
+ */
+function checkReferenceRequest(
+  toolName: string,
+  args: Record<string, unknown>,
+  created: ReadonlySet<string>
+): Blocked | undefined {
+  const fields = Object.hasOwn(REFERENCE_CHECK_FIELDS, toolName) ? REFERENCE_CHECK_FIELDS[toolName]! : [];
+  const extra = Object.keys(args).find(key => !fields.includes(key));
+  if (extra !== undefined) {
+    return { reason: `a property-list reference check may not send ${toolName} with ${extra}`, expected: MISSING };
+  }
+  if (typeof args.list_id === 'string' && created.has(args.list_id)) return undefined;
+  return { reason: UNOWNED_LIST, expected: args.list_id };
+}
+
 function asksToLeaveSandbox(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(asksToLeaveSandbox);
   if (!isPlainObject(value)) return false;
@@ -829,6 +855,8 @@ class AccountKnowledge {
   /** Ordinary words quoted as account IDs. They are only hidden where text presents them as one. */
   readonly quotedWords = new Set<string>();
   readonly agentHosts = new Set<string>();
+  /** Property lists the run created. Every request that creates one names a confirmed account. */
+  readonly createdLists = new Set<string>();
   stop: string | undefined;
 
   absorb(other: AccountKnowledge): void {
@@ -840,6 +868,7 @@ class AccountKnowledge {
     for (const id of other.involved) this.involved.add(id);
     for (const [parties, subscribers] of other.opening) this.opening.set(parties, subscribers);
     for (const host of other.agentHosts) this.agentHosts.add(host);
+    for (const id of other.createdLists) this.createdLists.add(id);
     this.stop ??= other.stop;
   }
 }
@@ -933,6 +962,20 @@ export class SandboxAccountGuard implements ToolCallGuard {
 
   pendingAccountIds(): string[] {
     return [...this.pending];
+  }
+
+  /** Why a property-list reference check may not contact the agent at all, even to open its session. */
+  blockReferenceCheck(listIds: readonly string[]): string | undefined {
+    if (this.known.stop) return this.known.stop;
+    const expected = listIds.find(id => !this.known.createdLists.has(id));
+    if (expected === undefined) return undefined;
+    this.incidents.push({
+      kind: 'blocked',
+      toolName: 'get_property_list',
+      detail: `property_list_reference was not sent: ${UNOWNED_LIST}`,
+      expected,
+    });
+    return UNOWNED_LIST;
   }
 
   takeIncidents(): SandboxGuardIncident[] {
@@ -1215,6 +1258,8 @@ export class SandboxAccountGuard implements ToolCallGuard {
     let blocked: Blocked | undefined;
     if (this.known.stop) {
       blocked = { reason: this.known.stop, expected: MISSING };
+    } else if (call.issuedListCredential) {
+      blocked = checkReferenceRequest(call.toolName, args, this.known.createdLists);
     } else {
       if (TASK_POLL_TOOLS.has(call.toolName)) args = this.addPolledAccount(call, release);
       blocked = checkRequest(call.toolName, args, release, this.policy());
@@ -1431,6 +1476,12 @@ export class SandboxAccountGuard implements ToolCallGuard {
       this.noteSyncedAccounts(args, payloads);
     } else {
       this.checkResponse(toolName, args, release, payloads);
+      if (toolName === 'create_property_list' && !this.known.stop) {
+        for (const { body, failed, outer } of payloads) {
+          const id = isPlainObject(body.list) ? body.list.list_id : undefined;
+          if (!failed && !outer && typeof id === 'string') this.known.createdLists.add(id);
+        }
+      }
     }
   }
 
