@@ -1,5 +1,12 @@
 # Changelog
 
+## 16.7.5
+
+### Patch Changes
+
+- f3c0fa5: Require `ws` 8.23.4 or later, which fixes four denial-of-service problems in how it reads WebSocket frames.
+- c4c8549: Include security baseline and controller access checks in the `security` track of `comply()` reports, separately from transport security.
+
 ## 16.7.4
 
 ### Patch Changes
