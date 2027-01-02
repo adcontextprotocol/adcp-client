@@ -1,3 +1,4 @@
+import type { McpListedTool } from '../protocols/mcp-tools-list';
 import { createHash } from 'node:crypto';
 import { ConfigurationError } from '../errors';
 import { canonicalize as canonicalizeJson } from '../utils/jcs';
@@ -30,6 +31,8 @@ export interface AgentDiscoveryEntry {
   toolSchemas?: Record<string, Record<string, unknown>>;
   /** Complete listed input schemas, including local reference targets; absent in older entries. Backends must allow space for both these documents and their property maps. */
   toolInputSchemas?: Record<string, Record<string, unknown>>;
+  /** Complete legacy MCP listing for this endpoint, including task support and output schemas. */
+  mcpToolCatalog?: { endpoint: string; tools: McpListedTool[] };
   /** Epoch milliseconds when this evidence was observed. */
   observedAt: number;
   /** Epoch milliseconds after which the entry must not be used. Enforced by the SDK on read. */

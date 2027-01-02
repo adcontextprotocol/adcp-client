@@ -23,7 +23,13 @@ import { withPageResponseSizeLimit, withResponseSizeLimit } from './responseSize
 import { withTransportDiagnostics, type TransportActivityHandler } from './transportDiagnostics';
 import { isAbortOrTimeoutError, resolveClientRequestTimeoutMs } from './abort';
 import { tryCallModernMCPTool } from './mcp-modern';
-import { forEachMcpToolsPage, listMcpToolCatalog } from './mcp-tools-list';
+import {
+  forEachMcpToolsPage,
+  hasListedMcpTools,
+  listMcpToolCatalog,
+  restoreMcpToolCatalog,
+  type McpListedTool,
+} from './mcp-tools-list';
 
 /** Response shape returned by MCPClient.callTool(). */
 type CallToolResponse = {
@@ -59,13 +65,7 @@ interface MCPTaskProtocolOptions {
   };
 }
 
-/**
- * Track which MCP clients have their whole tool catalog cached.
- * The SDK's isToolTask() needs tool metadata from listTools() to determine
- * per-tool taskSupport. Without this, callToolStream silently degrades to
- * a synchronous tools/call (no task creation).
- */
-const toolsListedClients = new WeakSet<MCPClient>();
+type ReadMcpToolCatalog = () => Promise<McpListedTool[] | undefined>;
 
 /**
  * Ensure tool metadata is cached in the SDK so isToolTask() works. Reads
@@ -78,19 +78,21 @@ async function ensureToolsListed(
   client: MCPClient,
   toolName: string,
   signal?: AbortSignal,
-  requestTimeoutMs?: number
+  requestTimeoutMs?: number,
+  readCatalog?: ReadMcpToolCatalog
 ): Promise<void> {
-  if (toolsListedClients.has(client)) return;
+  if (hasListedMcpTools(client)) return;
+  if (readCatalog) {
+    const tools = await readCatalog();
+    if (tools && restoreMcpToolCatalog(client, tools, toolName)) return;
+  }
   const options = {
     ...(signal && { signal }),
     ...(requestTimeoutMs !== undefined && { timeout: requestTimeoutMs }),
   };
   const pageAllowance = <T>(fetch: () => Promise<T>) => withPageResponseSizeLimit(undefined, fetch);
   const { metadataCached } = await listMcpToolCatalog(client, undefined, options, pageAllowance);
-  if (metadataCached) {
-    toolsListedClients.add(client);
-    return;
-  }
+  if (metadataCached) return;
   // The SDK could not take the whole catalog. Re-read up to the page holding
   // this tool so its metadata is the page cached, and list again next call.
   await forEachMcpToolsPage(
@@ -211,6 +213,7 @@ export async function callMCPToolWithTasks(
   customHeaders?: Record<string, string>,
   options?: MCPConnectionPolicy & {
     workingTimeout?: number;
+    readMcpToolCatalog?: ReadMcpToolCatalog;
     signingContext?: AgentSigningContext;
     signal?: AbortSignal;
     requestTimeoutMs?: number;
@@ -233,6 +236,7 @@ export async function callMCPToolWithTasksInContext(
   customHeaders?: Record<string, string>,
   options?: MCPConnectionPolicy & {
     workingTimeout?: number;
+    readMcpToolCatalog?: ReadMcpToolCatalog;
     signingContext?: AgentSigningContext;
     signal?: AbortSignal;
     requestTimeoutMs?: number;
@@ -308,7 +312,8 @@ export async function callMCPToolWithTasksInContext(
               debugLogs,
               workingTimeout,
               options?.signal,
-              options?.requestTimeoutMs
+              options?.requestTimeoutMs,
+              options?.readMcpToolCatalog
             ),
           options?.fetchFn,
           {
@@ -337,7 +342,12 @@ export async function callMCPToolWithClient(
   toolName: string,
   args: Record<string, unknown>,
   debugLogs: DebugLogEntry[] = [],
-  options?: { workingTimeout?: number; signal?: AbortSignal; requestTimeoutMs?: number }
+  options?: {
+    workingTimeout?: number;
+    signal?: AbortSignal;
+    requestTimeoutMs?: number;
+    readMcpToolCatalog?: ReadMcpToolCatalog;
+  }
 ): Promise<unknown> {
   debugLogs.push({
     type: 'info',
@@ -351,7 +361,8 @@ export async function callMCPToolWithClient(
     debugLogs,
     options?.workingTimeout ?? 120_000,
     options?.signal,
-    options?.requestTimeoutMs
+    options?.requestTimeoutMs,
+    options?.readMcpToolCatalog
   );
 }
 
@@ -367,7 +378,8 @@ async function callToolOnClient(
   debugLogs: DebugLogEntry[],
   workingTimeout: number,
   signal?: AbortSignal,
-  requestTimeoutMs?: number
+  requestTimeoutMs?: number,
+  readCatalog?: ReadMcpToolCatalog
 ): Promise<unknown> {
   const resolvedRequestTimeoutMs = resolveClientRequestTimeoutMs(requestTimeoutMs);
   const requestOptions = {
@@ -399,7 +411,7 @@ async function callToolOnClient(
   // Ensure tool metadata is cached so the SDK's isToolTask() works correctly.
   // Without this, callToolStream silently skips task creation for tools that
   // declare taskSupport: 'optional' | 'required'.
-  await ensureToolsListed(client, toolName, signal, resolvedRequestTimeoutMs);
+  await ensureToolsListed(client, toolName, signal, resolvedRequestTimeoutMs, readCatalog);
 
   debugLogs.push({
     type: 'info',
