@@ -6005,9 +6005,9 @@ async function dispatchHitl<TResult>(
       // sync arm. Without this strip, ctx_metadata + implementation_config
       // ride to the buyer via the HITL completion path even though the
       // sync path is clean — surfaced by security review on PR #1562.
-      sanitizeTaskResultForWire(result, taskRef);
+      const wireResult = sanitizeTaskResultForWire(result as TResult, taskRef);
       try {
-        const outcome = await taskRegistry.complete(taskId, registryScope, result as TResult);
+        const outcome = await taskRegistry.complete(taskId, registryScope, wireResult);
         if (outcome?.outcome === 'not_found_in_scope') {
           throw new Error('Scoped task registry completion matched no task');
         }
@@ -6023,7 +6023,7 @@ async function dispatchHitl<TResult>(
       }
       fireTransition('completed');
       await emitTaskWebhook(opts, {
-        task: { task_id: taskId, status: 'completed', result },
+        task: { task_id: taskId, status: 'completed', result: wireResult },
       });
       return;
     }

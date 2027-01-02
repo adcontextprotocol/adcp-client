@@ -54,6 +54,7 @@ import {
   retainsNonResponseAccountMember,
   type AccountRequestResultFields,
 } from '../account-response-identity';
+import { toResponseGovernanceAgent } from '../governance-agent-response';
 import { projectToDeclaredMembers } from '../../adapters/version/schema-projection';
 import { exceedsJsonDepth } from '../../utils/json-depth';
 import type { CursorPage } from './pagination';
@@ -1225,6 +1226,7 @@ export function toWireAccount<TCtxMeta>(account: Account<TCtxMeta>): WireAccount
     }
     wire.governance_agents = [projectGovernanceAgent(account.governance_agents[0]!)];
   }
+  copyGovernanceAgent(account, wire);
   if (account.reporting_bucket !== undefined) wire.reporting_bucket = account.reporting_bucket;
   if (account.reporting_delivery_configs !== undefined) {
     (
@@ -1413,6 +1415,7 @@ export function toWireSyncGovernanceRow(row: WireSyncGovernanceRow): WireSyncGov
     // authentication.credentials (write-only) by only naming `url`.
     wire.governance_agents = row.governance_agents.map(a => ({ url: a.url }));
   }
+  copyGovernanceAgent(row, wire);
   if (row.errors !== undefined) wire.errors = row.errors;
   return wire;
 }
@@ -1448,6 +1451,16 @@ type WireGovernanceAgent = NonNullable<WireAccount['governance_agents']>[number]
  */
 function projectGovernanceAgent(agent: WireGovernanceAgent): WireGovernanceAgent {
   return { url: agent.url };
+}
+
+/**
+ * Carry the AdCP 4.0 `governance_agent` object over as its `url`, the form the
+ * 3.x array items above already have. The generated types predate the object.
+ */
+function copyGovernanceAgent(source: object, wire: object): void {
+  const agent = (source as { governance_agent?: unknown }).governance_agent;
+  if (agent == null) return;
+  (wire as { governance_agent?: unknown }).governance_agent = toResponseGovernanceAgent(agent);
 }
 
 // ---------------------------------------------------------------------------

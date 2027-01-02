@@ -24,6 +24,7 @@ import { randomUUID } from 'node:crypto';
 import type { AdcpStructuredError, TaskHandoffProgress } from '../async-outcome';
 import { stripCtxMetadata, stripImplementationConfig } from '../../ctx-metadata';
 import { sanitizeStructuredAdcpError } from '../../errors';
+import { withResponseGovernanceAgents } from '../../governance-agent-response';
 import { assertPlatformIdsAgree, toolHasPlatformIdRows } from '../../../utils/platform-id';
 
 /**
@@ -622,6 +623,7 @@ export function sanitizeTaskResultForWire<T>(result: T, taskRef?: ScopedTaskRef)
     stripImplementationConfig(record);
     sanitizeEmbeddedStructuredErrors(result);
     if (taskRef) stripIssuedTaskRef(result, taskRef);
+    return withResponseGovernanceAgents(result);
   }
   return result;
 }
