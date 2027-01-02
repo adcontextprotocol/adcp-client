@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
+import { SaxesParser } from 'saxes';
 import { canonicalizeAgentUrl } from '../../discovery/resolve-agent-properties';
-import { getSchemaValidatorByRef } from '../../validation/schema-loader';
+import { getSchemaDocumentByRef, getSchemaValidatorByRef } from '../../validation/schema-loader';
 import type { StoryboardContext } from './types';
 
 export const BUILD_ASSETS_FROM_FORMAT_DIRECTIVE = '$build_assets_from_format';
@@ -298,6 +299,9 @@ function requiredSlots(format: JsonObject, inferFromId = true): RequiredSlotsRes
     if (assetType === undefined) {
       return { ok: false, constraint: `required ${container}[${index}].asset_type must be a string` };
     }
+    if (assetType === 'vast' && slotValue.requirements !== undefined && !isObject(slotValue.requirements)) {
+      return { ok: false, constraint: `required ${container}[${index}].requirements must be an object` };
+    }
     const requirements = isObject(slotValue.requirements) ? slotValue.requirements : {};
     const dimensions = slotDimensions(slotValue, fallback);
     required.push({ id, assetType, requirements, ...dimensions });
@@ -545,18 +549,96 @@ function buildUrl(slot: RequiredSlot, assets: JsonObject): AssetBuildResult {
   return { ok: true, asset: { asset_type: 'url', url } };
 }
 
-function buildAsset(slot: RequiredSlot, testKit: unknown): AssetBuildResult {
+// Only dispatch self-contained linear fixtures. A missing or malformed test
+// document is a runner coverage gap, not a seller rejection.
+function hasInlineMedia(content: string, version: string): boolean {
+  const parser = new SaxesParser({ xmlns: true });
+  const path: string[] = [];
+  let matchingRoot = false;
+  let media = false;
+  let inVideoFile = false;
+  parser.on('doctype', () => {
+    throw new Error('VAST fixtures cannot include a document type');
+  });
+  parser.on('opentag', tag => {
+    if (path.length === 0) matchingRoot = tag.local === 'VAST' && tag.attributes.version?.value === version;
+    path.push(tag.local);
+    if (path.length === 8 && path.join('/') === 'VAST/Ad/InLine/Creatives/Creative/Linear/MediaFiles/MediaFile') {
+      inVideoFile = tag.attributes.type?.value.toLowerCase().startsWith('video/') === true;
+    }
+  });
+  parser.on('closetag', () => {
+    if (path.length === 8) inVideoFile = false;
+    path.pop();
+  });
+  const inspect = (text: string) => {
+    if (inVideoFile && path.length === 8 && text.trim()) media = true;
+  };
+  parser.on('text', inspect);
+  parser.on('cdata', inspect);
+  try {
+    parser.write(content).close();
+    return matchingRoot && media;
+  } catch {
+    return false;
+  }
+}
+
+function buildVast(slot: RequiredSlot, assets: JsonObject, format: JsonObject, kind?: unknown): AssetBuildResult {
+  if ([kind, format.format_kind].some(value => value !== undefined && value !== 'video_vast')) {
+    return { ok: false, constraint: 'inline video fixtures require video_vast' };
+  }
+  const versions = ['vast_version', 'vast_versions'];
+  const formatFields = ['slots', 'assets', 'assets_required', 'format_id', 'name', 'format_kind', ...versions];
+  const unsupported =
+    Object.keys(slot.requirements).find(key => !versions.includes(key)) ??
+    Object.keys(format).find(key => !formatFields.includes(key));
+  if (unsupported) return { ok: false, constraint: `cannot verify VAST requirement "${unsupported}"` };
+
+  const validRequirements = getSchemaValidatorByRef('core/requirements/vast-asset-requirements.json');
+  const validVersion = getSchemaValidatorByRef('enums/vast-version.json');
+  if (!validRequirements || !validVersion) throw new Error('Missing bundled VAST schemas');
+  const constraints = [slot.requirements, format];
+  if (!constraints.every(value => validRequirements(value))) {
+    return { ok: false, constraint: 'requires valid VAST version constraints' };
+  }
+
+  for (const candidate of Array.isArray(assets.vast) ? assets.vast : []) {
+    if (!isObject(candidate)) continue;
+    const { vast_version, content } = candidate;
+    if (typeof vast_version !== 'string' || !validVersion(vast_version) || typeof content !== 'string') continue;
+    if (candidate.asset_type !== undefined && candidate.asset_type !== 'vast') continue;
+    if (candidate.delivery_type !== undefined && candidate.delivery_type !== 'inline') continue;
+    const accepted = constraints.every(
+      value =>
+        (value.vast_version === undefined || value.vast_version === vast_version) &&
+        (!Array.isArray(value.vast_versions) || value.vast_versions.includes(vast_version))
+    );
+    if (accepted && hasInlineMedia(content, vast_version)) {
+      return { ok: true, asset: { asset_type: 'vast', delivery_type: 'inline', vast_version, content } };
+    }
+  }
+  return { ok: false, constraint: 'requires a compatible inline linear VAST document in assets.vast' };
+}
+
+function buildAsset(slot: RequiredSlot, testKit: unknown, format: JsonObject, kind?: unknown): AssetBuildResult {
   if (!isObject(testKit) || !isObject(testKit.assets)) {
     return { ok: false, constraint: 'selected test kit does not declare asset fixtures' };
   }
   const assets = testKit.assets;
+  if (slot.assetType === 'vast') return buildVast(slot, assets, format, kind);
   if (slot.assetType === 'image') return buildImage(slot, assets);
   if (slot.assetType === 'url') return buildUrl(slot, assets);
   if (slot.assetType === 'text') return buildText(slot, assets);
   return { ok: false, constraint: `asset type "${slot.assetType}" is not supported by the selected test kit` };
 }
 
-function buildAssets(value: unknown, context: StoryboardContext, testKit: unknown): AssetsBuildResult {
+function buildAssets(
+  value: unknown,
+  context: StoryboardContext,
+  testKit: unknown,
+  formatKind?: unknown
+): AssetsBuildResult {
   const offlineCatalog = isObject(value) && Object.hasOwn(value, 'catalog');
   if (offlineCatalog && isObject(value)) {
     const resolved = resolveTestKitFormat(value, testKit);
@@ -574,6 +656,18 @@ function buildAssets(value: unknown, context: StoryboardContext, testKit: unknow
       };
     }
   }
+  // Canonical params can omit slots. Never reinterpret a legacy FormatId,
+  // an explicit (even empty) declaration or a different kind as video.
+  if (
+    formatKind === 'video_vast' &&
+    isObject(value) &&
+    !Object.keys(value).some(key => ['slots', 'assets', 'assets_required', 'id', 'format_id'].includes(key))
+  ) {
+    const properties = getSchemaDocumentByRef('formats/canonical/video_vast.json')?.schema.properties;
+    if (isObject(properties) && isObject(properties.slots) && Array.isArray(properties.slots.default)) {
+      value = { ...value, slots: properties.slots.default };
+    }
+  }
   const resolved = resolveFormat(value, context);
   if (!resolved.ok) {
     return { ok: false, failure: { reason: resolved.reason, constraint: resolved.constraint } };
@@ -585,7 +679,7 @@ function buildAssets(value: unknown, context: StoryboardContext, testKit: unknow
 
   const built: JsonObject = {};
   for (const slot of required.slots) {
-    const result = buildAsset(slot, testKit);
+    const result = buildAsset(slot, testKit, resolved.format, formatKind);
     if (!result.ok) {
       return {
         ok: false,
@@ -611,7 +705,8 @@ function expandWithDiagnostics(
   value: unknown,
   context: StoryboardContext,
   testKit: unknown,
-  path: string
+  path: string,
+  formatKind?: unknown
 ): CreativeAssetExpansionResult {
   if (Array.isArray(value)) {
     const expanded = Array.from(value as unknown[]);
@@ -625,7 +720,7 @@ function expandWithDiagnostics(
   if (!isObject(value)) return { ok: true, value };
 
   if (Object.prototype.hasOwnProperty.call(value, BUILD_ASSETS_FROM_FORMAT_DIRECTIVE)) {
-    const built = buildAssets(value[BUILD_ASSETS_FROM_FORMAT_DIRECTIVE], context, testKit);
+    const built = buildAssets(value[BUILD_ASSETS_FROM_FORMAT_DIRECTIVE], context, testKit, formatKind);
     if (!built.ok) {
       return {
         ok: false,
@@ -641,7 +736,13 @@ function expandWithDiagnostics(
     );
     for (const [key, item] of Object.entries(value)) {
       if (key === BUILD_ASSETS_FROM_FORMAT_DIRECTIVE) continue;
-      const result = expandWithDiagnostics(item, context, testKit, `${path}.${key}`);
+      const result = expandWithDiagnostics(
+        item,
+        context,
+        testKit,
+        `${path}.${key}`,
+        key === 'assets' ? value.format_kind : undefined
+      );
       siblings[key] = result.value;
       if (!result.ok) return { ...result, value: { ...siblings, ...built.assets } };
     }
@@ -650,7 +751,13 @@ function expandWithDiagnostics(
 
   const expanded: JsonObject = { ...value };
   for (const [key, item] of Object.entries(value)) {
-    const result = expandWithDiagnostics(item, context, testKit, `${path}.${key}`);
+    const result = expandWithDiagnostics(
+      item,
+      context,
+      testKit,
+      `${path}.${key}`,
+      key === 'assets' ? value.format_kind : undefined
+    );
     expanded[key] = result.value;
     if (!result.ok) return { ...result, value: expanded };
   }
