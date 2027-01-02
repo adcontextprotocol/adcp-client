@@ -24,6 +24,7 @@ import type {
   ComplianceTrack,
   OverallStatus,
 } from './types';
+import type { ExpectedFailuresEvaluation } from './expected-failures';
 import type { RunnerSelectionReason, RunnerSkipReason, StoryboardVerdictReason } from '../storyboard/types';
 import { DETAILED_SKIP_TO_CANONICAL, type RunnerDetailedSkipReason } from '../storyboard/types';
 
@@ -76,6 +77,8 @@ export interface ComplianceSummaryArtifact {
   incomplete_storyboards?: ComplianceSummaryIncompleteStoryboard[];
   /** Actionable skip causes grouped by reason. Present only when skipped > 0. */
   skip_causes?: ComplianceSummarySkipCause[];
+  /** How the run compares with the caller's expected-failures list. Present only when one was given. */
+  expectations?: ExpectedFailuresEvaluation;
 }
 
 /**

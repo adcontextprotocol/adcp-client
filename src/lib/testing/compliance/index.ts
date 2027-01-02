@@ -37,6 +37,14 @@ export type {
   BuildCrashSummaryOptions,
 } from './summary';
 
+export {
+  complianceFailureKey,
+  evaluateExpectedFailures,
+  formatExpectedFailuresText,
+  parseExpectedFailures,
+} from './expected-failures';
+export type { ExpectedFailuresEvaluation, ExpectedFailuresOptions } from './expected-failures';
+
 export { SAMPLE_BRIEFS, getBriefById, getBriefsByVertical } from './briefs';
 
 export type {
