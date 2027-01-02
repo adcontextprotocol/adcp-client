@@ -44,6 +44,16 @@ export {
   getReportingConsumerPostgresMigration,
 } from '../consumer-postgres';
 export { createReliableReportingConsumerV1, drainReportingChangesV1 } from '../consumer-runtime';
+export { ReportingCommitCoordinationError } from '../commit-coordination';
+export type {
+  ReportingCommitOriginV1,
+  ReportingCommitSettlementV1,
+  ReportingCommitSubmissionV1,
+  ReportingCommitHandleV1,
+  ReportingCommitRegistrationV1,
+  ReportingCommitStoreV1,
+  ReportingCommitCoordinationV1,
+} from '../commit-coordination';
 export type {
   CreatePostgresReportingConsumerRuntimeOptionsV1,
   PostgresReportingConsumerRuntimeV1,

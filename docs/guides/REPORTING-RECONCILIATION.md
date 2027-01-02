@@ -293,6 +293,11 @@ migrations during a controlled deployment before admitting traffic, and make
 
 ### Production consumer loop
 
+For application writes inside delivery reads, see the opt-in
+[coordinated consumer effects contract](REPORTING-COMMIT-COORDINATION.md). It
+requires an authoritative durable adapter and does not upgrade legacy client
+effects into fenced or settled work.
+
 `createReliableReportingConsumerV1` assembles those stores into a bounded,
 replica-safe worker. Polling remains authoritative for clock-driven status
 changes. `reporting.delivery_ready` and `reporting.ledger_changed` doorbells
