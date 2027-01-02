@@ -974,6 +974,48 @@ Hints also land in machine-readable output:
   run: npx @adcp/sdk@15.9 fuzz $AGENT_URL --seed 42 --auth-token $TOKEN --format json
 ```
 
+### Full suite with known failures (blocks merge)
+
+If your agent does not pass every storyboard yet, run all of them and list the
+failures you know about. `--soft-fail` and hand-picked subsets both hide
+regressions; a list does not.
+
+```yaml
+- name: Full storyboard suite
+  run: |
+    npx @adcp/sdk storyboard run $AGENT_URL --auth $TOKEN \
+      --expected-failures ./storyboard-known-failures.txt --min-passed 49
+```
+
+```text
+# storyboard-known-failures.txt: one storyboard_id/step_id per line
+media_buy_seller/cancel_twice        # our issue #123
+pagination_integrity/second_page
+```
+
+The job passes when the run fails exactly the listed steps. It exits 3 when:
+
+- a step fails that is not on the list
+- a listed step did not fail. Remove the line if the step passes now. If it
+  stopped running, find out why, because the line no longer covers anything.
+- fewer than `--min-passed` steps pass. A step that goes from passing to skipped
+  is not a failure, so only this number catches it. Raise it as you fix things.
+- the run could not be compared: the agent was unreachable or needed
+  credentials, or the run timed out
+
+To start a list from a run you have checked:
+
+```bash
+npx @adcp/sdk storyboard run $AGENT_URL --auth $TOKEN --summary-output summary.json
+jq -r '.failures[] | "\(.storyboard_id)/\(.step_id)"' summary.json | sort -u > storyboard-known-failures.txt
+jq .passed summary.json   # the value for --min-passed
+```
+
+Use one list for each selection you run: a list for the full suite reports
+stale entries when you run a single storyboard. The flags do not work with
+`--local-agent`, `--file`, `--url` or `--agents-map`, which refuse them. In
+code, use `evaluateExpectedFailures` from `@adcp/sdk/testing`.
+
 ### Nightly (slow, broader coverage)
 
 ```yaml

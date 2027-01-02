@@ -1203,6 +1203,8 @@ function parseAgentOptions(args) {
   // error exits) lives in `extractRequestSigningOptions(args)`.
   const signingTransportValue = readFlagValue(args, '--signing-transport');
   const signingSkipVectorsValue = readFlagValue(args, '--signing-skip-vectors');
+  const expectedFailuresValue = readFlagValue(args, '--expected-failures');
+  const minPassedValue = readFlagValue(args, '--min-passed');
 
   const localAgentIdx = args.indexOf('--local-agent');
   const localAgentValue =
@@ -1280,6 +1282,8 @@ function parseAgentOptions(args) {
     invariantsValue,
     signingTransportValue,
     signingSkipVectorsValue,
+    expectedFailuresValue,
+    minPassedValue,
     localAgentValue,
     formatValue,
     summaryOutputValue,
@@ -2300,6 +2304,15 @@ OPTIONS:
                       crash) and 2 (usage error) are not suppressed.
                       In --json mode the stderr block is suppressed;
                       failures are present in the JSON output.
+  --expected-failures FILE
+                      Grade the run against a list of known failures: one
+                      storyboard_id/step_id per line, # for comments. Exits
+                      0 when the run fails exactly those steps, and 3 on a
+                      failure that is not listed or a listed one that did
+                      not happen. Full assessment and single storyboard or
+                      bundle runs only.
+  --min-passed N      Exit 3 when fewer than N steps pass. Catches steps
+                      that go from passing to skipped.
   --summary-file [PATH]
                       Write a Markdown run summary to PATH after the run.
                       If PATH is omitted, defaults to
@@ -2824,6 +2837,48 @@ function enforceStrictFlags(args, removedFound) {
   }
 }
 
+/**
+ * Parse `--expected-failures FILE` and `--min-passed N`. Returns null when
+ * neither is present. Bad values exit 2 here, before any network work.
+ *
+ * Only the full assessment grades against the list. Every other run shape is
+ * refused, because ignoring the flags there would leave a CI job believing it
+ * has a gate.
+ */
+async function parseExpectedFailuresGate(args, unsupportedBy) {
+  const has = flag => args.some(arg => arg === flag || arg.startsWith(`${flag}=`));
+  const usageError = message => {
+    console.error(`ERROR: ${message}`);
+    process.exit(2);
+  };
+  if (!has('--expected-failures') && !has('--min-passed')) return null;
+  if (unsupportedBy) {
+    usageError(`--expected-failures and --min-passed cannot be combined with ${unsupportedBy}`);
+  }
+
+  let expectedFailures = [];
+  if (has('--expected-failures')) {
+    const file = readFlagValue(args, '--expected-failures');
+    if (!file) usageError('--expected-failures requires a file path');
+    const { parseExpectedFailures } = await import('../dist/lib/testing/compliance/index.js');
+    try {
+      expectedFailures = parseExpectedFailures(readFileSync(file, 'utf8'));
+    } catch (err) {
+      usageError(`--expected-failures ${file}: ${err.message}`);
+    }
+  }
+
+  let minPassed = 1;
+  if (has('--min-passed')) {
+    const value = readFlagValue(args, '--min-passed');
+    if (!value || !/^[1-9]\d*$/.test(value)) {
+      usageError(`--min-passed must be a positive integer, got: ${value || '(nothing)'}`);
+    }
+    minPassed = Number(value);
+  }
+  return { expectedFailures, minPassed };
+}
+
 async function resolveFileComplianceRunOptions(args, opts) {
   let adcpVersion = opts.complianceVersion;
   let complianceDir = opts.complianceDir;
@@ -2941,6 +2996,7 @@ async function handleStoryboardRun(args) {
   // bootstrap into one command. See `runAgainstLocalAgent` in
   // `@adcp/sdk/testing`.
   if (localAgent) {
+    await parseExpectedFailuresGate(args, '--local-agent');
     return handleLocalAgentStoryboardRun(localAgent, args, opts);
   }
 
@@ -2949,6 +3005,7 @@ async function handleStoryboardRun(args) {
   // scaling bugs where brand-scoped state lives in-process.
   const extraUrls = extractRepeatedUrlFlags(args);
   if (extraUrls.length > 0) {
+    await parseExpectedFailuresGate(args, '--url');
     return handleMultiInstanceStoryboardRun(args, opts, extraUrls);
   }
 
@@ -2956,6 +3013,7 @@ async function handleStoryboardRun(args) {
   // Mutually exclusive with --url (replica round-robin) — different concept.
   const agentsRouting = parseAgentsMapArgs(args);
   if (agentsRouting) {
+    await parseExpectedFailuresGate(args, '--agents-map or --agent');
     return handleAgentsRoutedStoryboardRun(args, opts, agentsRouting);
   }
 
@@ -2992,6 +3050,8 @@ async function handleStoryboardRun(args) {
   // browser flow below. The authoritative parse runs again downstream, on the
   // path that actually consumes the options.
   extractRequestSigningOptions(args);
+
+  opts = { ...opts, expectedFailuresGate: await parseExpectedFailuresGate(args, filePath ? '--file' : null) };
 
   // Inline OAuth: if --oauth is set and the agent is a saved alias that
   // doesn't have valid tokens, run the browser flow now so the downstream
@@ -5259,17 +5319,24 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     formatComplianceResultsJSON,
     buildComplianceSummary,
     buildCrashSummary,
+    evaluateExpectedFailures,
     formatComplianceSummaryText,
     formatComplianceSummaryMarkdown,
+    formatExpectedFailuresText,
   } = await import('../dist/lib/testing/compliance/index.js');
   const { ADCP_VERSION } = await import('../dist/lib/version.js');
 
   function emitSummary(summary) {
-    process.stderr.write(formatComplianceSummaryText(summary));
+    const expectations = summary.expectations ? formatExpectedFailuresText(summary.expectations) : '';
+    process.stderr.write(formatComplianceSummaryText(summary) + expectations);
     if (process.env.GITHUB_STEP_SUMMARY) {
       try {
         const fs = require('fs');
-        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatComplianceSummaryMarkdown(summary) + '\n');
+        const markdown = formatComplianceSummaryMarkdown(summary) + '\n';
+        fs.appendFileSync(
+          process.env.GITHUB_STEP_SUMMARY,
+          expectations ? `${markdown}\n\`\`\`text\n${expectations}\`\`\`\n` : markdown
+        );
       } catch (err) {
         process.stderr.write(`\nWarning: could not write GITHUB_STEP_SUMMARY: ${err.message}\n`);
       }
@@ -5314,6 +5381,9 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
       sdkVersion: LIBRARY_VERSION,
       adcpVersion: result.adcp_version || ADCP_VERSION,
     });
+    if (opts.expectedFailuresGate) {
+      summary.expectations = evaluateExpectedFailures(summary, opts.expectedFailuresGate);
+    }
     emitSummary(summary);
 
     // Exit code policy: anything that doesn't represent "the agent
@@ -5327,11 +5397,17 @@ async function runFullAssessment(agentArg, rawArgs, parsedOpts) {
     // the case #2956 exists to make visible in CI, so it exits nonzero — on
     // its own signal, without touching how any other `partial` run exits.
     const unverifiedSigning = unverifiedSigningCoverage(result);
+    //
+    // With --expected-failures or --min-passed, the comparison replaces the
+    // overall status: known failures alone exit 0, and a green run with a
+    // stale list or too few passes exits 3. The signing rule still applies.
     const isFailingExit =
-      result.overall_status === 'failing' ||
-      result.overall_status === 'unreachable' ||
-      result.overall_status === 'auth_required' ||
-      unverifiedSigning.length > 0;
+      unverifiedSigning.length > 0 ||
+      (summary.expectations
+        ? !summary.expectations.met
+        : result.overall_status === 'failing' ||
+          result.overall_status === 'unreachable' ||
+          result.overall_status === 'auth_required');
 
     if (unverifiedSigning.length > 0 && !opts.jsonOutput) {
       for (const gap of unverifiedSigning) {
