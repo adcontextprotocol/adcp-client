@@ -51,6 +51,7 @@ import {
   projectAccountRequestResultFields,
   projectAccountResponseIdentityFields,
 } from './account-response-identity';
+import { toResponseGovernanceAgent, withResponseGovernanceAgents } from './governance-agent-response';
 import type {
   ListCreativeFormatsResponse,
   GetProductsResponse,
@@ -201,26 +202,13 @@ function stripBusinessEntityBank<T extends object>(row: T, key: 'billing_entity'
   return stripped as T;
 }
 
-function stripGovernanceAgentAuthentication<T extends object>(row: T): T {
-  const governanceAgents = (row as { governance_agents?: unknown }).governance_agents;
-  if (!Array.isArray(governanceAgents)) return row;
-  return {
-    ...row,
-    governance_agents: governanceAgents.map(agent => {
-      if (agent == null || typeof agent !== 'object' || !('authentication' in agent)) return agent;
-      const { authentication: _authentication, ...agentWithoutAuthentication } = agent as Record<string, unknown>;
-      return agentWithoutAuthentication;
-    }),
-  };
-}
-
 /**
  * Drop every write-only and credential-bearing account field: the operator-handoff
  * `destination_billing_entity` (request-only, including its non-bank fields),
  * `billing_entity.bank`, `notification_configs[].authentication.credentials`,
- * `governance_agents[].authentication`, and the framework-internal `authInfo` /
- * `ctx_metadata`. Copies; never mutates the input, so a store record passed
- * straight through stays intact.
+ * every `governance_agent` member but `url`, `governance_agents[].authentication`,
+ * and the framework-internal `authInfo` / `ctx_metadata`. Copies; never mutates
+ * the input, so a store record passed straight through stays intact.
  */
 function stripAccountCredentialFields<T extends object>(account: T): T {
   const {
@@ -233,7 +221,7 @@ function stripAccountCredentialFields<T extends object>(account: T): T {
     authInfo?: unknown;
     ctx_metadata?: unknown;
   };
-  return stripGovernanceAgentAuthentication(
+  return withResponseGovernanceAgents(
     stripBusinessEntityBank(stripNotificationConfigSecrets(responseFields), 'billing_entity')
   ) as T;
 }
@@ -465,7 +453,7 @@ export function updateMediaBuyResponse(
   summary?: string
 ): McpToolResponse {
   assertNoTopLevelSetup(data, 'updateMediaBuyResponse');
-  const withDefaults = { ...stripBusinessEntityBank(data, 'invoice_recipient') };
+  const withDefaults = { ...withResponseGovernanceAgents(stripBusinessEntityBank(data, 'invoice_recipient')) };
   const legacyStatus = (withDefaults as typeof withDefaults & { status?: unknown }).status;
   if (withDefaults.media_buy_status == null && typeof legacyStatus === 'string') {
     withDefaults.media_buy_status = legacyStatus as NonNullable<typeof withDefaults.media_buy_status>;
@@ -599,7 +587,7 @@ export function listCreativesResponse(data: ServerPayload<ListCreativesResponse>
           summary ?? `Found ${data.query_summary.total_matching} creatives (${data.query_summary.returned} returned)`,
       },
     ],
-    structuredContent: completedStructuredContent(data),
+    structuredContent: completedStructuredContent(withResponseGovernanceAgents(data)),
   };
 }
 
@@ -727,7 +715,7 @@ export function syncCreativesResponse(data: SyncCreativesResponsePayload, summar
         text: summary ?? `Synced ${data.creatives.length} creative${data.creatives.length === 1 ? '' : 's'}`,
       },
     ],
-    structuredContent: completedStructuredContent(data),
+    structuredContent: completedStructuredContent(withResponseGovernanceAgents(data)),
   };
 }
 
@@ -1039,6 +1027,8 @@ export function requestAccountResponse(data: ServerPayload<RequestAccountRespons
  * the seller against the governance agent. Strip is enforced at the wire-
  * emit boundary so both v5 (`opts.accounts.syncGovernance`) and v6
  * (`AccountStore.syncGovernance`) paths are protected.
+ *
+ * The AdCP 4.0 `governance_agent` object gets the same projection: `url` only.
  */
 /** @deprecated v6: `createAdcpServerFromPlatform` constructs wire responses from typed platform returns. Direct use is for v5 raw-handler adopters mid-migration only. */
 export function syncGovernanceResponse(data: ServerPayload<SyncGovernanceResponse>, summary?: string): McpToolResponse {
@@ -1056,9 +1046,11 @@ function stripGovernanceAgentSecrets(
   return {
     ...data,
     accounts: data.accounts.map(row => {
-      if (!row.governance_agents) return row;
+      const agent = (row as { governance_agent?: unknown }).governance_agent;
+      const projected = agent === undefined ? row : { ...row, governance_agent: toResponseGovernanceAgent(agent) };
+      if (!row.governance_agents) return projected;
       return {
-        ...row,
+        ...projected,
         // AdCP 3.1.0-beta.2 narrowed the wire shape to `{ url }` only;
         // `categories` was removed (per-agent category signaling moved
         // out of band) and `authentication` remains write-only. Project

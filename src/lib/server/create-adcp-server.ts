@@ -239,6 +239,7 @@ import {
   _getExplicitResponseSummary,
   type McpToolResponse,
 } from './responses';
+import { withResponseGovernanceAgents } from './governance-agent-response';
 
 import { TOOL_REQUEST_SCHEMAS } from '../utils/tool-request-schemas';
 import { defineProposalRefinementCapabilities } from '../negotiation/seller';
@@ -4775,6 +4776,18 @@ function normalizeGetProductsCacheScope(
   return undefined;
 }
 
+/** Give the governance agents in a formatted response, and in its JSON text, their response form. */
+function withFormattedGovernanceAgents(response: McpToolResponse): McpToolResponse {
+  const body = response.structuredContent;
+  const projected = withResponseGovernanceAgents(body);
+  if (!body || !projected || projected === body) return response;
+  const mirrors = contentTextMirrorsStructuredContent(response, body);
+  const cloned = cloneFormattedResponse(response);
+  cloned.structuredContent = projected;
+  syncContentJsonText(cloned, projected, mirrors);
+  return cloned;
+}
+
 // Echo the request context into a formatted MCP tool response so buyers can
 // trace correlation_id across both success and error responses. Only plain
 // objects are echoed: `si_get_offering` and `si_initiate_session` override
@@ -8619,7 +8632,11 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
               // don't leak into the cache — the backend also clones on
               // read, but belt-and-suspenders: handler-returned objects
               // can alias pieces of the formatted envelope.
-              const cachedFormatted = cloneFormattedResponse(checkResult.response as McpToolResponse);
+              // A response an earlier SDK version cached gets today's governance
+              // agent form, as a fresh response would.
+              const cachedFormatted = withFormattedGovernanceAgents(
+                cloneFormattedResponse(checkResult.response as McpToolResponse)
+              );
               // A response cached before AdCP 3.3 platform identifier dual
               // emission carries one name; give it the names the request's
               // release defines, as a fresh response would.
@@ -9487,6 +9504,12 @@ export function createAdcpServer<TAccount = unknown>(config: AdcpServerConfig<TA
               }
             }
           }
+
+          // The response builders already give governance agents their response
+          // form. A handler that formats its own response, or returns an envelope
+          // the builders do not see, gets the same form here, before the replay
+          // cache stores it.
+          formatted = withFormattedGovernanceAgents(formatted);
 
           if (!isErrorResponse(formatted)) {
             if (toolName === 'get_products') {
