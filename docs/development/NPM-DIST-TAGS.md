@@ -181,7 +181,7 @@ package is merged if you can; if it has merged already, the same steps work and 
    - GitHub organization: `adcontextprotocol`
    - Repository: `adcp-client`
    - Workflow filename: `release.yml`
-   - Environment: blank
+   - Environment: `release`
    - Allowed action: `npm publish`
 
 5. Merge the release PR (or let the next `release.yml` run on `main` publish the held-back package). Its run
