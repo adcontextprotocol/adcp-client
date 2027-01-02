@@ -1465,7 +1465,7 @@ describe('executed: the multi_agent gate never pre-empts discovery or another ga
     });
     try {
       for (const [requires, expected, expectedReason] of [
-        [['controller', 'multi_agent'], 'controller', 'missing_test_controller'],
+        [['controller', 'multi_agent'], 'controller', 'requirement_unmet'],
         [['multi_agent', 'controller'], 'multi_agent', 'requirement_unmet'],
       ]) {
         const gated = {
@@ -1722,10 +1722,7 @@ describe('routing errors name the agents that advertise an unclaimed tool', () =
 // tool union the runner builds for `required_tools` ANY-OF gating, so any
 // tenant's `comply_test_controller` satisfied every tenant's gate. A seller
 // with no controller then executed against unseeded state and graded green,
-// while a non-routed run of the same seller correctly reported
-// `missing_test_controller` — the routed/non-routed divergence class this
-// storyboard work exists to close. The union predates this change; these pin
-// the narrowed rule.
+// while a non-routed run of the same seller skipped at the storyboard gate.
 //
 // The rule is deliberately not "every callable route must advertise one": a
 // route that is only read from — a signals peer serving static marketplace
@@ -1773,7 +1770,7 @@ describe('executed: routed `controller` answers from the route that owns the sta
       });
 
       const step = result.phases[0].steps[0];
-      assert.equal(step.skip_reason, 'missing_test_controller');
+      assert.equal(step.skip_reason, 'requirement_unmet');
       assert.equal(step.skip.requirement, 'controller');
       // The gate must actually hold: no step may reach the wire.
       assert.deepEqual(taskCalls(seller), [], 'the step must not execute');
@@ -1819,7 +1816,7 @@ describe('executed: routed `controller` answers from the route that owns the sta
       );
 
       const step = result.phases[0].steps[0];
-      assert.equal(step.skip_reason, 'missing_test_controller');
+      assert.equal(step.skip_reason, 'requirement_unmet');
       assert.equal(step.skip.requirement, 'controller');
       assert.deepEqual(taskCalls(seller), [], 'the read step must not execute');
       assert.deepEqual(taskCalls(peer), [], 'the controller step must not execute either');
@@ -1956,7 +1953,7 @@ describe('executed: routed `controller` answers from the route that owns the sta
         { ...RUN_OPTIONS, agents: { seller: { url: without.url } } }
       );
       const step = result.phases[0].steps[0];
-      assert.equal(step.skip_reason, 'missing_test_controller');
+      assert.equal(step.skip_reason, 'requirement_unmet');
       assert.equal(step.skip.requirement, 'controller');
       assert.deepEqual(taskCalls(without), [], 'the controller step must not reach the wire');
       assert.equal(result.failed_count, 0);
@@ -2033,7 +2030,7 @@ describe('executed: routed `controller` answers from the route that owns the sta
         );
         if (expectSkipped) {
           const step = result.phases[0].steps[0];
-          assert.equal(step.skip_reason, 'missing_test_controller', label);
+          assert.equal(step.skip_reason, 'requirement_unmet', label);
           assert.equal(step.skip.requirement, 'controller', label);
           // The exercised set names only the applicable route, and the
           // excluded one is reported as a peer that cannot stand in for it.
@@ -2159,7 +2156,7 @@ describe('executed: routed `controller` answers from the route that owns the sta
         );
         const label = ctlFirst ? 'ctl phase first' : 'seller phase first';
         const step = result.phases[0].steps[0];
-        assert.equal(step.skip_reason, 'missing_test_controller', label);
+        assert.equal(step.skip_reason, 'requirement_unmet', label);
         assert.equal(step.skip.requirement, 'controller', label);
         assert.deepEqual(
           shared.calls.filter(call => call.task !== 'get_adcp_capabilities'),
@@ -2188,11 +2185,13 @@ describe('executed: routed `controller` answers from the route that owns the sta
         seller.url,
         {
           ...controllerStoryboard(),
+          requires: undefined,
           prerequisites: { controller_seeding: true },
           fixtures: { products: [{ product_id: 'p1', name: 'P', delivery_type: 'guaranteed' }] },
         },
         RUN_OPTIONS
       );
+      assert.equal(result.phases[0].phase_id, '__controller_seeding__');
       assert.ok(
         result.phases.flatMap(phase => phase.steps).every(step => step.skip_reason === 'missing_test_controller'),
         JSON.stringify(rows(result))

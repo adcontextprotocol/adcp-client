@@ -88,6 +88,49 @@ Envelope status follows the release's task-status enum. A valid delayed report
 may arrive with `status: 'working'`; `notification_type` does not select the
 envelope status, and `completed` does not mean the media buy is finished.
 
+## Parse any task webhook after your own signature checks
+
+`result` in the MCP webhook envelope is an untagged union of every task's async
+results. Validating it structurally, with `MCPWebhookPayloadSchema` from
+`@adcp/sdk/schemas` or the raw `core/mcp-webhook-payload.json`, accepts a
+result that any task's schema accepts: a failed `create_media_buy` result also
+parses as a `get_products` response. Route on the envelope's `task_type`, never
+on the shape of `result`.
+
+`parseMCPWebhookPayload(rawBody, { adcpVersion })` from `@adcp/sdk/webhooks`
+does that for you. It validates the selected release's envelope schema,
+including its rules such as a rejected `get_products` result matching
+`get-products-rejected.json`. A `completed` or `failed` result must also match
+the response schema of the envelope's `task_type`. A `media_buy_delivery`
+result is a delivery report at every status, including the usual `working`, so
+it is always checked against the delivery webhook result schema, as
+`parseMediaBuyDeliveryWebhook` does. A result under any other status is
+accepted as the envelope schema accepts it, and
+`resultValidation: 'async_response_data'` tells you that only the structural
+union checked it.
+
+```ts
+import { parseMCPWebhookPayload } from '@adcp/sdk/webhooks';
+
+// Call only after signature verification. Load the version from the stored
+// task registration, rather than trusting a version claim in the body.
+function parseAuthenticatedTaskWebhook(verifiedRawBody: Uint8Array, negotiatedVersion: string) {
+  const parsed = parseMCPWebhookPayload(verifiedRawBody, { adcpVersion: negotiatedVersion });
+  if (!parsed.ok) {
+    // webhook_envelope_invalid | webhook_unknown_task_type | webhook_result_invalid
+    return { status: 400, error: parsed.message, errors: parsed.errors };
+  }
+  // resultValidation 'task_response': result matched the schema of parsed.taskType.
+  return { status: 200, taskType: parsed.taskType, result: parsed.result };
+}
+```
+
+Like the delivery parser, it accepts raw bytes, a JSON string or a parsed
+object, performs no authentication, and throws `ConfigurationError` for an
+invalid or unbundled `adcpVersion`. A `task_type` outside the release's
+task-type enum returns `webhook_unknown_task_type`. For bare delivery reports
+and AdCP 3.0 delivery envelopes, use `parseMediaBuyDeliveryWebhook`.
+
 ## Recommended RFC 9421 Setup
 
 Create one verifier per expected sending agent. The resolver is bound to that

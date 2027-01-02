@@ -12,6 +12,18 @@
 - Updated dependencies [2ba0ab0]
   - @adcp/sdk@18.0.0-beta.8
 
+## 0.8.0
+
+### Minor Changes
+
+- 3bf80ec: Release the trusted exclusive planning end and caller-owned atomic local projection seams together as SDK 17.7 and reporting-storage 0.8. The release plan raises the storage peer range to SDK 17.7 when it versions the paired packages. The storage release requires every pending migration in order through 0019 before callers use planning lifecycle operations; storage 0.3.7 does not support the capabilities and cannot be upgraded by applying 0018 or 0019 alone.
+
+### Patch Changes
+
+- Updated dependencies [f8f9668]
+- Updated dependencies [3bf80ec]
+  - @adcp/sdk@17.7.0
+
 ## 0.7.0
 
 ### Minor Changes

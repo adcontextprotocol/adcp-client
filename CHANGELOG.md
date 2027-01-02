@@ -236,6 +236,90 @@
 
 - c3c3f37: Carry the AdCP 3.3 bundle beside an AdCP 4.x pin. The maintained side bundles (3.0.25, 3.1.31, 3.2.8 and 3.3.0) now live in one list, `scripts/lib/maintained-protocol-bundles.mjs`. The schema cache guard, `sync-schemas:all` and the publish-artifact check carry every entry on an older line than `ADCP_VERSION`, so moving the pin to `4.0.0-beta.N` keeps 3.3 schemas and compliance in the package with no other list to update. On a 3.3 pin nothing changes. Under a 4.x pin, the identity 3.3 schema scope reads the maintained 3.3 bundle instead of the 4.x pin.
 
+## 17.8.3
+
+### Patch Changes
+
+- 6fec01b: Preserve delivery results with advisory warnings when an AdCP 3.2 or later seller omits the deprecated top-level currency in get_media_buy_delivery.
+
+## 17.8.2
+
+### Patch Changes
+
+- d8ed432: Allow reporting consumers to complete large ledger walks when a later revision-read checkpoint exceeds the PostgreSQL state limit. The last stored page remains available for a retry, and notification acknowledgement still follows successful reconciliation.
+
+## 17.8.1
+
+### Patch Changes
+
+- 7c78798: docs: list releases, not patches, in the `supported_versions` examples. Four examples used values such as `'3.1.18'`, which AdCP's schema doesn't allow. A server that copied them failed `get_adcp_capabilities` in development and tests, and sent buyers an invalid list in production.
+- f2b2030: Keep `sales-social` and the `media_buy` protocol in `get_adcp_capabilities` for a social seller that limits `get_products` to an older release with `toolVersions`. A social seller takes audiences, creatives and events, and its specialism needs no product discovery. Before, buyers on newer releases were told that the seller had neither, although it still served its creative, audience, event or catalog tools. A social seller's other sales specialisms still need a buying tool in the release.
+- 3034572: Keep a seller's `sales-*` specialisms in `get_adcp_capabilities` for a release where `get_products` isn't available but `list_products` or `request_proposals` is. Before, a seller that offered both sets of tasks and limited `get_products` to an older release with `toolVersions`, for example to 3.1, reported no sales specialisms to buyers on newer releases.
+- c1f8885: Do not fail a storyboard with `no_executed_steps` when every required step is out of scope, including steps skipped because an explicit `requires_tool` gate was unmet. Missing tasks without an unmet gate still count as coverage gaps.
+
+## 17.8.0
+
+### Minor Changes
+
+- dd6b85f: fix: never send altered terms under their original digest to an older buyer
+
+  When a seller on AdCP 3.3 answered a buyer on 3.2, the SDK removed the fields 3.2 doesn't define, also inside terms and rights that carry a digest. The digest no longer matched, and nobody told the buyer that, say, an exclusion was gone. Now each part a digest covers arrives exactly as it was hashed, or is left out and named. What was agreed always arrives.
+
+  **What a 3.2 buyer receives**
+  - **Sent as hashed, with the fields 3.2 doesn't define:** `channels` and `excluded_channels` on rights, and `collection_lists`, `collection_lists_exclude`, `geo_value_labels` and a `gender` beside an age in accepted terms. The 3.2 schemas accept them and the digest verifies.
+  - **Left out of a list, and named in `errors`:** in `get_media_buys`, an accepted proposal that 3.2 can't carry, such as one with a daypart `start_time`, metro `value_labels`, an `operator_fee` or a print metric. The buy stays, without `accepted_proposal`, `accepted_proposal_id` and `accepted_proposal_terms_digest`. The entry has code `VERSION_UNSUPPORTED` and `details` with `media_buy_id`, `proposal_id` and `readable_in: "3.3"`. `get_creative_delivery` and `list_creatives` do the same for a manifest or a rights grant. `list_content_standards` says it in `message`, because 3.2 allows no `errors` there, and so do `check_governance` and `get_plan_audit_logs` for a runtime attestation: the decision and the rest of the log still arrive.
+  - **Left out of a call that changed something, and named in `message`:** a format snapshot in `create_media_buy` and `update_media_buy`. The call still reports success with its ids. The message names up to six places and counts the rest.
+  - **Commitments are always sent as hashed:** `accept_proposal`, `buy_products`, a finalized `refine_proposals` result, `acquire_rights`, `update_rights` and `build_creative` still succeed with their ids, and the digest verifies, also when 3.2 can't carry the terms. The server's own strict response check looks past exactly those objects and still checks the rest of the answer. A buyer that validates strictly at 3.2 sees a validation error on those terms, with the ids still in the data. That includes this SDK's own buyer with `validation.responses: 'strict'`; with default settings it gets the answer.
+  - **A seller's own field inside terms or rights is sent too**, because the digest covers it. 3.3 allows such a field in places where 3.2 doesn't, for example `daypart_targets[].x_vendor`. The server's strict check looks past that field, so a purchase that was made is never reported as failed because of it, and one such entry doesn't fail a whole list.
+  - **Draft proposals are left out one by one:** `request_proposals` and `refine_proposals` send the drafts 3.2 can carry and name each other one in `errors`, with `proposal_id` and `readable_in: "3.3"`. In `refine_proposals`, a source that lost some of its drafts becomes `partial` and a source that lost all of them `unable`, with a `reason` that says the seller did revise it.
+  - **No draft 3.2 can carry:** the call fails with `VERSION_UNSUPPORTED`, and `details` has `proposal_ids` and `readable_in`. The answer is stored, so a retry with the same key gets it again and never makes a second set of drafts. The message says at which release to retry, with a new `idempotency_key`. Errors the seller reported itself stay in `errors`.
+  - **Tasks that finish later:** a completed task with only such drafts reads as `failed` in its webhook, in `get_task_status` with or without `include_result`, and in `list_tasks`. To find that out, one `list_tasks` call reads at most 200 results, or 400 when it goes on with a list that began below that. With more than 200 completed draft tasks in the account, a page can hold fewer tasks than asked for, or none, and still have a `cursor` for the rest; the answer then has no `status_breakdown`, and no totals when the filter is on a status that isn't known yet. Sorted by status, such a list goes by the stored status, so tasks shown as `failed` stand among the completed ones. A walk through the pages keeps its place when that number crosses 200 in between, and cursors from earlier versions still work. A task that failed or was rejected keeps its own status and reason; the drafts are left out of its result.
+  - **Which release to ask for:** `readable_in` and the message name the lowest release that carries the terms and that this seller serves, and `supported_versions` lists all of them. Such an error has `recovery: "correctable"`. When the seller serves none, the error says so, names no release and is `terminal`. A webhook can be sent by a worker that doesn't know what the seller serves, so there the message says "if this seller serves it".
+  - **Refused with `VERSION_UNSUPPORTED`:** `get_content_standards`, when the standards hold an acceptance profile 3.2 can't carry, and `preview_creative`, when a manifest in the answer holds such a part.
+
+  **What a buyer on this SDK sees.** A finalized `refine_proposals` result used to throw `ProposalResponseVerificationError` on a 3.2 client when 3.2 had no form for something in its terms. With default settings the client now returns it when the digest verifies and nothing else is wrong, and adds a `version_newer_terms_received` entry to `result.debug_logs` with the release that defines the terms. `verifyRefineProposalsResponse` names them in `newerTerms`. Drafts are checked as strictly as before. Versions already published, up to 17.7.0 and 18.0.0-beta.8, still throw: the seller did finalize the proposal, so their users should negotiate AdCP 3.3 or upgrade.
+
+  **Buyers on 3.0 and 3.1.** AdCP 3.0 and 3.1 don't define these calls and digests, so nothing is withheld from their buyers, and they now receive `channels` and `excluded_channels` on rights too. Fields those releases don't define are still removed from their answers. So a digest can still fail to match in two cases, as in earlier versions: a buyer that buys at 3.2 and polls the task at 3.1, when the seller has response validation off, and the `signed_response` of `verify_brand_claims` at 3.1. Such a buyer should use AdCP 3.2 or later.
+
+  **Requests to an older seller.** `preview_creative`, `validate_input` and the other calls that change nothing now send the channels a rights grant is limited to; they used to drop them. `check_governance` sends a proposal as it was hashed. When the agent's release can't carry the proposal, or a rights grant in the manifest of `preview_creative` or `validate_input`, the client throws `ProtocolFeatureUnsupportedError` before it sends anything. The error names the part and the AdCP release the agent needs. These calls used to go out with altered terms.
+
+  **Renamed values for older buyers.** A seller on 3.3 answers `passed` where 3.2 and older know `pass`. The SDK converted it only when it also had to remove a field from the same answer, so other buyers got a value their release doesn't define. They now always get `pass` in `calibrate_content`, `validate_content_delivery` and `get_media_buy_artifacts`, and the match key `name` for `full_name` in `get_signals`.
+
+  **What sellers see.** `onVersionTranslation` and the log report what was withheld as `version_hashed_terms_withheld`, fields sent although the buyer's release doesn't define them as `version_undeclared_fields_sent`, and committed terms the buyer's release doesn't accept as `version_hashed_terms_sent_unaccepted`. None of them is listed as removed.
+
+- 230e0f5: Add `parseMCPWebhookPayload` to `@adcp/sdk/webhooks` for already-authenticated MCP webhook bodies (#3846). `MCPWebhookPayloadSchema` validates `result` against an untagged union of every task's async results, so a failed `create_media_buy` result also parses as a `get_products` response. The new helper validates the selected release's envelope schema, including its rejected `get_products` rule, and checks a `completed` or `failed` result against the response schema of the envelope's `task_type`. A `media_buy_delivery` result is checked against the delivery webhook result schema at every status, as `parseMediaBuyDeliveryWebhook` does. A result under any other status is checked structurally only, as the envelope schema accepts it. A `task_type` outside the release's enum returns `webhook_unknown_task_type`. The helper returns `{ ok: true, adcpVersion, taskType, resultValidation, envelope, result }`, or a `webhook_envelope_invalid`, `webhook_unknown_task_type` or `webhook_result_invalid` error with readable paths. `MCPWebhookPayloadSchema` and `AdCPAsyncResponseDataSchema` are unchanged; their JSDoc now says the union is structural and points to the helper.
+- 6736d2d: Storyboard runs can cap webhook observation windows. Set `maxWebhookWindowSeconds` on `runStoryboard`, `runStoryboardStep` or `comply()` options, or pass `adcp storyboard run --max-webhook-window-seconds <seconds>`, and every `expect_webhook*` step waits `min(step window, cap)` instead of its full window. This shortens local and CI runs against agents that deliver within seconds; for example, a 90-second retry window capped at 5 seconds ends after 5. Without the option, every step keeps its storyboard window, as before.
+
+  A capped run can't be mistaken for a full one. `StoryboardResult.max_webhook_window_seconds` and `ComplianceResult.max_webhook_window_seconds` record the cap, each step the cap shortened carries `webhook_window_capped: { declared_seconds, applied_seconds }`, and the CLI's text output says the windows were capped. A capped `comply()` run omits `bundle_results`, as a targeted run does, because its webhook steps didn't observe the full windows that hosted grading and certification use. A cap that isn't a positive, finite number of seconds throws `ConfigurationError` (the CLI exits 2) before the agent is contacted.
+
+### Patch Changes
+
+- c5c3d42: fix(signing): accept a signed request without a body that does not cover `content-digest`
+
+  With `covers_content_digest: 'required'`, or an `adcpVersion` of 3.2 or later, the request verifier refused every signature without `content-digest`, also on a request that has no body. The spec doesn't ask for a digest there, so a signed GET now verifies.
+
+  Everything that has a body still needs the digest, also when the body is only whitespace. So does a request whose body the verifier can't see: the headers announce one (a non-zero `Content-Length`, or any `Transfer-Encoding`), an HTTP/2 stream carries data that nobody captured, or `body` is `undefined` on any method but GET, HEAD and OPTIONS. That keeps `verifySignatureAsAuthenticator` and `createExpressVerifier` as strict as they were when the raw body wasn't captured. Webhook signatures must cover `content-digest` with or without a body, as before.
+
+  If you call `verifyRequestSignature` yourself, pass `''` only for a request you know has no body, and `undefined` when you don't have the raw bytes. Set the new `bodyUncaptured: true` when you know there was a body you didn't capture.
+
+- 811e4b8: The `slow-response` compliance warning no longer fires because a step sent many requests. Replay-window and rate-abuse request-signing vectors, the rate-limit trip probe and product-page collection now record `request_count` and `max_request_duration_ms` on the step result, and a step with more than one request is judged by its slowest request instead of its total duration. Single-request steps are unchanged.
+- 8ddbd69: When `requires: [controller]` is unmet at storyboard scope, the runner now emits `requirement_unmet` instead of `missing_test_controller`.
+  External consumers and dashboards should check `RunnerSkipResult.requirement` for `controller` to identify these skips.
+
+## 17.7.0
+
+### Minor Changes
+
+- 3bf80ec: Release the trusted exclusive planning end and caller-owned atomic local projection seams together as SDK 17.7 and reporting-storage 0.8. The release plan raises the storage peer range to SDK 17.7 when it versions the paired packages. The storage release requires every pending migration in order through 0019 before callers use planning lifecycle operations; storage 0.3.7 does not support the capabilities and cannot be upgraded by applying 0018 or 0019 alone.
+
+### Patch Changes
+
+- f8f9668: fix(runner): accept an HTTP 401/403 with a JSON-RPC error body as an authorization denial
+
+  The `property_list_reference_resolution` storyboard checks that a credential issued for one property list can't read or change anything else. It read the body's `error` member only as an OAuth string, so a seller that refused correctly with HTTP 403 and a JSON-RPC error object failed with "authorization denial was not established".
+
+  A 401 or 403 now counts as a denial when its body is a well-formed JSON-RPC error, or when its `WWW-Authenticate` header says `invalid_token`, `insufficient_scope` or `invalid_client`. It still doesn't count when the body carries list data, one of JSON-RPC's own errors without such a header (method not found, for example), or an AdCP code for something else, such as `INVALID_REQUEST`.
+
 ## 17.6.0
 
 ### Minor Changes

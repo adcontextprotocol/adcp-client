@@ -35,6 +35,22 @@ describe('reliable reporting lifecycle reference', { skip: !DATABASE_URL && 'Pos
     }
   });
 
+  async function waitForBlockedSessions(holder, expected) {
+    const {
+      rows: [{ pid }],
+    } = await holder.query('SELECT pg_backend_pid() AS pid');
+    const deadline = performance.now() + 30_000;
+    while (performance.now() < deadline) {
+      const waiting = await pool.query(
+        'SELECT count(*)::int AS count FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))',
+        [pid]
+      );
+      if (waiting.rows[0].count >= expected) return;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.fail(`expected ${expected} sessions to wait on the account lock`);
+  }
+
   test('drives waiting, delayed, action-required, zero, restatement, and exact buyer reconciliation', async () => {
     const day = 86_400_000;
     const now = new Date();
@@ -260,6 +276,263 @@ describe('reliable reporting lifecycle reference', { skip: !DATABASE_URL && 'Pos
     assert.equal(officialRevisions.length, 1);
     assert.equal(officialRevisions[0].finality, 'official');
     assert.equal(adjustments.length, 1);
+  });
+
+  test('persists planning bounds and fences new obligations without rewriting replayed debt', async () => {
+    const day = 86_400_000;
+    const now = new Date();
+    const anchorMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 4);
+    const anchor = new Date(anchorMs).toISOString();
+    const account = { account_id: 'planning-end-pg-account' };
+    const input = {
+      account,
+      sourceScope: request.sourceScope,
+      delivery_config_id: 'planning-end-pg-delivery',
+      delivery_config_version: 1,
+      offeringId: reference.source.offering.offeringId,
+      report_definition_id: request.report_definition_id,
+      feedPurpose: 'analytics',
+      requiredFinality: 'snapshot',
+      requestedMetrics: request.requestedMetrics,
+      requestedDimensions: request.requestedDimensions,
+      constituents: request.coverage.constituents,
+      mediaBuyIds: request.coverage.mediaBuyIds,
+      sourceTimezone: 'UTC',
+      schedule: {
+        anchor,
+        periodMilliseconds: day,
+        deliverySlaMilliseconds: 0,
+        recoveryWindowMilliseconds: day,
+        restatementMilliseconds: [2 * day],
+      },
+      sourceSettings: request.sourceSettings,
+      contract: request.contract,
+    };
+    const installed = await reference.producer.installConfiguration(input);
+    await backdateConfiguration(pool, installed, anchor);
+    const obligations = await reference.producer.planObligations(new Date(anchorMs + 3 * day).toISOString(), {
+      account_id: account.account_id,
+    });
+    const beyond = obligations.find(value => value.period.start === new Date(anchorMs + day).toISOString());
+    assert.ok(beyond);
+    const future = {
+      ...beyond,
+      reporting_obligation_id: 'planning-end-pg-future-obligation',
+      periodOrdinal: beyond.periodOrdinal + 2,
+      period: {
+        ...beyond.period,
+        start: new Date(Date.parse(beyond.period.start) + 2 * day).toISOString(),
+        end: new Date(Date.parse(beyond.period.end) + 2 * day).toISOString(),
+      },
+    };
+
+    const planningEnd = new Date(anchorMs + day).toISOString();
+    const holder = await pool.connect();
+    let cutoffPending;
+    let insertPending;
+    try {
+      await holder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account.account_id}`,
+      ]);
+      cutoffPending = reference.producer.endConfigurationPlanning({
+        account_id: account.account_id,
+        configurationId: installed.configurationId,
+        planningEnd,
+      });
+      await waitForBlockedSessions(holder, 1);
+      insertPending = reference.store.putObligation(future).then(
+        value => ({ value }),
+        error => ({ error })
+      );
+      await waitForBlockedSessions(holder, 2);
+    } finally {
+      await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account.account_id}`,
+      ]);
+      holder.release();
+    }
+    const recorded = await cutoffPending;
+    const insertResult = await insertPending;
+    assert.equal(insertResult.error?.name, 'ReportingLedgerPlanningEndedError');
+    assert.equal(recorded.outcome, 'recorded');
+    assert.equal(recorded.configuration.semanticFingerprint, installed.semanticFingerprint);
+    assert.equal(recorded.configuration.installedAt, anchor);
+    const replayedConfiguration = await reference.producer.installConfiguration(input);
+    assert.equal(replayedConfiguration.planningEnd, planningEnd);
+    assert.equal(replayedConfiguration.semanticFingerprint, installed.semanticFingerprint);
+    assert.equal((await reference.store.putObligation(beyond)).inserted, false);
+    const storedPlanningEnd = await pool.query(
+      `SELECT planning_end = (data->>'planningEnd')::timestamptz AS consistent
+         FROM adcp_reporting_configurations WHERE configuration_id = $1`,
+      [installed.configurationId]
+    );
+    assert.deepEqual(storedPlanningEnd.rows, [{ consistent: true }]);
+    await assert.rejects(
+      pool.query(
+        `UPDATE adcp_reporting_configurations SET data = jsonb_set(data, '{planningEnd}', 'null'::jsonb)
+          WHERE configuration_id = $1`,
+        [installed.configurationId]
+      ),
+      error => error.code === '23514'
+    );
+    await assert.rejects(
+      pool.query(
+        `UPDATE adcp_reporting_configurations SET data = data - 'planningEnd'
+          WHERE configuration_id = $1`,
+        [installed.configurationId]
+      ),
+      error => error.code === '23514'
+    );
+    await assert.rejects(
+      reference.store.endConfigurationPlanning({
+        account_id: account.account_id,
+        configurationId: installed.configurationId,
+        planningEnd: planningEnd.replace('.000Z', '.0000Z'),
+      }),
+      /millisecond precision/
+    );
+
+    const recovered = await reference.producer.runWorker({
+      now: () => new Date(anchorMs + 3 * day + 1),
+      maxIterations: 10,
+      account_id: account.account_id,
+    });
+    assert.equal(recovered.failed, 0);
+    assert.equal((await reference.store.listRevisions(beyond.reporting_obligation_id)).length, 1);
+    reference.source.restate([{ media_buy_id: request.coverage.mediaBuyIds[0], impressions: 9, spend: '0.90' }]);
+    const restated = await reference.producer.runWorker({
+      now: () => new Date(anchorMs + 5 * day),
+      maxIterations: 20,
+      account_id: account.account_id,
+    });
+    assert.equal(restated.failed, 0);
+    assert.equal((await reference.store.listRevisions(beyond.reporting_obligation_id)).length, 2);
+
+    await assert.rejects(reference.store.putObligation(future), { name: 'ReportingLedgerPlanningEndedError' });
+    assert.deepEqual(
+      await reference.producer.planObligations(new Date(anchorMs + 6 * day).toISOString(), {
+        account_id: account.account_id,
+      }),
+      []
+    );
+    assert.equal(
+      (
+        await reference.producer.endConfigurationPlanning({
+          account_id: account.account_id,
+          configurationId: installed.configurationId,
+          planningEnd,
+        })
+      ).outcome,
+      'unchanged'
+    );
+    await assert.rejects(
+      reference.producer.endConfigurationPlanning({
+        account_id: account.account_id,
+        configurationId: installed.configurationId,
+        planningEnd: new Date(anchorMs + 2 * day).toISOString(),
+      }),
+      error => error.code === 'REPORTING_CONFIGURATION_PLANNING_END_CONFLICT'
+    );
+
+    const successor = await reference.producer.installConfiguration({ ...input, delivery_config_version: 2 });
+    const unchanged = await reference.producer.endConfigurationPlanning({
+      account_id: account.account_id,
+      configurationId: installed.configurationId,
+      planningEnd,
+    });
+    assert.equal(unchanged.outcome, 'unchanged');
+    assert.equal(successor.planningEnd, undefined);
+
+    const active = await reference.producer.installConfiguration({
+      ...input,
+      delivery_config_id: 'planning-end-pg-active',
+      delivery_config_version: 1,
+    });
+    await reference.producer.installConfiguration({
+      ...input,
+      delivery_config_id: 'planning-end-pg-active',
+      delivery_config_version: 2,
+    });
+    await assert.rejects(
+      reference.producer.endConfigurationPlanning({
+        account_id: account.account_id,
+        configurationId: active.configurationId,
+        planningEnd,
+      }),
+      error => error.code === 'REPORTING_CONFIGURATION_GENERATION_CHANGED'
+    );
+
+    const raceInput = {
+      ...input,
+      delivery_config_id: 'planning-projection-race',
+      delivery_config_version: 1,
+    };
+    const raceConfiguration = await reference.producer.installConfiguration(raceInput);
+    await backdateConfiguration(pool, raceConfiguration, anchor);
+    const [raceExisting] = await reference.producer.planObligations(new Date(anchorMs + 2 * day).toISOString(), {
+      account_id: account.account_id,
+      configurationId: raceConfiguration.configurationId,
+      maxObligations: 1,
+    });
+    const raceCandidate = {
+      ...raceExisting,
+      reporting_obligation_id: 'planning-projection-race-candidate',
+      periodOrdinal: raceExisting.periodOrdinal + 4,
+      period: {
+        ...raceExisting.period,
+        start: new Date(Date.parse(raceExisting.period.start) + 4 * day).toISOString(),
+        end: new Date(Date.parse(raceExisting.period.end) + 4 * day).toISOString(),
+      },
+      semanticFingerprint: `sha256:${createHash('sha256').update('planning-projection-race').digest('hex')}`,
+    };
+    const raceHolder = await pool.connect();
+    const projectionClient = await pool.connect();
+    let projectionPending;
+    let raceInsertPending;
+    try {
+      await raceHolder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account.account_id}`,
+      ]);
+      await projectionClient.query('BEGIN');
+      projectionPending = reference.store
+        .withCallerConfigurationTransaction(
+          projectionClient,
+          {
+            accounts: [{ accountId: account.account_id, deliveryConfigIds: [raceConfiguration.delivery_config_id] }],
+          },
+          scope =>
+            scope.recordPlanningProjection({
+              accountId: account.account_id,
+              projectionId: 'planning-projection-race',
+              families: [
+                {
+                  deliveryConfigId: raceConfiguration.delivery_config_id,
+                  expectedConfigurationId: raceConfiguration.configurationId,
+                  expectedPlanningEnd: null,
+                },
+              ],
+            })
+        )
+        .then(async value => {
+          await projectionClient.query('COMMIT');
+          return value;
+        });
+      await waitForBlockedSessions(raceHolder, 1);
+      raceInsertPending = reference.store.putObligation(raceCandidate).then(
+        value => ({ value }),
+        error => ({ error })
+      );
+      await waitForBlockedSessions(raceHolder, 2);
+    } finally {
+      await raceHolder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [
+        `adcp-reporting-account:${account.account_id}`,
+      ]);
+      raceHolder.release();
+    }
+    await projectionPending;
+    const raceInsertResult = await raceInsertPending;
+    projectionClient.release();
+    assert.equal(raceInsertResult.error?.name, 'ReportingLedgerPlanningEndedError');
   });
 });
 

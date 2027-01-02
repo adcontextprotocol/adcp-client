@@ -69,6 +69,7 @@ export const TRACK_LABELS: Record<ComplianceTrack, string> = {
   audiences: 'Audience Management',
   error_handling: 'Error Handling',
   brand: 'Brand Rights',
+  security: 'Security',
   security_transport: 'Transport Security',
 };
 
@@ -229,6 +230,10 @@ function mapStepToTestStep(stepResult: StoryboardStepResult): TestStepResult {
     task: stepResult.task,
     passed: stepResult.passed,
     duration_ms: stepResult.duration_ms,
+    ...(stepResult.request_count !== undefined && { request_count: stepResult.request_count }),
+    ...(stepResult.max_request_duration_ms !== undefined && {
+      max_request_duration_ms: stepResult.max_request_duration_ms,
+    }),
     error: stepResult.error,
     details: validationDetails || undefined,
     validations: stepResult.validations.map(v => ({

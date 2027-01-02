@@ -1,4 +1,5 @@
 import type { CollectionSelectionSelector, CollectionWitnessKind } from './collection-selection';
+import type { RequestTiming } from './request-timing';
 import type {
   PreparedFixturesAuthorizer,
   PreparedFixturesPreparationAuthorizer,
@@ -1799,6 +1800,8 @@ export interface HttpProbeResult {
    * operator which of the two happened, and the remedies are opposites.
    */
   probe_error?: boolean;
+  /** Set by probes that send more than one request; copied onto the step result. */
+  request_timing?: RequestTiming;
   /**
    * Probe was intentionally skipped (e.g. operator opted out of a vector,
    * capability profile mismatch, or test-kit contract not in scope). When
@@ -2391,6 +2394,22 @@ export interface StoryboardRunOptions extends TestOptions {
     required_tag?: string;
   };
   /**
+   * Cap, in seconds, on every webhook observation window in this run. Each
+   * `expect_webhook*` step waits `min(step window, cap)`, where the step
+   * window is its `timeout_seconds` or the task default. Intended for local
+   * and CI runs against agents that deliver within seconds, where windows
+   * sized for certification leave the runner idle.
+   *
+   * Default: no cap; every step keeps its storyboard window. Must be a
+   * positive, finite number; any other value throws `ConfigurationError`
+   * before the agent is contacted. A capped run is not a full-window result:
+   * `StoryboardResult.max_webhook_window_seconds` records the cap, each
+   * shortened step carries `webhook_window_capped`, and `comply()` omits
+   * `bundle_results` so the run cannot stand in for hosted grading or
+   * certification, which keep the full windows.
+   */
+  maxWebhookWindowSeconds?: number;
+  /**
    * Cancel the run when this signal aborts. Threaded down to the per-phase
    * and per-step loops inside `executeStoryboardPass` so an abort fires
    * between any two steps, not only between storyboards. Without it,
@@ -2711,11 +2730,9 @@ export interface RunnerSkipResult {
   detail: string;
   /**
    * Set on storyboard-level `requires:` skips to name the requirement that was
-   * not available on this run. Most such skips use
-   * `reason === 'requirement_unmet'`; legacy-preserving mappings such as
-   * `controller -> missing_test_controller` also carry this field. Carries the
-   * same value authored in `Storyboard.requires`, including unknown
-   * forward-compatible strings. Consumers (skip-cause aggregation, dashboards)
+   * not available on this run. Carries the value authored in
+   * `Storyboard.requires`, including unknown forward-compatible strings.
+   * Consumers (skip-cause aggregation, dashboards)
    * key on this field to group not-applicable scenarios by cause. Spec:
    * adcp-client#1626.
    */
@@ -3029,6 +3046,14 @@ export interface StoryboardStepPreview {
   sample_request?: Record<string, unknown>;
 }
 
+/** A webhook observation window shortened by `StoryboardRunOptions.maxWebhookWindowSeconds`. */
+export interface WebhookWindowCap {
+  /** The step's own window: `timeout_seconds`, or the task default, after the runner's clamp. */
+  declared_seconds: number;
+  /** The window the runner observed: `min(declared_seconds, maxWebhookWindowSeconds)`. */
+  applied_seconds: number;
+}
+
 export interface StoryboardStepResult {
   /** Storyboard that produced this step result. */
   storyboard_id?: string;
@@ -3068,6 +3093,13 @@ export interface StoryboardStepResult {
   /** True when the step expected an error (inverted pass/fail) */
   expect_error?: boolean;
   duration_ms: number;
+  /**
+   * Number of requests the step sent, when the runner counted them (replay and
+   * rate-limit probes, product-page collection). Absent otherwise.
+   */
+  request_count?: number;
+  /** Duration of the slowest of those requests. Set together with `request_count`. */
+  max_request_duration_ms?: number;
   /** Raw parsed response body (legacy field; new code reads `response_record`). */
   response?: unknown;
   validations: ValidationResult[];
@@ -3124,6 +3156,11 @@ export interface StoryboardStepResult {
   fixture_resolutions?: FixtureResolutionRecord[];
   /** Historical producer evidence; excluded from consumer grading and JUnit counts. */
   fixture_preparation?: StoryboardPhaseResult;
+  /**
+   * Present only on a webhook-assertion step whose observation window the
+   * run's `maxWebhookWindowSeconds` cap shortened.
+   */
+  webhook_window_capped?: WebhookWindowCap;
   /** Exact request the runner sent (contract-required on failures). */
   request?: RunnerRequestRecord;
   /** Exact response observed, including transport, status, headers. */
@@ -3682,6 +3719,12 @@ export interface StoryboardResult {
   validations_not_applicable?: number;
   /** Semver capability used to evaluate advisory validation expiry gates. */
   runner_capability_version?: string;
+  /**
+   * The `maxWebhookWindowSeconds` cap this run applied. Present whenever the
+   * caller set one, so a capped result is never read as a full-window
+   * result. Steps the cap shortened carry `webhook_window_capped`.
+   */
+  max_webhook_window_seconds?: number;
   tested_at: string;
   /**
    * Schemas applied during this run. Per the runner-output contract, runners

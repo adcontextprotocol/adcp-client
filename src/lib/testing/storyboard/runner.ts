@@ -173,10 +173,16 @@ import { normalizeValidationOnlyTasks, validateStoryboardShape, VALIDATION_ONLY_
 import { evaluatePhaseCondition, phaseConditionUsesContext } from './phase-condition';
 import { trustedStoryboardComplianceRoot } from './provenance';
 import { applyNativeA2AComplianceTransportOptions } from './native-a2a-compliance';
+import { createRequestTimer } from './request-timing';
 import { probeRequestSigningVector } from './request-signing/probe-dispatch';
 import { REQUEST_SIGNING_PROBE_TASK } from './request-signing/synthesize';
 import { createWebhookReceiver, type WebhookReceiver, type WebhookWaitResult } from './webhook-receiver';
-import { WEBHOOK_ASSERTION_TASKS, armWebhookAssertions, executeWebhookAssertionStep } from './webhook-assertions';
+import {
+  WEBHOOK_ASSERTION_TASKS,
+  armWebhookAssertions,
+  assertValidWebhookWindowCap,
+  executeWebhookAssertionStep,
+} from './webhook-assertions';
 import {
   buildSeedCalls,
   runControllerSeeding,
@@ -1809,13 +1815,20 @@ export async function runStoryboard(
   options: StoryboardRunOptions = {}
 ): Promise<StoryboardResult> {
   assertNoPreparationAuthorizer(options);
+  assertValidWebhookWindowCap(options);
   options = {
     ...applyReusableProfileOptions(options),
     _requireValidCapabilityEvidence: storyboardRequiresCapabilityEvidence(storyboard),
     _allowCapabilityDiagnostic: storyboardAllowsCapabilityDiagnostic(storyboard),
   };
   if (hasTestClientScope() && !options._discoveryPass) options = { ...options, _discoveryPass: {} };
-  const result = await runStoryboardGated(agentUrlOrUrls, storyboard, options);
+  const gated = await runStoryboardGated(agentUrlOrUrls, storyboard, options);
+  // Stamp the cap on every path out of the runner, so no capped result reads
+  // as a full-window one.
+  const result =
+    options.maxWebhookWindowSeconds === undefined
+      ? gated
+      : { ...gated, max_webhook_window_seconds: options.maxWebhookWindowSeconds };
   // Every path out of the runner — full runs, multi-pass, and the synthetic
   // discovery / refusal / requirement builders — explains a failing verdict
   // the same way (adcp#8576). The storyboard is passed so optional phases are
@@ -2355,21 +2368,8 @@ function buildPhaseCapabilitySkippedSteps(
   }));
 }
 
-/**
- * Map a `requires:` requirement onto the canonical `RunnerSkipReason` to
- * emit when that requirement is unmet. `controller` reuses the existing
- * `missing_test_controller` value so back-compat consumers (skip-cause
- * aggregators, dashboards keyed on the existing string) keep grouping
- * controller-driven skips into the same bucket they already track. Other
- * requirements use the new `requirement_unmet` reason; consumers that
- * want per-requirement granularity read `RunnerSkipResult.requirement`.
- *
- * Spec: adcp-client#1626 (no-rename design — keep existing skip_reason
- * values stable as the back-compat surface; add `requirement_unmet` only
- * for requirement names that have no existing canonical reason).
- */
 const REQUIREMENT_TO_SKIP_REASON: Record<RequirementName, RunnerSkipReason> = {
-  controller: 'missing_test_controller',
+  controller: 'requirement_unmet',
   collect_product_pages_runner: 'requirement_unmet',
   field_excludes_runner: 'requirement_unmet',
   test_kit_format_catalog_runner: 'requirement_unmet',
@@ -5060,6 +5060,9 @@ async function executeStoryboardPass(
   let failedCount = 0;
   let skippedCount = 0;
   const phaseCapabilitySkippedIds = new Set<string>();
+  // A missing task and an unmet requires_tool gate both report missing_tool.
+  // Keep the distinction on the actual result, using the routed agent's tools.
+  const toolGatedSkips = new Set<StoryboardStepResult>();
   // Per-phase stateful-cascade tracking (#1161).
   //
   // Map entry exists iff the phase tripped its stateful cascade — i.e.,
@@ -6293,6 +6296,8 @@ async function executeStoryboardPass(
 
       const selectedOptions = assignment?.options ?? options;
       const routedCapabilityDetail = routedStepCapabilitySkips.get(step);
+      const toolGateUnmet =
+        step.requires_tool && selectedOptions.agentTools && !selectedOptions.agentTools.includes(step.requires_tool);
 
       // Skip remaining steps if a stateful dependency failed (or
       // skipped for a missing-state reason). Before applying the
@@ -6317,7 +6322,7 @@ async function executeStoryboardPass(
         const resolvedTask = resolveTaskName(step, selectedOptions);
         const missingTool =
           selectedOptions.agentTools &&
-          (step.requires_tool && !selectedOptions.agentTools.includes(step.requires_tool)
+          (toolGateUnmet
             ? step.requires_tool
             : resolvedTask && !isRunnerOwnedTask(resolvedTask) && !selectedOptions.agentTools.includes(resolvedTask)
               ? resolvedTask
@@ -6343,6 +6348,7 @@ async function executeStoryboardPass(
             context,
             extraction: { path: 'none' },
           };
+          if (toolGateUnmet && missingReason === 'missing_tool') toolGatedSkips.add(missingToolResult);
           stepResults.push(missingToolResult);
           priorStepResults.set(step.id, missingToolResult);
           if (routingContext) {
@@ -6570,6 +6576,7 @@ async function executeStoryboardPass(
               stepExecutionState
             );
       const result: StoryboardStepResult = { ...rawResult, storyboard_id: storyboard.id };
+      if (toolGateUnmet && result.skip_reason === 'missing_tool') toolGatedSkips.add(result);
       if (routedCapabilityDetail !== undefined || result.skip_reason === 'capability_prerequisite_unavailable') {
         recordUnavailableOutputs(phase.id, step);
       }
@@ -6998,13 +7005,10 @@ async function executeStoryboardPass(
   }
 
   // Overall pass requires (a) no required-phase failures, (b) either an
-  // executed pass or every required step being skipped because it is canonically
-  // not_applicable or gated by an unavailable test-kit contract, and (c) no
-  // assertion failures. Without (b), a storyboard where every phase
-  // is optional or every required step is skipped for another reason (for
-  // example, missing_tool) would pass vacuously. Contract-gated storyboards
-  // are the deliberate exception: the runner has positively established that
-  // their opt-in adapter is out of scope, so the result is non-failing.
+  // executed pass or every required step being not applicable or gated by an
+  // unavailable test-kit contract or explicit requires_tool, and (c) no
+  // assertion failures. A missing task without an unmet gate is not evidence
+  // that the step was out of scope.
   // (c) makes assertions gating — a run with all validations green but a
   // cross-step invariant broken is not conformant.
   // When no phases had executable steps the storyboard result is a skip, not a
@@ -7047,7 +7051,10 @@ async function executeStoryboardPass(
         phaseResult.steps.length > 0 &&
         phaseResult.steps.every(
           step =>
-            step.skipped && (step.skip?.reason === 'not_applicable' || step.skip_reason === 'missing_test_kit_contract')
+            step.skipped &&
+            (step.skip?.reason === 'not_applicable' ||
+              step.skip_reason === 'missing_test_kit_contract' ||
+              toolGatedSkips.has(step))
         )
       );
     });
@@ -7582,6 +7589,7 @@ export async function runStoryboardStep(
   options: StoryboardRunOptions = {}
 ): Promise<StoryboardStepResult> {
   assertNoPreparationAuthorizer(options);
+  assertValidWebhookWindowCap(options);
   options = {
     ...applyReusableProfileOptions(options),
     _requireValidCapabilityEvidence: storyboardRequiresCapabilityEvidence(storyboard),
@@ -9619,6 +9627,7 @@ async function executeStepUnclassified(
   let collectedPageValidations: ValidationResult[] = [];
   let actualCollectedResponse: unknown;
   let collectedRequestRecord: RunnerRequestRecord | undefined;
+  const pageRequests = createRequestTimer();
 
   // Parallel-dispatch fan-out: when the storyboard step declares
   // `parallel_dispatch`, the runner fires N concurrent dispatches against
@@ -9826,16 +9835,22 @@ async function executeStepUnclassified(
       let pagesPassed = true;
       const collection = await collectWholesaleProductPages(stepClient(), options, request, {
         retainRestartEvidence: true,
-        dispatch: pageRequest =>
-          executeStoryboardTask(stepClient(), effectiveStep.task, pageRequest, {
-            skipIdempotencyAutoInject: testsIdempotencyKeyOmission,
-            skipAccountValidation: testsMissingAccount,
-            skipRequestValidation: testsSchemaInvalidRequest,
-            preserveGovernedPayload: governedRequest,
-            responseProjection,
-            mediaBuyLifecycleCompatibility: options.mediaBuyLifecycleCompatibility,
-            signal: options.signal,
-          }),
+        dispatch: async pageRequest => {
+          const pageStarted = Date.now();
+          try {
+            return await executeStoryboardTask(stepClient(), effectiveStep.task, pageRequest, {
+              skipIdempotencyAutoInject: testsIdempotencyKeyOmission,
+              skipAccountValidation: testsMissingAccount,
+              skipRequestValidation: testsSchemaInvalidRequest,
+              preserveGovernedPayload: governedRequest,
+              responseProjection,
+              mediaBuyLifecycleCompatibility: options.mediaBuyLifecycleCompatibility,
+              signal: options.signal,
+            });
+          } finally {
+            pageRequests.record(Date.now() - pageStarted);
+          }
+        },
         onPage: async observation => {
           const physical = productPageStepResult(
             step,
@@ -10909,6 +10924,7 @@ async function executeStepUnclassified(
     passed: passed && allValidationsPassedFinal,
     expect_error: step.expect_error,
     duration_ms: stepResult.duration_ms,
+    ...pageRequests.timing(),
     // Legacy `response` field (new code reads `response_record`).
     // Redact in case a downstream consumer still keys off it; the
     // modern `response_record.payload` path is already redacted.
@@ -11389,13 +11405,18 @@ async function executeProbeStep(
         trip_target_sample_request: resolvedTargetRequest,
       };
       const targetTransport: Extract<RunnerTransport, 'mcp' | 'a2a'> = options.protocol === 'a2a' ? 'a2a' : 'mcp';
+      const requests = createRequestTimer();
       const observer = new RateLimitTripObserver(client, {
+        onRequest: requests.record,
         keyMinter: generateIdempotencyKey,
         correlationPrefix: step.id,
         transport: targetTransport,
       });
       const observation = await observer.run(resolvedSpec);
-      httpResult = rateLimitTripObservationToProbeResult(runState.agentUrl, observation);
+      httpResult = {
+        ...rateLimitTripObservationToProbeResult(runState.agentUrl, observation),
+        request_timing: requests.timing(),
+      };
       const observedRequest = observation.body.replay_request ?? observation.body.trip_request ?? resolvedTargetRequest;
       requestRecordOverride = {
         transport: targetTransport,
@@ -11562,6 +11583,7 @@ async function executeProbeStep(
     task: step.task,
     passed,
     duration_ms: duration,
+    ...httpResult?.request_timing,
     response: redactedHttpResult ?? undefined,
     validations,
     context,

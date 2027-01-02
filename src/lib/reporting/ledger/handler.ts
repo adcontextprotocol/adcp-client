@@ -13,12 +13,12 @@ import {
   isReportingLedgerOwedSetV1,
   relevantReportingLedgerConfigurations,
   reportingLedgerConfigurationMatchesScope,
+  reportingLedgerConfigurationPlanningEnd,
   reportingLedgerConfigurationMediaBuyIdsV1,
   reportingLedgerCoverageClosedV1,
   reportingLedgerEffectivePeriod,
   reportingLedgerScopeClosed,
   reportingLedgerSubscriptionVisibleV1,
-  reportingLedgerSuccessor,
 } from './coverage';
 import {
   aggregateReportingHealthV1,
@@ -1574,7 +1574,7 @@ function nextActivePeriodStart(
   if (isReportingLedgerOwedSetV1(configuration)) return [];
   const asOf = Date.parse(ledgerAsOf);
   const installed = Date.parse(configuration.historyStart ?? configuration.installedAt);
-  const ownershipEnd = reportingLedgerConfigurationOwnershipEnd(configuration, configurations);
+  const ownershipEnd = reportingLedgerConfigurationPlanningEnd(configuration, configurations);
   if (installed > asOf || ownershipEnd <= asOf) return [];
   const schedule = reportingPeriodSchedule(configuration);
   const ordinal = Math.max(
@@ -1594,9 +1594,10 @@ function nextObligationDue(
   ledgerAsOf: string
 ): string[] {
   if (isReportingLedgerOwedSetV1(configuration)) return [];
-  const schedule = reportingPeriodSchedule(configuration);
   const installed = Date.parse(configuration.historyStart ?? configuration.installedAt);
-  const ownershipEnd = reportingLedgerConfigurationOwnershipEnd(configuration, configurations);
+  const ownershipEnd = reportingLedgerConfigurationPlanningEnd(configuration, configurations);
+  if (ownershipEnd <= Date.parse(ledgerAsOf)) return [];
+  const schedule = reportingPeriodSchedule(configuration);
   const period = reportingLedgerEffectivePeriod(query, ledgerAsOf);
   const periodStart = Date.parse(period.start);
   const periodEnd = Date.parse(period.end);
@@ -1624,17 +1625,6 @@ function nextObligationDue(
       reportingDeliveryExpectedAt(configuration.schedule, configuration.sourceTimezone, schedule.period(first).end)
     ).toISOString(),
   ];
-}
-
-function reportingLedgerConfigurationOwnershipEnd(
-  configuration: ReportingLedgerConfigurationV1,
-  configurations: ReportingLedgerConfigurationV1[]
-): number {
-  const successor = reportingLedgerSuccessor(configuration, configurations);
-  return Math.min(
-    successor ? Date.parse(successor.installedAt) : Number.POSITIVE_INFINITY,
-    configuration.supersededAt ? Date.parse(configuration.supersededAt) : Number.POSITIVE_INFINITY
-  );
 }
 
 function earliestInstant(values: string[]): string | undefined {

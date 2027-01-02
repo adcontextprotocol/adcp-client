@@ -28,6 +28,7 @@ describe('reporting host reads', { skip: !DATABASE_URL && 'PostgreSQL URL not se
     await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
     pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
     await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     await pool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
     await pool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
     store = new ledger.PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true, changeFeed: true });
@@ -156,6 +157,7 @@ describe('reporting host reads', { skip: !DATABASE_URL && 'PostgreSQL URL not se
         await bootstrapPool.query(`DROP SCHEMA IF EXISTS "${isolatedSchema}" CASCADE`);
       });
       await isolatedPool.query(ledger.REPORTING_LEDGER_MIGRATION);
+      await isolatedPool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
       await isolatedPool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
       const isolatedStore = new ledger.PostgresReportingLedgerStore(isolatedPool, {
         acknowledgeIsolatedDatabase: true,
@@ -211,6 +213,7 @@ describe('reporting host reads', { skip: !DATABASE_URL && 'PostgreSQL URL not se
         });
         try {
           await isolatedPool.query(ledger.REPORTING_LEDGER_MIGRATION);
+          await isolatedPool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
           await isolatedPool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
           const realStore = new ledger.PostgresReportingLedgerStore(isolatedPool, {
             acknowledgeIsolatedDatabase: true,
@@ -496,6 +499,7 @@ describe(
       await bootstrapPool.query(`CREATE SCHEMA "${schema}"`);
       pool = new Pool({ connectionString: DATABASE_URL, options: `-c search_path="${schema}"` });
       await pool.query(ledger.REPORTING_LEDGER_MIGRATION);
+      await pool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
       await pool.query(ledger.REPORTING_LEDGER_CHANGES_MIGRATION);
       store = new ledger.PostgresReportingLedgerStore(pool, { acknowledgeIsolatedDatabase: true, changeFeed: true });
       // Next seq is 95; the rows span 95..104, crossing 99 -> 100. Explicit low

@@ -1047,6 +1047,73 @@ function makeCapabilityGateClient(responder = () => ({ success: true, data: {} }
   return { client, calls };
 }
 
+describe('mixed capability and tool gates (#4127)', () => {
+  async function run({ gate, fail = false, tools = ['get_products'] } = {}) {
+    const { client } = makeCapabilityGateClient(() => ({ success: false, error: 'read failed' }));
+    const storyboard = {
+      id: 'product_coverage_filters_test',
+      title: 'Product coverage filters',
+      required_tools: ['get_products', 'list_products'],
+      phases: [
+        {
+          id: 'legacy',
+          title: 'Wholesale coverage',
+          requires_capability: { path: 'media_buy.buying_modes', contains: 'wholesale' },
+          steps: [{ id: 'legacy_read', title: 'Read products', task: 'get_products' }],
+        },
+        {
+          id: 'compact',
+          title: 'Compact coverage',
+          depends_on: [],
+          steps: [
+            { id: 'compact_read', title: 'List products', task: 'list_products', ...(gate && { requires_tool: gate }) },
+            ...(fail ? [{ id: 'read', title: 'Read products', task: 'get_products', sample_request: {} }] : []),
+          ],
+        },
+      ],
+    };
+    return runStoryboard('https://example.invalid/mcp', storyboard, {
+      protocol: 'mcp',
+      agentTools: tools,
+      _profile: { name: 'Retail seller', tools, raw_capabilities: { media_buy: { buying_modes: [] } } },
+      _client: client,
+    });
+  }
+
+  test('two inapplicable phases do not fail or count as executed passes', async () => {
+    const result = await run({ gate: 'list_products' });
+    assert.equal(result.phases[0].steps[0].skip_reason, 'not_applicable');
+    assert.equal(result.phases[1].steps[0].skip_reason, 'missing_tool');
+    assert.equal(result.skipped_count, 2);
+    assert.equal(result.passed_count, 0);
+    assert.equal(result.failed_count, 0);
+    assert.equal(result.overall_passed, true);
+    assert.equal(result.verdict_reason, undefined);
+  });
+
+  test('a real failure still fails the storyboard', async () => {
+    const result = await run({ gate: 'list_products', fail: true });
+    assert.equal(result.failed_count, 1);
+    assert.equal(result.overall_passed, false);
+  });
+
+  for (const gate of [undefined, 'get_products']) {
+    test(`a missing task with ${gate ? 'a satisfied gate' : 'no gate'} is not an applicability skip`, async () => {
+      const result = await run({ gate });
+      assert.equal(result.phases[1].steps[0].skip_reason, 'missing_tool');
+      assert.equal(result.overall_passed, false);
+      assert.equal(result.verdict_reason, 'no_executed_steps');
+    });
+  }
+
+  test('a storyboard-level required_tools gap stays visible', async () => {
+    const result = await run({ gate: 'list_products', tools: ['get_adcp_capabilities'] });
+    assert.equal(result.phases[0].phase_id, 'missing_tool');
+    assert.equal(result.phases[0].steps[0].skip_reason, 'missing_tool');
+    assert.equal(result.passed_count, 0);
+  });
+});
+
 describe('phase-level requires_capability gate (#2224)', () => {
   test('not_contains runs a phase when the advertised array omits the value', async () => {
     const { client, calls } = makeCapabilityGateClient();

@@ -258,6 +258,18 @@ describe(
       assert.equal(service.capabilities.readiness_notification, 'reporting.delivery_ready');
       assert.equal(service.capabilities.supports_webhook_activity, true);
       assert.equal(service.platform.capabilities, service.capabilities);
+      assert.equal(typeof service.endConfigurationPlanning, 'function');
+      assert.equal(typeof service.installConfigurationInCallerTransaction, 'function');
+      assert.ok(
+        service.setup.migrations.includes(
+          require('@adcp/reporting-storage').REPORTING_CONFIGURATION_PLANNING_END_MIGRATION
+        )
+      );
+      assert.ok(
+        service.setup.migrations.includes(
+          require('@adcp/reporting-storage').REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION
+        )
+      );
       assert.equal(service.core.capabilities.offerings.length, 2);
       assert.deepEqual(
         service.capabilities.offerings.map(offering => offering.offering_id),
