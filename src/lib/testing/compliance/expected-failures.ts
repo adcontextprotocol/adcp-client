@@ -59,7 +59,8 @@ export function parseExpectedFailures(text: string): string[] {
   const keys = new Set<string>();
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
   for (const [index, raw] of lines.entries()) {
-    const line = raw.replace(/(^|\s)#.*$/, '').trim();
+    const comment = raw.search(/(?:^|\s)#/);
+    const line = (comment === -1 ? raw : raw.slice(0, comment)).trim();
     if (!line) continue;
     if (!/^[^\s/]+(\/[^\s/]+)+$/.test(line)) {
       throw new Error(`line ${index + 1}: expected "storyboard_id/step_id", got ${JSON.stringify(line)}`);
