@@ -1,4 +1,4 @@
-# Property lists: matching, registry contribution, and serving
+# Property and collection lists: matching, registry contribution, and serving
 
 ## Buyer enforcement
 
@@ -262,3 +262,46 @@ identity, rejects failure envelopes/oversized pages/cursor cycles, and uses
 the same MCP resolver as sellers. Reports identify inputs by index and never
 echo the reference token, URL, or remote exception. Empty lists are valid;
 unresolvable references fail the report rather than silently certifying.
+
+## Collection lists
+
+Collection lists (`collection-lists` specialism) have the same serving and
+notification helpers. `registerCollectionListTool` registers an MCP
+`get_collection_list` tool and `sendCollectionListChanged` sends a signed
+`collection_list_changed` summary. Both follow the property-list rules above:
+the same per-list token checks, the same page and cursor rules, the same
+signing, retry, and delivery ID guidance.
+
+```typescript
+import { registerCollectionListTool, sendCollectionListChanged } from '@adcp/sdk/server';
+
+registerCollectionListTool(server, {
+  verifyToken: ({ listId, token }) => listStore.verifyListToken(listId, token),
+  loadPage: (request, principal) => listStore.loadAuthorizedCollectionPage(request, principal),
+});
+
+await sendCollectionListChanged(webhooks.emitter.forTenantScope(trustedTenantId), {
+  url: subscriber.webhookUrl,
+  delivery_id: persistedDeliveryId,
+  notification: {
+    list_id: changedListId,
+    resolved_at: resolvedAt.toISOString(),
+    change_summary: { collections_added: added, collections_removed: removed, total_collections: total },
+  },
+});
+```
+
+What changes for collections:
+
+- `loadPage` returns `{ list, collections, pagination?, resolved_at?,
+  cache_valid_until?, coverage_gaps? }`. `collections` must be an array when
+  resolving, including `[]`. `list.collection_count` is the total collection
+  count, not the size of the current page.
+- The helper returns only the fields `get_collection_list` defines, for the
+  list, each collection, its `distribution_ids` and `content_rating`, and
+  `coverage_gaps`. Other fields on the loaded page are dropped.
+- `change_summary` takes `collections_added`, `collections_removed`, and
+  `total_collections`. Receivers refresh through `get_collection_list`.
+
+Sellers resolve these references with `resolveCollectionList` from
+`@adcp/sdk/server`.

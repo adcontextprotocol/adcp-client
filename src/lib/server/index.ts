@@ -894,3 +894,10 @@ export type {
   PropertyListChangedNotification,
   SendPropertyListChangedOptions,
 } from './property-lists';
+export { registerCollectionListTool, sendCollectionListChanged } from './collection-lists';
+export type {
+  CollectionListPage,
+  CollectionListToolOptions,
+  CollectionListChangedNotification,
+  SendCollectionListChangedOptions,
+} from './collection-lists';
