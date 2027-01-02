@@ -323,14 +323,14 @@ test(
     assert.ok(job.steps.some(step => step.run === 'npm run build:lib'));
     assert.ok(!job.steps.some(step => step.uses?.startsWith('actions/download-artifact@')));
     const detect = job.steps.find(step => step.id === 'detect');
+    assert.equal(detect.env.BASE_SHA, '${{ github.event.pull_request.base.sha || github.event.before }}');
+    assert.ok(!detect.run.includes('${{'));
     for (const step of job.steps.slice(job.steps.indexOf(detect) + 1)) {
       assert.equal(step.if, "steps.detect.outputs.changed == 'true'", step.name);
     }
     function changed(base) {
       fs.writeFileSync(env.GITHUB_OUTPUT, '');
-      succeeds(
-        shell(detect.run.replace('${{ github.event.pull_request.base.sha || github.event.before }}', base), cwd, env)
-      );
+      succeeds(shell(detect.run, cwd, { ...env, BASE_SHA: base }));
       return fs.readFileSync(env.GITHUB_OUTPUT, 'utf8').trim();
     }
     function commit() {
