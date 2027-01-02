@@ -49,8 +49,8 @@ GitHub identity is what commits appear as. For AdCP we want
    ```
 
 2. **Add an API trigger** → copy URL, generate token (shown once).
-3. **Repo secrets:** `CLAUDE_ROUTINE_TRIAGE_URL`,
-   `CLAUDE_ROUTINE_TRIAGE_TOKEN`.
+3. **Secrets in the `automation` environment:**
+   `CLAUDE_ROUTINE_TRIAGE_URL`, `CLAUDE_ROUTINE_TRIAGE_TOKEN`.
 4. Bridge workflow at `.github/workflows/claude-issue-triage.yml`
    fires `/fire` on `issues.opened`/`reopened`.
 

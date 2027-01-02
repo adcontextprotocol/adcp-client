@@ -3,15 +3,16 @@ name: Slash Command Dispatch
 # Routes `/<command>` comments on issues and PRs to dedicated handler
 # workflows via repository_dispatch events. Uses peter-evans/slash-command-
 # dispatch so we get:
-#   - Built-in permission checks (only OWNER / MEMBER / COLLABORATOR trigger)
 #   - Reactions on the triggering comment (eyes on ack, +1 on success, -1 on fail)
 #   - Clean separation: this workflow routes, downstream handlers do the work
 #
-# Required repo secret:
-#   TRIAGE_DISPATCH_PAT  — Personal Access Token with `repo` scope (or fine-
-#                         grained: contents:write, issues:write, pull-requests:write
-#                         on this repo). GITHUB_TOKEN cannot fire
-#                         repository_dispatch events.
+# Only commenters with write access to this repository can run a command. The
+# first step checks that with GITHUB_TOKEN, which also adds the reactions.
+#
+# Required secrets, used to mint a short-lived App token that only sends the
+# repository_dispatch event:
+#   SECRETARIAT_APP_ID           — organization secret
+#   SECRETARIAT_APP_PRIVATE_KEY  — in the `automation` environment
 #
 # Current commands:
 #   /triage [modifier]  — fire the triage routine on this issue. Modifiers
@@ -23,23 +24,63 @@ on:
 
 permissions:
   contents: read
+  issues: write
+  pull-requests: write
 
 jobs:
   dispatch:
     name: Dispatch slash command
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    # Skip bot-authored comments always.
+    environment:
+      name: automation
+      deployment: false
+    # Skip bot-authored comments, and comments that aren't a command.
     if: >-
       github.event.comment.user.type != 'Bot' &&
-      !endsWith(github.event.comment.user.login, '[bot]')
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      startsWith(github.event.comment.body, '/triage')
     steps:
-      - name: Slash command dispatch
-        uses: peter-evans/slash-command-dispatch@v5
+      - name: Resolve commenter repository permission
+        id: caller
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          set -euo pipefail
+          permission=$(gh api \
+            "repos/${REPOSITORY}/collaborators/${COMMENTER}/permission" \
+            --jq '.permission')
+          case "$permission" in
+            write|maintain|admin) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "allowed=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Commenter has '${permission}' permission; commands need write access."
+              ;;
+          esac
+
+      - name: Mint Secretariat App token
+        id: app-token
+        if: steps.caller.outputs.allowed == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          token: ${{ secrets.TRIAGE_DISPATCH_PAT }}
+          app-id: ${{ secrets.SECRETARIAT_APP_ID }}
+          private-key: ${{ secrets.SECRETARIAT_APP_PRIVATE_KEY }}
+          owner: adcontextprotocol
+          repositories: adcp-client
+          permission-contents: write
+          permission-pull-requests: read
+
+      - name: Slash command dispatch
+        if: steps.caller.outputs.allowed == 'true'
+        uses: peter-evans/slash-command-dispatch@a95627cab0f10dde9f1d3fccff3d8be14abe019c # v5.1.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          reaction-token: ${{ github.token }}
           commands: |
             triage
-          permission: write
+          # The first step already checked the commenter's permission.
+          permission: none
           reactions: true
           issue-type: both

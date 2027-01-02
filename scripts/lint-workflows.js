@@ -4,6 +4,15 @@ const { readdir, readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { createLinter } = require('actionlint');
 
+// GitHub supports `environment.deployment: false` (use an environment's secrets
+// without recording a deployment), but actionlint does not know the key yet.
+// Ignore only that message; every other unknown key still fails.
+const UNSUPPORTED_ENVIRONMENT_DEPLOYMENT = /^unexpected key "deployment" for "environment" section\b/;
+
+function isKnownGap(result) {
+  return result.kind === 'syntax-check' && UNSUPPORTED_ENVIRONMENT_DEPLOYMENT.test(result.message);
+}
+
 async function main() {
   const workflowDir = path.join(process.cwd(), '.github', 'workflows');
   const entries = await readdir(workflowDir, { withFileTypes: true });
@@ -28,6 +37,7 @@ async function main() {
     const results = lint(input, relativePath);
 
     for (const result of results) {
+      if (isKnownGap(result)) continue;
       issueCount += 1;
       console.error(`${result.file}:${result.line}:${result.column}: ${result.message} [${result.kind}]`);
     }

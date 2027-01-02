@@ -13,11 +13,9 @@ name: Claude Issue Triage
 # capped) — the routine's prompt treats anything inside the fence as
 # untrusted content.
 #
-# Required repo secrets:
+# Required secrets, in the `automation` environment:
 #   CLAUDE_ROUTINE_TRIAGE_URL    — full /fire URL including routine ID
 #   CLAUDE_ROUTINE_TRIAGE_TOKEN  — bearer token for that routine
-#   TRIAGE_DISPATCH_PAT          — PAT for reaction on the /triage-triggering
-#                                  comment (same secret as slash-command-dispatch.yml)
 #
 # Token last rotated: 2026-04-23 — rotate every 90 days.
 
@@ -31,6 +29,8 @@ on:
 
 permissions:
   contents: read
+  issues: write # Reactions on the /triage comment.
+  pull-requests: write # The same, when the comment is on a pull request.
 
 concurrency:
   group: claude-triage-${{ github.event.issue.number || github.event.client_payload.github.payload.issue.number }}
@@ -40,6 +40,9 @@ jobs:
   fire-routine:
     name: Fire triage routine
     runs-on: ubuntu-latest
+    environment:
+      name: automation
+      deployment: false
     timeout-minutes: 3
     # Three trigger paths, each with its own gate:
     #   - issues.opened/reopened    → skip bot-opened issues
@@ -77,35 +80,40 @@ jobs:
       - name: Resolve issue number + event kind
         id: ctx
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.client_payload.github.payload.issue.number }}
+          COMMENTER: ${{ github.event.comment.user.login || github.event.client_payload.github.payload.comment.user.login }}
+          COMMENT_ID: ${{ github.event.comment.id || github.event.client_payload.github.payload.comment.id }}
           DISPATCH_ARGS: ${{ github.event.client_payload.slash_command.args.all }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "issues" ]; then
-            echo "number=${{ github.event.issue.number }}" >> "$GITHUB_OUTPUT"
-            echo "kind=auto" >> "$GITHUB_OUTPUT"
-            echo "action=${{ github.event.action }}" >> "$GITHUB_OUTPUT"
-            echo "commenter=" >> "$GITHUB_OUTPUT"
-            echo "args=" >> "$GITHUB_OUTPUT"
-            echo "comment_id=" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "issue_comment" ]; then
-            echo "number=${{ github.event.issue.number }}" >> "$GITHUB_OUTPUT"
-            echo "kind=comment" >> "$GITHUB_OUTPUT"
-            echo "action=created" >> "$GITHUB_OUTPUT"
-            echo "commenter=${{ github.event.comment.user.login }}" >> "$GITHUB_OUTPUT"
-            echo "args=" >> "$GITHUB_OUTPUT"
-            echo "comment_id=${{ github.event.comment.id }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "number=${{ github.event.client_payload.github.payload.issue.number }}" >> "$GITHUB_OUTPUT"
-            echo "kind=manual" >> "$GITHUB_OUTPUT"
-            echo "action=triage" >> "$GITHUB_OUTPUT"
-            echo "commenter=${{ github.event.client_payload.github.payload.comment.user.login }}" >> "$GITHUB_OUTPUT"
-            # Slash-command arguments are collaborator-controlled data. Keep
-            # them out of the generated shell program and collapse newlines so
-            # they remain a single GitHub output value.
-            safe_args=$(printf '%s' "${DISPATCH_ARGS:-}" | tr -d '\000' | tr '\r\n' ' ' | head -c 1024)
-            printf 'args=%s\n' "$safe_args" >> "$GITHUB_OUTPUT"
-            echo "comment_id=${{ github.event.client_payload.github.payload.comment.id }}" >> "$GITHUB_OUTPUT"
-          fi
+          args=""
+          case "$EVENT_NAME" in
+            issues)
+              kind=auto
+              action="$EVENT_ACTION"
+              ;;
+            issue_comment)
+              kind=comment
+              action=created
+              ;;
+            *)
+              kind=manual
+              action=triage
+              # Collapse newlines so the arguments remain a single GitHub
+              # output value.
+              args=$(printf '%s' "${DISPATCH_ARGS:-}" | tr -d '\000' | tr '\r\n' '  ' | head -c 1024)
+              ;;
+          esac
+          {
+            echo "number=$ISSUE_NUMBER"
+            echo "kind=$kind"
+            echo "action=$action"
+            echo "commenter=$COMMENTER"
+            echo "args=$args"
+            echo "comment_id=$COMMENT_ID"
+          } >> "$GITHUB_OUTPUT"
 
       - name: POST to routine /fire
         id: fire
@@ -252,18 +260,18 @@ jobs:
 
       - name: React +1 on manual-nudge comment (success)
         if: steps.ctx.outputs.kind == 'manual' && success() && steps.ctx.outputs.comment_id != ''
-        uses: peter-evans/create-or-update-comment@v5
+        uses: peter-evans/create-or-update-comment@e9ce7558a3004160b6faead2e02f5b034f67f4ce # v5.0.2
         with:
-          token: ${{ secrets.TRIAGE_DISPATCH_PAT }}
+          token: ${{ github.token }}
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ steps.ctx.outputs.comment_id }}
           reactions: '+1'
 
       - name: React -1 on manual-nudge comment (failure)
         if: steps.ctx.outputs.kind == 'manual' && failure() && steps.ctx.outputs.comment_id != ''
-        uses: peter-evans/create-or-update-comment@v5
+        uses: peter-evans/create-or-update-comment@e9ce7558a3004160b6faead2e02f5b034f67f4ce # v5.0.2
         with:
-          token: ${{ secrets.TRIAGE_DISPATCH_PAT }}
+          token: ${{ github.token }}
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ steps.ctx.outputs.comment_id }}
           reactions: '-1'
