@@ -4,13 +4,18 @@ const { readdir, readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { createLinter } = require('actionlint');
 
-// GitHub supports `environment.deployment: false` (use an environment's secrets
-// without recording a deployment), but actionlint does not know the key yet.
-// Ignore only that message; every other unknown key still fails.
-const UNSUPPORTED_ENVIRONMENT_DEPLOYMENT = /^unexpected key "deployment" for "environment" section\b/;
+// This actionlint build predates two GitHub features. Ignore only these
+// messages; every other unknown key or variable still fails.
+const KNOWN_GAPS = [
+  // `environment.deployment: false`: use an environment's secrets without
+  // recording a deployment.
+  { kind: 'syntax-check', message: /^unexpected key "deployment" for "environment" section\b/ },
+  // The `vars` context: repository and environment configuration variables.
+  { kind: 'expression', message: /^undefined variable "vars"\./ },
+];
 
 function isKnownGap(result) {
-  return result.kind === 'syntax-check' && UNSUPPORTED_ENVIRONMENT_DEPLOYMENT.test(result.message);
+  return KNOWN_GAPS.some(gap => result.kind === gap.kind && gap.message.test(result.message));
 }
 
 async function main() {

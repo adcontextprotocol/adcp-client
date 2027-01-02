@@ -16,6 +16,13 @@ name: AI PR Review (Ladon)
 #   SECRETARIAT_APP_ID           - organization secret
 #   SECRETARIAT_APP_PRIVATE_KEY  - in the `automation` environment
 #   ANTHROPIC_API_KEY            - in the `automation` environment
+#
+# Claude federation (variables in the `automation` environment). When
+# ANTHROPIC_FEDERATION_RULE_ID is set, the review signs in to the Claude API with
+# this job's GitHub identity token and no API key is passed. When it is empty,
+# the review uses ANTHROPIC_API_KEY.
+#   ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID,
+#   ANTHROPIC_SERVICE_ACCOUNT_ID, ANTHROPIC_WORKSPACE_ID
 
 on:
   pull_request_target:
@@ -106,9 +113,13 @@ jobs:
 
       - name: Run Ladon
         if: steps.workflow-mod.outputs.modified != 'true'
-        uses: adcontextprotocol/actions/ladon/review@1987bc92c7ce03deb01957a9270dc5f7e46a617d # ladon/review/v1.0.5
+        uses: adcontextprotocol/actions/ladon/review@7d93dd548a2c6b1f5dabee05000f4150bbbe2a66 # Claude federation sign-in
         with:
-          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic-api-key: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID == '' && secrets.ANTHROPIC_API_KEY || '' }}
+          anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           app-id: ${{ secrets.SECRETARIAT_APP_ID }}
           app-private-key: ${{ secrets.SECRETARIAT_APP_PRIVATE_KEY }}
           model: claude-opus-4-8
