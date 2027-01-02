@@ -1331,6 +1331,33 @@ describe('calls that changed something, over MCP, from a seller that validates i
     });
   }
 
+  for (const tool of ['buy_products', 'accept_proposal']) {
+    test(`${tool} projects purchase binding extensions for 3.2 and replays the completed purchase`, async t => {
+      const answer = commitment(plainTerms);
+      const bindings = structuredClone(answer.purchase_bindings);
+      answer.purchase_bindings[0].x_vendor = 1;
+      const runs = {};
+      const { call, events } = await seller32(t, tool, answer, runs);
+      const params = args();
+      const { structuredContent: first, isError } = await call(tool, '3.2', params);
+      assert.ok(!isError, JSON.stringify(first));
+      assert.deepEqual(first.purchase_bindings, bindings);
+      assert.deepEqual(first.accepted_proposal, answer.accepted_proposal);
+      assert.ok(
+        events
+          .flatMap(event => event.drifts)
+          .some(drift => drift.strippedFields?.includes('purchase_bindings[0].x_vendor'))
+      );
+      const { replayed, ...again } = (await call(tool, '3.2', params)).structuredContent;
+      assert.equal(replayed, true);
+      assert.deepEqual(again, first);
+      assert.equal(runs.count, 1);
+
+      const current = await call(tool, '3.3', args());
+      assert.equal(current.structuredContent.purchase_bindings[0].x_vendor, 1);
+    });
+  }
+
   const ownField = targeting({
     daypart_targets: [{ days: ['monday'], start_hour: 6, end_hour: 9, x_vendor: 'prime time' }],
   });
