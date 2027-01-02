@@ -1,5 +1,17 @@
 # @adcp/reporting-storage
 
+## 0.8.1-beta.0
+
+### Patch Changes
+
+- Include everything released from `main` since 17.6.0: `@adcp/sdk` 17.7.0 to 17.8.3 and `@adcp/reporting-storage` 0.8.0. Each change is listed under its own release in the changelogs. `@adcp/reporting-storage` now builds against the SDK 18 beta that has these changes.
+- Updated dependencies [64643b9]
+- Updated dependencies
+- Updated dependencies [bf67c55]
+- Updated dependencies [3a4bad5]
+- Updated dependencies [3034572]
+  - @adcp/sdk@18.0.0-beta.9
+
 ## 0.7.1-beta.0
 
 ### Patch Changes
