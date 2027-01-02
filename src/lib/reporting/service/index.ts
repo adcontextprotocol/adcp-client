@@ -61,7 +61,7 @@ import {
   reportingSchedulerDelay,
   rotateReportingRoster,
 } from './scheduler-support';
-import { reserveReportingBoundaries } from '../ledger/producer';
+import { installReportingConfigurationInCallerTransactionV1, reserveReportingBoundaries } from '../ledger/producer';
 import type { InlineReportingReplayRetentionV1 } from '../source';
 import { listedReportingSourceProductIdsV1 } from '../source/applicability';
 import {
@@ -232,6 +232,7 @@ type LedgerInstallInput = Omit<
   | 'calendarRules'
   | 'historyStart'
   | 'historyStartOrdinal'
+  | 'planningEnd'
   | 'subscription'
   | 'owedSet'
   | 'account'
@@ -271,6 +272,57 @@ export interface ReliableReportingInstallContextV1<TCtxMeta = Record<string, unk
    * supplied another way.
    */
   servedAdcpVersion?: string;
+}
+
+export type ReliableReportingCallerConfigurationV1 = Omit<
+  ReportingLedgerConfigurationV1,
+  'historyStart' | 'historyStartOrdinal' | 'planningEnd' | 'subscription' | 'owedSet'
+> & {
+  historyStart?: never;
+  historyStartOrdinal?: never;
+  planningEnd?: never;
+  subscription?: never;
+  owedSet?: never;
+};
+
+export type ReliableReportingCallerInstallContextV1<TCtxMeta = Record<string, unknown>> = Omit<
+  ReliableReportingInstallContextV1<TCtxMeta>,
+  'historyStart'
+> & {
+  historyStart?: never;
+};
+
+export interface ReliableReportingCallerConfigurationRecordV1 {
+  data: ReportingLedgerConfigurationV1;
+}
+
+export interface ReliableReportingCallerAuthorityV1<TCtxMeta = Record<string, unknown>> {
+  resolveSource(
+    account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
+    configuration: Readonly<ReliableReportingConfigurationInputV1>
+  ): ReliableReportingSourceRouteV1 | Promise<ReliableReportingSourceRouteV1>;
+  resolveCurrency(
+    account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
+    configuration: Readonly<ReliableReportingConfigurationInputV1>
+  ): string | Promise<string>;
+  resolveCoverage(
+    account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
+    configuration: Readonly<ReliableReportingConfigurationInputV1>
+  ): ReliableReportingCoverageV1 | Promise<ReliableReportingCoverageV1>;
+}
+
+export interface ReliableReportingCallerAuthorizationV1 {
+  accountId: string;
+  projectionId: string;
+  fenceRevision: string;
+}
+
+export interface ReliableReportingCallerTransactionPortV1 {
+  listConfigurations(accountId: string): Promise<readonly ReliableReportingCallerConfigurationRecordV1[]>;
+  putConfiguration(
+    configuration: ReliableReportingCallerConfigurationV1,
+    authorization: ReliableReportingCallerAuthorizationV1
+  ): Promise<{ inserted: boolean; record: ReliableReportingCallerConfigurationRecordV1 }>;
 }
 
 interface ReliableReportingSchedulerBaseOptionsV1 {
@@ -592,11 +644,23 @@ export interface ReliableReportingServiceV1<TCtxMeta = Record<string, unknown>> 
     configuration: ReliableReportingConfigurationInputV1,
     context: ReliableReportingInstallContextV1<TCtxMeta>
   ): Promise<ReportingLedgerConfigurationV1>;
+  installConfigurationInCallerTransaction(
+    configuration: ReliableReportingConfigurationInputV1,
+    context: ReliableReportingCallerInstallContextV1<TCtxMeta>,
+    authority: ReliableReportingCallerAuthorityV1<TCtxMeta>,
+    port: ReliableReportingCallerTransactionPortV1,
+    authorization: ReliableReportingCallerAuthorizationV1
+  ): Promise<ReportingLedgerConfigurationV1>;
   /** Trusted host operation; does not change the generation version or installedAt. */
   extendConfigurationHistory(input: {
     configurationId: string;
     historyStart: string;
   }): Promise<ReportingLedgerConfigurationV1>;
+  endConfigurationPlanning(input: {
+    account_id: string;
+    configurationId: string;
+    planningEnd: string;
+  }): ReturnType<ReportingProducerV1['endConfigurationPlanning']>;
   /**
    * Returns the same platform object, narrowed to also carry `reporting`.
    * The input type is preserved: widening to `DecisioningPlatform` would erase
@@ -1077,22 +1141,36 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
   async function prepareGeneration(
     configuration: ReliableReportingConfigurationInputV1,
     account: Pick<Account<TCtxMeta>, 'id' | 'ctx_metadata'>,
-    ownership: 'account' | 'owed_set'
+    ownership: 'account' | 'owed_set',
+    configurations?: readonly ReportingLedgerConfigurationV1[],
+    authority: ReliableReportingCallerAuthorityV1<TCtxMeta> = options,
+    authorityExecution: 'parallel' | 'serial' = 'parallel'
   ) {
     assertNoUntrustedLineageFields(configuration as unknown as Record<string, unknown>);
     if (Object.prototype.hasOwnProperty.call(configuration.sourceSettings, 'currency')) {
       throw new TypeError('Reporting configuration must not supply trusted lineage field sourceSettings.currency');
     }
     const frozenInput = structuredClone(configuration);
-    const offering = offerings.get(configuration.offeringId);
+    const authorityAccount = Object.freeze({ id: account.id, ctx_metadata: account.ctx_metadata });
+    const offering = offerings.get(frozenInput.offeringId);
     if (!offering) throw new TypeError('Reporting configuration selected an unknown offering');
     const deliveryOffering = deliveryOfferings.find(value => value.offering_id === offering.offeringId)!;
     validateConfigurationAgainstDeliveryOffering(frozenInput, deliveryOffering, options.automatedRecoveryWindowSeconds);
-    const [route, currency, coverage] = await Promise.all([
-      options.resolveSource(account, frozenInput),
-      options.resolveCurrency(account, frozenInput),
-      options.resolveCoverage(account, frozenInput),
-    ]);
+    const resolvedAuthority =
+      authorityExecution === 'serial'
+        ? ([
+            await authority.resolveSource(authorityAccount, structuredClone(frozenInput)),
+            await authority.resolveCurrency(authorityAccount, structuredClone(frozenInput)),
+            await authority.resolveCoverage(authorityAccount, structuredClone(frozenInput)),
+          ] as const)
+        : await Promise.all([
+            Promise.resolve().then(() => authority.resolveSource(authorityAccount, structuredClone(frozenInput))),
+            Promise.resolve().then(() => authority.resolveCurrency(authorityAccount, structuredClone(frozenInput))),
+            Promise.resolve().then(() => authority.resolveCoverage(authorityAccount, structuredClone(frozenInput))),
+          ] as const);
+    const [resolvedRoute, currency, resolvedCoverage] = resolvedAuthority;
+    const route = structuredClone(resolvedRoute);
+    const coverage = structuredClone(resolvedCoverage);
     if (!route || typeof route !== 'object' || !route.sourceScope || typeof route.sourceScope !== 'object') {
       throw new TypeError('resolveSource must return an adapter, sourceScope, and sourceTimezone');
     }
@@ -1109,13 +1187,10 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     }
     const normalizedCurrency = trustedCurrency(currency);
     const normalizedTimezone = trustedTimezone(route.sourceTimezone);
-    if (configuration.expectedCurrency !== undefined && configuration.expectedCurrency !== normalizedCurrency) {
+    if (frozenInput.expectedCurrency !== undefined && frozenInput.expectedCurrency !== normalizedCurrency) {
       throw new TypeError('Trusted reporting currency conflicts with the configuration currency assertion');
     }
-    if (
-      configuration.expectedSourceTimezone !== undefined &&
-      configuration.expectedSourceTimezone !== normalizedTimezone
-    ) {
+    if (frozenInput.expectedSourceTimezone !== undefined && frozenInput.expectedSourceTimezone !== normalizedTimezone) {
       throw new TypeError('Trusted reporting timezone conflicts with the configuration timezone assertion');
     }
     if (ownership === 'account') {
@@ -1129,10 +1204,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
     ) {
       throw new TypeError('Inline package reporting requires package_id in requestedDimensions');
     }
-    if (
-      configuration.expectedMediaBuyIds !== undefined &&
-      !sameIdMembers(configuration.expectedMediaBuyIds, mediaBuyIds)
-    ) {
+    if (frozenInput.expectedMediaBuyIds !== undefined && !sameIdMembers(frozenInput.expectedMediaBuyIds, mediaBuyIds)) {
       throw new TypeError('Trusted reporting coverage conflicts with the configuration media-buy assertion');
     }
     if (Object.prototype.hasOwnProperty.call(route.sourceScope, ADAPTER_SCOPE_KEY)) {
@@ -1147,7 +1219,12 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       [ADAPTER_SCOPE_KEY]: route.adapterId,
     });
     const predecessor =
-      ownership === 'account' ? await predecessorGeneration(options.store, account.id, frozenInput) : undefined;
+      ownership === 'account'
+        ? predecessorGeneration(
+            configurations ?? (await options.store.listConfigurations(authorityAccount.id)),
+            frozenInput
+          )
+        : undefined;
     const sourceScope = keylessPredecessorScope(predecessor, route.sourceScope, sources.size) ?? routedScope;
     // A generation installed before the identity was stored keeps its shape,
     // or replaying it would change the semantic fingerprint.
@@ -1178,7 +1255,7 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       input: {
         ...ledgerInput,
         schedule: { ...ledgerInput.schedule, ...scheduleIdentity },
-        account: { account_id: account.id },
+        account: { account_id: authorityAccount.id },
         sourceScope,
         sourceTimezone: normalizedTimezone,
         sourceSettings: { ...sourceSettings, currency: normalizedCurrency },
@@ -1539,8 +1616,115 @@ export function createReliableReportingService<TCtxMeta = Record<string, unknown
       });
     },
 
+    async installConfigurationInCallerTransaction(configuration, context, authority, port, authorization) {
+      const capturedConfiguration = structuredClone(configuration);
+      assertNoUntrustedLineageFields(capturedConfiguration as unknown as Record<string, unknown>);
+      if (!context?.account?.id) throw new TypeError('Reporting configuration requires a framework-resolved account');
+      if (Object.hasOwn(context, 'historyStart')) {
+        throw new TypeError('Caller transaction cannot install reporting history ownership');
+      }
+      if (
+        !authority ||
+        typeof authority.resolveSource !== 'function' ||
+        typeof authority.resolveCurrency !== 'function' ||
+        typeof authority.resolveCoverage !== 'function'
+      ) {
+        throw new TypeError('Caller transaction must provide reporting authority resolvers');
+      }
+      if (!port || typeof port.listConfigurations !== 'function' || typeof port.putConfiguration !== 'function') {
+        throw new TypeError('Caller transaction must provide reporting configuration read and write operations');
+      }
+      if (
+        !authorization ||
+        typeof authorization.accountId !== 'string' ||
+        typeof authorization.projectionId !== 'string' ||
+        typeof authorization.fenceRevision !== 'string'
+      ) {
+        throw new TypeError('Caller transaction must provide reporting projection authorization');
+      }
+      const account = {
+        id: context.account.id,
+        ctx_metadata: context.account.ctx_metadata,
+      };
+      const servedAdcpVersion = context.servedAdcpVersion;
+      const capturedAuthorization = Object.freeze({
+        accountId: authorization.accountId,
+        projectionId: authorization.projectionId,
+        fenceRevision: authorization.fenceRevision,
+      });
+      if (capturedAuthorization.accountId !== account.id) {
+        throw new TypeError('Caller transaction authorization names another reporting account');
+      }
+      const resolveSource = authority.resolveSource.bind(authority);
+      const resolveCurrency = authority.resolveCurrency.bind(authority);
+      const resolveCoverage = authority.resolveCoverage.bind(authority);
+      const listConfigurations = port.listConfigurations.bind(port);
+      const putConfiguration = port.putConfiguration.bind(port);
+      const adcp33OnlyReason = adcp33OnlyOfferings.get(capturedConfiguration.offeringId);
+      if (adcp33OnlyReason !== undefined && !acceptsReportDefinition12(servedAdcpVersion)) {
+        throw reportingOfferingRequiresAdcp33Error(capturedConfiguration.offeringId, adcp33OnlyReason);
+      }
+      const records = await listConfigurations(account.id);
+      const configurations = records.map(record => {
+        const stored = structuredClone(record.data);
+        if (stored?.account?.account_id !== account.id) {
+          throw new TypeError('Caller transaction returned a reporting configuration for another account');
+        }
+        return stored;
+      });
+      const { input } = await prepareGeneration(
+        capturedConfiguration,
+        account,
+        'account',
+        configurations,
+        {
+          resolveSource,
+          resolveCurrency,
+          resolveCoverage,
+        },
+        'serial'
+      );
+      return installReportingConfigurationInCallerTransactionV1(
+        producer,
+        input,
+        {},
+        {
+          async listConfigurations(accountId) {
+            if (accountId !== account.id) {
+              throw new TypeError('Caller transaction cannot read reporting configurations for another account');
+            }
+            return structuredClone(configurations);
+          },
+          async putConfiguration(candidate) {
+            if (
+              Object.hasOwn(candidate, 'historyStart') ||
+              Object.hasOwn(candidate, 'historyStartOrdinal') ||
+              Object.hasOwn(candidate, 'planningEnd') ||
+              Object.hasOwn(candidate, 'subscription') ||
+              Object.hasOwn(candidate, 'owedSet')
+            ) {
+              throw new TypeError('Caller transaction cannot install reporting lifecycle metadata');
+            }
+            const result = await putConfiguration(
+              candidate as ReliableReportingCallerConfigurationV1,
+              capturedAuthorization
+            );
+            const stored = structuredClone(result.record.data);
+            if (stored?.account?.account_id !== account.id) {
+              throw new TypeError('Caller transaction stored a reporting configuration for another account');
+            }
+            return { inserted: result.inserted, value: stored };
+          },
+        }
+      );
+    },
+
     extendConfigurationHistory(input) {
       return producer.extendConfigurationHistory(input);
+    },
+
+    endConfigurationPlanning(input) {
+      return producer.endConfigurationPlanning(input);
     },
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -2010,12 +2194,11 @@ function cycleAccountId(cycle: ReliableReportingCycleOptionsV1): string | undefi
  * be created here because only an existing record is ever reused.
  */
 /** The stored generation this install would replay, if any. */
-async function predecessorGeneration(
-  store: ReportingLedgerStore,
-  accountId: string,
+function predecessorGeneration(
+  configurations: readonly ReportingLedgerConfigurationV1[],
   configuration: Pick<ReliableReportingConfigurationInputV1, 'delivery_config_id' | 'delivery_config_version'>
-): Promise<ReportingLedgerConfigurationV1 | undefined> {
-  return (await store.listConfigurations(accountId)).find(
+): ReportingLedgerConfigurationV1 | undefined {
+  return configurations.find(
     value =>
       value.subscription === undefined &&
       value.delivery_config_id === configuration.delivery_config_id &&
@@ -2683,8 +2866,13 @@ function trustedTimezone(value: string): string {
 function assertNoUntrustedLineageFields(configuration: Record<string, unknown>): void {
   for (const field of [
     'account',
+    'configurationId',
+    'installedAt',
+    'semanticFingerprint',
+    'calendarRules',
     'historyStart',
     'historyStartOrdinal',
+    'planningEnd',
     'sourceScope',
     'sourceTimezone',
     'contract',

@@ -173,6 +173,15 @@ function hasOwnField(value: Record<string, unknown>, field: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, field);
 }
 
+function isAdcp32OrLater(obj: Record<string, unknown>, responseAdcpVersion?: string): boolean {
+  const effectiveVersion = typeof obj.adcp_version === 'string' ? obj.adcp_version : responseAdcpVersion;
+  const versionMatch =
+    typeof effectiveVersion === 'string' ? /^v?(\d+)\.(\d+)(?:\.|-|$)/.exec(effectiveVersion.trim()) : null;
+  if (!versionMatch) return false;
+  const major = Number(versionMatch[1]);
+  return major > 3 || (major === 3 && Number(versionMatch[2]) >= 2);
+}
+
 /**
  * Top-level `errors[]` can be either a terminal Error arm or non-fatal
  * advisory diagnostics on a Success/Submitted arm. Envelope-only fields
@@ -181,7 +190,7 @@ function hasOwnField(value: Record<string, unknown>, field: string): boolean {
  * Completed payloads still flow through normal tool-schema validation after
  * this check.
  */
-export function hasAdvisorySuccessPayload(response: unknown, toolName?: string): boolean {
+export function hasAdvisorySuccessPayload(response: unknown, toolName?: string, responseAdcpVersion?: string): boolean {
   if (response == null || typeof response !== 'object' || Array.isArray(response)) return false;
   const obj = response as Record<string, unknown>;
 
@@ -193,6 +202,11 @@ export function hasAdvisorySuccessPayload(response: unknown, toolName?: string):
   }
 
   if (!toolName) return false;
+
+  // Root currency became optional in 3.2. Keep the full group for older or unversioned responses.
+  if (toolName === 'get_media_buy_delivery' && isAdcp32OrLater(obj, responseAdcpVersion)) {
+    return hasOwnField(obj, 'reporting_period') && hasOwnField(obj, 'media_buy_deliveries');
+  }
 
   const successFieldGroups = SUCCESS_PAYLOAD_FIELD_GROUPS_BY_TOOL[toolName];
   if (!successFieldGroups) return false;
@@ -210,13 +224,6 @@ function isStructuredGetProductsRejection(response: unknown, toolName?: string, 
   }
 
   const obj = response as Record<string, unknown>;
-  const effectiveVersion = typeof obj.adcp_version === 'string' ? obj.adcp_version : responseAdcpVersion;
-  const versionMatch =
-    typeof effectiveVersion === 'string' ? /^v?(\d+)\.(\d+)(?:\.|-|$)/.exec(effectiveVersion.trim()) : null;
-  const major = versionMatch?.[1] === undefined ? undefined : Number.parseInt(versionMatch[1], 10);
-  const minor = versionMatch?.[2] === undefined ? undefined : Number.parseInt(versionMatch[2], 10);
-  const declaresStructuredRejectionVersion =
-    major !== undefined && minor !== undefined && (major > 3 || (major === 3 && minor >= 2));
   const suggestionsValid =
     obj.suggestions === undefined ||
     (Array.isArray(obj.suggestions) &&
@@ -240,7 +247,7 @@ function isStructuredGetProductsRejection(response: unknown, toolName?: string, 
     'pagination',
   ];
   return (
-    declaresStructuredRejectionVersion &&
+    isAdcp32OrLater(obj, responseAdcpVersion) &&
     obj.status === 'rejected' &&
     typeof obj.reason === 'string' &&
     obj.reason.length >= 1 &&
@@ -260,10 +267,10 @@ export function isTerminalAdcpError(response: unknown, toolName?: string, respon
   if (obj?.status === 'failed' || obj?.status === 'rejected') return true;
   if (obj?.adcp_error && typeof (obj.adcp_error as { code?: unknown }).code === 'string') return true;
   if (typeof obj?.error_code === 'string') {
-    return !hasAdvisorySuccessPayload(obj, toolName);
+    return !hasAdvisorySuccessPayload(obj, toolName, responseAdcpVersion);
   }
   if (Array.isArray(obj?.errors) && obj.errors.length > 0) {
-    return !hasAdvisorySuccessPayload(obj, toolName);
+    return !hasAdvisorySuccessPayload(obj, toolName, responseAdcpVersion);
   }
   return false;
 }

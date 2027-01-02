@@ -289,6 +289,7 @@ export async function probeRequestSigningVector(
       // the operator only the SDK self-check ran, which is false and points
       // them away from the connection they need to fix.
       ...(result.transport_error === true && { probe_error: true }),
+      ...(result.request_timing && { request_timing: result.request_timing }),
     };
   } catch (err) {
     // Transport and precondition failures (MCP initialize, DNS, SSRF guard)

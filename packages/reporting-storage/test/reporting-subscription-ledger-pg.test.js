@@ -81,6 +81,7 @@ describe('PostgreSQL subscription generations', { skip: !DATABASE_URL && 'Postgr
   test('a fresh schema keys generations by subscription_key and reruns idempotently', async () => {
     await freshPool.query(ledger.REPORTING_LEDGER_MIGRATION);
     await freshPool.query(ledger.REPORTING_LEDGER_MIGRATION);
+    await freshPool.query(ledger.REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION);
     const state = await generationConstraints(freshPool);
     assert.deepEqual(state.uniqueConstraints, []);
     assert.match(

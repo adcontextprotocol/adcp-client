@@ -272,6 +272,7 @@ describe('neg/016 K-pair replay-window grading', () => {
       assert.ok(v016, '016 present');
       assert.ok(v016.passed && !v016.skipped, `expected pass: ${v016.diagnostic}`);
       assert.strictEqual(v016.replay_pairs_tried, 4, 'tried 4 pairs');
+      assert.strictEqual(v016.request_timing.request_count, 8, 'two probes per pair');
       assert.strictEqual(v016.replay_pairs_rejected, 4, 'all 4 rejected');
       assert.strictEqual(v016.actual_error_code, 'request_signature_replayed');
       assert.strictEqual(v016.diagnostic, undefined, 'no diagnostic on pass');

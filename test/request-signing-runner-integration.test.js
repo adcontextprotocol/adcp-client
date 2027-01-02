@@ -333,6 +333,30 @@ describe('request-signing: runner dispatch against reference verifier', () => {
     }
   });
 
+  test('runStoryboardStep records the request count of a multi-probe vector', async () => {
+    const fresh = await startReferenceVerifier({ replayCap: 1000 });
+    try {
+      const { runStoryboardStep } = require('../dist/lib/testing/storyboard/runner.js');
+      const id = 'negative-016-replayed-nonce';
+      const storyboard = {
+        id: 'test-request-count',
+        version: '1.0.0',
+        title: 'Request count',
+        phases: [{ id: 'p', title: 'p', steps: [{ id, title: 'Replayed nonce', task: 'request_signing_probe' }] }],
+      };
+      const result = await runStoryboardStep(fresh.url, storyboard, id, {
+        allow_http: true,
+        profile: { name: 'Reference verifier', tools: [] },
+        request_signing: { transport: 'raw' },
+      });
+      // 10 replay pairs, two probes each.
+      assert.strictEqual(result.request_count, 20, `error: ${result.error}`);
+      assert.ok(result.max_request_duration_ms <= result.duration_ms);
+    } finally {
+      fresh.server.close();
+    }
+  });
+
   test('runStoryboardStep propagates skipped status to the step result', async () => {
     const fresh = await startReferenceVerifier({ replayCap: 1000 });
     try {

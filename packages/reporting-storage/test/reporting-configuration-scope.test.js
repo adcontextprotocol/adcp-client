@@ -82,7 +82,7 @@ function transport(options = {}) {
       ]);
     }
     if (sql.startsWith('INSERT INTO adcp_reporting_configurations')) {
-      const [id, account, family, version, fingerprint, data, history, subscription] = values;
+      const [id, account, family, version, fingerprint, data, history, planningEnd, subscription] = values;
       const conflict = rows.some(
         row =>
           row.configuration_id === id ||
@@ -100,6 +100,7 @@ function transport(options = {}) {
         semantic_fingerprint: fingerprint,
         subscription_key: subscription,
         history_start: history,
+        planning_end: planningEnd,
         created_at: '2026-12-24T00:00:00.123456Z',
         data: JSON.parse(data),
       };
@@ -229,7 +230,23 @@ describe('inactive configuration transaction scope', () => {
     assert.equal(state.durable.length, 1);
   });
 
-  for (const field of ['historyStart', 'historyStartOrdinal', 'subscription', 'owedSet']) {
+  test('replays immutable configuration content after trusted planning metadata is recorded', async () => {
+    const state = transport();
+    await state.store.withConfigurationScope(request(), scope => scope.putConfiguration(configuration()), validate);
+    state.durable[0].planning_end = '2026-12-25T00:00:00.000000Z';
+    state.durable[0].data.planningEnd = '2026-12-25T00:00:00.000Z';
+
+    const replay = await state.store.withConfigurationScope(
+      request(),
+      scope => scope.putConfiguration(configuration()),
+      validate
+    );
+    assert.equal(replay.value.inserted, false);
+    assert.equal(replay.value.record.data.planningEnd, '2026-12-25T00:00:00.000Z');
+    assert.equal(replay.value.record.semantic_fingerprint, configuration().semanticFingerprint);
+  });
+
+  for (const field of ['historyStart', 'historyStartOrdinal', 'planningEnd', 'subscription', 'owedSet']) {
     test(`refuses explicitly present undefined ${field} and poisons caught failures`, async () => {
       const state = transport();
       await assert.rejects(
@@ -801,5 +818,86 @@ describe('inactive configuration transaction scope', () => {
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(state.calls.length, 0);
     assert.ok(state.releases[0] instanceof Error);
+  });
+
+  test('caller transaction locks every account before sorted families without owning transaction boundaries', async () => {
+    const state = transport();
+    const calls = [];
+    const transaction = {
+      async query(sql, values) {
+        calls.push({ sql, values });
+        if (sql.includes("current_setting('transaction_isolation')")) {
+          return { command: 'SELECT', rows: [{ transaction_isolation: 'read committed' }], rowCount: 1 };
+        }
+        return { command: sql.split(' ')[0], rows: [], rowCount: 0 };
+      },
+    };
+    await state.store.withCallerConfigurationTransaction(
+      transaction,
+      {
+        accounts: [
+          { accountId: 'account-z', deliveryConfigIds: ['family-z', 'family-a'] },
+          { accountId: 'account-a', deliveryConfigIds: ['family-b'] },
+        ],
+      },
+      async () => undefined
+    );
+    assert.deepEqual(
+      calls.filter(call => call.sql.includes('pg_advisory_xact_lock')).map(call => call.values[0]),
+      [
+        'adcp-reporting-account:account-a',
+        'adcp-reporting-account:account-z',
+        'adcp-reporting-config:account-a:family-b',
+        'adcp-reporting-config:account-z:family-a',
+        'adcp-reporting-config:account-z:family-z',
+      ]
+    );
+    assert.equal(
+      calls.some(call => /^(BEGIN|COMMIT|ROLLBACK)$/.test(call.sql)),
+      false
+    );
+    assert.deepEqual(
+      calls.slice(0, 2).map(call => call.sql),
+      ['SAVEPOINT adcp_reporting_configuration_scope', 'RELEASE SAVEPOINT adcp_reporting_configuration_scope']
+    );
+  });
+
+  test('dispatches one-shot and amendment planning operations by their declared method', async () => {
+    const state = transport();
+    const transaction = () => ({
+      async query(sql) {
+        if (sql.includes("current_setting('transaction_isolation')")) {
+          return { command: 'SELECT', rows: [{ transaction_isolation: 'read committed' }], rowCount: 1 };
+        }
+        return { command: sql.split(' ')[0], rows: [], rowCount: 0 };
+      },
+    });
+    const authorization = {
+      accountId: 'account',
+      projectionId: 'projection',
+      fenceRevision: `sha256:${'1'.repeat(64)}`,
+      configurationId: 'configuration',
+      planningEnd: '2026-12-21T00:00:00.000Z',
+    };
+    await assert.rejects(
+      state.store.withCallerConfigurationTransaction(
+        transaction(),
+        { accounts: [{ accountId: 'account', deliveryConfigIds: ['family'] }] },
+        scope => scope.endConfigurationPlanning({ ...authorization, expectedPlanningEnd: null })
+      ),
+      /does not accept amendment expectations/
+    );
+    await assert.rejects(
+      state.store.withCallerConfigurationTransaction(
+        transaction(),
+        { accounts: [{ accountId: 'account', deliveryConfigIds: ['family'] }] },
+        scope =>
+          scope.tightenConfigurationPlanning({
+            ...authorization,
+            expectedFamilyConfigurationId: 'configuration',
+          })
+      ),
+      /requires expected generation and planning cap/
+    );
   });
 });

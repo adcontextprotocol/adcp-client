@@ -185,6 +185,27 @@ export function reportingLedgerSuccessor(
     )[0];
 }
 
+export function reportingLedgerConfigurationPlanningEnd(
+  configuration: ReportingLedgerConfigurationV1,
+  configurations: readonly ReportingLedgerConfigurationV1[]
+): number {
+  return reportingLedgerConfigurationPlanningEndFromSuccessor(
+    configuration,
+    reportingLedgerSuccessor(configuration, configurations)
+  );
+}
+
+export function reportingLedgerConfigurationPlanningEndFromSuccessor(
+  configuration: ReportingLedgerConfigurationV1,
+  successor: ReportingLedgerConfigurationV1 | undefined
+): number {
+  return Math.min(
+    successor ? Date.parse(successor.installedAt) : Number.POSITIVE_INFINITY,
+    configuration.supersededAt ? Date.parse(configuration.supersededAt) : Number.POSITIVE_INFINITY,
+    configuration.planningEnd ? Date.parse(configuration.planningEnd) : Number.POSITIVE_INFINITY
+  );
+}
+
 export function relevantReportingLedgerConfigurations(
   configurations: ReportingLedgerConfigurationV1[],
   periodStart: string,
@@ -261,11 +282,7 @@ export function evaluateReportingLedgerCoverageV1(
       continue;
     }
     const installedAt = Date.parse(configuration.historyStart ?? configuration.installedAt);
-    const successor = reportingLedgerSuccessor(configuration, configurations);
-    const ownershipEnd = Math.min(
-      successor ? Date.parse(successor.installedAt) : Number.POSITIVE_INFINITY,
-      configuration.supersededAt ? Date.parse(configuration.supersededAt) : Number.POSITIVE_INFINITY
-    );
+    const ownershipEnd = reportingLedgerConfigurationPlanningEnd(configuration, configurations);
     let schedule: ReturnType<typeof reportingPeriodSchedule>;
     try {
       schedule = reportingPeriodSchedule(configuration);
@@ -342,8 +359,8 @@ export function assertReportingLedgerHistoryDoesNotOverlap(
     const first = value.historyStartOrdinal ?? Math.max(0, schedule.ceil(Date.parse(value.installedAt)));
     const successor = reportingLedgerSuccessor(value, all);
     const end = Math.min(
-      successor ? Date.parse(successor.installedAt) : Infinity,
-      value.supersededAt ? Date.parse(value.supersededAt) : Infinity
+      successor ? Date.parse(successor.installedAt) : Number.POSITIVE_INFINITY,
+      value.supersededAt ? Date.parse(value.supersededAt) : Number.POSITIVE_INFINITY
     );
     return [schedule.boundary(first), Number.isFinite(end) ? schedule.boundary(schedule.ceil(end)) : Infinity];
   };

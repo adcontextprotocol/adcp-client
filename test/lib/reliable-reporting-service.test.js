@@ -51,6 +51,14 @@ const tightExecutor = (fetchSlice, offering, options = {}, capacities = {}, obse
     observer
   );
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(ready => {
+    resolve = ready;
+  });
+  return { promise, resolve };
+}
+
 function deliveryOffering() {
   const source = redactedReportingSourceOfferingV1;
   return {
@@ -238,6 +246,248 @@ function serviceFixture(overrides = {}) {
 }
 
 describe('ReliableReportingService', () => {
+  test('installs and exactly replays a generation through a caller transaction port', async () => {
+    const resolutions = [];
+    const { service, store } = serviceFixture({
+      resolveSource: () => {
+        throw new Error('startup source resolver');
+      },
+      resolveCurrency: () => {
+        throw new Error('startup currency resolver');
+      },
+      resolveCoverage: () => {
+        throw new Error('startup coverage resolver');
+      },
+    });
+    const authority = {
+      resolveSource: (account, resolvedConfiguration) => {
+        resolutions.push(`source:${account.id}`);
+        resolvedConfiguration.schedule.recoveryWindowMilliseconds = 1;
+        return {
+          adapterId: 'fixture',
+          sourceScope: { network_id: `network-${account.id}` },
+          sourceTimezone: 'UTC',
+        };
+      },
+      resolveCurrency: (account, resolvedConfiguration) => {
+        resolutions.push(`currency:${account.id}`);
+        assert.equal(resolvedConfiguration.schedule.recoveryWindowMilliseconds, 86_400_000);
+        return 'USD';
+      },
+      resolveCoverage: (account, resolvedConfiguration) => {
+        resolutions.push(`coverage:${account.id}`);
+        assert.equal(resolvedConfiguration.schedule.recoveryWindowMilliseconds, 86_400_000);
+        return { constituents: [authorizedConstituent(account.id)] };
+      },
+    };
+    store.listConfigurations = async () => {
+      throw new Error('bound store read');
+    };
+    store.putConfiguration = async () => {
+      throw new Error('bound store write');
+    };
+    const records = [];
+    const writes = [];
+    const authorization = { accountId: 'account-a', projectionId: 'projection', fenceRevision: 'revision' };
+    const port = {
+      async listConfigurations(accountId) {
+        assert.equal(accountId, 'account-a');
+        return structuredClone(records);
+      },
+      async putConfiguration(candidate, receivedAuthorization) {
+        assert.deepEqual(receivedAuthorization, authorization);
+        writes.push(structuredClone(candidate));
+        const record = { data: structuredClone(candidate) };
+        records.push(record);
+        return { inserted: true, record: structuredClone(record) };
+      },
+    };
+    const context = { account: { id: 'account-a', ctx_metadata: {} } };
+    const installed = await service.installConfigurationInCallerTransaction(
+      configuration(),
+      context,
+      authority,
+      port,
+      authorization
+    );
+    assert.match(installed.configurationId, /^rcfg_/);
+    assert.equal(typeof installed.installedAt, 'string');
+    assert.match(installed.semanticFingerprint, /^sha256:/);
+    assert.equal(typeof installed.calendarRules?.tzdbVersion, 'string');
+    assert.equal(installed.sourceSettings.currency, 'USD');
+    assert.equal(installed.schedule.recoveryWindowMilliseconds, 86_400_000);
+    assert.deepEqual(installed.mediaBuyIds, ['media-buy-account-a']);
+    const replay = await service.installConfigurationInCallerTransaction(
+      configuration(),
+      context,
+      authority,
+      port,
+      authorization
+    );
+    assert.deepEqual(replay, installed);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(resolutions, [
+      'source:account-a',
+      'currency:account-a',
+      'coverage:account-a',
+      'source:account-a',
+      'currency:account-a',
+      'coverage:account-a',
+    ]);
+    await assert.rejects(
+      service.installConfigurationInCallerTransaction(
+        configuration({ requestedMetrics: ['impressions'] }),
+        context,
+        authority,
+        port,
+        authorization
+      ),
+      ReportingConfigurationImmutableError
+    );
+    assert.equal(writes.length, 1);
+  });
+
+  test('caller authority failures wait for transaction resolver quiescence', async () => {
+    for (const failureMode of ['synchronous', 'asynchronous']) {
+      const { service } = serviceFixture({
+        resolveSource: () => {
+          throw new Error('startup source resolver');
+        },
+        resolveCurrency: () => {
+          throw new Error('startup currency resolver');
+        },
+        resolveCoverage: () => {
+          throw new Error('startup coverage resolver');
+        },
+      });
+      const sourceEntered = deferred();
+      const releaseSource = deferred();
+      const events = [];
+      const expected = new Error(`${failureMode} currency failure`);
+      const authority = {
+        async resolveSource(account) {
+          events.push('source:first-read');
+          sourceEntered.resolve();
+          await releaseSource.promise;
+          events.push('source:second-read');
+          return {
+            adapterId: 'fixture',
+            sourceScope: { network_id: `network-${account.id}` },
+            sourceTimezone: 'UTC',
+          };
+        },
+        resolveCurrency:
+          failureMode === 'synchronous'
+            ? () => {
+                events.push('currency:failed');
+                throw expected;
+              }
+            : async () => {
+                events.push('currency:failed');
+                await Promise.resolve();
+                throw expected;
+              },
+        resolveCoverage() {
+          events.push('coverage:called');
+          return { constituents: [authorizedConstituent('account-a')] };
+        },
+      };
+      const port = {
+        listConfigurations: async () => [],
+        putConfiguration: async () => {
+          throw new Error('caller configuration write');
+        },
+      };
+      const installing = service.installConfigurationInCallerTransaction(
+        configuration(),
+        { account: { id: 'account-a', ctx_metadata: {} } },
+        authority,
+        port,
+        { accountId: 'account-a', projectionId: 'projection', fenceRevision: 'revision' }
+      );
+      await sourceEntered.promise;
+      assert.deepEqual(events, ['source:first-read']);
+      releaseSource.resolve();
+      await assert.rejects(installing, error => error === expected);
+      assert.deepEqual(events, ['source:first-read', 'source:second-read', 'currency:failed']);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(events, ['source:first-read', 'source:second-read', 'currency:failed']);
+    }
+  });
+
+  test('rejects generated caller lineage and history context before authority resolution', async () => {
+    const { service } = serviceFixture({
+      resolveSource: () => {
+        throw new Error('startup source resolver');
+      },
+      resolveCurrency: () => {
+        throw new Error('startup currency resolver');
+      },
+      resolveCoverage: () => {
+        throw new Error('startup coverage resolver');
+      },
+    });
+    const authority = {
+      resolveSource: () => {
+        throw new Error('transaction source resolver');
+      },
+      resolveCurrency: () => {
+        throw new Error('transaction currency resolver');
+      },
+      resolveCoverage: () => {
+        throw new Error('transaction coverage resolver');
+      },
+    };
+    const port = {
+      listConfigurations: async () => {
+        throw new Error('caller configuration read');
+      },
+      putConfiguration: async () => {
+        throw new Error('caller configuration write');
+      },
+    };
+    const authorization = { accountId: 'account-a', projectionId: 'projection', fenceRevision: 'revision' };
+    const context = { account: { id: 'account-a', ctx_metadata: {} } };
+    const intervalSchedule = {
+      ...configuration().schedule,
+      anchor: '2026-03-08T06:55:00.000Z',
+      periodMilliseconds: 300_000,
+    };
+    for (const [field, input] of [
+      ['configurationId', { ...configuration(), configurationId: 'caller-id' }],
+      ['installedAt', { ...configuration({ schedule: intervalSchedule }), installedAt: '2026-03-08T06:55:00.000Z' }],
+      ['semanticFingerprint', { ...configuration({ schedule: intervalSchedule }), semanticFingerprint: 'caller' }],
+      [
+        'calendarRules',
+        {
+          ...configuration(),
+          calendarRules: {
+            canonicalTimezone: 'America/New_York',
+            tzdbVersion: 'caller',
+            icuVersion: 'caller',
+            firstOwnedOrdinal: 0,
+            firstOwnedBoundary: '2026-03-08T05:00:00.000Z',
+          },
+        },
+      ],
+    ]) {
+      await assert.rejects(
+        service.installConfigurationInCallerTransaction(input, context, authority, port, authorization),
+        new RegExp(`trusted lineage field ${field}`)
+      );
+    }
+    await assert.rejects(
+      service.installConfigurationInCallerTransaction(
+        configuration(),
+        { ...context, historyStart: '2026-03-08T05:00:00.000Z' },
+        authority,
+        port,
+        authorization
+      ),
+      /cannot install reporting history ownership/
+    );
+  });
+
   test('runs only matching installed sub-day definitions', async () => {
     const calls = [];
     const reportingAdapter = adapter(calls);
@@ -536,6 +786,7 @@ describe('ReliableReportingService', () => {
       { applicability: { products: { kind: 'host_attested' } } },
       { products: { kind: 'host_attested' } },
       { productIds: ['other-product'] },
+      { planningEnd: '2026-01-02T00:00:00.000Z' },
     ]) {
       const { service } = serviceFixture({ adapters: { fixture: reportingAdapter } });
       await assert.rejects(

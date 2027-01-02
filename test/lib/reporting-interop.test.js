@@ -1,7 +1,31 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const test = require('node:test');
+const { mergedLedger } = require('../../scripts/reporting-interop/storage-compat.cjs');
 const { run } = require('../../scripts/reporting-interop/typescript.cjs');
+
+test('reporting interoperability applies projection fences to its disposable ledger schema', () => {
+  const modules = new Map([
+    ['@adcp/sdk/reporting/ledger', { sdk: true }],
+    [
+      '@adcp/reporting-storage',
+      {
+        REPORTING_LEDGER_MIGRATION: 'ledger',
+        REPORTING_CONFIGURATION_PROJECTION_FENCE_MIGRATION: 'projection',
+      },
+    ],
+    ['@adcp/reporting-storage/managed', { managed: true }],
+    ['@adcp/reporting-storage/notifications', { notifications: true }],
+  ]);
+  const storage = modules.get('@adcp/reporting-storage');
+  const merged = mergedLedger(specifier => modules.get(specifier));
+
+  assert.equal(merged.REPORTING_LEDGER_MIGRATION, 'ledger\nprojection');
+  assert.equal(storage.REPORTING_LEDGER_MIGRATION, 'ledger');
+  assert.equal(merged.sdk, true);
+  assert.equal(merged.managed, true);
+  assert.equal(merged.notifications, true);
+});
 
 test('shared reporting vectors independently inspect the manifest and construct revision and adjustment receipts', async () => {
   const result = await run({

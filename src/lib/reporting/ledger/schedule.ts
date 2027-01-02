@@ -16,7 +16,13 @@ const HORIZON = 400 * DAY;
 type Schedule = ReportingLedgerConfigurationV1['schedule'];
 type ConfigurationInput = Omit<
   ReportingLedgerConfigurationV1,
-  'configurationId' | 'installedAt' | 'semanticFingerprint' | 'calendarRules' | 'historyStart' | 'historyStartOrdinal'
+  | 'configurationId'
+  | 'installedAt'
+  | 'semanticFingerprint'
+  | 'calendarRules'
+  | 'historyStart'
+  | 'historyStartOrdinal'
+  | 'planningEnd'
 >;
 
 interface PeriodSchedule {
@@ -155,7 +161,9 @@ export function frozenCalendarObligationsCoverOwnership(
     return false;
   }
   const owned = obligations
-    .filter(value => value.configurationId === configuration.configurationId)
+    .filter(
+      value => value.configurationId === configuration.configurationId && Date.parse(value.period.start) < ownershipEnd
+    )
     .sort((left, right) => left.periodOrdinal - right.periodOrdinal);
   if (!owned.length) return ownershipEnd <= firstBoundaryMs;
   if (owned[0]!.periodOrdinal !== first || owned[0]!.period.start !== firstBoundary) return false;
@@ -167,8 +175,7 @@ export function frozenCalendarObligationsCoverOwnership(
       obligation.periodOrdinal !== first! + index ||
       !Number.isFinite(start) ||
       !Number.isFinite(end) ||
-      end <= start ||
-      start >= ownershipEnd
+      end <= start
     ) {
       return false;
     }
@@ -505,6 +512,7 @@ export function reportingPeriodSchedule(configuration: ReportingLedgerConfigurat
     installedAt: _installedAt,
     historyStart: _historyStart,
     historyStartOrdinal: _historyStartOrdinal,
+    planningEnd: _planningEnd,
     semanticFingerprint,
     calendarRules,
     ...input
