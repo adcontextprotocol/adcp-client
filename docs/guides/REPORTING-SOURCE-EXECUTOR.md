@@ -147,6 +147,26 @@ Start with one atomic offering per publication class and semantic contract. Choo
 
 Conservative first defaults are a single source-day window, scheduled polling with polling fallback, no async jobs unless the source requires them, and `basic` manifest support. Declare only metrics, dimensions, formats, and attribution settings the adapter can satisfy exactly. The one exception is a metric that applies to only some constituents: declare it `partial` with a reason and report the rest as `unsupported` cells (see conditional metrics above).
 
+### Declare the currency of `spend`
+
+Buyers refuse a revision whose spend total carries no currency, so a seller whose offering declares `spend` without a currency unit cannot move those buyers off polling. Confirm which currency the source reports in, then declare it on the metric:
+
+```ts
+{
+  name: 'spend',
+  unit: 'currency',
+  support: 'exact',
+  semanticContractId: 'delivery.spend',
+  semanticContractVersion: '1',
+  semanticContractSha256: spendContractSha256,
+}
+```
+
+- `unit: 'currency'` publishes the obligation currency as the spend total's unit. Use it when the source reports in the currency that `resolveCurrency` returns for the account.
+- An ISO 4217 code such as `'USD'` publishes that unit for obligations in that currency. An obligation in any other currency gets a unitless total.
+
+The SDK never fills in the booking or obligation currency for an undeclared metric, because that could label a ZAR amount as USD. The total stays unitless, and `createReportingProducer` (which `createReliableReportingService` uses) warns once per offering at setup. Adding a unit affects revisions published afterwards; stored revisions and their digests replay unchanged.
+
 ### Products created per brief or buy
 
 For a fixed catalogue, keep `applicability: { productIds: ['product-id'], constituentKinds: ['media_buy'] }`. Products outside that list are rejected.
